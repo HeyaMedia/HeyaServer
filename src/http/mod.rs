@@ -30,6 +30,7 @@ mod playback;
 mod players;
 mod profile;
 mod rooms;
+mod say;
 pub(crate) use playback::recall_all as recall_playbacks;
 pub(crate) use rooms::keep_rooms;
 mod services;

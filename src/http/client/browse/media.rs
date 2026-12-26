@@ -1,5 +1,6 @@
 //! Music and reading screens select bounded rows independently of Home.
 use super::*;
+use crate::http::say::{Heading, Say};
 use std::{borrow::Cow, collections::HashMap};
 
 mod picks;
@@ -7,6 +8,8 @@ mod picks;
 #[derive(Serialize, JsonSchema)]
 struct MediaShelf {
     title: Cow<'static, str>,
+    /// The title for other languages. Null when it has no value inside.
+    title_say: Option<Say>,
     shelf: &'static str,
     total: i64,
     more: MediaDestination,
@@ -267,7 +270,7 @@ impl MusicAlbumShelf {
         libs: &[Uuid],
         copies: &copies::Copies,
         limit: i64,
-    ) -> sqlx::Result<Option<(Cow<'static, str>, Vec<Uuid>, i64)>> {
+    ) -> sqlx::Result<Option<(Heading, Vec<Uuid>, i64)>> {
         let (title, ids, total) = match self {
             Self::MostPlayed | Self::MoreBy | Self::MoreInGenre | Self::MoreFromLabel => {
                 let Some(mut pick) = self.pick(pool, user, libs, copies).await? else {
@@ -280,7 +283,7 @@ impl MusicAlbumShelf {
             }
             _ => {
                 let (ids, total) = self.read(pool, user, libs, copies, 0, limit).await?;
-                (Cow::Borrowed(self.label().1), ids, total)
+                (self.label().1.into(), ids, total)
             }
         };
         let needed = match self {
@@ -465,7 +468,8 @@ impl Page {
         let (key, _) = shelf.label();
         self.put(key, ids);
         Ok(Some(MediaShelf {
-            title,
+            title: title.title,
+            title_say: title.say,
             shelf: key,
             total,
             more: MediaDestination {
@@ -550,6 +554,7 @@ impl Page {
         self.put("artists", ids);
         Ok(MediaShelf {
             title: title.into(),
+            title_say: None,
             shelf: "artists",
             total,
             more: MediaDestination {
@@ -753,6 +758,7 @@ impl Page {
             sections.push(MediaShelf {
                 shelf: "more_reading",
                 title: title.into(),
+                title_say: None,
                 total,
                 more: MediaDestination {
                     view: "library",

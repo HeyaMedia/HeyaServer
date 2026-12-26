@@ -34,7 +34,7 @@ pub(super) struct Page {
     pub(super) totals: BTreeMap<String, i64>,
     /// Titles of Home's album shelves from listening history.
     #[serde(skip)]
-    pub(super) headings: BTreeMap<&'static str, std::borrow::Cow<'static, str>>,
+    pub(super) headings: BTreeMap<&'static str, crate::http::say::Heading>,
     pub(super) libraries: Vec<Library>,
     pub(super) genres: Vec<String>,
     pub(super) next_offset: Option<u32>,

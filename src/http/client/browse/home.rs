@@ -1,5 +1,6 @@
 //! Home uses the account's row preferences and the grant-filtered, hydrated shelves.
 use super::*;
+use crate::http::say::{Heading, Say};
 
 pub(super) async fn banner_choice(pool: &PgPool, user: Uuid) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar("SELECT value FROM config WHERE account_id=$1 AND key='home_banner'")
@@ -343,6 +344,8 @@ pub(super) enum HomeLayout {
 struct HomeSection {
     id: std::borrow::Cow<'static, str>,
     title: std::borrow::Cow<'static, str>,
+    /// The title for other languages. Null when it has no value inside.
+    title_say: Option<Say>,
     layout: HomeLayout,
     shelf: Option<std::borrow::Cow<'static, str>>,
     total: i64,
@@ -852,7 +855,7 @@ impl Page {
             .sum::<i64>();
         let mut sections = Vec::new();
         let mut push = |id: &'static str,
-                        title: std::borrow::Cow<'static, str>,
+                        title: Heading,
                         layout,
                         key: Option<&'static str>,
                         total,
@@ -873,7 +876,8 @@ impl Page {
             if shown {
                 sections.push(HomeSection {
                     id: id.into(),
-                    title,
+                    title: title.title,
+                    title_say: title.say,
                     layout,
                     shelf: key.map(Into::into),
                     total,
@@ -1017,6 +1021,7 @@ impl Page {
                 (outline || total > 0 && shown).then(|| HomeSection {
                     id: row.key.clone().into(),
                     title: row.name.clone().into(),
+                    title_say: Heading::name(&row.name).say,
                     layout: Posters,
                     shelf: Some(row.key.clone().into()),
                     total,

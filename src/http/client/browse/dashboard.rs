@@ -1,6 +1,7 @@
 //! Dedicated section dashboards. Bound each shelf independently of Home and
 //! keep the complete library navigation available even when a shelf is absent.
 use super::*;
+use crate::http::say::{Heading, Say};
 use home::HomeLayout;
 
 #[derive(Clone, Copy, PartialEq, Serialize, JsonSchema)]
@@ -116,6 +117,8 @@ struct Destination {
 struct DashboardSection {
     id: String,
     title: String,
+    /// The title for other languages. Null when it has no value inside.
+    title_say: Option<Say>,
     layout: HomeLayout,
     shelf: String,
     total: i64,
@@ -432,7 +435,8 @@ impl Dashboard {
         for row in recommend.rows(shown, top).await? {
             self.add(
                 page,
-                DashboardSection::new(&row.id, &row.title, HomeLayout::Posters, row.total),
+                DashboardSection::new(&row.id, &row.title.title, HomeLayout::Posters, row.total)
+                    .say(row.title.say),
                 row.items,
             );
         }
@@ -457,11 +461,17 @@ impl DashboardSection {
         Self {
             id: id.into(),
             title: title.into(),
+            title_say: None,
             layout,
             total,
             shelf: id.into(),
             more: None,
         }
+    }
+
+    fn say(mut self, say: Option<Say>) -> Self {
+        self.title_say = say;
+        self
     }
 
     fn more(mut self, view: &'static str, group: &'static str, library_id: Option<Uuid>) -> Self {
@@ -544,6 +554,7 @@ impl Page {
                         },
                         lib.roots,
                     )
+                    .say(Heading::name(&lib.name).say)
                     .more("library", name, Some(lib.id));
                     row.shelf = lib.id.to_string();
                     rows.push((lib.id, row));

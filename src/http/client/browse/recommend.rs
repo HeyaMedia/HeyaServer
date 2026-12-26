@@ -3,6 +3,7 @@
 //! section pages share an order. Load the roots and the history once, then rank
 //! in memory.
 use super::*;
+use crate::http::say::Heading;
 use futures_util::{StreamExt, stream};
 use sqlx::AssertSqlSafe;
 use std::collections::HashMap;
@@ -44,7 +45,7 @@ enum Role {
 
 pub(super) struct Row {
     pub(super) id: String,
-    pub(super) title: String,
+    pub(super) title: Heading,
     pub(super) total: i64,
     pub(super) items: Vec<Uuid>,
 }
@@ -285,7 +286,7 @@ impl<'a> Recommend<'a> {
         shown: &mut HashSet<Uuid>,
         rows: &mut Vec<Row>,
         id: String,
-        title: String,
+        title: Heading,
         ranked: Vec<Uuid>,
     ) -> bool {
         let items: Vec<Uuid> = ranked
@@ -342,7 +343,12 @@ impl<'a> Recommend<'a> {
         let mut reads = stream::iter(reads).buffered(SEEDS_AHEAD);
         let mut because = 0;
         while let Some((seed, source, ranked)) = reads.next().await {
-            let title = format!("Because you watched {}", source.title);
+            let title = Heading::one(
+                format!("Because you watched {}", source.title),
+                "because_watched",
+                "title",
+                &*source.title,
+            );
             let ranked = ranked?;
             if Self::row(
                 &mut shown,
@@ -368,14 +374,14 @@ impl<'a> Recommend<'a> {
             );
         }
         let maker = if self.movies {
-            ("directed", "Directed by")
+            ("directed", "Directed by", "directed_by")
         } else {
-            ("created", "Created by")
+            ("created", "Created by", "created_by")
         };
         let (actors, makers) =
             tokio::try_join!(self.frequent(Role::Actor), self.frequent(Role::Maker))?;
-        for (role, people, (key, label)) in [
-            (Role::Actor, actors, ("starring", "Starring")),
+        for (role, people, (key, label, code)) in [
+            (Role::Actor, actors, ("starring", "Starring", "starring")),
             (Role::Maker, makers, maker),
         ] {
             for (person, name) in people {
@@ -384,7 +390,7 @@ impl<'a> Recommend<'a> {
                     &mut shown,
                     &mut rows,
                     format!("{key}-{person}"),
-                    format!("{label} {name}"),
+                    Heading::one(format!("{label} {name}"), code, "name", &*name),
                     ranked,
                 ) {
                     break;
@@ -397,7 +403,7 @@ impl<'a> Recommend<'a> {
                 &mut shown,
                 &mut rows,
                 format!("genre-{genre}"),
-                format!("More {genre}"),
+                Heading::one(format!("More {genre}"), "more_genre", "genre", genre),
                 self.genre(genre),
             ) {
                 genres += 1;

@@ -2,7 +2,6 @@
 //! and record label a day, drawn from what the account plays.
 use super::*;
 use std::{
-    borrow::Cow,
     collections::HashMap,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -11,7 +10,7 @@ use std::{
 const MOST: i64 = 100;
 #[derive(Clone)]
 pub(in super::super) struct Pick {
-    pub title: Cow<'static, str>,
+    pub title: Heading,
     pub ids: Vec<Uuid>,
 }
 
@@ -29,7 +28,7 @@ pub(super) async fn most_played(
     libs: &[Uuid],
 ) -> sqlx::Result<Option<Pick>> {
     for back in [1i32, 0] {
-        let (month, ids): (String, Vec<Uuid>) = sqlx::query_as(
+        let (month, number, year, ids): (String, i64, i64, Vec<Uuid>) = sqlx::query_as(
             "WITH span AS (
                 SELECT date_trunc('month',now() AT TIME ZONE 'UTC')-make_interval(months=>$3) AS start
              ), albums AS (
@@ -42,7 +41,8 @@ pub(super) async fn most_played(
                 JOIN entities artist ON artist.id=album.parent_id AND artist.available
                 WHERE track.library_id=ANY($2)
                 GROUP BY album.id
-             ) SELECT to_char(span.start,'FMMonth'),
+             ) SELECT to_char(span.start,'FMMonth'),extract(month FROM span.start)::bigint,
+                 extract(year FROM span.start)::bigint,
                  ARRAY(SELECT id FROM albums ORDER BY n DESC,id LIMIT $4) FROM span",
         )
         .bind(user)
@@ -53,7 +53,13 @@ pub(super) async fn most_played(
         .await?;
         if ids.len() as i64 >= HISTORY_MIN {
             return Ok(Some(Pick {
-                title: format!("Most played in {month}").into(),
+                title: Heading {
+                    title: format!("Most played in {month}").into(),
+                    say: Some(Say {
+                        code: "most_played_in_month",
+                        values: [("month", number.into()), ("year", year.into())].into(),
+                    }),
+                },
                 ids,
             }));
         }
@@ -109,7 +115,12 @@ pub(super) async fn more_by(
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|(name, ids)| Pick {
-        title: format!("More by {name}").into(),
+        title: Heading::one(
+            format!("More by {name}"),
+            "more_by_artist",
+            "artist",
+            &*name,
+        ),
         ids,
     }))
 }
@@ -205,7 +216,12 @@ pub(super) async fn more_in_genre(
         .await?;
         if ids.len() as i64 >= HISTORY_MIN {
             return Ok(Some(Pick {
-                title: format!("More in {genre}").into(),
+                title: Heading::one(
+                    format!("More in {genre}"),
+                    "more_in_genre",
+                    "genre",
+                    &*genre,
+                ),
                 ids,
             }));
         }
@@ -269,7 +285,12 @@ pub(super) async fn more_from_label(
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|(name, ids)| Pick {
-        title: format!("More from {name}").into(),
+        title: Heading::one(
+            format!("More from {name}"),
+            "more_from_label",
+            "label",
+            &*name,
+        ),
         ids,
     }))
 }

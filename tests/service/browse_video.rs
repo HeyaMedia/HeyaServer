@@ -277,6 +277,16 @@ async fn sections(
         assert_eq!(data["shelves"]["director"], json!([ids["eclair"]]));
         assert_eq!(data["shelves"]["related"], json!([ids["beacon"]]));
         assert_eq!(sections[2]["title"], "More from Lana");
+        // What the titles say, for a client in another language.
+        assert_eq!(sections[0]["title_say"], Value::Null);
+        assert_eq!(
+            sections[1]["title_say"],
+            json!({"code": "name", "values": {"name": sections[1]["title"]}})
+        );
+        assert_eq!(
+            sections[2]["title_say"],
+            json!({"code": "more_from_person", "values": {"name": "Lana"}})
+        );
         for (section, total) in [(&sections[1], 2), (&sections[2], 1)] {
             assert_eq!(section["total"], total);
             let mut query = section["more"].clone();

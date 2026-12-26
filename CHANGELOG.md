@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- The rows of Home, films, TV, books, Music and a title's page say what stands inside their English titles, such as the artist or the genre, in `title_say`. A client in another language can then make the title itself.
+
 ### Changed
 
 - The list of shows opens faster by last watched, and when only watched or unwatched shows are asked for.

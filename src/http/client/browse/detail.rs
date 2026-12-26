@@ -1,6 +1,7 @@
 //! Title actions use the same progress decision as Continue and play intent.
 //! Only hydrate the bounded sections selected for this account.
 use super::*;
+use crate::http::say::{Heading, Say};
 
 #[derive(Serialize, JsonSchema)]
 pub(super) struct VideoDetail {
@@ -92,7 +93,9 @@ enum DetailDestination {
 #[derive(Serialize, JsonSchema)]
 struct DetailSection {
     id: &'static str,
-    title: String,
+    title: std::borrow::Cow<'static, str>,
+    /// The title for other languages. Null when it has no value inside.
+    title_say: Option<Say>,
     layout: DetailLayout,
     shelf: Option<&'static str>,
     total: i64,
@@ -104,7 +107,7 @@ impl VideoDetail {
         &mut self,
         page: &mut Page,
         id: &'static str,
-        title: String,
+        title: Heading,
         rows: Vec<(Uuid, i64)>,
         more: Option<DetailDestination>,
     ) {
@@ -114,7 +117,8 @@ impl VideoDetail {
         page.put(id, rows.into_iter().map(|(key, _)| key).collect());
         self.sections.push(DetailSection {
             id,
-            title,
+            title: title.title,
+            title_say: title.say,
             layout: DetailLayout::Posters,
             shelf: Some(id),
             total,
@@ -160,6 +164,7 @@ impl VideoDetail {
             DetailSection {
                 id,
                 title: title.into(),
+                title_say: None,
                 layout,
                 shelf: Some(shelf),
                 total,
@@ -245,6 +250,7 @@ impl Page {
                     detail.sections.push(DetailSection {
                         id: key,
                         title: title.into(),
+                        title_say: None,
                         layout,
                         shelf: None,
                         total: list.len() as i64,
@@ -277,8 +283,7 @@ impl Page {
                         "collection",
                         links["collection"]["label"]
                             .as_str()
-                            .unwrap_or("Collection")
-                            .into(),
+                            .map_or("Collection".into(), Heading::name),
                         rows,
                         Some(DetailDestination::Library {
                             group,
@@ -321,7 +326,12 @@ impl Page {
                 detail.posters(
                     self,
                     "director",
-                    format!("More from {name}"),
+                    Heading::one(
+                        format!("More from {name}"),
+                        "more_from_person",
+                        "name",
+                        name,
+                    ),
                     rows,
                     Some(DetailDestination::Person {
                         person: person.to_string(),
@@ -346,6 +356,7 @@ impl Page {
                 detail.sections.push(DetailSection {
                     id: "related",
                     title: "More like this".into(),
+                    title_say: None,
                     layout: DetailLayout::Posters,
                     shelf: Some("related"),
                     total: related.len() as i64,
