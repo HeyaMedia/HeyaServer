@@ -93,15 +93,47 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
     if groups.is_empty() {
         return Ok(());
     }
+    // Most shows of a list were never begun. For those the first episode and
+    // the number of episodes say it all, so only the others are read whole.
+    // IS TRUE: read `begun` once, not again for each show.
     let sql = concat!(
         "WITH viewer AS (SELECT $1::uuid account_id),
-        roots AS (SELECT i.id,i.library_id,i.kind FROM entities i
+        asked AS MATERIALIZED (SELECT i.id,i.library_id,i.kind FROM entities i
           JOIN library_access a USING(library_id)
           JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
           WHERE a.account_id=$1 AND i.id=ANY($2) AND i.available),
+        begun AS MATERIALIZED (
+          SELECT DISTINCT r.id FROM entity_progress p
+          CROSS JOIN LATERAL (SELECT parent_id FROM entities
+              WHERE id=p.entity_id AND kind='episode' OFFSET 0) e
+          CROSS JOIN LATERAL (SELECT id,parent_id FROM entities WHERE id=e.parent_id OFFSET 0) s
+          CROSS JOIN LATERAL unnest(ARRAY[s.id,s.parent_id]) r(id)
+          WHERE p.account_id=$1 AND p.position_unit='ms' AND NOT p.of_song
+            AND (p.finished OR p.position>0 OR p.reading_progression>0)),
+        roots AS (SELECT * FROM asked WHERE (id IN (SELECT id FROM begun)) IS TRUE),
         ",
         include_str!("episode_progress.sql"),
-        "
+        ", seasons AS MATERIALIZED (
+          SELECT r.id AS root,s.id,s.library_id,ts.season_number AS number,r.kind,n.total,
+                 bool_or(ts.season_number<>0) OVER (PARTITION BY r.id) AS regular
+          FROM asked r
+          JOIN entities s ON s.library_id=r.library_id AND s.kind='season' AND s.available
+            AND ((r.kind='season' AND s.id=r.id)
+              OR (r.kind IN ('series','tv','anime') AND s.parent_id=r.id))
+          JOIN tv_seasons ts ON ts.id=s.id
+          CROSS JOIN LATERAL (SELECT count(*) AS total FROM entities e WHERE e.parent_id=s.id
+            AND e.library_id=s.library_id AND e.kind='episode' AND e.available) n
+          WHERE n.total>0 AND (r.id IN (SELECT id FROM begun)) IS NOT TRUE),
+        fresh AS (
+          SELECT s.root,sum(s.total)::bigint,0::bigint,0::bigint,0.0::float8,
+                 NULL::timestamptz,NULL::timestamptz,NULL::boolean,
+                 (SELECT e.id FROM seasons f
+                  JOIN entities e ON e.parent_id=f.id AND e.library_id=f.library_id
+                    AND e.kind='episode' AND e.available
+                  JOIN tv_episodes te ON te.id=e.id
+                  WHERE f.root=s.root AND f.number=min(s.number)
+                  ORDER BY te.episode_number,e.id LIMIT 1)
+          FROM seasons s WHERE s.kind='season' OR s.number<>0 OR NOT s.regular GROUP BY s.root)
         SELECT g.*, i.id,i.kind,i.display_title AS title,m.season,m.number, 'ms'::text AS unit,
             EXISTS(SELECT FROM entity_files link JOIN library_files f ON f.id=link.file_id
                    JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=i.library_id
@@ -111,7 +143,8 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
         ") AS playable,
             m.duration AS duration_ms,
             CASE WHEN NOT m.done AND m.ms>=",resume_floor!("m.duration")," THEN m.ms ELSE 0 END AS position
-        FROM episode_summary g JOIN entities i ON i.id=g.next_id
+        FROM (SELECT * FROM episode_summary UNION ALL SELECT * FROM fresh) g
+        JOIN entities i ON i.id=g.next_id
         -- Not from `members`: that compares every show with every episode.
         CROSS JOIN LATERAL (
             SELECT ts.season_number AS season,te.episode_number AS number,i.duration_ms AS duration,
