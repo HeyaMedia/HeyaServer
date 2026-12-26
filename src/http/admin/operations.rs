@@ -655,7 +655,10 @@ struct Job {
     marker_processed: Option<i32>,
     marker_reused: Option<i32>,
     marker_failed: Option<i32>,
+    /// Markers made on this server.
     marker_detected: Option<i32>,
+    /// Markers that online services gave.
+    marker_online: Option<i32>,
     queue: String,
     #[schemars(extend("enum" = ["probe","library_scan","library_identify","library_process","library_probe","maintenance","sonic_analysis","detect_markers","track_loudness","track_fingerprint","video_keyframes","video_trickplay","artwork_warm","listenbrainz_scrobble","lastfm_scrobble","library_purge","reindex"]))]
     kind: String,
@@ -730,6 +733,7 @@ async fn find_jobs(pool: &PgPool, q: JobFilter, ids: Option<&[i64]>) -> Result<V
         CASE WHEN j.kind='detect_markers' THEN t.reused_count::integer END marker_reused,
         CASE WHEN j.kind='detect_markers' THEN t.failed_count::integer END marker_failed,
         CASE WHEN j.kind='detect_markers' THEN t.detected_count::integer END marker_detected,
+        CASE WHEN j.kind='detect_markers' THEN t.online_count::integer END marker_online,
         CASE WHEN j.state='discarded' OR t.outcome='failed' THEN 'job_failed' END AS error_code
         FROM (SELECT * FROM river_job j
             WHERE ($1::text IS NULL OR j.queue=$1) AND ($2::text IS NULL OR j.state::text=$2)

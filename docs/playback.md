@@ -445,14 +445,20 @@ Add `--file <id>` to read one file at once, without the queue.
 Credits over a bright picture are found late or not at all.
 Audio matching is an estimate.
 
-The server can also look markers up at TheIntroDB, SkipMeDB and AniSkip.
-This is off by default, because a lookup tells these services which title is played.
-Read the setting with `GET /v1/admin/markers`. Send `{"online_markers":true}` with `PUT` to turn lookups on.
-A lookup runs when a file plays and holds up playback for at most 1.5 seconds. A late result is kept for the next time.
+The server can also look markers up at TheIntroDB and AniSkip. New servers start with this on. Servers from before keep their setting.
+**These services see the titles and the server's address, but no account.** A run over a library asks for each episode or movie in it, so in time they see the titles of the whole library.
+Turn lookups off in Administration, under Skip intro/credits, or send `{"online_markers":false}` with `PUT /v1/admin/markers`. `GET` reads the setting, and for each library how many videos have times and from where.
+
+- **When a file plays:** a lookup holds up playback for at most 1.5 seconds. A late result is kept for the next time.
+- **When a library finds markers:** the job asks for each file whose chapters do not name both intro and credits. Then it makes only what is missing. It does not read a season that has everything.
+- **Order:** series and movies that somebody added or played last come first.
+- **Limits:** a job asks each service one question at a time. TheIntroDB allows 5,000 requests a day, and jobs leave the last tenth to playback.
+- **When the day's requests are used up:** the job waits and goes on when the service answers again. It does not make those markers itself meanwhile. If a service is down, the job goes on without it.
+
 The server keeps results for 30 days, asks again after 7 days when nothing was found, and after an hour when a lookup failed.
 Chapters and local detection take precedence. The server ignores times for a cut of another length.
 
-Read `marker_processed`, `marker_reused`, `marker_failed`, and `marker_detected` on the job.
+Read `marker_processed`, `marker_reused` and `marker_failed` on the job. `marker_online` counts markers from the services, and `marker_detected` those made here.
 The worker caches fingerprints and checks the file stamp before reuse.
 Run detection again after adding episodes, or set [automatic detection](admin.md#automatic-skip-markers) for the library.
 Removing or replacing a reference file invalidates its matches on rescan.

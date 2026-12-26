@@ -1,11 +1,16 @@
-//! TheIntroDB, SkipMeDB and AniSkip: requests, answers and the choice between
-//! them.
-use std::{sync::LazyLock, time::Duration};
+//! TheIntroDB and AniSkip: requests, answers and the choice between them.
+use std::{
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
-use reqwest::{Client, RequestBuilder, StatusCode};
-use serde_json::{Map, Value};
+use reqwest::{Client, RequestBuilder};
+use serde_json::Value;
 
-use super::anime;
+use super::{
+    anime,
+    gate::{Gate, Pace, Unanswered},
+};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE: usize = 4 << 20;
@@ -15,15 +20,19 @@ const TOLERANCE_MS: i64 = 10_000;
 const UNKNOWN_DISTANCE_MS: i64 = 5_000;
 const MIN_SEGMENT_MS: i64 = 1_000;
 
+/// TheIntroDB allows 30 requests in ten seconds and 5,000 a day to a server
+/// without a key. Half of the former leaves room for playback.
+static THEINTRODB: Gate = Gate::new(Duration::from_millis(700));
+/// AniSkip names no limit.
+static ANISKIP: Gate = Gate::new(Duration::from_secs(1));
+
 struct Bases {
     theintrodb: String,
-    skipmedb: String,
     aniskip: String,
 }
 
 static BASES: LazyLock<Bases> = LazyLock::new(|| Bases {
     theintrodb: base("HEYA_THEINTRODB_URL", "https://api.theintrodb.org/v4"),
-    skipmedb: base("HEYA_SKIPMEDB_URL", "https://db.skipme.workers.dev"),
     aniskip: base("HEYA_ANISKIP_URL", "https://api.aniskip.com"),
 });
 
@@ -53,7 +62,6 @@ pub(super) fn client() -> Option<&'static Client> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Source {
     TheIntroDb,
-    SkipMeDb,
     AniSkip,
 }
 
@@ -61,7 +69,6 @@ impl Source {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::TheIntroDb => "theintrodb",
-            Self::SkipMeDb => "skipmedb",
             Self::AniSkip => "aniskip",
         }
     }
@@ -93,7 +100,6 @@ pub(super) struct Ids {
     imdb: Option<String>,
     tvdb: Option<u64>,
     anidb: Option<u64>,
-    anilist: Option<u64>,
 }
 
 impl Ids {
@@ -140,44 +146,49 @@ impl Work {
     }
 }
 
-/// Ask every service that knows this kind of ID. `None` when the lookup failed
-/// and nothing was found.
-pub(super) async fn fetch(work: &mut Work) -> Option<Vec<Segment>> {
-    let mut mapped = None;
-    let mut mapping_failed = false;
+/// Ask every service that knows this kind of ID. A library run waits for a
+/// service that rests, unless the others gave the intro and the credits.
+pub(super) async fn fetch(work: &Work, pace: Pace) -> Result<Vec<Segment>, Unanswered> {
+    let (mut mapped, mut failed) = (None, false);
     if work.anime
         && let Some((season, episode)) = work.episode
     {
         match anime::map(work.ids.tvdb, work.ids.anidb, season, episode).await {
             Ok(found) => mapped = found,
-            Err(()) => mapping_failed = true,
-        }
-    }
-    work.ids.anilist = mapped.and_then(|mapped| mapped.anilist);
-    let (first, second, third) = tokio::join!(
-        theintrodb(work),
-        skipmedb(work),
-        aniskip(mapped, work.duration_ms)
-    );
-    let (mut candidates, mut answered, mut failed) = (Vec::new(), false, false);
-    for reply in [first, second, third].into_iter().flatten() {
-        match reply {
-            Ok(found) => {
-                answered = true;
-                candidates.extend(found);
-            }
             Err(()) => failed = true,
         }
     }
+    let (first, second) = tokio::join!(
+        theintrodb(work, pace),
+        aniskip(mapped, work.duration_ms, pace)
+    );
+    let (mut candidates, mut later) = (Vec::new(), None::<Instant>);
+    for reply in [first, second].into_iter().flatten() {
+        match reply {
+            Ok(found) => candidates.extend(found),
+            Err(Unanswered::Failed) => failed = true,
+            Err(Unanswered::Later(until)) => later = later.max(Some(until)),
+        }
+    }
     let selected = select(candidates, work.duration_ms);
-    let failed = selected.is_empty() && (failed && !answered || mapping_failed);
-    (!failed).then_some(selected)
+    let complete = !["intro", "credits"]
+        .iter()
+        .any(|&kind| selected.iter().all(|segment| segment.kind != kind));
+    if let Some(until) = later
+        && (selected.is_empty() || pace == Pace::Run && !complete)
+    {
+        return Err(Unanswered::Later(until));
+    }
+    if failed && selected.is_empty() {
+        return Err(Unanswered::Failed);
+    }
+    Ok(selected)
 }
 
 /// A service that was not asked gives `None`.
-type Reply = Option<Result<Vec<Candidate>, ()>>;
+type Reply = Option<Result<Vec<Candidate>, Unanswered>>;
 
-async fn theintrodb(work: &Work) -> Reply {
+async fn theintrodb(work: &Work, pace: Pace) -> Reply {
     let ids = &work.ids;
     let tmdb = ids.tmdb.map(|id| ("tmdb_id", id.to_string()));
     let tvdb = ids.tvdb.map(|id| ("tvdb_id", id.to_string()));
@@ -200,41 +211,13 @@ async fn theintrodb(work: &Work) -> Reply {
         .get(format!("{}/media", BASES.theintrodb))
         .query(&query);
     Some(
-        answer(request)
+        answer(&THEINTRODB, pace, request)
             .await
             .map(|body| body.map(|body| from_theintrodb(&body)).unwrap_or_default()),
     )
 }
 
-async fn skipmedb(work: &Work) -> Reply {
-    let ids = &work.ids;
-    if !ids.public() && ids.anilist.is_none() {
-        return None;
-    }
-    let mut item = Map::new();
-    let mut set = |key: &str, value: Option<Value>| {
-        if let Some(value) = value {
-            item.insert(key.into(), value);
-        }
-    };
-    set("tmdb_id", ids.tmdb.map(Value::from));
-    set("imdb_id", ids.imdb.clone().map(Value::from));
-    set("tvdb_id", ids.tvdb.map(Value::from));
-    set("anilist_id", ids.anilist.map(Value::from));
-    set("season", work.episode.map(|(season, _)| season.into()));
-    set("episode", work.episode.map(|(_, episode)| episode.into()));
-    set("duration_ms", Some(work.duration_ms.into()));
-    let request = client()?
-        .post(format!("{}/v1/movies", BASES.skipmedb))
-        .json(&[item]);
-    Some(
-        answer(request)
-            .await
-            .map(|body| body.map(|body| from_skipmedb(&body)).unwrap_or_default()),
-    )
-}
-
-async fn aniskip(mapped: Option<anime::Mapped>, duration_ms: i64) -> Reply {
+async fn aniskip(mapped: Option<anime::Mapped>, duration_ms: i64, pace: Pace) -> Reply {
     let mapped = mapped?;
     let mut query: Vec<(&str, String)> = ["op", "ed", "mixed-op", "mixed-ed", "recap"]
         .map(|kind| ("types[]", kind.to_owned()))
@@ -250,29 +233,32 @@ async fn aniskip(mapped: Option<anime::Mapped>, duration_ms: i64) -> Reply {
         ))
         .query(&query);
     Some(
-        answer(request)
+        answer(&ANISKIP, pace, request)
             .await
             .map(|body| body.map(|body| from_aniskip(&body)).unwrap_or_default()),
     )
 }
 
-/// The JSON answer, or `None` when the service does not know the title. Errors
-/// are dropped here, because their text holds the address with the title's ID.
-async fn answer(request: RequestBuilder) -> Result<Option<Value>, ()> {
-    let response = request
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(drop)?;
+/// The JSON answer, or `None` when the service does not know the title.
+async fn answer(
+    gate: &Gate,
+    pace: Pace,
+    request: RequestBuilder,
+) -> Result<Option<Value>, Unanswered> {
+    let response = gate.send(pace, request).await?;
     let status = response.status();
-    if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
+    if status.is_client_error() {
         return Ok(None);
     }
     if !status.is_success() {
-        return Err(());
+        return Err(Unanswered::Failed);
     }
-    let body = body(response, MAX_RESPONSE).await?;
-    serde_json::from_slice(&body).map(Some).map_err(drop)
+    let body = body(response, MAX_RESPONSE)
+        .await
+        .map_err(|()| Unanswered::Failed)?;
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|_| Unanswered::Failed)
 }
 
 pub(super) async fn body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, ()> {
@@ -316,30 +302,6 @@ fn from_theintrodb(body: &Value) -> Vec<Candidate> {
                 duration_ms,
                 submissions: stamp["submission_count"].as_i64().unwrap_or(0),
                 source: Source::TheIntroDb,
-            });
-        }
-    }
-    found
-}
-
-fn from_skipmedb(body: &Value) -> Vec<Candidate> {
-    let mut found = Vec::new();
-    for kind in ["intro", "recap", "credits", "preview"] {
-        for stamp in stamps(&body[0], kind) {
-            let Some(start_ms) = stamp["start_ms"].as_i64() else {
-                continue;
-            };
-            let end_ms = stamp["end_ms"].as_i64();
-            if end_ms.is_some_and(|end| end <= start_ms) {
-                continue;
-            }
-            found.push(Candidate {
-                kind,
-                start_ms,
-                end_ms,
-                duration_ms: stamp["duration_ms"].as_i64().unwrap_or(0),
-                submissions: stamp["submissions"].as_i64().unwrap_or(0),
-                source: Source::SkipMeDb,
             });
         }
     }
@@ -455,22 +417,6 @@ mod tests {
     }
 
     #[test]
-    fn skipmedb_reads_the_first_answer() {
-        let found = from_skipmedb(&json!([{
-            "intro": [{"start_ms": 1000, "end_ms": 9000, "duration_ms": 1400000, "submissions": 3},
-                      {"start_ms": 9, "end_ms": 9}],
-            "credits": [{"start_ms": 1300000, "end_ms": null, "duration_ms": 1400000}]
-        }]));
-        assert_eq!(
-            times(&found),
-            [("intro", 1000, Some(9000)), ("credits", 1300000, None)]
-        );
-        assert_eq!(found[0].submissions, 3);
-        assert!(from_skipmedb(&json!([null])).is_empty());
-        assert!(from_skipmedb(&json!([])).is_empty());
-    }
-
-    #[test]
     fn aniskip_maps_openings_and_endings() {
         let result = |kind: &str, start: f64, end: f64| {
             json!({"skipType": kind, "interval": {"startTime": start, "endTime": end},
@@ -519,16 +465,16 @@ mod tests {
     fn scoring_prefers_duration_then_submissions_then_source() {
         use Source::*;
         // Ten seconds off is still the same cut. More is not.
-        let at = |duration| vec![candidate(SkipMeDb, 1000, Some(9000), duration, 0)];
+        let at = |duration| vec![candidate(AniSkip, 1000, Some(9000), duration, 0)];
         assert!(winner(at(110_000)).is_some());
         assert!(winner(at(110_001)).is_none());
         // An unknown duration ranks as five seconds off.
         let unknown = || candidate(TheIntroDb, 1000, Some(9000), 0, 0);
-        let near = candidate(SkipMeDb, 2000, Some(9000), 104_999, 0);
-        let far = candidate(SkipMeDb, 2000, Some(9000), 105_001, 9);
+        let near = candidate(AniSkip, 2000, Some(9000), 104_999, 0);
+        let far = candidate(AniSkip, 2000, Some(9000), 105_001, 9);
         assert_eq!(winner(vec![unknown(), near]), Some((2000, 9000)));
         assert_eq!(winner(vec![far, unknown()]), Some((1000, 9000)));
-        let few = candidate(SkipMeDb, 1000, Some(9000), 100_000, 1);
+        let few = candidate(TheIntroDb, 1000, Some(9000), 100_000, 1);
         let many = candidate(AniSkip, 3000, Some(9000), 100_000, 2);
         assert_eq!(winner(vec![few, many]), Some((3000, 9000)));
         let second = candidate(AniSkip, 4000, Some(9000), 0, 0);

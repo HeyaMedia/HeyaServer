@@ -8,7 +8,7 @@ use crate::{
     accelerator::{self, Device, Engine},
     jobs::{media, settings},
     keys::{Key, Scope},
-    library::markers::online,
+    library::markers::{Coverage, coverage, online},
     sonic,
 };
 
@@ -18,8 +18,8 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             "/v1/admin/markers",
             get_with(markers, |op| {
                 admin(op, "adminMarkers")
-                    .summary("Read whether intro and credits times are looked up online")
-                    .response::<200, Json<OnlineMarkers>>()
+                    .summary("Read whether intro and credits times are looked up online, and how many videos have some")
+                    .response::<200, Json<SkipMarkers>>()
             })
             .put_with(set_markers, |op| {
                 admin(op, "adminSetMarkers")
@@ -206,17 +206,28 @@ async fn save(
     Ok(())
 }
 
-#[derive(Deserialize, Serialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct OnlineMarkers {
-    /// Ask public services for the times when a movie or episode plays. A
-    /// lookup tells them which title is played. Off by default.
+    /// Ask TheIntroDB and AniSkip for the times when a movie or episode plays,
+    /// and before a library makes markers itself. They see the titles, in time
+    /// those of the whole library, and this server's address. On for a new server.
     online_markers: bool,
 }
 
-async fn markers(_: Admin, State(pool): State<PgPool>) -> Result<Json<OnlineMarkers>> {
-    Ok(Json(OnlineMarkers {
-        online_markers: online::enabled(&pool).await?,
+#[derive(Serialize, JsonSchema)]
+struct SkipMarkers {
+    /// Whether online services are asked.
+    online_markers: bool,
+    /// The movie, TV and anime libraries.
+    libraries: Vec<Coverage>,
+}
+
+async fn markers(_: Admin, State(pool): State<PgPool>) -> Result<Json<SkipMarkers>> {
+    let (online_markers, libraries) = tokio::try_join!(online::enabled(&pool), coverage(&pool))?;
+    Ok(Json(SkipMarkers {
+        online_markers,
+        libraries,
     }))
 }
 

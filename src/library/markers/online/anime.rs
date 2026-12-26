@@ -27,7 +27,6 @@ static URL: LazyLock<String> = LazyLock::new(|| {
 struct Entry {
     anidb: Option<u64>,
     mal: Option<u64>,
-    anilist: Option<u64>,
     tvdb: Option<u64>,
     season: Option<i64>,
     offset: i64,
@@ -37,7 +36,6 @@ struct Entry {
 pub(super) struct Mapped {
     pub mal: u64,
     pub episode: i64,
-    pub anilist: Option<u64>,
 }
 
 #[derive(Default)]
@@ -76,7 +74,6 @@ fn find(
                 Mapped {
                     mal,
                     episode: episode - entry.offset,
-                    anilist: entry.anilist,
                 }
             })
         })
@@ -112,7 +109,6 @@ fn parse(bytes: &[u8]) -> Option<Vec<Entry>> {
         .map(|row| Entry {
             anidb: id(&row["anidb_id"]),
             mal: id(&row["mal_id"]),
-            anilist: id(&row["anilist_id"]),
             tvdb: id(&row["tvdb_id"]),
             season: row["season"]["tvdb"].as_i64(),
             offset: row["episode_offset"]["tvdb"].as_i64().unwrap_or(0),
@@ -195,7 +191,7 @@ mod tests {
     fn an_episode_maps_through_season_and_offset() {
         let entries = parse(
             br#"[
-                {"anidb_id":1,"mal_id":10,"anilist_id":100,"tvdb_id":5,"season":{"tvdb":1}},
+                {"anidb_id":1,"mal_id":10,"tvdb_id":5,"season":{"tvdb":1}},
                 {"anidb_id":2,"mal_id":20,"tvdb_id":5,"season":{"tvdb":1},"episode_offset":{"tvdb":12}},
                 {"anidb_id":3,"mal_id":"30","tvdb_id":5,"season":{"tvdb":2}},
                 {"anidb_id":4,"tvdb_id":"unknown"}
@@ -203,11 +199,11 @@ mod tests {
         )
         .unwrap();
         let mapped = |season, episode| {
-            find(&entries, Some(5), None, season, episode).map(|m| (m.mal, m.episode, m.anilist))
+            find(&entries, Some(5), None, season, episode).map(|m| (m.mal, m.episode))
         };
-        assert_eq!(mapped(1, 12), Some((10, 12, Some(100))));
-        assert_eq!(mapped(1, 13), Some((20, 1, None)));
-        assert_eq!(mapped(2, 3), Some((30, 3, None)));
+        assert_eq!(mapped(1, 12), Some((10, 12)));
+        assert_eq!(mapped(1, 13), Some((20, 1)));
+        assert_eq!(mapped(2, 3), Some((30, 3)));
         assert_eq!(mapped(3, 1), None);
         assert_eq!(
             find(&entries, None, Some(3), 2, 4).map(|m| (m.mal, m.episode)),

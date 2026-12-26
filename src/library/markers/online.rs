@@ -1,22 +1,27 @@
 //! Intro, credits, recap and preview times from public services, looked up when a file
-//! plays. The setting is off by default, because a lookup tells these services
-//! which title is played.
+//! plays, and before a library run makes markers here. A lookup tells these
+//! services the title and this server's address. New servers start with it on.
 mod anime;
+mod gate;
 mod sources;
 
 use std::{
     collections::HashMap,
     sync::{LazyLock, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use sqlx::PgPool;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::Marker;
+use super::{CREDITS, INTRO, Marker};
+use gate::{Pace, Unanswered};
 
 pub(crate) const SETTING: &str = "online_markers";
+
+/// A library run waits this long by itself, for a service that asks for it.
+const PAUSE: Duration = Duration::from_secs(60);
 
 /// The longest time that the start of playback waits for a lookup.
 const PATIENCE: Duration = Duration::from_millis(1500);
@@ -39,6 +44,62 @@ pub(crate) async fn enabled(pool: &PgPool) -> sqlx::Result<bool> {
     .bind(SETTING)
     .fetch_one(pool)
     .await
+}
+
+/// Turn lookups on for a new server, together with its first administrator.
+pub(crate) async fn start_enabled(conn: &mut sqlx::PgConnection) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO config(account_id,key,value) VALUES(NULL,$1,'true')
+         ON CONFLICT (account_id,key) DO NOTHING",
+    )
+    .bind(SETTING)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Look one file up for a library run. A time says that a service has to be
+/// asked later, because its allowance is used up.
+pub(super) async fn look(pool: &PgPool, file: Uuid) -> sqlx::Result<Option<Instant>> {
+    let mut later = lookup(pool, file, Pace::Run).await?;
+    for _ in 0..3 {
+        let Some(until) = later.filter(|&until| until <= Instant::now() + PAUSE) else {
+            break;
+        };
+        tokio::time::sleep_until(until.into()).await;
+        later = lookup(pool, file, Pace::Run).await?;
+    }
+    Ok(later)
+}
+
+/// The intros and credits that files have without any work here. The flag says
+/// that a service gave the times. Otherwise a chapter does.
+pub(super) async fn known(
+    pool: &PgPool,
+    files: &[Uuid],
+) -> sqlx::Result<HashMap<(Uuid, String), bool>> {
+    let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT s.file_id,
+                CASE WHEN s.kind<>'chapter' THEN s.kind
+                     WHEN lower(btrim(s.title))=ANY($2) THEN 'intro' ELSE 'credits' END,
+                bool_and(s.source<>'local')
+         FROM file_segments s JOIN library_files f ON f.id=s.file_id
+         WHERE s.file_id=ANY($1) AND s.end_ms>s.start_ms AND s.end_ms<=f.duration_ms
+           AND (s.kind='chapter' AND lower(btrim(s.title))=ANY($2||$3)
+                    AND NOT (s.start_ms=0 AND s.end_ms=f.duration_ms)
+                OR s.kind IN ('intro','credits') AND s.source<>'local'
+                    AND s.detection_signature=f.content_stamp)
+         GROUP BY 1,2",
+    )
+    .bind(files)
+    .bind(INTRO)
+    .bind(CREDITS)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(file, kind, online)| ((file, kind), online))
+        .collect())
 }
 
 /// Look the file up when that is due. Wait a short time for the result, then
@@ -65,7 +126,7 @@ fn start(pool: &PgPool, file: Uuid) -> watch::Receiver<()> {
         // Locals drop in reverse order: the entry goes before the waiters wake.
         let _sender = sender;
         let _running = Running(file);
-        if let Err(error) = lookup(&pool, file).await {
+        if let Err(error) = lookup(&pool, file, Pace::Play).await {
             tracing::warn!(%error, "online marker lookup could not use the database");
         }
     });
@@ -126,12 +187,13 @@ async fn due(pool: &PgPool, file: Uuid) -> sqlx::Result<Option<Target>> {
     .await
 }
 
-async fn lookup(pool: &PgPool, file: Uuid) -> sqlx::Result<()> {
+/// A time says that nothing was asked, and when it can be.
+async fn lookup(pool: &PgPool, file: Uuid, pace: Pace) -> sqlx::Result<Option<Instant>> {
     if !enabled(pool).await? {
-        return Ok(());
+        return Ok(None);
     }
     let Some(target) = due(pool, file).await? else {
-        return Ok(());
+        return Ok(None);
     };
     // The matched provider value has the highest ordinal.
     let ids: Vec<(String, String)> = sqlx::query_as(
@@ -142,7 +204,7 @@ async fn lookup(pool: &PgPool, file: Uuid) -> sqlx::Result<()> {
     .bind(target.work)
     .fetch_all(pool)
     .await?;
-    let mut work = sources::Work {
+    let work = sources::Work {
         ids: sources::Ids::new(&ids),
         anime: target.anime,
         episode: target.season.zip(target.episode),
@@ -151,16 +213,21 @@ async fn lookup(pool: &PgPool, file: Uuid) -> sqlx::Result<()> {
     };
     // Wait for metadata. An unmatched title is not a finished check.
     if !work.usable() {
-        return Ok(());
+        return Ok(None);
     }
-    let mut found = sources::fetch(&mut work).await;
+    let mut found = match sources::fetch(&work, pace).await {
+        Ok(found) => Some(found),
+        Err(Unanswered::Failed) => None,
+        Err(Unanswered::Later(until)) => return Ok(Some(until)),
+    };
     // Credits and previews of the first episode end in the middle of a shared file.
     if target.shared
         && let Some(found) = &mut found
     {
         found.retain(|segment| !matches!(segment.kind, "credits" | "preview"));
     }
-    save(pool, file, &target.stamp, found).await
+    save(pool, file, &target.stamp, found).await?;
+    Ok(None)
 }
 
 /// Keep the result of one lookup. `None` is a failure, which keeps old rows.
@@ -181,11 +248,18 @@ async fn save(
         return Ok(());
     }
     let failed = found.is_none();
+    let mut lost = false;
     if let Some(found) = found {
-        sqlx::query("DELETE FROM file_segments WHERE file_id=$1 AND source<>'local'")
-            .bind(file)
-            .execute(&mut *tx)
-            .await?;
+        let before: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM file_segments WHERE file_id=$1 AND source<>'local' RETURNING kind",
+        )
+        .bind(file)
+        .fetch_all(&mut *tx)
+        .await?;
+        lost = before.iter().any(|kind| {
+            matches!(kind.as_str(), "intro" | "credits")
+                && found.iter().all(|segment| segment.kind != kind)
+        });
         for segment in found {
             sqlx::query(
                 "INSERT INTO file_segments
@@ -202,11 +276,15 @@ async fn save(
             .await?;
         }
     }
+    // A run left out what the services had. Without them it has to look again.
     sqlx::query(
-        "UPDATE library_files SET markers_checked_at=now(), markers_check_failed=$2 WHERE id=$1",
+        "UPDATE library_files SET markers_checked_at=now(), markers_check_failed=$2,
+                markers_detected_stamp=CASE WHEN NOT $3 THEN markers_detected_stamp END
+         WHERE id=$1",
     )
     .bind(file)
     .bind(failed)
+    .bind(lost)
     .execute(&mut *tx)
     .await?;
     tx.commit().await

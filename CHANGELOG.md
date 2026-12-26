@@ -11,6 +11,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 - The review of matches can show its rows before it has counted everything that waits. A client asks for this with `later=true` and reads the counts afterwards with `part=counts`.
 - One choice decides for all libraries when trickplay pictures are made: when somebody plays the video, or ahead of time. Local folders were always prepared ahead before.
 - Titles matched before metadata 0.1.23 lose genres that are none, such as "interview" or the name of a chart. Heya reads only the genres again, once, in the background.
+- A library asks online services for intros and credits first, and makes only what they do not have. Episodes and movies that somebody added or played last come first. When the day's requests are used up, the job goes on the next day.
+- New servers look up intros and credits online from the start. TheIntroDB and AniSkip then see the titles of the whole library, in time, and the server's address, but no account. Servers from before keep their setting. See [skip markers](docs/playback.md#skip-markers).
 - New installations use PostgreSQL 19. An installation on 18 keeps working. See [the move from 18 to 19](docs/install.md#move-an-installation-from-postgresql-18-to-19).
 
 ### Fixed
@@ -19,6 +21,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 - The queue keeps the place in a song until its last ten seconds. Before, it lost the place once the song counted as played.
 - Seek-bar pictures that get ready while Heya saves a title are saved beside the video a minute later. Before, they could wait a month.
 - Heya adds its lines to an NFO file again when another program has written the file anew, at most once a day. Radarr does this to most films every day.
+
+### Removed
+
+- Heya no longer asks SkipMeDB for markers. Its makers offer it only to their own plugin.
 
 ## 0.1.7 - 2026-12-26
 

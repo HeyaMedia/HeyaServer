@@ -27,6 +27,9 @@ struct Entry {
     library_id: Option<Uuid>,
     started_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
+    /// When a job that waits for a time goes on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resumes_at: Option<DateTime<Utc>>,
     counts: Option<Counts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending: Option<i64>,
@@ -70,6 +73,7 @@ impl Entry {
             library_id: None,
             started_at: None,
             finished_at: None,
+            resumes_at: None,
             counts: None,
             pending: None,
             error_code: None,
@@ -145,6 +149,8 @@ struct Counts {
     processed: i64,
     reused: i64,
     detected: i64,
+    /// Markers that online services gave.
+    online: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -155,6 +161,7 @@ struct Row {
     library_id: Option<Uuid>,
     started_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
+    resumes_at: Option<DateTime<Utc>>,
     has_counts: bool,
     #[sqlx(flatten)]
     counts: Counts,
@@ -165,14 +172,14 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
         "WITH work AS MATERIALIZED (
              SELECT j.* FROM unnest(ARRAY['running','available','retryable','pending','scheduled']::river_job_state[]) s(state)
              CROSS JOIN LATERAL (
-                 SELECT id,kind,state,args,attempted_at,finalized_at FROM river_job
+                 SELECT id,kind,state,args,attempted_at,finalized_at,scheduled_at FROM river_job
                  WHERE state=s.state AND kind NOT IN ('listenbrainz_scrobble','lastfm_scrobble')
                  ORDER BY queue,priority,scheduled_at,id LIMIT 32
              ) j
              UNION ALL
              SELECT j.* FROM unnest(ARRAY['completed','cancelled','discarded']::river_job_state[]) s(state)
              CROSS JOIN LATERAL (
-                 SELECT id,kind,state,args,attempted_at,finalized_at FROM river_job
+                 SELECT id,kind,state,args,attempted_at,finalized_at,scheduled_at FROM river_job
                  WHERE state=s.state AND finalized_at IS NOT NULL
                    AND kind NOT IN ('listenbrainz_scrobble','lastfm_scrobble')
                    -- A failed task shows once, until a later run succeeds.
@@ -184,7 +191,7 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
              ) j
          ), recent_runs AS MATERIALIZED (
              SELECT id,task,job_key,library_id,started_at,finished_at,outcome,added_count,changed_count,
-                    missing_count,failed_count,processed_count,reused_count,detected_count
+                    missing_count,failed_count,processed_count,reused_count,detected_count,online_count
              FROM task_runs ORDER BY id DESC LIMIT 256
          ), entries AS (
              SELECT j.id::text AS id,coalesce(t.task,CASE WHEN j.kind='maintenance'
@@ -199,7 +206,9 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
                     OR coalesce(t.outcome='completed' AND t.task IN ('library_scan','metadata_refresh','sonic_analysis','cleanup'),false)
                     AS has_counts,
                     t.added_count,t.changed_count,t.missing_count,t.failed_count,
-                    t.processed_count,t.reused_count,t.detected_count
+                    t.processed_count,t.reused_count,t.detected_count,t.online_count,
+                    CASE WHEN j.state='scheduled' AND j.scheduled_at>now()+interval '1 minute'
+                         THEN j.scheduled_at END AS resumes_at
              FROM work j LEFT JOIN task_runs t ON t.job_key=j.id
              LEFT JOIN libraries l ON l.removed_at IS NULL AND l.id=CASE
                  WHEN j.kind IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm')
@@ -210,7 +219,8 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
                     library_id,started_at,finished_at,
                     (started_at IS NOT NULL AND library_id IS NOT NULL AND task IN ('library_scan','detect_markers'))
                     OR coalesce(outcome='completed' AND task IN ('library_scan','metadata_refresh','sonic_analysis','cleanup'),false),
-                    added_count,changed_count,missing_count,failed_count,processed_count,reused_count,detected_count
+                    added_count,changed_count,missing_count,failed_count,processed_count,reused_count,detected_count,
+                    online_count,NULL::timestamptz
              FROM recent_runs t WHERE t.job_key IS NULL OR NOT EXISTS (SELECT FROM river_job j WHERE j.id=t.job_key)
          ), bounded AS (
              (SELECT * FROM entries WHERE state IN ('running','queued')
@@ -223,7 +233,7 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
                 coalesce(added_count,0) AS added,coalesce(changed_count,0) AS changed,
                 coalesce(missing_count,0) AS missing,coalesce(failed_count,0) AS failed,
                 coalesce(processed_count,0) AS processed,coalesce(reused_count,0) AS reused,
-                coalesce(detected_count,0) AS detected
+                coalesce(detected_count,0) AS detected,coalesce(online_count,0) AS online,resumes_at
          FROM bounded ORDER BY (state='running') DESC,finished_at DESC NULLS LAST,started_at DESC NULLS LAST,id DESC",
     ).fetch_all(&mut *conn).await?;
 
@@ -246,6 +256,7 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
             library_id: row.library_id,
             started_at: row.started_at,
             finished_at: row.finished_at,
+            resumes_at: row.resumes_at,
             counts: row.has_counts.then_some(row.counts),
             error_code: (state == "failed").then_some("job_failed"),
             ..Entry::new(row.id, kind, category, state)

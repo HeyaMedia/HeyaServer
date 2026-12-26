@@ -187,6 +187,7 @@ async fn create(
     .bind(hash)
     .fetch_one(&mut *tx)
     .await?;
+    crate::library::markers::online::start_enabled(&mut tx).await?;
     crate::db::audit(&mut tx, Some(id), "account.first_administrator", id).await?;
     tx.commit().await?;
     setup().code = None;

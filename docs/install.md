@@ -75,6 +75,8 @@ volumes:
 5. Run `docker compose up -d`.
 6. Run `docker compose exec heya heya setup` to create the administrator.
 
+A new server asks TheIntroDB and AniSkip for the times of intros and credits. They see the titles in your video libraries and the server's address. You can [turn this off](playback.md#skip-markers) before you add a library.
+
 ### Use Intel or AMD graphics
 
 1. Run `stat -c %g /dev/dri/renderD128` on the host.

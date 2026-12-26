@@ -29,6 +29,19 @@ macro_rules! eligible_episodes {
     };
 }
 
+/// When an episode of the season was last added or played, as `at`.
+macro_rules! last_used {
+    ($season:literal) => {
+        concat!(
+            "SELECT max(greatest(item.added_at, progress.last_played_at)) AS at
+             FROM entities item LEFT JOIN entity_progress progress ON progress.entity_id = item.id
+             WHERE item.parent_id = ",
+            $season
+        )
+    };
+}
+pub(super) use last_used;
+
 const EVIDENCE_VERSION: &[u8] = b"heya-chromaprint-v1";
 
 pub(super) async fn episodes(
@@ -85,7 +98,9 @@ pub(super) async fn pending(
                AND j.args->>'id' = s.library_id::text AND NOT j.args ? 'season'
                AND j.state IN ('available','scheduled','running','retryable','pending')
          )
-         ORDER BY season_id LIMIT $2",
+         ORDER BY (",
+        last_used!("s.season_id"),
+        ") DESC NULLS LAST, season_id LIMIT $2",
     ))
     .bind(libraries)
     .bind(limit)

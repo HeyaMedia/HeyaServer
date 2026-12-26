@@ -1,12 +1,12 @@
 //! Credits of a movie, read from the picture: the longest nearly black stretch
 //! near the end, which is what text rolling over black looks like. Only for
 //! files that no chapter and no public service marks.
-use super::{CREDITS, Episode, Run, audio, cache::Cache};
+use super::{CREDITS, Episode, Run, audio, cache::Cache, online};
 use crate::library::probe;
 use crate::library::volume::{Purpose, Volume};
 use anyhow::{Context, Result, ensure};
 use sqlx::PgPool;
-use std::path::Path;
+use std::{path::Path, time::Instant};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -20,10 +20,13 @@ const GAP_MS: i64 = 30_000;
 const SHORTEST_MS: i64 = 60_000;
 const LONGEST_TAIL_MS: i64 = 900_000;
 
-/// Movie files that need a look. `$1` is a library or null, `$2` a file or null.
+/// Movie files that need a look, those added or played last first. `$1` is a
+/// library or null, `$2` a file or null.
 const FILES: &str = "
-    SELECT DISTINCT ON (file.id) file.id, file.content_stamp, file.path, file.library_path_id,
-           file.duration_ms, 0 AS number, item.title
+    SELECT * FROM (SELECT DISTINCT ON (file.id) file.id, file.content_stamp, file.path,
+           file.library_path_id, file.duration_ms, 0 AS number, item.title,
+           greatest(item.added_at, (SELECT max(progress.last_played_at)
+               FROM entity_progress progress WHERE progress.entity_id = item.id)) AS used
     FROM entities item
     JOIN libraries library ON library.id = item.library_id AND library.removed_at IS NULL
     JOIN entity_files link ON link.entity_id = item.id AND link.library_id = library.id
@@ -38,7 +41,7 @@ const FILES: &str = "
           AND (mark.kind = 'chapter' AND lower(btrim(mark.title)) = ANY($3)
             OR mark.kind = 'credits' AND mark.source <> 'local'
                AND mark.detection_signature = file.content_stamp))
-    ORDER BY file.id";
+    ORDER BY file.id) found ORDER BY used DESC NULLS LAST, id";
 
 #[derive(sqlx::FromRow)]
 struct Movie {
@@ -60,15 +63,30 @@ async fn movies(
         .await
 }
 
-pub(super) async fn library(pool: &PgPool, library: Uuid, run: &Run) -> Result<()> {
+/// Ask the services first, and read the picture only when they have no credits.
+/// A time says that the rest has to wait for a service.
+pub(super) async fn library(pool: &PgPool, library: Uuid, run: &Run) -> Result<Option<Instant>> {
     let rows = movies(pool, Some(library), None).await?;
     let total = rows.len();
-    let mut failed = 0;
+    let (mut failed, mut later) = (false, None);
     for (done, movie) in rows.into_iter().enumerate() {
         let update = Progress::new(Task::DetectMarkers, Some(library), Phase::Detecting)
             .named(&movie.title, None)
             .count(done, total, Unit::Files);
         progress::report(pool, update).await;
+        if online::enabled(pool).await? {
+            let file = movie.file.id;
+            if let Some(until) = online::look(pool, file).await? {
+                later = later.max(Some(until));
+                continue;
+            }
+            let known = online::known(pool, &[file]).await?;
+            if known.contains_key(&(file, "credits".to_owned())) {
+                run.processed(pool, false, false).await?;
+                run.online(pool, 1).await?;
+                continue;
+            }
+        }
         // Storage that went away ends the run here, to be taken up again.
         let result = match one(pool, &movie.file).await {
             Err(error) if crate::library::volume::unreachable(&error) => return Err(error),
@@ -81,12 +99,13 @@ pub(super) async fn library(pool: &PgPool, library: Uuid, run: &Run) -> Result<(
             Ok((None, _)) => {}
             Err(error) => {
                 tracing::warn!(file_id=%movie.file.id, error=%format!("{error:#}"), "could not read movie picture");
-                failed += 1;
+                failed = true;
             }
         }
     }
-    ensure!(failed == 0, "marker_source_unavailable");
-    Ok(())
+    // The run that goes on later reads failed files again.
+    ensure!(later.is_some() || !failed, "marker_source_unavailable");
+    Ok(later)
 }
 
 /// Look at one file now, without a job.

@@ -246,16 +246,19 @@ enum Mode {
     Slow,
     Unknown,
     Broken,
+    /// An intro and credits for every episode.
+    Complete,
+    /// The day's requests are used up.
+    Spent,
 }
 
 #[derive(Clone)]
 struct Call {
     path: String,
     agent: String,
-    body: String,
 }
 
-/// TheIntroDB, SkipMeDB and AniSkip on one local port.
+/// TheIntroDB and AniSkip on one local port.
 #[derive(Clone)]
 struct Fake {
     mode: Arc<Mutex<Mode>>,
@@ -266,17 +269,20 @@ async fn answer(
     State(fake): State<Fake>,
     request: axum::extract::Request,
 ) -> axum::response::Response {
-    let (parts, body) = request.into_parts();
-    let body = axum::body::to_bytes(body, 1 << 16).await.unwrap();
     fake.calls.lock().unwrap().push(Call {
-        path: parts.uri.to_string(),
-        agent: parts.headers["user-agent"].to_str().unwrap().to_owned(),
-        body: String::from_utf8(body.to_vec()).unwrap(),
+        path: request.uri().to_string(),
+        agent: request.headers()["user-agent"].to_str().unwrap().to_owned(),
     });
     let mode = *fake.mode.lock().unwrap();
-    let known = parts.uri.path() == "/theintrodb/media";
+    let known = request.uri().path() == "/theintrodb/media";
     match mode {
         Mode::Broken => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Mode::Spent => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "7200")]).into_response(),
+        Mode::Complete if known => axum::Json(json!({
+            "intro": [{"start_ms": 16000, "end_ms": 40000}],
+            "credits": [{"start_ms": 139000, "end_ms": 166000}]
+        }))
+        .into_response(),
         Mode::Found | Mode::Slow if known => {
             if matches!(mode, Mode::Slow) {
                 tokio::time::sleep(Duration::from_secs(4)).await;
@@ -288,6 +294,22 @@ async fn answer(
 }
 
 impl Fake {
+    /// Answer in place of the real services from now on.
+    async fn start(service: &mut Service, mode: Mode) -> (Self, tokio::task::JoinHandle<()>) {
+        let fake = Self {
+            mode: Arc::new(Mutex::new(mode)),
+            calls: Arc::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(answer).with_state(fake.clone());
+        let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        service.setting("HEYA_THEINTRODB_URL", format!("{base}/theintrodb"));
+        service.setting("HEYA_ANISKIP_URL", format!("{base}/aniskip"));
+        service.setting("HEYA_ANIME_LIST_URL", format!("{base}/anime"));
+        (fake, upstream)
+    }
+
     fn set(&self, mode: Mode) {
         *self.mode.lock().unwrap() = mode;
     }
@@ -355,23 +377,108 @@ async fn checked(db: &PgPool, file: &str) -> Option<bool> {
 
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
-async fn online_markers() {
-    let fake = Fake {
-        mode: Arc::new(Mutex::new(Mode::Found)),
-        calls: Arc::default(),
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new().fallback(answer).with_state(fake.clone());
-    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
+async fn a_library_run_asks_online_first() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let mut service = Service::new(url);
-    service.setting("HEYA_THEINTRODB_URL", format!("{base}/theintrodb"));
-    service.setting("HEYA_SKIPMEDB_URL", format!("{base}/skipmedb"));
-    service.setting("HEYA_ANISKIP_URL", format!("{base}/aniskip"));
-    service.setting("HEYA_ANIME_LIST_URL", format!("{base}/anime"));
+    let (fake, upstream) = Fake::start(&mut service, Mode::Spent).await;
+    service.cli(&["migrate"]).await;
+    let folder = tempfile::tempdir().unwrap();
+    for (number, ending) in [(2, 142), (3, 139), (4, 140)] {
+        episode(folder.path(), number, Some((14, ending))).await;
+    }
+    let root = folder.path().to_str().unwrap();
+    let library = service.json(&["library", "add", "shows", "tv", root]).await;
+    service.cli(&["library", "scan", "shows"]).await;
+    for statement in [
+        "INSERT INTO entities_details(entity_id,key,ordinal,value)
+         SELECT id,'tmdb',0,'77' FROM entities WHERE kind='series' ON CONFLICT DO NOTHING",
+        "INSERT INTO config(key,value) VALUES ('online_markers','true')",
+    ] {
+        sqlx::query(statement).execute(&db).await.unwrap();
+    }
+    let credentials = service.create_account("owner", true).await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &credentials).await;
+    let route = format!("/v1/admin/libraries/{}/markers", library.as_str().unwrap());
+    let run = async || {
+        api.request(Method::POST, &route, None, 202).await["job_id"]
+            .as_i64()
+            .unwrap()
+    };
+    let stored = async |source: &str| -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM file_segments WHERE kind IN ('intro','credits') AND source=$1",
+        )
+        .bind(source)
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+
+    // The day's requests are used up: nothing is made here, and the job waits.
+    let job = run().await;
+    let worker = service.start("worker").await;
+    let path = format!("/v1/admin/jobs/{job}");
+    eventually("the run waits for the service", async || {
+        (api.get(&path).await["state"] == "scheduled").then_some(())
+    })
+    .await;
+    let minutes: i64 = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM scheduled_at-now())/60)::bigint FROM river_job WHERE id=$1",
+    )
+    .bind(job)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!((115..=125).contains(&minutes), "{minutes}");
+    assert_eq!(fake.take().len(), 1, "a refusal ends the questions");
+    assert_eq!(stored("local").await, 0);
+    worker.stop().await;
+
+    // The next day the service knows every episode, so no file is read.
+    fake.set(Mode::Complete);
+    sqlx::query("UPDATE river_job SET state='available',scheduled_at=now() WHERE id=$1")
+        .bind(job)
+        .execute(&db)
+        .await
+        .unwrap();
+    let worker = service.start("worker").await;
+    let done = completed(&api, &json!(job)).await;
+    assert_eq!(done["marker_online"], 6, "{done}");
+    assert_eq!(done["marker_detected"], 0);
+    assert_eq!(done["marker_processed"], 3);
+    assert_eq!(fake.take().len(), 3);
+    assert_eq!(stored("local").await, 0);
+    assert_eq!(
+        api.get("/v1/admin/markers").await["libraries"],
+        json!([{"library_id": library, "videos": 3, "chapters": 0, "detected": 0, "online": 3}])
+    );
+
+    // What the service no longer has is made here. No fingerprint existed yet.
+    fake.set(Mode::Unknown);
+    sqlx::query("UPDATE library_files SET markers_checked_at=now()-interval '31 days'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let done = completed(&api, &json!(run().await)).await;
+    assert_eq!(done["marker_online"], 0, "{done}");
+    assert_eq!(done["marker_detected"], 6);
+    assert_eq!(done["marker_reused"], 0);
+    assert_eq!(stored("theintrodb").await, 0);
+    assert_eq!(stored("local").await, 6);
+    worker.stop().await;
+    server.stop().await;
+    upstream.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn online_markers() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let (fake, upstream) = Fake::start(&mut service, Mode::Found).await;
     service.cli(&["migrate"]).await;
     let movies = tempfile::tempdir().unwrap();
     let movie = movies.path().join("Example (2020)/Example (2020).mkv");
@@ -411,24 +518,21 @@ async fn online_markers() {
 
     // Off by default: no request leaves the server.
     let setting = "/v1/admin/markers";
-    assert_eq!(api.get(setting).await, json!({"online_markers": false}));
+    assert_eq!(api.get(setting).await["online_markers"], false);
     assert_eq!(play(&api, &file).await, json!([]));
     assert!(fake.take().is_empty());
     assert_eq!(checked(&db, &file).await, None);
     let on = json!({"online_markers": true});
     api.request(Method::PUT, setting, Some(&on), 204).await;
-    assert_eq!(api.get(setting).await, on);
+    assert_eq!(api.get(setting).await["online_markers"], true);
 
     assert_eq!(play(&api, &file).await, found);
     let calls = fake.take();
-    assert_eq!(calls.len(), 2);
-    assert!(calls.iter().all(|call| call.agent == "heya"));
-    let paths: Vec<_> = calls.iter().map(|call| call.path.as_str()).collect();
-    assert!(paths.contains(&"/theintrodb/media?tmdb_id=42&duration_ms=180000&details=true"));
-    let post = calls.iter().find(|call| call.path == "/skipmedb/v1/movies");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].agent, "heya");
     assert_eq!(
-        serde_json::from_str::<Value>(&post.unwrap().body).unwrap(),
-        json!([{"tmdb_id": 42, "duration_ms": 180000}])
+        calls[0].path,
+        "/theintrodb/media?tmdb_id=42&duration_ms=180000&details=true"
     );
     assert_eq!(checked(&db, &file).await, Some(false));
     // A found result stays for 30 days.
@@ -440,7 +544,7 @@ async fn online_markers() {
     age(&db, &file, 31 * 24).await;
     fake.set(Mode::Broken);
     assert_eq!(play(&api, &file).await, found);
-    assert_eq!(fake.take().len(), 2);
+    assert_eq!(fake.take().len(), 1);
     assert_eq!(checked(&db, &file).await, Some(true));
     assert_eq!(play(&api, &file).await, found);
     assert!(fake.take().is_empty());
@@ -449,7 +553,7 @@ async fn online_markers() {
     age(&db, &file, 2).await;
     fake.set(Mode::Unknown);
     assert_eq!(play(&api, &file).await, json!([]));
-    assert_eq!(fake.take().len(), 2);
+    assert_eq!(fake.take().len(), 1);
     assert_eq!(checked(&db, &file).await, Some(false));
     age(&db, &file, 6 * 24).await;
     play(&api, &file).await;
@@ -481,7 +585,7 @@ async fn online_markers() {
     assert_eq!(api.get(&detail).await["sources"][0]["markers"], json!([]));
     fake.set(Mode::Found);
     assert_eq!(play(&api, &file).await[0]["end_ms"], 200000);
-    assert_eq!(fake.take().len(), 2);
+    assert_eq!(fake.take().len(), 1);
 
     // An episode start also looks up the episode that the response names.
     let episode: String = sqlx::query_scalar(

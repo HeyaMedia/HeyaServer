@@ -107,6 +107,7 @@ pub async fn setup(pool: &PgPool) -> Result<()> {
     .fetch_optional(&mut *tx)
     .await?;
     let id = id.context("another operator created an account")?;
+    crate::library::markers::online::start_enabled(&mut tx).await?;
     db::audit_by(
         &mut tx,
         db::By::CommandLine(name),
@@ -117,6 +118,9 @@ pub async fn setup(pool: &PgPool) -> Result<()> {
     .await?;
     tx.commit().await?;
     println!("Administrator created. Run `heya serve --worker --cron` and sign in locally.");
+    println!(
+        "Intro and credits times come from TheIntroDB and AniSkip. They see the titles in your video libraries and this server's address. You can turn this off in Administration, under Skip intro/credits."
+    );
     println!(
         "Add a library in Administration, then grant access with `heya user grant <name> <library>`."
     );
