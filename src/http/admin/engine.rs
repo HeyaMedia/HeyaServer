@@ -8,7 +8,7 @@ use crate::{
     accelerator::{self, Device, Engine},
     jobs::{media, settings},
     keys::{Key, Scope},
-    library::markers::{Coverage, coverage, online},
+    library::markers::online,
     sonic,
 };
 
@@ -214,21 +214,9 @@ struct OnlineMarkers {
     online_markers: bool,
 }
 
-#[derive(Serialize, JsonSchema)]
-struct SkipMarkers {
-    #[serde(flatten)]
-    setting: OnlineMarkers,
-    /// The movie, TV and anime libraries.
-    libraries: Vec<Coverage>,
-}
-
-async fn markers(_: Admin, State(pool): State<PgPool>) -> Result<Json<SkipMarkers>> {
-    let (enabled, libraries) = tokio::try_join!(online::enabled(&pool), coverage(&pool))?;
-    Ok(Json(SkipMarkers {
-        setting: OnlineMarkers {
-            online_markers: enabled,
-        },
-        libraries,
+async fn markers(_: Admin, State(pool): State<PgPool>) -> Result<Json<OnlineMarkers>> {
+    Ok(Json(OnlineMarkers {
+        online_markers: online::enabled(&pool).await?,
     }))
 }
 
