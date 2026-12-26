@@ -5,6 +5,7 @@ pub(crate) use admin::{latest_scans, queue_states};
 pub(crate) use client::{artwork_address, judge_covers, list_credits, rejudge_covers};
 mod bulk;
 mod client;
+mod compression;
 mod discovery;
 pub(crate) use discovery::announce as announce_on_network;
 mod first_admin;
@@ -167,7 +168,7 @@ pub fn router(pool: PgPool, web: Option<Web>) -> Router {
         }),
     );
     api.with_state(pool.clone())
-        .route("/openapi.json", get(move || async move { Json(spec) }))
+        .route("/openapi.json", description(&spec))
         .merge(docs)
         .method_not_allowed_fallback(|| async {
             ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
@@ -177,6 +178,31 @@ pub fn router(pool: PgPool, web: Option<Web>) -> Router {
             limit_changes(Duration::from_secs(55), request, next)
         }))
         .layer(middleware::from_fn(access_log))
+        .layer(compression::layer())
+}
+
+/// The description of the API only changes with the program, so it is written
+/// once and has a tag.
+fn description(spec: &OpenApi) -> axum::routing::MethodRouter {
+    use axum::{body::Bytes, http::HeaderMap, response::IntoResponse};
+    let body = Bytes::from(serde_json::to_vec(spec).expect("the description of the API"));
+    let tag = format!(
+        "W/\"{}\"",
+        hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&body)[..12])
+    );
+    get(move |headers: HeaderMap| async move {
+        let kept = [("etag", tag.as_str()), ("cache-control", "no-cache")];
+        let same = headers
+            .get_all("if-none-match")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|one| one.trim() == tag);
+        if same {
+            return (StatusCode::NOT_MODIFIED, kept).into_response();
+        }
+        (kept, [("content-type", "application/json")], body).into_response()
+    })
 }
 
 /// Loading data has no time limit: the log names slow queries, and a late answer

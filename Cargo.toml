@@ -52,7 +52,7 @@ tempfile = "3"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "process", "fs", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
-tower-http = { version = "0.6", features = ["fs", "timeout"] }
+tower-http = { version = "0.6", features = ["compression-br", "compression-gzip", "compression-zstd", "fs", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 unicode-normalization = "0.1"

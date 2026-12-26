@@ -30,6 +30,7 @@ mod test_postgres;
 use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Context, Result};
+use axum::serve::ListenerExt;
 use clap::Parser;
 use cli::{Cli, Command};
 use sqlx::PgPool;
@@ -196,6 +197,13 @@ async fn run(
         }
         tracing::info!(address = %socket.local_addr()?, version = VERSION, "serving {TITLE}");
         tasks.spawn(async move {
+            // Send the end of an answer at once, and not when the client has
+            // confirmed what came before it.
+            let socket = socket.tap_io(|stream| {
+                if let Err(error) = stream.set_nodelay(true) {
+                    tracing::debug!(%error, "could not send without a delay");
+                }
+            });
             axum::serve(
                 socket,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
