@@ -1,7 +1,8 @@
-//! A folder of a share that the computer also reaches as a local folder. The
-//! local side never makes an identity: only the share does. A file that the
-//! disk shows unchanged is the saved version and is read there; everything
-//! else is asked at the share, and only it can say that a file is gone.
+//! A folder of a share that the computer also reaches as a local folder. A
+//! file that the disk shows unchanged is the saved version and is read there.
+//! Where the disk also gives the very numbers that the share gave for the saved
+//! files, it answers everything, and a file that it lacks is gone. On any other
+//! disk only the share names what is new or changed, or says that it is gone.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -49,6 +50,35 @@ pub(super) trait Book: Send + Sync {
 /// Gets the share ready for its first question.
 pub(super) trait Prepare: Send + Sync {
     fn ready(&self) -> BoxFuture<'_, Result<Arc<dyn Remote>, Error>>;
+}
+
+/// The numbers that the share gives for what the disk shows. Samba reports the
+/// oldest time that it knows as the creation, cuts times to 100 ns, and puts a
+/// word of its own above the inode. Links are left to the share.
+fn as_share(meta: &fs::Metadata, word: u64) -> Option<Stat> {
+    let disk = local::stat(meta).ok()?;
+    let inode = disk.file_id.filter(|id| *id != 0 && id >> 32 == 0)?;
+    if !matches!(disk.kind, Kind::File | Kind::Directory) {
+        return None;
+    }
+    let cut = |ns: i64| ns - ns.rem_euclid(100);
+    let read = meta
+        .accessed()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|at| i64::try_from(at.as_nanos()).ok());
+    let oldest = [disk.changed_ns, disk.created_ns, read]
+        .into_iter()
+        .flatten()
+        .fold(disk.modified_ns, i64::min);
+    Some(Stat {
+        modified_ns: cut(disk.modified_ns),
+        changed_ns: None,
+        created_ns: Some(cut(oldest)).filter(|ns| *ns != 0),
+        file_id: Some((word << 32) | inode),
+        device: None,
+        ..disk
+    })
 }
 
 /// A share that is not asked anything until something needs it.
@@ -224,19 +254,28 @@ async fn on_disk<T: Send + 'static>(
 /// files found unchanged, or why it is not used. Another folder with the same
 /// names has none. Programs that write tags replace files, and each single
 /// file is compared again when it is read, so some may differ.
-pub(super) fn prove(folder: &Path, saved: &[Witness]) -> Result<u64, String> {
+pub(super) fn prove(folder: &Path, saved: &[Witness]) -> Result<Found, String> {
     let (mut same, mut different) = (0, 0);
+    // How often the disk gives all numbers of the share, by its word.
+    let (mut words, mut unlike) = (HashMap::<u64, usize>::new(), 0);
     for row in saved {
-        let disk = match fs::symlink_metadata(folder.join(&row.path)) {
-            Ok(meta) => local::stat(&meta).map_err(|_| "A file cannot be read.".to_owned())?,
+        let meta = match fs::symlink_metadata(folder.join(&row.path)) {
+            Ok(meta) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => return Err("The folder cannot be read.".into()),
         };
+        let disk = local::stat(&meta).map_err(|_| "A file cannot be read.".to_owned())?;
         let Some(file) = Saved::read(row) else {
             continue;
         };
         if file.unchanged(&disk) {
             same += 1;
+            let word = file.file_id >> 32;
+            if as_share(&meta, word) == Some(file.stat()) {
+                *words.entry(word).or_default() += 1;
+            } else {
+                unlike += 1;
+            }
         } else if !file.same_file(disk.file_id)
             || disk.modified_ns <= file.modified_ns.saturating_add(ROUNDING_NS as i64)
         {
@@ -250,15 +289,32 @@ pub(super) fn prove(folder: &Path, saved: &[Witness]) -> Result<u64, String> {
             saved.len()
         ));
     }
-    Ok(same as u64)
+    let word = match words.into_iter().collect::<Vec<_>>()[..] {
+        [(word, alike)] if alike >= ENOUGH && alike > unlike => Some(word),
+        _ => None,
+    };
+    Ok(Found {
+        same: same as u64,
+        word,
+    })
+}
+
+/// What a proof found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Found {
+    /// The saved files that are there unchanged.
+    pub(crate) same: u64,
+    /// The word that the share puts above an inode, when the disk gives all its
+    /// other numbers.
+    word: Option<u64>,
 }
 
 /// What the last proof of a folder found.
 #[derive(Clone, Debug)]
 pub(crate) struct Proof {
     pub(crate) checked: crate::Timestamp,
-    /// The saved files found unchanged, or why the share is read.
-    pub(crate) result: Result<u64, String>,
+    /// What was found, or why the share is read.
+    pub(crate) result: Result<Found, String>,
     at: Instant,
     folder: PathBuf,
 }
@@ -285,7 +341,7 @@ pub(super) async fn check(
     folder: &Path,
     saved: Arc<Vec<Witness>>,
     limit: Duration,
-) -> Result<u64, String> {
+) -> Result<Found, String> {
     let at = folder.to_owned();
     let result = on_disk(folder, limit, move || prove(&at, &saved))
         .await
@@ -360,7 +416,24 @@ pub(super) struct Mirror {
     /// The folder as it was proven.
     key: (u64, u64),
     scan: Option<Scan>,
+    /// Set when the disk can answer for the share.
+    word: Option<u64>,
+    /// The saved identity of the folder, which the proof stands for.
+    root: Option<String>,
 }
+
+/// What the disk says of a name.
+enum There {
+    /// The numbers of the disk, and those of the share where they are known.
+    Yes(Stat, Option<Stat>),
+    No,
+    /// A link, or something that cannot be read. The share is asked.
+    Unsure,
+}
+
+/// The identity of a folder that was proven by its saved files begins so. The
+/// saved identity follows.
+pub(crate) const PROVEN: &str = "proven:";
 
 impl Mirror {
     pub(super) async fn new(
@@ -369,7 +442,11 @@ impl Mirror {
         book: Arc<dyn Book>,
         folder: PathBuf,
         scan: Option<Scan>,
+        root: Option<String>,
     ) -> Option<Self> {
+        let word = last_proof(path_id)
+            .filter(|proof| proof.folder == folder)
+            .and_then(|proof| proof.result.ok()?.word);
         let at = folder.clone();
         let key = on_disk(&folder, limit(scan.is_some()), move || key(&at)).await??;
         Some(Self {
@@ -379,6 +456,8 @@ impl Mirror {
             folder,
             key,
             scan,
+            word,
+            root,
         })
     }
 
@@ -417,26 +496,107 @@ impl Mirror {
         inside(&self.folder, path)
     }
 
-    fn file(&self, path: &Path) -> Option<Stat> {
-        let stat = local::stat(&fs::symlink_metadata(self.inside(path)?).ok()?).ok()?;
-        (stat.kind == Kind::File).then_some(stat)
+    fn there(&self, path: &Path) -> There {
+        let mut at = self.folder.clone();
+        let mut found = None;
+        for part in path.components() {
+            let Component::Normal(part) = part else {
+                return There::Unsure;
+            };
+            at.push(part);
+            match fs::symlink_metadata(&at) {
+                Ok(meta) if meta.file_type().is_symlink() => return There::Unsure,
+                Ok(meta) => found = Some(meta),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return There::No;
+                }
+                Err(_) => return There::Unsure,
+            }
+        }
+        let Some(meta) = found else {
+            return There::Unsure;
+        };
+        match local::stat(&meta) {
+            Ok(disk) => There::Yes(disk, self.word.and_then(|word| as_share(&meta, word))),
+            Err(_) => There::Unsure,
+        }
     }
 
-    /// The files of a folder that holds exactly the saved names and no folder
-    /// or link. Any other folder is listed by the share.
-    fn files(&self, dir: &Path) -> Option<Vec<(OsString, Stat)>> {
-        let saved = self.scan.as_ref()?.names.get(dir)?;
-        let mut files = Vec::with_capacity(saved.len());
+    /// What the disk says of a name in the numbers of the share. `None` when
+    /// the share is to be asked.
+    async fn answer(&self, path: &Path) -> Result<Option<Stat>, Error> {
+        let asked = path.to_owned();
+        let there = on_disk(&self.folder, limit(self.scan.is_some()), {
+            let this = self.clone();
+            move || this.there(&asked)
+        })
+        .await
+        .unwrap_or(There::Unsure);
+        match there {
+            There::Yes(disk, translated) => {
+                let row = if disk.kind == Kind::File {
+                    self.row(path).await?
+                } else {
+                    None
+                };
+                Ok(self.told(row.as_ref(), &disk, translated))
+            }
+            There::No if self.word.is_some() => {
+                // The folder itself must not have gone meanwhile.
+                self.still_there().await?;
+                if self.unchanged().await {
+                    return Err(Error::NotFound(io::ErrorKind::NotFound.into()));
+                }
+                Ok(None)
+            }
+            There::No | There::Unsure => Ok(None),
+        }
+    }
+
+    /// The numbers of the share for this file: the saved ones of an unchanged
+    /// file, or those that the disk gives. A file changed in place keeps its
+    /// identity.
+    fn told(&self, row: Option<&Witness>, disk: &Stat, translated: Option<Stat>) -> Option<Stat> {
+        if let Some(stat) = row.and_then(|row| known(self.share.as_ref(), row, disk)) {
+            return Some(stat);
+        }
+        let mut stat = translated?;
+        if let Some(saved) = row
+            .and_then(Saved::read)
+            .filter(|saved| Some(saved.file_id) == stat.file_id)
+        {
+            stat.created_ns = saved.stat().created_ns;
+        }
+        Some(stat)
+    }
+
+    /// The entries of a folder. Where the disk cannot answer for the share,
+    /// only of one that holds exactly the saved names and no folder. The share
+    /// lists any other, and each with a link.
+    fn files(&self, dir: &Path) -> Option<Vec<(OsString, Stat, Option<Stat>)>> {
+        let scan = self.scan.as_ref()?;
+        let saved = scan.names.get(dir);
+        let mut files = Vec::with_capacity(saved.map_or(0, HashSet::len));
         for entry in fs::read_dir(self.inside(dir)?).ok()? {
             let entry = entry.ok()?;
             let name = entry.file_name();
-            let stat = local::stat(&entry.metadata().ok()?).ok()?;
-            if stat.kind != Kind::File || !saved.contains(&name) {
+            let meta = entry.metadata().ok()?;
+            let stat = local::stat(&meta).ok()?;
+            let translated = self.word.and_then(|word| as_share(&meta, word));
+            if translated.is_none()
+                && (stat.kind != Kind::File || !saved.is_some_and(|saved| saved.contains(&name)))
+            {
                 return None;
             }
-            files.push((name, stat));
+            files.push((name, stat, translated));
         }
-        (files.len() == saved.len()).then_some(files)
+        (self.word.is_some() || saved.is_some_and(|saved| saved.len() == files.len()))
+            .then_some(files)
     }
 
     async fn row(&self, path: &Path) -> Result<Option<Witness>, Error> {
@@ -446,7 +606,7 @@ impl Mirror {
         Ok(self.book.rows(vec![path.to_owned()]).await?.pop())
     }
 
-    /// The listing without the share, when every file of it is a saved one.
+    /// The listing without the share, when the disk can tell all of it.
     async fn local_list(&self, dir: &Path) -> Result<Option<Vec<Entry>>, Error> {
         let asked = dir.to_owned();
         let Some(files) = self.blocking(move |this| this.files(&asked)).await else {
@@ -454,7 +614,7 @@ impl Mirror {
         };
         let Some(paths) = files
             .iter()
-            .map(|(name, _)| dir.join(name).to_str().map(str::to_owned))
+            .map(|(name, ..)| dir.join(name).to_str().map(str::to_owned))
             .collect::<Option<Vec<_>>>()
         else {
             return Ok(None);
@@ -467,16 +627,13 @@ impl Mirror {
             .map(|row| (row.path.clone(), row))
             .collect();
         let mut entries = Vec::with_capacity(files.len());
-        for ((name, disk), path) in files.into_iter().zip(paths) {
-            let Some(stat) = rows
-                .get(&path)
-                .and_then(|row| known(self.share.as_ref(), row, &disk))
-            else {
+        for ((name, disk, translated), path) in files.into_iter().zip(paths) {
+            let Some(stat) = self.told(rows.get(&path), &disk, translated) else {
                 return Ok(None);
             };
             entries.push(Entry {
                 name,
-                kind: Kind::File,
+                kind: stat.kind,
                 stat: Some(stat),
             });
         }
@@ -532,11 +689,7 @@ impl Remote for Mirror {
 
     fn stat<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Stat, Error>> {
         Box::pin(async move {
-            let asked = path.to_owned();
-            if let Some(disk) = self.blocking(move |this| this.file(&asked)).await
-                && let Some(row) = self.row(path).await?
-                && let Some(stat) = known(self.share.as_ref(), &row, &disk)
-            {
+            if let Some(stat) = self.answer(path).await? {
                 return Ok(stat);
             }
             self.still_there().await?;
@@ -547,11 +700,15 @@ impl Remote for Mirror {
     fn open<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Opened, Error>> {
         Box::pin(async move {
             let asked = path.to_owned();
-            if let Some((file, disk)) = self
-                .blocking(move |this| open_file(&this.inside(&asked)?))
+            let word = self.word;
+            if let Some((file, disk, translated)) = self
+                .blocking(move |this| {
+                    let (file, stat) = open_file(&this.inside(&asked)?)?;
+                    let meta = file.metadata().ok()?;
+                    Some((file, stat, word.and_then(|word| as_share(&meta, word))))
+                })
                 .await
-                && let Some(row) = self.row(path).await?
-                && let Some(stat) = known(self.share.as_ref(), &row, &disk)
+                && let Some(stat) = self.told(self.row(path).await?.as_ref(), &disk, translated)
             {
                 let handle = Both {
                     local: Arc::new(file),
@@ -564,6 +721,8 @@ impl Remote for Mirror {
                 };
                 return Ok((Arc::new(handle) as Arc<dyn Handle>, stat));
             }
+            // It may be gone, which the disk can say too.
+            self.answer(path).await?;
             self.still_there().await?;
             self.share.open(path).await
         })
@@ -593,6 +752,21 @@ impl Remote for Mirror {
                     || !self.unchanged().await)
             {
                 return Err(gone("the local folder is no longer the scanned one"));
+            }
+            if let (Some(word), Some(root)) = (self.word, &self.root)
+                && self.unchanged().await
+                && let Some(Some(stat)) = {
+                    let at = self.folder.clone();
+                    on_disk(&self.folder, limit(self.scan.is_some()), move || {
+                        as_share(&fs::metadata(&at).ok()?, word)
+                    })
+                    .await
+                }
+            {
+                return Ok(Identity {
+                    stable: format!("{PROVEN}{root}"),
+                    generation: self.share.stamp(Path::new(""), &stat),
+                });
             }
             self.share.identity().await
         })

@@ -277,9 +277,9 @@ async fn check(pool: &PgPool, row: &Candidate) -> Result<()> {
     else {
         return Ok(());
     };
-    let file = source.checked(&mut *conn, Purpose::Playback).await?;
-    let input = file.input().await?;
     drop(conn);
+    let file = source.checked(pool, Purpose::Playback).await?;
+    let input = file.input().await?;
     let ending = match read_end(&input, row.duration_ms).await? {
         Some(true) => "abrupt",
         Some(false) => "quiet",

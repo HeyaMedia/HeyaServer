@@ -649,7 +649,7 @@ async fn local_side(pool: &PgPool, path: &mut paths::Registered) {
     path.local = volume::last_proof(path.id).map(|proof| paths::LocalSide {
         in_use: proof.result.is_ok(),
         checked_at: proof.checked,
-        files: proof.result.as_ref().ok().copied(),
+        files: proof.result.as_ref().ok().map(|found| found.same),
         reason: proof.result.err(),
     });
 }

@@ -62,7 +62,7 @@ pub(crate) async fn prepare(
     else {
         return Ok(None);
     };
-    let file = source.checked(&mut *conn, Purpose::Playback).await?;
+    let file = source.checked(pool, Purpose::Playback).await?;
     let input = file.input().await?;
     let mut result = Measurement::default();
     if !metered {
@@ -82,7 +82,7 @@ pub(crate) async fn prepare(
     if !levels && result.fingerprint.is_none() {
         result.fingerprint = Some(fingerprint(&input, row.duration_ms).await?);
     }
-    let current = source.checked(&mut *conn, Purpose::Playback).await?;
+    let current = source.checked(pool, Purpose::Playback).await?;
     ensure!(current.target() == file.target(), "source changed");
     let mut tx = conn.begin().await?;
     let valid: Option<Uuid> = sqlx::query_scalar(

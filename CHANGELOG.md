@@ -11,7 +11,16 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- A share with a proven local path is no longer asked over the network where the disk shows the same numbers as the share. The local path then also tells what is new, changed or gone.
 - The list of shows opens faster by last watched, and when only watched or unwatched shows are asked for.
+
+### Fixed
+
+- Loudness, fingerprints and waveforms of songs read the local path of a share. Before, they always read the music over the network.
+- Files that Heya writes beside the media no longer start a scan of the whole library when they are many.
+- Series no longer have a joined genre beside its parts, such as "Action" and "Action & Adventure". Heya reads the genres of all series again once. This needs Heya Metadata 0.1.28.
+- When the metadata service restarts, the reading of new genres goes on after a minute instead of 15.
+- An ID in a details file of another program keeps its attributes when its value is right.
 
 ## 0.1.9 - 2026-12-26
 

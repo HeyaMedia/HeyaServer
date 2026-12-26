@@ -251,9 +251,9 @@ async fn make(pool: &PgPool, file_id: Uuid, stamp: &str, path: &std::path::Path)
         .await?
         .filter(|s| s.stamp == stamp)
         .context("source changed")?;
-    // Scan connections leave the ones that playback uses alone.
-    let file = source.checked(&mut *conn, Purpose::Scan).await?;
     drop(conn);
+    // Scan connections leave the ones that playback uses alone.
+    let file = source.checked(pool, Purpose::Scan).await?;
     let input = file.input().await?;
     let peaks = decode(&input).await?;
     let folder = path.parent().context("no cache folder")?;

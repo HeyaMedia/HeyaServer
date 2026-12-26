@@ -15,20 +15,32 @@ use std::{
 };
 use uuid::Uuid;
 
-const MARKER: &str = "genre_fill";
+/// Where each round is, and the kind of items that it reads. The second one is
+/// for joined genres, such as 'Action & Adventure': metadata 0.1.28.
+const ROUNDS: [(&str, Option<&str>); 2] =
+    [("genre_fill", None), ("genre_fill_series", Some("series"))];
 /// Genres that a list knows, without those of few votes: metadata 0.1.23.
 const RULE: &str = "1";
 const BATCH: i64 = 500;
 
 pub(super) async fn run(pool: &PgPool, client: &Client) {
+    let (mut failed, mut round) = (0, 0);
     loop {
-        let wait = match step(pool, client).await {
-            Ok(true) => 1,
-            Ok(false) => return std::future::pending().await,
+        let Some((marker, kind)) = ROUNDS.get(round) else {
+            return std::future::pending().await;
+        };
+        let wait = match step(pool, client, marker, *kind).await {
+            Ok(more) => {
+                failed = 0;
+                round += usize::from(!more);
+                1
+            }
             Err(error) => {
-                // Also when the service is older than this question.
                 tracing::warn!(%error, "could not read genres again");
-                900
+                failed += 1;
+                // The service may just be restarting, or be older than this
+                // question.
+                if failed < 5 { 60 } else { 900 }
             }
         };
         tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -45,13 +57,13 @@ fn names(genres: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-async fn step(pool: &PgPool, client: &Client) -> Result<bool> {
-    let marker: Option<String> =
+async fn step(pool: &PgPool, client: &Client, marker: &str, kind: Option<&str>) -> Result<bool> {
+    let saved: Option<String> =
         sqlx::query_scalar("SELECT value FROM config WHERE account_id IS NULL AND key=$1")
-            .bind(MARKER)
+            .bind(marker)
             .fetch_optional(pool)
             .await?;
-    let place = marker
+    let place = saved
         .as_deref()
         .and_then(|value| value.split_once(':'))
         .filter(|(rule, _)| *rule == RULE)
@@ -70,11 +82,14 @@ async fn step(pool: &PgPool, client: &Client) -> Result<bool> {
                AND d.key='genre' AND d.ordinal>=$2)
            AND NOT EXISTS (SELECT FROM entity_overrides o
                WHERE o.entity_id=m.entity_id AND o.key='genre')
+           AND ($4::text IS NULL OR EXISTS (SELECT FROM entities e
+               WHERE e.id=m.entity_id AND e.kind=$4))
          ORDER BY m.entity_id LIMIT $3",
     )
     .bind(after)
     .bind(PROVIDER_ORDINAL)
     .bind(BATCH)
+    .bind(kind)
     .fetch_all(pool)
     .await?;
     let next = match items.last() {
@@ -100,7 +115,7 @@ async fn step(pool: &PgPool, client: &Client) -> Result<bool> {
         "INSERT INTO config(account_id,key,value) VALUES(NULL,$1,$2)
          ON CONFLICT(account_id,key) DO UPDATE SET value=excluded.value,updated_at=now()",
     )
-    .bind(MARKER)
+    .bind(marker)
     .bind(format!("{RULE}:{next}"))
     .execute(pool)
     .await?;

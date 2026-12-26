@@ -6,7 +6,10 @@ use std::{
 };
 
 use super::*;
-use crate::smb::{self, Purpose};
+use crate::{
+    library,
+    smb::{self, Purpose},
+};
 
 /// Pictures offered for each card. The client picks one for each visit.
 const PICTURES: i64 = 5;
@@ -268,6 +271,17 @@ async fn volumes(pool: &PgPool) -> Result<Vec<Volume>> {
     for (library, path_id, path, smb) in paths {
         if !smb {
             roots.push((library.to_string(), path));
+            continue;
+        }
+        // The disk of a proven local folder says it without the network.
+        let root = library::volume::Root::load(pool, path_id)
+            .await
+            .map_err(ApiError::unavailable)?;
+        if root.local_path.is_some()
+            && let Ok(Ok(folder)) = library::volume::near(pool, &root).await
+            && let Some(folder) = folder.to_str()
+        {
+            roots.push((library.to_string(), folder.to_owned()));
         } else if let Some(server) = smb::load_path(pool, library, path_id, &path)
             .await
             .map_err(ApiError::unavailable)?

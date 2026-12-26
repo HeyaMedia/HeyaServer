@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 pub(crate) use crate::smb::Purpose;
 pub(crate) use local::{Local, Walked};
-pub(crate) use mirror::{forget, last_proof};
+pub(crate) use mirror::{PROVEN, forget, last_proof};
 pub(crate) use mount::{portable_key, portable_stamp};
 
 /// Where a library keeps its files.
@@ -301,10 +301,16 @@ async fn mirror(
             witnessed = Some(saved);
         }
     }
-    let mut share = share::Share::unasked(conn, root, purpose).await?;
-    let (share, scan): (Arc<dyn Remote>, _) = match witnessed.filter(|_| scanning) {
+    let share = share::Share::unasked(conn, root, purpose).await?;
+    // Nothing is asked of the share until the folder cannot answer.
+    let ready = Ready {
+        share: share.clone(),
+        pool: pool.clone(),
+        root: root.clone(),
+    };
+    let share = Arc::new(mirror::Late::new(Arc::new(share), Arc::new(ready)));
+    let scan = match witnessed.filter(|_| scanning) {
         Some(witnesses) => {
-            share.reconcile_device(conn, root).await?;
             let paths: Vec<String> = sqlx::query_scalar(
                 "SELECT path FROM library_files WHERE library_path_id=$1 AND status<>'missing'",
             )
@@ -312,28 +318,25 @@ async fn mirror(
             .fetch_all(&mut *conn)
             .await
             .map_err(database)?;
-            let scan = mirror::Scan {
+            Some(mirror::Scan {
                 witnesses,
                 names: Arc::new(mirror::names(paths.iter().map(String::as_str))),
-            };
-            (Arc::new(share), Some(scan))
+            })
         }
-        // Playing a known local file asks the share nothing.
-        None => {
-            let ready = Ready {
-                share: share.clone(),
-                pool: pool.clone(),
-                root: root.clone(),
-            };
-            let late = mirror::Late::new(Arc::new(share), Arc::new(ready));
-            (Arc::new(late), None)
-        }
+        None => None,
     };
+    let identity = sqlx::query_scalar(
+        "SELECT value FROM libraries_config WHERE library_path_id=$1 AND key='scan_root_identity'",
+    )
+    .bind(root.id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(database)?;
     let book = Arc::new(Saved {
         pool: pool.clone(),
         path_id: root.id,
     });
-    Ok(mirror::Mirror::new(root.id, share, book, folder.to_owned(), scan).await)
+    Ok(mirror::Mirror::new(root.id, share, book, folder.to_owned(), scan, identity).await)
 }
 
 /// The folder on this computer that shows the files of this library folder, or

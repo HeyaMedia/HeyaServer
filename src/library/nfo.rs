@@ -284,7 +284,11 @@ impl Nfo {
             // A value of its own for each: the first takes the place of the
             // first that is there, and what is left over goes.
             if let Some(at) = fields.iter().position(|field| field.matches(node)) {
-                changes.push((node.range(), fields.remove(at).xml()));
+                let field = fields.remove(at);
+                // What else the other program noted there stays with its value.
+                if node.text().map(str::trim) != Some(field.text.trim()) {
+                    changes.push((node.range(), field.xml()));
+                }
             } else if self
                 .fields
                 .iter()

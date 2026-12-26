@@ -950,7 +950,7 @@ pub(crate) async fn confirm(
             continue;
         }
         let looked = async {
-            let volume = Volume::open(&mut *conn, &root, volume::Purpose::Scan).await?;
+            let volume = Volume::open(pool, &root, volume::Purpose::Scan).await?;
             same_root(&mut *conn, root.id, &volume).await?;
             let (gone, found) = self::gone(&mut *conn, &volume, rows, || false).await?;
             // After the looks above, and before the library is locked.

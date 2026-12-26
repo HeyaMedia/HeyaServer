@@ -12,6 +12,8 @@ struct Server {
     down: AtomicBool,
     lists: AtomicUsize,
     asked: AtomicUsize,
+    /// Its numbers follow from those of the disk, as with Samba.
+    plain: bool,
 }
 
 impl Server {
@@ -21,7 +23,14 @@ impl Server {
             down: AtomicBool::new(false),
             lists: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
+            plain: false,
         })
+    }
+
+    fn plain(folder: &Path) -> Arc<Self> {
+        let mut server = Arc::into_inner(Self::new(folder)).unwrap();
+        server.plain = true;
+        Arc::new(server)
     }
 
     fn up(&self) -> Result<(), Error> {
@@ -34,6 +43,9 @@ impl Server {
 
     fn read(&self, path: &Path) -> Result<Stat, Error> {
         let meta = fs::symlink_metadata(self.folder.join(path))?;
+        if self.plain {
+            return Ok(as_share(&meta, WORD).unwrap());
+        }
         let mut stat = local::stat(&meta)?;
         stat.modified_ns += 300;
         stat.created_ns = Some(1_000);
@@ -165,12 +177,15 @@ async fn mirror(server: &Arc<Server>, local: &Path, scanning: bool) -> Mirror {
         witnesses: rows.clone(),
         names: Arc::new(names(FILES)),
     });
+    let id = Uuid::new_v4();
+    check(id, local, rows.clone(), LIMIT).await.unwrap();
     Mirror::new(
-        Uuid::new_v4(),
+        id,
         server.clone(),
         Arc::new(Rows(rows.to_vec())),
         local.to_owned(),
         scan,
+        Some("saved".into()),
     )
     .await
     .unwrap()
@@ -212,7 +227,7 @@ fn only_the_scanned_folder_is_proven() {
     let right = folder();
     let server = Server::new(right.path());
     let rows = saved(&server);
-    assert_eq!(prove(right.path(), &rows), Ok(4));
+    assert_eq!(prove(right.path(), &rows).map(|found| found.same), Ok(4));
 
     // The same names and contents, but other files.
     assert!(prove(folder().path(), &rows).is_err());
@@ -228,7 +243,7 @@ fn only_the_scanned_folder_is_proven() {
     // Some files replaced or retagged leave the folder the same one.
     fs::write(right.path().join("new"), "a/one.mkv").unwrap();
     fs::rename(right.path().join("new"), right.path().join("b/four.mkv")).unwrap();
-    assert_eq!(prove(right.path(), &rows), Ok(3));
+    assert_eq!(prove(right.path(), &rows).map(|found| found.same), Ok(3));
 
     // A file that was written again in place says nothing either way.
     std::thread::sleep(Duration::from_millis(5));
@@ -290,6 +305,7 @@ async fn a_known_file_opens_without_a_question_to_the_share() {
         Arc::new(Late::new(server.clone(), counted.clone())),
         Arc::new(Rows(rows.to_vec())),
         right.path().to_owned(),
+        None,
         None,
     )
     .await
@@ -367,6 +383,86 @@ async fn a_new_changed_or_lacking_file_is_the_servers_to_tell() {
         scan.list(Path::new("b")).await,
         Err(Error::Unreachable(_))
     ));
+}
+
+#[tokio::test]
+async fn a_disk_with_the_numbers_of_the_share_answers_everything() {
+    let right = folder();
+    let server = Server::plain(right.path());
+    let scan = mirror(&server, right.path(), true).await;
+    let look = mirror(&server, right.path(), false).await;
+    let moved = server.read(Path::new("b/three.mkv")).unwrap();
+    // The server must not be needed for anything from here on.
+    server.down.store(true, Ordering::Relaxed);
+    assert_eq!(scan.identity().await.unwrap().stable, "proven:saved");
+
+    // What is new, moved, or changed in place has the numbers of the share.
+    fs::write(right.path().join("a/new.mkv"), "new").unwrap();
+    fs::rename(
+        right.path().join("b/three.mkv"),
+        right.path().join("a/moved.mkv"),
+    )
+    .unwrap();
+    fs::write(right.path().join("a/one.mkv"), "another text").unwrap();
+    let mut listed = scan.list(Path::new("a")).await.unwrap();
+    listed.sort_by(|a, b| a.name.cmp(&b.name));
+    let names: Vec<_> = listed
+        .iter()
+        .map(|entry| entry.name.to_str().unwrap())
+        .collect();
+    assert_eq!(names, ["moved.mkv", "new.mkv", "one.mkv", "two.mkv"]);
+    assert_eq!(
+        scan.object_key(&listed[0].stat.unwrap()),
+        server.object_key(&moved)
+    );
+    assert_eq!(
+        listed[1].stat.unwrap(),
+        server.read(Path::new("a/new.mkv")).unwrap()
+    );
+    let changed = listed[2].stat.unwrap();
+    let saved = server_row(&scan, "a/one.mkv").await;
+    assert_eq!(scan.object_key(&changed), Some(saved.object_key));
+    assert_ne!(
+        scan.stamp(Path::new("a/one.mkv"), &changed),
+        saved.content_stamp
+    );
+    assert_eq!(scan.list(Path::new("")).await.unwrap().len(), 2);
+    assert!(scan.open(Path::new("a/new.mkv")).await.is_ok());
+
+    // What is not there is gone, for a scan and for a single look.
+    for volume in [&scan, &look] {
+        for path in ["b/three.mkv", "c/none.mkv", "a/one.mkv/none"] {
+            let path = Path::new(path);
+            assert!(matches!(volume.stat(path).await, Err(Error::NotFound(_))));
+            assert!(matches!(volume.open(path).await, Err(Error::NotFound(_))));
+        }
+    }
+    assert_eq!(server.asked.load(Ordering::Relaxed), 0);
+
+    // A link is left to the server.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("two.mkv", right.path().join("a/link.mkv")).unwrap();
+        for result in [
+            scan.list(Path::new("a")).await.map(|_| ()),
+            scan.stat(Path::new("a/link.mkv")).await.map(|_| ()),
+        ] {
+            assert!(matches!(result, Err(Error::Unreachable(_))));
+        }
+    }
+
+    // Nothing is gone because the folder itself went away.
+    let away = tempfile::tempdir().unwrap();
+    fs::rename(right.path(), away.path().join("a")).unwrap();
+    for volume in [&scan, &look] {
+        let result = volume.stat(Path::new("a/two.mkv")).await;
+        assert!(matches!(result, Err(Error::Unreachable(_))));
+    }
+    assert!(scan.identity().await.is_err());
+}
+
+async fn server_row(mirror: &Mirror, path: &str) -> Witness {
+    mirror.row(Path::new(path)).await.unwrap().unwrap()
 }
 
 #[tokio::test]

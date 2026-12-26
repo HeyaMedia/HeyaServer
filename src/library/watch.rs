@@ -219,8 +219,10 @@ struct Side {
     share: bool,
 }
 
-/// More changes than this are one reason to look at everything.
-const MOST: usize = 5_000;
+/// More changes than this are one reason to look at everything. Saving beside
+/// the media changes some thousand names in the time of one wait, and those
+/// must stay single, to be told from the changes of others.
+const MOST: usize = 100_000;
 
 /// What changed since the last look.
 #[derive(Debug, Default)]
@@ -248,7 +250,12 @@ impl Seen {
 
     fn take(&mut self, news: News) {
         match news {
-            News::Changed(path) => self.add([path]),
+            News::Changed(path) => {
+                // A file under such a name comes under its own when it is whole.
+                if path.file_name().is_none_or(super::inventory::visible) {
+                    self.add([path]);
+                }
+            }
             News::Lost => self.all = true,
         }
     }
@@ -385,9 +392,18 @@ async fn foreign(
     path_id: Uuid,
     places: Vec<(String, &Path)>,
 ) -> sqlx::Result<Vec<String>> {
-    if places.is_empty() {
-        return Ok(Vec::new());
+    let mut found = Vec::new();
+    for places in places.chunks(5_000) {
+        found.extend(foreign_of(pool, path_id, places).await?);
     }
+    Ok(found)
+}
+
+async fn foreign_of(
+    pool: &PgPool,
+    path_id: Uuid,
+    places: &[(String, &Path)],
+) -> sqlx::Result<Vec<String>> {
     let names: Vec<&str> = places.iter().map(|(inside, _)| &inside[..]).collect();
     let saved: HashMap<String, i64> = sqlx::query_as(
         "SELECT path,size_bytes FROM saved_files WHERE library_path_id=$1 AND path=ANY($2)",
@@ -412,7 +428,7 @@ async fn foreign(
     .collect();
     let mut foreign = Vec::new();
     for (inside, path) in places {
-        let own = match (saved.get(&inside), ours.contains(&inside)) {
+        let own = match (saved.get(inside), ours.contains(inside)) {
             // Somebody may have changed it since.
             (Some(&size), _) => tokio::fs::symlink_metadata(path)
                 .await
@@ -420,7 +436,7 @@ async fn foreign(
             (None, folder) => folder && tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir()),
         };
         if !own {
-            foreign.push(inside);
+            foreign.push(inside.clone());
         }
     }
     Ok(foreign)
@@ -712,6 +728,11 @@ mod tests {
         let mut seen = Seen::default();
         seen.take(News::Lost);
         assert!(seen.all);
+        let mut seen = Seen::default();
+        seen.take(News::Changed("/Film/.heya-0123.part".into()));
+        assert!(seen.none());
+        seen.take(News::Changed("/Film/movie.nfo".into()));
+        assert_eq!(seen.paths.len(), 1);
         assert!(hidden("Film/.heya-0123.part") && !hidden("Film/film.part"));
         assert!(!hidden("Film/.plexmatch"));
     }

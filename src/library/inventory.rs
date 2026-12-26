@@ -889,6 +889,9 @@ pub(crate) async fn check_root_identity(
     .fetch_optional(&mut *conn)
     .await?;
     let Some(saved) = saved else { return Ok(()) };
+    if stable.strip_prefix(volume::PROVEN) == Some(&saved) {
+        return Ok(());
+    }
     let (canonical, network) = root_proof(stable);
     if saved == digest(&canonical) {
         return Ok(());
@@ -922,6 +925,10 @@ pub(super) async fn save_root_identity(
 ) -> Result<()> {
     use crate::keys::{Key, Scope};
 
+    // The proof of a local folder stands for an identity that is saved.
+    if stable.starts_with(volume::PROVEN) {
+        return check_root_identity(conn, path_id, stable).await;
+    }
     let identity = hex::encode(Sha256::digest(root_proof(stable).0.as_bytes()));
     Key::lookup(Scope::Path, ROOT_IDENTITY_KEY)?.parse(&identity)?;
     sqlx::query(
@@ -1540,22 +1547,24 @@ impl Source {
         Ok(Some(Self { root, path, stamp }))
     }
 
-    async fn open<'a>(
+    async fn open(
         &self,
-        db: impl Into<volume::Access<'a>>,
+        pool: &sqlx::PgPool,
         purpose: volume::Purpose,
     ) -> Result<volume::File, volume::Error> {
-        Volume::open(db, &self.root, purpose)
+        Volume::open(pool, &self.root, purpose)
             .await?
             .checked(Path::new(&self.path), &self.stamp)
             .await
     }
 
-    pub async fn checked<'a>(
+    /// Takes the pool, because with a connection alone the share is read also
+    /// where the file is on this computer.
+    pub async fn checked(
         &self,
-        db: impl Into<volume::Access<'a>>,
+        pool: &sqlx::PgPool,
         purpose: volume::Purpose,
     ) -> Result<volume::File> {
-        Ok(self.open(db, purpose).await?)
+        Ok(self.open(pool, purpose).await?)
     }
 }
