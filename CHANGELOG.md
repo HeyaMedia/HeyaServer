@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.9 - 2026-12-26
+
 ### Changed
 
 - The server log has a line for each request of a Jellyfin app: the route, the names of the parameters, the answer and the program. It holds no titles, names or tokens. This shows what an app needs that Heya does not have.
