@@ -1,0 +1,124 @@
+//! Who sends a request, by the networks that an administrator named.
+use std::{
+    convert::Infallible,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, LazyLock, Mutex, PoisonError, RwLock},
+    time::Duration,
+};
+
+use aide::OperationInput;
+use axum::{
+    extract::{ConnectInfo, FromRequestParts},
+    http::{HeaderMap, request::Parts},
+};
+use sqlx::PgPool;
+
+use crate::addresses::{Client, Forwarded, Networks, Range};
+
+static NETWORKS: LazyLock<RwLock<Arc<Networks>>> = LazyLock::new(RwLock::default);
+/// The last address that sent forwarding headers without being trusted.
+static IGNORED: Mutex<Option<(IpAddr, crate::Timestamp)>> = Mutex::new(None);
+
+pub(super) fn networks() -> Arc<Networks> {
+    NETWORKS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+pub(super) fn ignored() -> Option<(IpAddr, crate::Timestamp)> {
+    *IGNORED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Read the networks before the first request, and then follow changes that
+/// another process makes.
+pub(crate) async fn follow(pool: &PgPool) -> sqlx::Result<()> {
+    load(pool).await?;
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if let Err(error) = load(&pool).await {
+                tracing::warn!(%error, "could not read the home networks");
+            }
+        }
+    });
+    Ok(())
+}
+
+pub(super) async fn load(pool: &PgPool) -> sqlx::Result<()> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT kind,range::text FROM network_ranges ORDER BY range")
+            .fetch_all(pool)
+            .await?;
+    let named = |kind| {
+        rows.iter()
+            .filter(|row| row.0 == kind)
+            .filter_map(|row| row.1.parse().ok())
+            .collect()
+    };
+    let networks = Networks::new(named("home"), named("proxy"), &own());
+    let mut now = NETWORKS.write().unwrap_or_else(PoisonError::into_inner);
+    if **now != networks {
+        *now = Arc::new(networks);
+    }
+    Ok(())
+}
+
+/// The networks of this computer.
+fn own() -> Vec<Range> {
+    let Ok(cards) = sysinfo::Networks::new_with_refreshed_list() else {
+        return Vec::new();
+    };
+    cards
+        .values()
+        .flat_map(|card| card.ip_networks())
+        .filter_map(|net| Range::new(net.addr, net.prefix))
+        .collect()
+}
+
+/// All lines of a header as one list.
+fn joined(headers: &HeaderMap, name: &str) -> Option<String> {
+    let lines: Vec<_> = headers
+        .get_all(name)
+        .iter()
+        // What is not text is no address, and must not vanish from the list.
+        .map(|line| line.to_str().unwrap_or("?"))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(","))
+}
+
+/// Who sends this request.
+pub(super) fn client(parts: &Parts) -> Client {
+    let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
+    let peer = peer.map(|info| info.0.ip().to_canonical());
+    let [addresses, scheme, host] = ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]
+        .map(|name| joined(&parts.headers, name));
+    let client = networks().client(
+        peer,
+        Forwarded {
+            addresses: addresses.as_deref(),
+            scheme: scheme.as_deref(),
+            host: host.as_deref(),
+            other: ["forwarded", "x-real-ip", "cf-connecting-ip"]
+                .iter()
+                .any(|name| parts.headers.contains_key(*name)),
+        },
+    );
+    if client.ignored
+        && let Some(peer) = peer
+    {
+        *IGNORED.lock().unwrap_or_else(PoisonError::into_inner) = Some((peer, chrono::Utc::now()));
+    }
+    client
+}
+
+/// The sender of a request, for a handler.
+pub(super) struct Asked(pub(super) Client);
+impl OperationInput for Asked {}
+impl<S: Sync> FromRequestParts<S> for Asked {
+    type Rejection = Infallible;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(Self(client(parts)))
+    }
+}

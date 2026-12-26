@@ -174,6 +174,7 @@ async fn run(
         http::announce_setup(pool).await?;
         // A process without a worker still needs the stored engine settings.
         jobs::settings::follow(pool);
+        http::follow_networks(pool).await?;
         tokio::spawn(http::measure_folders());
         tokio::spawn(http::read_schedules(pool.clone()));
         let app = http::follow_joined_songs(

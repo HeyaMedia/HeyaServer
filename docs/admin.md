@@ -66,8 +66,20 @@ Playback position comes from the client progress API.
 `requests.minutes` holds the last hour. `requests.routes` groups requests by route pattern and never holds a URL. Requests that match no route share one row.
 Times end when the server sends the response headers. They are grouped in steps of about 41 percent, so read them as approximate.
 `listeners` counts the open event streams of each account.
-`sign_ins.recent` lists the last 50 refusals with the peer address and the device name. `username` is null when no account has the typed name.
-The server does not read forwarding headers. Behind a proxy every address is the proxy's.
+`sign_ins.recent` lists the last 50 refusals with the address and the device name. `username` is null when no account has the typed name.
+Behind a proxy that is not [trusted](#home-networks-and-trusted-proxies) every address is the proxy's.
+
+### Home networks and trusted proxies
+
+`GET /network` shows which networks are home and which proxies the server believes. `PUT /network` sets both lists whole, with the `revision` of the last answer.
+
+- `home` empty means the private ranges, `100.64.0.0/10` as Tailscale uses it, and the IPv6 networks of the server itself.
+- `proxies` empty means that no forwarding header counts. Name your reverse proxy here, or everybody behind it shares one address and one limit on failed sign-ins.
+- The server reads `X-Forwarded-For` from the right and stops at the first address that is no trusted proxy.
+- A request with forwarding headers from another address does not count as home. `ignored_proxy` names the last such sender.
+- `you` shows how the server sees your own request. Check it after a change.
+
+Trust only addresses that a client cannot use itself. Whoever sends from one can name any address.
 
 ### Restart
 

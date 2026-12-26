@@ -7,7 +7,12 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- An administrator can name the home networks and the trusted proxies of the server, under `/v1/admin/network`. Behind a trusted proxy the server knows each client by its own address, so one wrong password no longer slows down everybody.
 - An administrator can move unwanted files into a trash and put them back, under `/v1/admin/trash`. A preview shows the files, their size, and the plays, marks and playlists of each title. Heya never empties the trash.
+
+### Changed
+
+- `X-Forwarded-Proto` counts only from a trusted proxy. If Jellyfin apps reach the server over https through a reverse proxy, name the proxy's address as trusted. Until then they are told an http address.
 
 ## 0.1.10 - 2026-12-26
 

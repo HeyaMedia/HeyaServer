@@ -24,6 +24,8 @@ mod files;
 mod health;
 mod jellyfin;
 mod listen;
+mod network;
+pub(crate) use network::follow as follow_networks;
 mod openapi;
 mod people;
 mod playback;

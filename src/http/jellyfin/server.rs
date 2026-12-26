@@ -10,6 +10,7 @@ use super::{
     answer::{Answer, Refusal},
     session::Caller,
 };
+use crate::http::network::Asked;
 
 /// The Jellyfin release whose public API these routes follow. Apps refuse a
 /// server that is too old, and choose their requests by this number.
@@ -26,18 +27,19 @@ pub(super) fn id() -> Answer<String> {
     Ok(hex::encode(&mac[..16]))
 }
 
-/// The address that the app itself used.
-fn address(headers: &HeaderMap) -> Option<String> {
-    let text = |name| headers.get(name)?.to_str().ok();
-    let host = text(header::HOST.as_str())?;
-    let secure = text("x-forwarded-proto").is_some_and(|scheme| scheme == "https");
-    Some(format!("http{}://{host}", if secure { "s" } else { "" }))
+/// The address that the app itself used. What a proxy says about it counts only
+/// from one that an administrator trusts.
+fn address(asked: &Asked, headers: &HeaderMap) -> Option<String> {
+    let sent = || headers.get(header::HOST)?.to_str().ok().map(str::to_owned);
+    let host = asked.0.host.clone().or_else(sent)?;
+    let secure = if asked.0.https { "s" } else { "" };
+    Some(format!("http{secure}://{host}"))
 }
 
 /// Anyone can read this, so it names neither the computer nor an account.
-pub(super) async fn public_info(headers: HeaderMap) -> Answer<Json<Value>> {
+pub(super) async fn public_info(asked: Asked, headers: HeaderMap) -> Answer<Json<Value>> {
     Ok(Json(json!({
-        "LocalAddress": address(&headers).unwrap_or_default(),
+        "LocalAddress": address(&asked, &headers).unwrap_or_default(),
         "ServerName": "Heya",
         "Version": VERSION,
         "ProductName": PRODUCT,
@@ -54,8 +56,8 @@ pub(super) async fn endpoint(_: Caller) -> Json<Value> {
 }
 
 /// The folders of the server are not shown to an app.
-pub(super) async fn info(_: Caller, headers: HeaderMap) -> Answer<Json<Value>> {
-    let Json(mut info) = public_info(headers).await?;
+pub(super) async fn info(_: Caller, asked: Asked, headers: HeaderMap) -> Answer<Json<Value>> {
+    let Json(mut info) = public_info(asked, headers).await?;
     let more = json!({
         "OperatingSystemDisplayName": "",
         "HasPendingRestart": false,

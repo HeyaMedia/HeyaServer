@@ -10,6 +10,7 @@ mod folders;
 mod history;
 mod libraries;
 mod metadata;
+mod network;
 pub(crate) use metadata::{accept_sure, remember_rule, sort_reviews};
 pub(crate) use system::measure_folders;
 mod operations;
@@ -181,6 +182,7 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminLogLevel"
             | "adminSupportBundle"
             | "adminJellyfin"
+            | "adminNetwork"
     ) {
         op = errors::<400>(
             op,
@@ -190,6 +192,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
                 &["invalid_input", "episode_library_required"]
             } else if id == "adminChangeUser" {
                 &["invalid_input", "admin_limit"]
+            } else if id == "adminSetNetwork" {
+                &["invalid_input", "invalid_network", "too_many"]
             } else {
                 &["invalid_input"]
             },
@@ -259,6 +263,7 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             "library_folder_empty",
         ],
         "adminVacuumDatabase" => &["vacuum_running"],
+        "adminSetNetwork" => &["changed_meanwhile"],
         "adminJobAction" => &["run_schedule_again", "not_retryable", "job_finalized"],
         _ => &[],
     };
@@ -319,6 +324,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(subtitles::routes())
         .merge(support::routes())
         .merge(metadata::routes())
+        .merge(network::routes())
         .merge(system::routes())
         .merge(translation::routes());
     #[cfg(unix)]

@@ -4,16 +4,13 @@
 use std::{
     collections::{HashMap, VecDeque},
     convert::Infallible,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv6Addr},
     sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
 use aide::OperationInput;
-use axum::{
-    extract::{ConnectInfo, FromRequestParts},
-    http::request::Parts,
-};
+use axum::{extract::FromRequestParts, http::request::Parts};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -36,15 +33,14 @@ const RECENT: usize = 50;
 /// Apps repeat a wrong password with each request. It is noted once in this time.
 const REPEAT: Duration = Duration::from_secs(60);
 
-/// The address on the other end of the connection. Forwarding headers are not
-/// used, because any client can write them.
+/// The address of who signs in. Forwarding headers count only from a proxy that
+/// an administrator trusts, because any client can write them.
 pub(super) struct Peer(Option<IpAddr>);
 impl OperationInput for Peer {}
 impl<S: Sync> FromRequestParts<S> for Peer {
     type Rejection = Infallible;
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
-        let address = parts.extensions.get::<ConnectInfo<SocketAddr>>();
-        Ok(Self(address.map(|info| info.0.ip().to_canonical())))
+        Ok(Self(super::network::client(parts).address))
     }
 }
 impl Peer {

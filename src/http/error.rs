@@ -12,6 +12,9 @@ pub struct Problem {
     /// With `folder_in_use`: the library that has the folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub library: Option<String>,
+    /// With `invalid_network`: the entry that is wrong.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 pub struct ApiError(StatusCode, Problem);
@@ -31,6 +34,7 @@ impl ApiError {
             Problem {
                 code,
                 library: None,
+                value: None,
             },
         )
     }
@@ -38,6 +42,12 @@ impl ApiError {
     /// Names the library that a refusal is about.
     pub(in crate::http) fn naming(mut self, library: String) -> Self {
         self.1.library = Some(library);
+        self
+    }
+
+    /// Names the value that a refusal is about.
+    pub(in crate::http) fn about(mut self, value: String) -> Self {
+        self.1.value = Some(value);
         self
     }
 
