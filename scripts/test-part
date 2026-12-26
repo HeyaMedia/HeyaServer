@@ -58,13 +58,20 @@ else
             run target/tests/service "${timed[@]}" --include-ignored --exact "$name"
         done
     else
-        mapfile -t mine < <({
-            printf '%s\n' "${slow[@]}"
-            printf '%s\n' "${all[@]}" | grep -vxF -f <(printf '%s\n' "${alone[@]}" "${slow[@]}" "${left_out[@]}")
-        } |
-            awk -v part="$part" -v parts="${2:?number of parts}" 'NR % parts == part % parts')
-        echo "${#mine[@]} of ${#all[@]} tests. Left out: ${left_out[*]}"
+        parts=${2:?number of parts}
+        share() { awk -v part="$part" -v parts="$parts" 'NR % parts == part % parts'; }
+        mapfile -t long < <(printf '%s\n' "${slow[@]}" | share)
+        mapfile -t mine < <(printf '%s\n' "${all[@]}" |
+            grep -vxF -f <(printf '%s\n' "${alone[@]}" "${slow[@]}" "${left_out[@]}") | share)
+        echo "$((${#mine[@]} + ${#long[@]})) of ${#all[@]} tests. Left out: ${left_out[*]}"
+        # Tests start by name. The slow ones start at once, beside the others.
+        (
+            [[ ${#long[@]} == 0 ]] ||
+                run target/tests/service "${timed[@]}" --include-ignored --exact "${long[@]}"
+            exit "$failed"
+        ) &
         run target/tests/service "${timed[@]}" --include-ignored --exact "${mine[@]}"
+        wait $! || failed=1
     fi
 fi
 
