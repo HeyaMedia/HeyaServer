@@ -98,7 +98,28 @@ jobs:
           path: ${{ runner.temp }}
       - run: tar -xPf "$RUNNER_TEMP/tests.tar.zst"
       - run: scripts/test-tools
-      - run: scripts/test-part ${{ matrix.part }}
+      # The music models come from other servers. A run must not fail because one
+      # of them does not answer, so they stay here until the list changes.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.part == 'alone'
+        id: models
+        with:
+          path: ~/heya-models
+          key: sonic-models-${{ hashFiles('src/sonic/manifest.json') }}
+      - name: Download the music models
+        if: matrix.part == 'alone' && steps.models.outputs.cache-hit != 'true'
+        run: |
+          for try in 1 2 3 4 5; do
+            HEYA_DATA_DIR="$HOME/heya-models" LD_LIBRARY_PATH="$PWD/target/debug" target/debug/heya sonic models && exit
+            sleep $((try * 20))
+          done
+          exit 1
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.part == 'alone' && steps.models.outputs.cache-hit != 'true'
+        with:
+          path: ~/heya-models
+          key: sonic-models-${{ hashFiles('src/sonic/manifest.json') }}
+      - run: HEYA_TEST_MODELS_SOURCE="$HOME/heya-models/models" scripts/test-part ${{ matrix.part }}
 
   release:
     name: API types and migrations
