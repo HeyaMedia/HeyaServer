@@ -72,17 +72,7 @@ pub async fn heartbeat(
             _=stop.cancelled()=>break,
             _=timer.tick()=>{}
         }
-        let result = sqlx::query(
-            "INSERT INTO service_status(id,role,version,metadata_configured) VALUES($1,$2,$3,$4)
-             ON CONFLICT(id) DO UPDATE SET last_heartbeat_at=now()",
-        )
-        .bind(id)
-        .bind(&role)
-        .bind(crate::VERSION)
-        .bind(metadata)
-        .execute(&pool)
-        .await;
-        if let Err(error) = result {
+        if let Err(error) = beat(&pool, id, &role, metadata).await {
             tracing::warn!(%error,"could not publish process heartbeat");
             continue;
         }
@@ -110,6 +100,21 @@ pub async fn heartbeat(
     Ok(())
 }
 
+async fn beat(pool: &PgPool, id: Uuid, role: &str, metadata: bool) -> sqlx::Result<()> {
+    let mut tx = crate::db::begin_unsynced(pool).await?;
+    sqlx::query(
+        "INSERT INTO service_status(id,role,version,metadata_configured) VALUES($1,$2,$3,$4)
+         ON CONFLICT(id) DO UPDATE SET last_heartbeat_at=now()",
+    )
+    .bind(id)
+    .bind(role)
+    .bind(crate::VERSION)
+    .bind(metadata)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
 async fn sample(pool: &PgPool, id: Uuid, system: &mut System, sequence: u64) -> sqlx::Result<()> {
     let pid = Pid::from_u32(std::process::id());
     system.refresh_processes_specifics(
@@ -122,6 +127,7 @@ async fn sample(pool: &PgPool, id: Uuid, system: &mut System, sequence: u64) -> 
         return Ok(());
     };
     let cpu = (sequence > 0).then(|| process.cpu_usage());
+    let mut tx = crate::db::begin_unsynced(pool).await?;
     sqlx::query(
         "UPDATE service_status SET cpu_percent=$2,resident_bytes=$3,available_bytes=$4,
              video_jobs=$5,total_bytes=$6 WHERE id=$1",
@@ -132,9 +138,9 @@ async fn sample(pool: &PgPool, id: Uuid, system: &mut System, sequence: u64) -> 
     .bind(system.available_memory() as i64)
     .bind(crate::accelerator::active_jobs())
     .bind(system.total_memory() as i64)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    tx.commit().await
 }
 
 /// The guarded passes that are inside one of their turns right now.

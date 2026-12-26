@@ -548,17 +548,24 @@ pub(super) async fn send(
                         ")"
                     ))
                     .bind(playback).bind(hash.clone()).bind(stamp.clone()).bind(subtitle_stamp.clone());
-                    let active = if checked {
+                    let note = {
                         let pool = pool.clone();
+                        async move {
+                            let mut tx = crate::db::begin_unsynced(&pool).await?;
+                            let updated = update.execute(&mut *tx).await?.rows_affected();
+                            tx.commit().await?;
+                            Ok::<_, sqlx::Error>(updated)
+                        }
+                    };
+                    let active = if checked {
                         tokio::spawn(async move {
-                            if let Err(error) = update.execute(&pool).await {
+                            if let Err(error) = note.await {
                                 tracing::debug!(%error, "could not note the read of a playback");
                             }
                         });
                         true
                     } else {
-                        let updated = update.execute(&pool).await;
-                        updated.map_err(std::io::Error::other)?.rows_affected() != 0
+                        note.await.map_err(std::io::Error::other)? != 0
                     };
                     if active {
                         super::playback::record_direct_bytes(playback, pending);

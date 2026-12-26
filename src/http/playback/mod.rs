@@ -989,6 +989,12 @@ async fn touch(pool: &PgPool, id: Uuid, digest: &[u8]) -> sqlx::Result<bool> {
         return Ok(false);
     };
     let more_time = runtime.wants_more_time();
+    // A later end must outlast a crash. The time of the last read need not.
+    let mut tx = if more_time {
+        pool.begin().await?
+    } else {
+        crate::db::begin_unsynced(pool).await?
+    };
     let expires: Option<crate::Timestamp> = sqlx::query_scalar(concat!(
         "UPDATE playback_sessions own SET last_read_at=clock_timestamp(),
             expires_at=CASE WHEN $4 THEN greatest(own.expires_at,
@@ -1006,8 +1012,9 @@ async fn touch(pool: &PgPool, id: Uuid, digest: &[u8]) -> sqlx::Result<bool> {
     .bind(digest)
     .bind(runtime.subtitle_stamp())
     .bind(more_time)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    tx.commit().await?;
     if let Some(expires) = expires.filter(|_| more_time) {
         runtime.lives_until(expires);
     }

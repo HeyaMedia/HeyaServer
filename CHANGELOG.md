@@ -8,6 +8,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Fixed
 
 - Convert HDR and 10-bit video on Intel and AMD graphics cards under Linux. Both fell back to the processor.
+- Keep video pieces and status notes from waiting for a busy disk.
 
 ## 0.1.0 - 2026-12-26
 

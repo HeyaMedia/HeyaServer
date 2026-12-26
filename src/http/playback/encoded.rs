@@ -360,10 +360,12 @@ async fn read(
     if sent == 0 {
         return Ok(response);
     }
+    let mut tx = crate::db::begin_unsynced(pool).await?;
     sqlx::query("UPDATE playback_sessions SET last_read_at=clock_timestamp() WHERE id=$1")
         .bind(playback)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     super::record_direct_bytes(playback, sent as i64);
     Ok(response)
 }

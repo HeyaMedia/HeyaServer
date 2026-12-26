@@ -3,7 +3,7 @@ use std::{env, time::Duration};
 use anyhow::{Context, Result, ensure};
 use riverqueue::migrate::PostgresMigrator;
 use sqlx::{
-    PgConnection, PgPool,
+    PgConnection, PgPool, Transaction,
     migrate::Migrator,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
@@ -59,6 +59,16 @@ async fn connect_up_to(most: u32, open: u32, statements: usize) -> Result<PgPool
         .connect_with(options)
         .await
         .context("connect to PostgreSQL")
+}
+
+/// A transaction whose commit does not wait for the disk. Only for signs of life
+/// that nobody misses: a crash of PostgreSQL can lose the last second of them.
+/// The setting ends with the transaction, so the connection keeps none of it.
+pub(crate) async fn begin_unsynced(
+    pool: &PgPool,
+) -> sqlx::Result<Transaction<'static, sqlx::Postgres>> {
+    pool.begin_with("BEGIN; SET LOCAL synchronous_commit=off")
+        .await
 }
 
 /// Refresh what PostgreSQL knows about the tables that changed since the last
@@ -194,4 +204,49 @@ pub(crate) async fn audit(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn an_unsynced_commit_leaves_its_connection_as_it_was() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (url, _) = postgres.database("unsynced_test").await;
+        // One connection, so that each step meets the one before.
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await?;
+        let setting = "SELECT current_setting('synchronous_commit')";
+        let outside = || sqlx::query_scalar::<_, String>(setting).fetch_one(&pool);
+        assert_eq!(outside().await?, "on");
+        sqlx::query("CREATE TABLE seen(id int)")
+            .execute(&pool)
+            .await?;
+
+        let mut tx = begin_unsynced(&pool).await?;
+        let inside: String = sqlx::query_scalar(setting).fetch_one(&mut *tx).await?;
+        assert_eq!(inside, "off");
+        sqlx::query("INSERT INTO seen VALUES(1)")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        assert_eq!(outside().await?, "on");
+
+        // One that is given up, as when a player leaves, takes its write along.
+        let mut tx = begin_unsynced(&pool).await?;
+        sqlx::query("INSERT INTO seen VALUES(2)")
+            .execute(&mut *tx)
+            .await?;
+        drop(tx);
+        assert_eq!(outside().await?, "on");
+        let rows: Vec<i32> = sqlx::query_scalar("SELECT id FROM seen")
+            .fetch_all(&pool)
+            .await?;
+        assert_eq!(rows, [1]);
+        Ok(())
+    }
 }
