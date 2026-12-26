@@ -294,7 +294,13 @@ pub(super) fn start_history(
         AND (p.finished OR p.reading_progression>0
             OR CASE WHEN b.kind='track' THEN p.play_count>0 ELSE p.position>0 END)
         AND b.library_id=ANY(")
-        .push_bind(libs).push(")), ");
+        .push_bind(libs).push(")");
+    // A long listening history is nearly all songs, each of which would be
+    // looked up only to be left out again.
+    if !kinds.is_empty() && !kinds.contains(&"track") {
+        sql.push(" AND NOT p.of_song");
+    }
+    sql.push("), ");
     if series {
         sql.push(
             "roots AS (
