@@ -61,6 +61,31 @@ async fn connect_up_to(most: u32, open: u32, statements: usize) -> Result<PgPool
         .context("connect to PostgreSQL")
 }
 
+/// Check that a development server leaves the running one enough connections,
+/// and say in the log whose database it uses.
+pub(crate) async fn share(pool: &PgPool) -> Result<()> {
+    const ROOM: i64 = 20;
+    let free: i64 = sqlx::query_scalar(
+        "SELECT current_setting('max_connections')::bigint-count(*)
+         FROM pg_stat_activity WHERE backend_type='client backend'",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        free >= ROOM,
+        "only {free} connections of the database are free, and the running server needs them"
+    );
+    let options = pool.connect_options();
+    tracing::warn!(
+        host = options.get_host(),
+        port = options.get_port(),
+        database = options.get_database().unwrap_or_default(),
+        free,
+        "development server on the database of another server"
+    );
+    Ok(())
+}
+
 /// A transaction whose commit does not wait for the disk. Only for signs of life
 /// that nobody misses: a crash of PostgreSQL can lose the last second of them.
 /// The setting ends with the transaction, so the connection keeps none of it.

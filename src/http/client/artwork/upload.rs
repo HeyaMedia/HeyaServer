@@ -61,6 +61,7 @@ pub(in crate::http) async fn save_upload(
     item: Uuid,
     input: axum::body::Bytes,
 ) -> anyhow::Result<Option<String>> {
+    crate::runtime::keeps_files()?;
     let slot = RESIZERS.acquire().await?;
     tokio::task::spawn_blocking(move || {
         let _slot = slot;

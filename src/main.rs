@@ -29,7 +29,7 @@ mod test_postgres;
 
 use std::{net::SocketAddr, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use axum::serve::ListenerExt;
 use clap::Parser;
 use cli::{Cli, Command};
@@ -151,6 +151,14 @@ async fn run(
     cron: bool,
 ) -> Result<()> {
     let serving = http.is_some();
+    let development = runtime::development();
+    if development {
+        ensure!(
+            !worker && !cron,
+            "HEYA_DEVELOPMENT runs no worker and no scheduler"
+        );
+        db::share(pool).await?;
+    }
     let stop = CancellationToken::new();
     let mut tasks = JoinSet::<Result<()>>::new();
     runtime::watch(stop.clone());
@@ -171,27 +179,31 @@ async fn run(
             pool.clone(),
             http::router(db::connect_for_pages().await?, web),
         );
-        let announcement =
-            http::announce_on_network(pool.clone(), socket.local_addr()?, stop.clone());
-        tasks.spawn(async move {
-            announcement.await;
-            Ok(())
-        });
-        let (own, end) = (pool.clone(), stop.clone());
-        tasks.spawn(async move {
-            scrobble::history::resume(&own, end).await;
-            Ok(())
-        });
+        // The server that owns the database does these. A second one would send
+        // everybody out of the rooms and mix its load into the history.
+        if !development {
+            let announcement =
+                http::announce_on_network(pool.clone(), socket.local_addr()?, stop.clone());
+            tasks.spawn(async move {
+                announcement.await;
+                Ok(())
+            });
+            let (own, end) = (pool.clone(), stop.clone());
+            tasks.spawn(async move {
+                scrobble::history::resume(&own, end).await;
+                Ok(())
+            });
+            let (own, end) = (pool.clone(), stop.clone());
+            tasks.spawn(async move {
+                runtime::guarded("rooms", || http::keep_rooms(own.clone(), end.clone())).await
+            });
+            let load = http::record_load(pool.clone(), stop.clone());
+            tasks.spawn(async move {
+                load.await;
+                Ok(())
+            });
+        }
         let done = stop.clone().cancelled_owned();
-        let (own, end) = (pool.clone(), stop.clone());
-        tasks.spawn(async move {
-            runtime::guarded("rooms", || http::keep_rooms(own.clone(), end.clone())).await
-        });
-        let load = http::record_load(pool.clone(), stop.clone());
-        tasks.spawn(async move {
-            load.await;
-            Ok(())
-        });
         if outbound::offline() {
             tracing::info!("offline: no requests leave this computer");
         }
@@ -272,13 +284,15 @@ async fn run(
             .await
         });
     }
-    tasks.spawn(runtime::heartbeat(
-        pool.clone(),
-        stop.clone(),
-        serving,
-        worker,
-        cron,
-    ));
+    if !development {
+        tasks.spawn(runtime::heartbeat(
+            pool.clone(),
+            stop.clone(),
+            serving,
+            worker,
+            cron,
+        ));
+    }
     let mut result = tokio::select! {
         _ = shutdown() => Ok(()),
         _ = runtime::restart_requested() => Ok(()),

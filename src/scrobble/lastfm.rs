@@ -592,6 +592,9 @@ async fn send(pool: &PgPool, account: Uuid) -> Result<WorkOutcome> {
 
 /// Tell Last.fm which song started. A lost call is not repeated.
 pub(crate) fn now_playing(pool: PgPool, account: Uuid, track: Uuid) {
+    if crate::runtime::development() {
+        return;
+    }
     tokio::spawn(async move {
         let outcome: Result<()> = async {
             let Some((app, _, session)) = session(&pool, account).await? else {

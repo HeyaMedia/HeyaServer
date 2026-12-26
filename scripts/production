@@ -1,0 +1,64 @@
+#!/bin/sh
+# Build what this checkout holds, run it on port 3070 with the database of the
+# server on the NAS, and build it again after each edit. `make
+# backend-production` calls it from the workspace root.
+#
+# It applies new migrations to that database when it starts. The server on the
+# NAS then does not start again until it has the same ones.
+set -eu
+cd "$(dirname "$0")/../.."
+root=$PWD
+port=5471
+on_nas() { kubectl --context k0s-knas -n heya "$@"; }
+
+# A migration that has run is final, so one that is still being written must not.
+open=$(git -C backend status --porcelain -- migrations)
+if [ -n "$open" ]; then
+    printf 'Commit these migrations first. They would become final:\n%s\n' "$open" >&2
+    exit 1
+fi
+if nc -z 127.0.0.1 "$port" 2>/dev/null || nc -z 127.0.0.1 3070 2>/dev/null; then
+    echo "Port $port or 3070 is taken: another development server runs." >&2
+    exit 1
+fi
+
+# Its own data folder. Only the key for the network share is the shared one.
+data=$root/.data-dev
+mkdir -p "$data/keys"
+ln -sfn "$root/.data/keys/smb.key" "$data/keys/smb.key"
+
+# PostgreSQL listens inside its pod only and asks for no password there.
+forward() {
+    child=
+    trap '[ -z "$child" ] || kill "$child" 2>/dev/null; exit 0' TERM INT
+    while :; do
+        on_nas port-forward --address 127.0.0.1 deploy/heya-server "$port:5432" >/dev/null 2>&1 &
+        child=$!
+        wait "$child" || true
+        sleep 2
+    done
+}
+forward &
+forward=$!
+trap 'kill "$forward" 2>/dev/null || true' EXIT
+trap 'exit 130' INT TERM
+tries=0
+until nc -z 127.0.0.1 "$port" 2>/dev/null; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 30 ] || { echo 'The database on the NAS does not answer.' >&2; exit 1; }
+    sleep 1
+done
+
+# Kept in the environment of the server only.
+HEYA_METADATA_TOKEN=$(on_nas get secret heya-server-secrets \
+    -o 'go-template={{index .data "HEYA_METADATA_TOKEN" | base64decode}}')
+export HEYA_METADATA_TOKEN
+export HEYA_METADATA_URL=http://kmininas-heya-metadata.drum-ray.ts.net:3071
+export HEYA_DATABASE_URL="postgres://heya@127.0.0.1:$port/heya"
+export HEYA_DATA_DIR="$data"
+export HEYA_DEVELOPMENT=true HEYA_WORKER=false HEYA_CRON=false
+# The server on the NAS holds up to 80 of 100 connections.
+export HEYA_DB_MAX_CONNS=8 HEYA_DB_PAGE_CONNS=8
+export CARGO_BUILD_JOBS=4
+nice -n 10 sh metadata/scripts/dev "$root/metadata/Cargo.toml" "$root/target" \
+    --workspace "$root" --auto-cleanup backend

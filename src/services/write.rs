@@ -1027,6 +1027,9 @@ static WRITES: LazyLock<Arc<RwLock<()>>> = LazyLock::new(Default::default);
 pub(crate) async fn detached<T: Send + 'static>(
     work: impl Future<Output = anyhow::Result<T>> + Send + 'static,
 ) -> anyhow::Result<T> {
+    if crate::runtime::development() {
+        return Err(Stop("service_unavailable").into());
+    }
     let running = WRITES.clone().read_owned().await;
     tokio::spawn(async move {
         let _running = running;

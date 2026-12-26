@@ -73,6 +73,7 @@ No command pauses or resumes a queue.
 | `heya doctor` | Export allowlisted service counts, tool availability and resource details. Review the report before sharing. |
 | `HEYA_WEB_DIR` | Serve the browser client from this folder. Off when unset or empty. Same as `serve --web-dir`. |
 | `HEYA_OFFLINE` | `true` lets the server connect to this computer only. It asks no metadata, lyrics, artwork, feed or other service elsewhere. Files on an SMB share of another computer do not open, and the server is not announced on the network. Off by default. |
+| `HEYA_DEVELOPMENT` | `true` runs a second server on the database of a running one. It answers requests only. It refuses a worker or scheduler, starts no work of its own, writes to no other service and refuses uploads. Off by default. |
 | `HEYA_MIN_FREE_MIB` | Require free space on the data volume. Disabled when unset or zero. The server image reserves 1024 MiB. |
 | `HEYA_LISTENBRAINZ_URL` | Base address of the [ListenBrainz API](profile.md#listenbrainz). Set it for the server and the worker. The default is `https://api.listenbrainz.org`. |
 

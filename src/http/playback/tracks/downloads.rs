@@ -236,6 +236,7 @@ async fn lock(conn: &mut PgConnection) -> sqlx::Result<()> {
 /// Write the file whole, under a name from its content, and return the name.
 /// Insert its row in the same transaction, which holds off the sweep.
 pub(super) async fn store(conn: &mut PgConnection, data: Vec<u8>) -> Result<String> {
+    crate::runtime::keeps_files().map_err(ApiError::unavailable)?;
     lock(conn).await?;
     tokio::task::spawn_blocking(move || -> std::io::Result<String> {
         let name = format!("{}.vtt", hex::encode(Sha256::digest(&data)));

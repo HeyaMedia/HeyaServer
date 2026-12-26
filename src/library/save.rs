@@ -585,6 +585,11 @@ async fn finish(pool: &PgPool, root: &Path, mut step: Step, write: bool) -> Step
 
 /// Plan the files of one title, and write them when asked to.
 pub(super) async fn title(pool: &PgPool, library: Uuid, id: Uuid, write: bool) -> Result<()> {
+    // The kept original of another program's file has to lie where the server
+    // that scans the library finds it.
+    if write {
+        crate::runtime::keeps_files()?;
+    }
     let files: Vec<Held> = sqlx::query_as(
         "SELECT f.library_path_id,f.path,f.id AS file_id,f.content_stamp AS stamp,e.id AS entity_id,e.kind,e.parent_id,
                 p.kind AS parent_kind,p.parent_id AS top_id
