@@ -206,48 +206,54 @@ pub(super) async fn continuing(
     // The account's rows are read first: they are far fewer than the items of
     // its libraries, which the planner else reads one by one. It also expects
     // a few of them where there can be tens of thousands, so seasons and shows
-    // are looked up once each and not joined. A show that is watched to its end
-    // is not on the shelf, and its episodes need not be read to see that.
+    // are looked up once each and not joined. An episode has the library and
+    // the age of its season (`entities_parent_id_library_id_parent_kind_fkey`,
+    // `entity_age_on_write`), so rights are asked for each season; the index
+    // `entities_episode_arrival` then answers for the episodes alone. A show
+    // that is watched to its end is not on the shelf, and its episodes need
+    // not be read to see that.
     let sql = concat!("WITH viewer AS (SELECT $1::uuid account_id),
         mine AS MATERIALIZED (
           SELECT * FROM entity_progress WHERE account_id=$1 AND NOT of_song
             AND (finished OR position>0 OR reading_progression>0)
-        ), activity AS (
-          SELECT i.id,i.kind,i.parent_id,i.library_id,p.updated_at,
-            p.finished,p.continue_hidden,p.position,p.position_unit,
-            p.reading_progression>0 AS reading_active,i.duration_ms
-          FROM mine p JOIN entities i ON i.id=p.entity_id JOIN library_access a USING(library_id)
-          JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
-          WHERE a.account_id=$1 AND i.library_id=ANY($2) AND i.available
-          AND i.kind<>'track' AND i.kind=ANY($3)", crate::rights::age_open!("i", "$1"), "
+        ), granted AS MATERIALIZED (
+          SELECT l.id FROM library_access a
+          JOIN libraries l ON l.id=a.library_id AND l.removed_at IS NULL
+          WHERE a.account_id=$1 AND l.id=ANY($2)
+        ), begun_titles AS (
+          SELECT i.id,i.kind,p.updated_at FROM mine p JOIN entities i ON i.id=p.entity_id
+          WHERE NOT p.finished AND NOT p.continue_hidden AND p.updated_at IS NOT NULL
+            AND i.library_id IN (SELECT id FROM granted) AND i.available
+            AND i.kind NOT IN ('track','episode') AND i.kind=ANY($3)", crate::rights::age_open!("i", "$1"), "
+            AND (p.position>=CASE WHEN i.kind='movie' THEN ",resume_floor!("i.duration_ms")," ELSE 1 END
+              OR p.reading_progression>0)
         ), places AS MATERIALIZED (
-          SELECT parent_id,library_id,
-                 count(*) FILTER (WHERE finished AND position_unit='ms') AS done
-          FROM activity WHERE kind='episode' GROUP BY parent_id,library_id
+          SELECT e.parent_id,
+                 count(*) FILTER (WHERE p.finished AND p.position_unit='ms') AS done
+          FROM mine p JOIN entities e ON e.id=p.entity_id AND e.kind='episode' AND e.available
+          WHERE 'episode'=ANY($3) GROUP BY e.parent_id
         ), begun AS MATERIALIZED (
-          SELECT s.parent_id AS id,p.library_id,
+          SELECT s.parent_id AS id,s.library_id,
                  sum(p.done) FILTER (WHERE s.season_number<>0) AS done
           FROM places p CROSS JOIN LATERAL (
-            SELECT e.parent_id,ts.season_number FROM entities e JOIN tv_seasons ts ON ts.id=e.id
-            WHERE e.id=p.parent_id AND e.library_id=p.library_id AND e.kind='season'
-              AND e.available OFFSET 0) s
-          GROUP BY s.parent_id,p.library_id
+            SELECT s.parent_id,s.library_id,ts.season_number
+            FROM entities s JOIN tv_seasons ts ON ts.id=s.id
+            WHERE s.id=p.parent_id AND s.kind='season' AND s.available
+              AND s.library_id IN (SELECT id FROM granted)", crate::rights::age_open!("s", "$1"), "
+            OFFSET 0) s
+          GROUP BY s.parent_id,s.library_id
         ), roots AS MATERIALIZED (
           SELECT r.id,r.library_id,r.kind FROM begun b
           CROSS JOIN LATERAL (SELECT id,library_id,kind FROM entities WHERE id=b.id
               AND library_id=b.library_id AND kind='series' AND available OFFSET 0) r
-          CROSS JOIN LATERAL (SELECT count(*) AS total FROM entities s
-              JOIN tv_seasons ts ON ts.id=s.id AND ts.season_number<>0
-              JOIN entities e ON e.parent_id=s.id AND e.library_id=s.library_id
-                AND e.kind='episode' AND e.available
+          CROSS JOIN LATERAL (SELECT coalesce(sum((SELECT count(*) FROM entities e
+                WHERE e.parent_id=s.id AND e.kind='episode' AND e.available)),0) AS total
+              FROM entities s JOIN tv_seasons ts ON ts.id=s.id AND ts.season_number<>0
               WHERE s.parent_id=b.id AND s.library_id=b.library_id AND s.kind='season'
                 AND s.available OFFSET 0) n
           WHERE n.total=0 OR n.total>coalesce(b.done,0)
         ), ",include_str!("episode_progress.sql"),", shelf AS (
-          SELECT id,kind,updated_at FROM activity WHERE kind<>'episode' AND NOT finished AND NOT continue_hidden
-            AND updated_at IS NOT NULL
-            AND (position>=CASE WHEN kind='movie' THEN ",resume_floor!("duration_ms")," ELSE 1 END
-              OR reading_active)
+          SELECT id,kind,updated_at FROM begun_titles
           UNION ALL SELECT next_id,'tv',shelf_time FROM episode_summary
             WHERE watched<total AND shelf_time IS NOT NULL AND NOT hidden
         ), results AS (SELECT id,updated_at,row_number() OVER (ORDER BY updated_at DESC,id) AS n FROM shelf)
