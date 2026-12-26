@@ -18,6 +18,7 @@ use crate::{
     http::{
         ApiError,
         client::{Item, listed_songs},
+        say::Say,
     },
     rights::Rights,
 };
@@ -143,6 +144,8 @@ pub(in crate::http) struct Member {
 pub(in crate::http) struct RoomView {
     id: Uuid,
     name: String,
+    /// The name for other languages.
+    name_say: Option<Say>,
     /// Who started it. Null when the account was deleted.
     host_id: Option<Uuid>,
     /// Who may remove people, renew the link and end the room now.
@@ -508,6 +511,12 @@ pub(super) async fn entries_after(
     .await
 }
 
+/// What the name of a room says: the server names each after who started it.
+pub(super) fn party(name: &str) -> Option<Say> {
+    let host = name.strip_suffix("'s party")?;
+    Some(Say::one("party_of", "name", host))
+}
+
 fn member_view(room: &Room, row: &MemberRow, viewer: Uuid) -> Member {
     let output = room
         .entry_id
@@ -588,6 +597,7 @@ pub(super) async fn room(
     Ok(RoomView {
         id: room.id,
         name: room.name.clone(),
+        name_say: party(&room.name),
         host_id: room.host_id,
         manager_id: manager(room, &people, now),
         revision: room.revision,

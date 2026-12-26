@@ -164,7 +164,8 @@ async fn lyrics_from_services_and_what_a_person_chooses() {
     assert_eq!(
         shown["credit"],
         json!([{"text": "Lyrics from Unison", "url": "https://unison.betterlyrics.org/song/vid_1"},
-            {"text": "submitted by Ann", "url": "https://unison.betterlyrics.org/curator/abc"}])
+            {"text": "submitted by Ann",
+             "say": {"code": "submitted_by", "values": {"name": "Ann"}}, "url": "https://unison.betterlyrics.org/curator/abc"}])
     );
     assert_eq!(shown["others"].as_array().unwrap().len(), 1);
     assert_eq!(shown["others"][0]["key"], "lrclib:5");

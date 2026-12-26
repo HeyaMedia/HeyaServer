@@ -20,6 +20,7 @@ use super::{
 use crate::{
     account,
     http::client::{Identity, Session, SignedIn},
+    http::say::Say,
 };
 
 #[derive(Serialize, JsonSchema)]
@@ -35,6 +36,8 @@ pub(super) struct Person {
 pub(in crate::http) struct Invitation {
     room_id: Uuid,
     name: String,
+    /// The name for other languages.
+    name_say: Option<Say>,
     by: Option<Person>,
     /// Who is in the room.
     people: Vec<Person>,
@@ -82,6 +85,7 @@ pub(super) async fn invitations(
         .await?;
         found.push(Invitation {
             room_id,
+            name_say: view::party(&name),
             name,
             by: by.zip(by_name).map(person),
             people: people.into_iter().map(person).collect(),

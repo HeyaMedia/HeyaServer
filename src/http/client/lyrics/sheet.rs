@@ -9,6 +9,7 @@ use super::{
     translation::{self, Outcome, Settings},
     *,
 };
+use crate::http::say::Say;
 
 /// The name of the song's own lyrics among those to choose from.
 const FILE: &str = "file";
@@ -26,6 +27,9 @@ pub(super) struct Origin {
 #[schemars(rename = "LyricsCredit")]
 pub(super) struct Credit {
     text: String,
+    /// The text for other languages, when it names a person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    say: Option<Say>,
     url: String,
 }
 
@@ -155,6 +159,7 @@ fn credit(kept: &Kept) -> Vec<Credit> {
     if kept.source == Source::Lrclib.name() {
         return vec![Credit {
             text: "Lyrics from LRCLIB".into(),
+            say: None,
             url: "https://lrclib.net".into(),
         }];
     }
@@ -166,10 +171,12 @@ fn credit(kept: &Kept) -> Vec<Credit> {
     vec![
         Credit {
             text: "Lyrics from Unison".into(),
+            say: None,
             url: song.clone(),
         },
         Credit {
             text: format!("submitted by {person}"),
+            say: Some(Say::one("submitted_by", "name", person.as_str())),
             url: page.clone(),
         },
     ]

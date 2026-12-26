@@ -162,6 +162,9 @@ pub(super) struct Summary {
     video: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audio: Option<String>,
+    /// How many channels the sound has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channels: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hdr: Option<String>,
 }
@@ -853,6 +856,9 @@ impl Summary {
                 format!("{height}p · {name}")
             })
         });
+        let channels = audio
+            .and_then(|audio| audio["channels"].as_u64())
+            .filter(|channels| *channels > 0);
         let audio = audio.and_then(|audio| {
             let codec = codec_label(audio["codec_name"].as_str()?);
             let channels = match audio["channels"].as_u64() {
@@ -865,7 +871,12 @@ impl Summary {
             };
             Some(format!("{codec} · {channels}"))
         });
-        Self { video, audio, hdr }
+        Self {
+            video,
+            audio,
+            channels,
+            hdr,
+        }
     }
 }
 
