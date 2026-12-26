@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.7 - 2026-12-26
+
 ### Added
 
 - Heya can save pictures, seek-bar pictures and NFO files beside the media by itself. Each library has a setting for pictures (`save_pictures`) and one for NFO files (`save_nfo`). Both are off until you turn them on.
