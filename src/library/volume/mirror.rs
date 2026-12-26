@@ -408,19 +408,8 @@ impl Mirror {
         .flatten()
     }
 
-    /// A name that stays inside the folder, with no link on the way.
     fn inside(&self, path: &Path) -> Option<PathBuf> {
-        let mut at = self.folder.clone();
-        for part in path.components() {
-            let Component::Normal(part) = part else {
-                return None;
-            };
-            at.push(part);
-            if fs::symlink_metadata(&at).ok()?.file_type().is_symlink() {
-                return None;
-            }
-        }
-        Some(at)
+        inside(&self.folder, path)
     }
 
     fn file(&self, path: &Path) -> Option<Stat> {
@@ -489,6 +478,21 @@ impl Mirror {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(Some(entries))
     }
+}
+
+/// A name that stays inside the folder, with no link on the way.
+fn inside(folder: &Path, path: &Path) -> Option<PathBuf> {
+    let mut at = folder.to_owned();
+    for part in path.components() {
+        let Component::Normal(part) = part else {
+            return None;
+        };
+        at.push(part);
+        if fs::symlink_metadata(&at).ok()?.file_type().is_symlink() {
+            return None;
+        }
+    }
+    Some(at)
 }
 
 fn gone(why: &'static str) -> Error {
@@ -641,6 +645,25 @@ impl Handle for Both {
                 })
                 .await?;
             handle.read_at(offset, len).await
+        })
+    }
+
+    fn near(&self) -> BoxFuture<'_, Option<PathBuf>> {
+        Box::pin(async move {
+            if self.fallback.get().is_some() {
+                return None;
+            }
+            let (file, folder) = (self.local.clone(), self.folder.clone());
+            let path = self.path.clone();
+            on_disk(&self.folder, self.limit, move || {
+                let at = inside(&folder, &path).filter(|at| at.is_absolute())?;
+                let (_, now) = open_file(&at)?;
+                let opened = local::stat(&file.metadata().ok()?).ok()?;
+                let version = |s: &Stat| (s.device, s.file_id, s.size, s.modified_ns);
+                (version(&now) == version(&opened)).then_some(at)
+            })
+            .await
+            .flatten()
         })
     }
 }

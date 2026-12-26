@@ -160,13 +160,13 @@ fn source(cmd: &mut Command, path: &MediaInput, start: u64) {
 
 /// Read what the calibration samples will read, without converting it. The
 /// first read of a large source on a share can take longer than a whole sample,
-/// and every path would fail for that reason alone. The loopback keeps the
-/// blocks, so the samples then time decoding, filtering and encoding.
+/// and every path would fail for that reason alone. The loopback or the system
+/// keeps the blocks, so the samples then time decoding, filtering and encoding.
 async fn warm(path: &MediaInput, work: Segment<'_>) {
     let Some(video) = work.plan.video else {
         return;
     };
-    if matches!(path, MediaInput::Path(_)) || accelerator::calibrated(&work.workload()) {
+    if accelerator::calibrated(&work.workload()) {
         return;
     }
     let mut cmd = input(Path::new("ffmpeg"), path, work.start, None, None, false);
@@ -695,13 +695,15 @@ pub async fn boundaries(
     if plan.copy.dolby_strip && !can_strip_dolby_vision().await {
         plan.convert_video(profile, "dolby_vision")?;
     }
+    let near = path.near().await;
+    let near = near.as_ref().unwrap_or(path);
     if plan.fragmented() {
         // A copy can only start on a keyframe. Report the one that is used.
         if let Some(video) = plan.video
             && plan.action != Action::Transcode
             && plan.stream_start_ms > 0
         {
-            match keyframe_before(path, video, plan.stream_start_ms).await {
+            match keyframe_before(near, video, plan.stream_start_ms).await {
                 Some(start) => plan.stream_start_ms = start,
                 None => plan.convert_video(profile, "precise_seek")?,
             }
@@ -729,7 +731,7 @@ pub async fn boundaries(
             let bytes = u64::from(plan.copy.source_kbps.unwrap_or(0)) * longest / 8;
             if bytes + bytes / 4 > MAX_COPY_CHUNK {
                 plan.convert_video(profile, "segment_size")?;
-            } else if let Some(origin) = keyframe_origin(path, video).await {
+            } else if let Some(origin) = keyframe_origin(near, video).await {
                 plan.copy.origin_us = origin;
                 return Ok(v);
             } else {
@@ -1065,15 +1067,6 @@ pub async fn chunk(
         return Ok(chunk);
     }
     let rendition = variant.map_or_else(|| plan.rendition(), |n| plan.renditions[n]);
-    let transport = |bytes: &[u8]| {
-        !bytes.is_empty()
-            && bytes.len().is_multiple_of(188)
-            && bytes
-                .as_chunks::<188>()
-                .0
-                .iter()
-                .all(|packet| packet[0] == 0x47)
-    };
     // MP4 and Matroska seek to the keyframe before the requested time. An MPEG
     // transport stream can land after it, so start at the previous boundary.
     let back = if plan.container == "mpegts" {
@@ -1091,11 +1084,39 @@ pub async fn chunk(
         cut: plan.cuts_fragments(),
         filters: filters(plan).await,
     };
+    let chunk = match path.near().await {
+        Some(near) => {
+            let made = make(&near, work).await;
+            if path.near().await.is_some() {
+                made?
+            } else {
+                // The folder went away or the file changed under FFmpeg.
+                tracing::warn!("making a part again from the share");
+                make(path, work).await?
+            }
+        }
+        None => make(path, work).await?,
+    };
+    remember(key, chunk.clone());
+    Ok(chunk)
+}
+
+async fn make(path: &MediaInput, work: Segment<'_>) -> Result<Chunk> {
+    let plan = work.plan;
+    let transport = |bytes: &[u8]| {
+        !bytes.is_empty()
+            && bytes.len().is_multiple_of(188)
+            && bytes
+                .as_chunks::<188>()
+                .0
+                .iter()
+                .all(|packet| packet[0] == 0x47)
+    };
     let chunk = if work.cut {
         let _slot = COPIES.acquire().await?;
         // Boundaries are rounded to milliseconds.
         let at = |ms: u64| ms as f64 / 1000. + plan.copy.origin_us as f64 / 1e6 - 0.02;
-        let from = if index == 0 {
+        let from = if work.start == 0 {
             f64::NEG_INFINITY
         } else {
             at(work.start)
@@ -1162,7 +1183,6 @@ pub async fn chunk(
         plan.segmented_mp4() || transport(&chunk.data),
         "invalid transport stream"
     );
-    remember(key, chunk.clone());
     Ok(chunk)
 }
 
@@ -1383,6 +1403,8 @@ pub(super) fn stills(workload: &str) -> (PathBuf, &'static str) {
 
 pub async fn preview(path: &MediaInput, at: u64, video: u32, key: &str) -> Result<Vec<u8>> {
     let (program, filter) = stills(key);
+    let near = path.near().await;
+    let path = near.as_ref().unwrap_or(path);
     let (data, _) = accelerator::run(
         &format!("preview/{key}"),
         false,

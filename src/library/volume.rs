@@ -256,6 +256,12 @@ pub(crate) trait Remote: Send + Sync {
 pub(crate) trait Handle: Send + Sync {
     /// Up to `len` bytes. Fewer only at the end of the file.
     fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, Result<Bytes, Error>>;
+
+    /// Where this very file lies on this computer, if it does. Ask each time
+    /// before a program opens it by name, because the name can change.
+    fn near(&self) -> BoxFuture<'_, Option<PathBuf>> {
+        Box::pin(std::future::ready(None))
+    }
 }
 
 // Read local libraries as network storage to test those paths.
@@ -1015,6 +1021,21 @@ impl MediaInput {
             Self::Path(_) => "file",
             Self::Url(_) => "http,tcp",
         }
+    }
+
+    /// The plain path of a file on a share that also lies on this computer.
+    /// FFmpeg opens a film with many tracks several times faster that way. It
+    /// does not go on from the share when the folder fails, and nothing tells
+    /// a failed read from a broken file. So this is for what can be made again
+    /// from the address, never for a judgement about the file.
+    pub(crate) async fn near(&self) -> Option<Self> {
+        let Self::Url(lease) = self else {
+            return None;
+        };
+        let Reader::Ranged(reader) = lease.file().await.ok()?.reader else {
+            return None;
+        };
+        reader.handle.near().await.map(Self::Path)
     }
 
     /// An error when the storage went away while a program read this, or the

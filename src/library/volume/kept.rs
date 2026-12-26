@@ -92,6 +92,10 @@ impl Handle for Again {
             anew.read_at(offset, len).await
         })
     }
+
+    fn near(&self) -> BoxFuture<'_, Option<PathBuf>> {
+        self.anew.get().unwrap_or(&self.kept).near()
+    }
 }
 
 fn close(handle: &Arc<dyn Handle>) {

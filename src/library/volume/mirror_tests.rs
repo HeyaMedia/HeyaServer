@@ -298,6 +298,22 @@ async fn a_known_file_opens_without_a_question_to_the_share() {
     assert_eq!(&file.read_at(2, 3).await.unwrap()[..], b"one");
     assert_eq!(counted.times.load(Ordering::Relaxed), 0);
     assert_eq!(server.asked.load(Ordering::Relaxed), 0);
+    // A program can open it by name, until another file has that name.
+    let at = right.path().join("a/one.mkv");
+    assert_eq!(file.near().await, Some(at.clone()));
+    fs::rename(&at, right.path().join("a/old.mkv")).unwrap();
+    assert_eq!(file.near().await, None);
+    fs::write(&at, b"another film").unwrap();
+    assert_eq!(file.near().await, None);
+    fs::remove_file(&at).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(right.path().join("a/old.mkv"), &at).unwrap();
+        assert_eq!(file.near().await, None);
+        fs::remove_file(&at).unwrap();
+    }
+    fs::rename(right.path().join("a/old.mkv"), &at).unwrap();
+    assert_eq!(file.near().await, Some(at));
     // Only an unknown one needs it, and fails while it is down.
     assert!(play.open(Path::new("a/missing.mkv")).await.is_err());
     assert_eq!(counted.times.load(Ordering::Relaxed), 1);
@@ -392,6 +408,10 @@ async fn a_read_that_fails_goes_on_from_the_server_at_the_same_byte() {
         fallback: OnceCell::new(),
     };
     assert_eq!(&both(saved).read_at(2, 3).await.unwrap()[..], b"one");
+    // Once the share is read, the folder is not used again.
+    let failed = both(saved);
+    failed.read_at(2, 3).await.unwrap();
+    assert_eq!(failed.near().await, None);
     // A server with another version gives nothing.
     let other = both(Stat { size: 100, ..saved });
     assert!(matches!(other.read_at(0, 3).await, Err(Error::Changed)));
