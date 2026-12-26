@@ -400,8 +400,10 @@ pub(crate) async fn previews(pool: &PgPool, library: Uuid) -> Result<Previews> {
     .bind(library)
     .fetch_one(pool)
     .await? as u64;
-    let found: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT f.id,f.content_stamp,p.name,m.outcome
+    let found: Vec<(Uuid, String, String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT f.id,f.content_stamp,p.name,m.outcome,
+                EXISTS(SELECT FROM trickplay_sets t WHERE t.file_id=f.id
+                       AND t.video_stamp=f.content_stamp AND t.pictures>0)
          FROM libraries l
          JOIN library_files f ON f.library_id=l.id
          JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id=f.library_path_id
@@ -421,9 +423,9 @@ pub(crate) async fn previews(pool: &PgPool, library: Uuid) -> Result<Previews> {
     .fetch_all(pool)
     .await?;
     let ready = http::prepared::preview_names().await?;
-    for (item_id, stamp, name, outcome) in found {
+    for (item_id, stamp, name, outcome, beside) in found {
         result.eligible += 1;
-        if ready.contains(&name) {
+        if beside || ready.contains(&name) {
             result.ready += 1;
             continue;
         }
@@ -582,6 +584,11 @@ impl Cursor {
             _ => None,
         };
         if video_kind.is_some() && !crate::operations::preparation_space().await {
+            return Ok(());
+        }
+        // Pictures made ahead must not push out the ones made before.
+        if self.task == Task::Trickplay && !http::prepared::room_ahead().await? {
+            self.next = Instant::now() + Duration::from_secs(300);
             return Ok(());
         }
         let window = if video_kind.is_some() { 128 } else { limit };

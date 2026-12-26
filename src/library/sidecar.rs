@@ -1,7 +1,8 @@
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub type Ids = BTreeMap<String, String>;
 
@@ -37,7 +38,7 @@ fn store_number(value: &str) -> Option<String> {
     (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then(|| number.to_owned())
 }
 
-fn id_key(key: &str) -> Option<&'static str> {
+pub(super) fn id_key(key: &str) -> Option<&'static str> {
     Some(match key {
         "tmdb" | "tmdbid" => "tmdb",
         "imdb" | "imdbid" => "imdb",
@@ -245,146 +246,39 @@ pub(super) fn parse(text: &str, plex: bool) -> Option<Hints> {
     Some(hints)
 }
 
-pub async fn read(file: super::volume::File, plex: bool) -> Result<Option<Hints>> {
+/// What a file says, and the hash of its content.
+pub async fn read(file: super::volume::File, plex: bool) -> Result<(Option<Hints>, [u8; 32])> {
     use tokio::io::AsyncReadExt;
     const LIMIT: u64 = 1024 * 1024;
     let mut buf = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut buf).await?;
+    let hash = Sha256::digest(&buf).into();
     if buf.len() as u64 > LIMIT {
-        return Ok(None);
+        return Ok((None, hash));
     }
-    Ok(std::str::from_utf8(&buf)
+    let hints = std::str::from_utf8(&buf)
         .ok()
-        .and_then(|text| parse(text, plex)))
+        .and_then(|text| parse(text, plex));
+    Ok((hints, hash))
 }
 
-// Export a standalone movie NFO to a private, operator-owned outbox. The
-// destination never comes from metadata or a relative media path. Reuse the
-// importer to reject malformed XML before opening any output file.
-pub(super) async fn export_movie(
-    pool: &sqlx::PgPool,
-    library: uuid::Uuid,
-    item: uuid::Uuid,
-    write: bool,
-) -> Result<()> {
-    use anyhow::{Context, ensure};
-    let outbox = std::env::var_os("HEYA_SIDECAR_EXPORT_DIR")
-        .map(std::path::PathBuf::from)
-        .context("sidecar export is disabled")?;
-    ensure!(
-        outbox.is_absolute(),
-        "expected an absolute export directory"
-    );
-    let mut tx = pool.begin().await?;
-    // Do not race registration or relocation of a watched root.
-    sqlx::query("LOCK TABLE library_paths,libraries_config IN SHARE MODE NOWAIT")
-        .execute(&mut *tx)
-        .await?;
-    let roots: Vec<String> = sqlx::query_scalar(
-        "SELECT p.path FROM library_paths p JOIN libraries_config c ON c.library_path_id=p.id
-         WHERE c.key='share_type' AND c.value='file'
-         UNION SELECT value FROM libraries_config WHERE key='link_root' AND library_path_id IS NOT NULL",
-    ).fetch_all(&mut *tx).await?;
-    let (title, year): (String, i32) = sqlx::query_as(
-        "SELECT e.display_title,e.year FROM entities e JOIN entity_metadata m ON m.entity_id=e.id
-         JOIN libraries l ON l.id=e.library_id WHERE e.library_id=$1 AND e.id=$2 AND e.kind='movie'
-           AND l.removed_at IS NULL AND e.available AND m.match_state='ready' AND e.year BETWEEN 1000 AND 9999
-           AND EXISTS(SELECT FROM entity_files WHERE entity_id=e.id)
-           AND NOT EXISTS(SELECT FROM entity_files a JOIN library_files f ON f.id=a.file_id
-              WHERE a.entity_id=e.id AND (f.last_error IS NOT NULL OR f.status<>'ok' OR f.inspection_pending
-                  OR f.rescan_needed OR NOT EXISTS(SELECT FROM libraries_config c
-                     WHERE c.library_path_id=f.library_path_id AND c.key='share_type' AND c.value='file')))
-         FOR SHARE OF e,m,l",
-    ).bind(library).bind(item).fetch_optional(&mut *tx).await?
-        .context("export needs a matched local movie with a year and no outstanding file issues")?;
-    ensure!(
-        !title.is_empty() && title.len() <= 1024 && !title.chars().any(char::is_control),
-        "invalid movie title"
-    );
-    let escaped = title
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    let document =
-        format!("<movie>\n  <title>{escaped}</title>\n  <year>{year}</year>\n</movie>\n");
-    let hints = parse(&document, false).context("unsupported NFO")?;
-    ensure!(
-        hints.title.as_deref() == Some(title.as_str()) && hints.year == Some(year),
-        "invalid NFO fields"
-    );
-    tokio::task::spawn_blocking(move || publish_outbox(&outbox, &roots, item, &document, write))
-        .await??;
-    tx.commit().await?;
-    crate::cli::json(&serde_json::json!({"item_id":item,"written":write}))
-}
-
-#[cfg(unix)]
-fn publish_outbox(
-    dir: &Path,
-    roots: &[String],
-    item: uuid::Uuid,
-    document: &str,
-    write: bool,
-) -> Result<()> {
-    use anyhow::ensure;
-    use std::{io::Write, os::unix::fs::MetadataExt};
-    ensure!(
-        dir.canonicalize()? == dir && dir.is_dir(),
-        "use a canonical export directory without links"
-    );
-    // Ignoring case only refuses more: a disk may treat both spellings as one.
-    let normalized = std::path::PathBuf::from(dir.to_string_lossy().to_lowercase());
-    for root in roots {
-        let root = std::path::PathBuf::from(root.to_lowercase());
-        ensure!(
-            root.is_absolute() && !normalized.starts_with(&root) && !root.starts_with(&normalized),
-            "export directory overlaps a library"
-        );
-    }
-    let folder = std::fs::File::open(dir)?;
-    let original = folder.metadata()?;
-    ensure!(
-        original.mode() & 0o077 == 0,
-        "export directory must be private"
-    );
-    // An untrusted writer in any ancestor could redirect the temporary path.
-    for parent in dir.ancestors().skip(1) {
-        let meta = parent.symlink_metadata()?;
-        ensure!(
-            meta.is_dir()
-                && meta.mode() & 0o022 == 0
-                && (meta.uid() == 0 || meta.uid() == original.uid()),
-            "export directory has an unsafe ancestor"
-        );
-    }
-    let path = dir.join(format!("{item}.nfo"));
-    ensure!(
-        matches!(path.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
-        "export destination exists or is inaccessible"
-    );
-    if !write {
-        return Ok(());
-    }
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    ensure!(
-        temp.as_file().metadata()?.uid() == original.uid(),
-        "expected a server-owned export directory"
-    );
-    temp.write_all(document.as_bytes())?;
-    temp.as_file().sync_all()?;
-    let current = dir.symlink_metadata()?;
-    ensure!(
-        current.is_dir() && (current.dev(), current.ino()) == (original.dev(), original.ino()),
-        "export directory changed"
-    );
-    temp.persist_noclobber(path).map_err(|error| error.error)?;
-    folder.sync_all()?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn publish_outbox(_: &Path, _: &[String], _: uuid::Uuid, _: &str, _: bool) -> Result<()> {
-    anyhow::bail!("private sidecar outboxes require a Unix server")
+/// Whether a file with this content is as Heya wrote it, and if so, the hash
+/// of the file of another program that Heya added to.
+pub(super) async fn written(
+    db: impl sqlx::PgExecutor<'_>,
+    path_id: uuid::Uuid,
+    path: &str,
+    hash: &[u8; 32],
+) -> sqlx::Result<Option<Option<Vec<u8>>>> {
+    sqlx::query_scalar(
+        "SELECT original_sha256 FROM saved_files
+         WHERE library_path_id=$1 AND path=$2 AND $3 IN (sha256,before_sha256)",
+    )
+    .bind(path_id)
+    .bind(path)
+    .bind(&hash[..])
+    .fetch_optional(db)
+    .await
 }
 
 #[cfg(test)]

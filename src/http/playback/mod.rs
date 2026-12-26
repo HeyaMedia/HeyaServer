@@ -24,7 +24,7 @@ use super::{
     openapi::{TICKET_SECURITY, media_types, text_media_type},
     players,
 };
-use crate::account;
+use crate::{account, library::trickplay::Sheets};
 use aide::axum::{
     ApiRouter,
     routing::{delete_with, get_with, post_with},
@@ -1234,7 +1234,15 @@ async fn preview(
     }
     let video = plan.video.ok_or_else(hidden)?;
     let index = prepared::Video::new(id, &src.file.stamp, video, plan.duration_ms);
-    let bytes = match index.frame(q.at_ms).await {
+    // Pictures beside the video come first, then those that Heya made.
+    let made = match beside(&pool, id, q.at_ms).await {
+        Some(bytes) => Some(bytes),
+        None => match index.sheets().await {
+            Some(sheets) => sheets.picture(&pool, q.at_ms).await.ok(),
+            None => None,
+        },
+    };
+    let bytes = match made {
         Some(bytes) => bytes,
         None => {
             let input = files::input(&pool, &src.file).await?;
@@ -1252,6 +1260,20 @@ async fn preview(
         .fetch_one(&pool)
         .await?;
     Ok(([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response())
+}
+
+/// A picture from the ready-made sheets beside a video.
+async fn beside(pool: &PgPool, id: Uuid, at_ms: u64) -> Option<Vec<u8>> {
+    let read = async {
+        let Some(sheets) = Sheets::find(pool, id).await? else {
+            return Ok(None);
+        };
+        sheets.picture(pool, at_ms).await.map(Some)
+    };
+    read.await.unwrap_or_else(|error: anyhow::Error| {
+        tracing::debug!(%id, "cannot read a seek-bar picture beside the video: {error:#}");
+        None
+    })
 }
 
 async fn end(

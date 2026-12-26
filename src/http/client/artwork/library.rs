@@ -299,6 +299,14 @@ pub(super) fn stored(place: &Place, identity: &str, width: u32) -> Stored {
         .map_or(Stored::Missing, Stored::Original)
 }
 
+/// The original of this place and source, when it is stored.
+pub(super) fn original(place: &Place, identity: &str) -> Option<Vec<u8>> {
+    let dir = place.locate(false).ok()?;
+    let manifest = read(&dir);
+    let (_, art) = manifest.backing(place, identity)?;
+    fs::read(dir.join(art.file.as_ref()?)).ok()
+}
+
 /// Whether the original of this place and source is stored.
 pub(super) fn has_original(place: &Place, identity: &str) -> bool {
     let Ok(dir) = place.locate(false) else {
@@ -636,7 +644,7 @@ fn lock(id: Uuid) -> MutexGuard<'static, ()> {
         .unwrap()
 }
 
-fn extension(data: &[u8]) -> &'static str {
+pub(super) fn extension(data: &[u8]) -> &'static str {
     match image::guess_format(data) {
         Ok(ImageFormat::Png) => "png",
         Ok(ImageFormat::WebP) => "webp",

@@ -7,10 +7,14 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- The seek bar uses ready-made pictures beside a video, such as those that Jellyfin saved. Heya makes only those that are missing, in the same form.
+- `heya library save-beside` lists the NFO files, pictures and seek-bar pictures that Heya would write beside the media of one title, and writes them with `--write`. It replaces `export-sidecar`.
 - Artists, albums and songs take several filters at once: genres, years, audio format, and played or not.
 
 ### Changed
 
+- An NFO file whose ID matches the ID in the file or folder name counts, even when its title is spelled differently or its year differs.
+- Work ahead on seek-bar pictures stops when the video cache is full. It no longer removes older ones.
 - The admin pages for matches and the overview answer sooner. They no longer wait for suggestions that are still being read; `candidates_pending` marks those, now also in `/v1/admin/metadata`.
 - The songs of a library can no longer be sorted by `bitrate`, which took longer than a request may. Films and shows keep it.
 - Lists open sooner: their filters no longer look through the whole listening history or the titles of other kinds. Long lists read their total and letters from a kept count. The first start after the update makes these counts, which can take about 10 seconds.

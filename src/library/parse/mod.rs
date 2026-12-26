@@ -357,31 +357,32 @@ fn video_hints(
     hints: &Hints,
     kind: &str,
 ) -> Result<(), &'static str> {
-    if hints.kind != kind
-        || dates_disagree(entry.year, hints.year)
-        || ids_disagree(&entry.ids, hints)
-    {
+    if hints.kind != kind || ids_disagree(&entry.ids, hints) {
+        return Err(CONFLICT);
+    }
+    // The path names the same record. Spellings, translations and the years of
+    // a first showing or a release differ between sources.
+    if id_agrees(&entry.ids, hints) {
+        return Ok(());
+    }
+    if dates_disagree(entry.year, hints.year) {
         return Err(CONFLICT);
     }
     let filename_matches = title_matches(hints, &entry.title);
-    let matching_id = id_agrees(&entry.ids, hints);
     let has_title = hints.title.is_some() || hints.original_title.is_some();
     let folder_matches = folder.is_some_and(|folder| title_matches(hints, dated(folder).0));
-    if filename_matches || (matching_id && !has_title) || (folder_matches && generic(&entry.title))
-    {
+    if filename_matches || (folder_matches && generic(&entry.title)) {
         // A dated folder provides a separate identity. When it differs from
-        // the filename, require either an original title or a matching ID.
+        // the filename, require an original title.
         if folder.is_some_and(|folder| {
             let (title, year) = dated(folder);
             !generic(title)
                 && (dates_disagree(entry.year, year)
                     || (year.is_some() && has_title && !folder_matches))
-        }) && !matching_id
-        {
+        }) {
             return Err(CONFLICT);
         }
         if !hints.ids.is_empty()
-            && !matching_id
             && !folder_matches
             && !entry.year.zip(hints.year).is_some_and(|(a, b)| a == b)
         {
@@ -399,7 +400,10 @@ fn video_hints(
 }
 
 fn apply_video(entry: &mut Entry, hints: &Hints) {
-    if let Some(title) = &hints.title {
+    // Accepted for its ID alone, an NFO does not rename the title: that would
+    // make another item of it.
+    let named = generic(&entry.title) || title_matches(hints, &entry.title);
+    if let Some(title) = hints.title.as_ref().filter(|_| named) {
         if hints.kind == "tvshow" && equal_title(series_title(title, entry.year), &entry.title) {
             entry.title = series_title(title, entry.year).to_owned();
         } else {
@@ -761,6 +765,15 @@ pub fn identify(
     (Some(std::mem::take(entry)), issue)
 }
 
+/// Whether the name of a folder says that it holds one season.
+#[cfg(unix)]
+pub(super) fn season_folder(path: &Path) -> bool {
+    video::season_folder(path).is_some()
+        || path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("specials"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,6 +835,54 @@ mod tests {
         );
         assert_eq!(issue, Some(CONFLICT));
         assert_eq!(entry.unwrap().ids["tmdb"], "8374");
+    }
+
+    #[test]
+    fn an_id_in_the_path_settles_other_spellings_and_years() {
+        for (folder, xml, title, year, issue) in [
+            (
+                "Les Miserables (2012) {imdb-tt1707386}",
+                "<movie><title>Les Misérables: Le Film</title><year>2012</year><imdbid>tt1707386</imdbid><tmdbid>82695</tmdbid></movie>",
+                "Les Miserables",
+                2012,
+                None,
+            ),
+            (
+                "Black Hawk Down (2001) {imdb-tt0265086}",
+                "<movie><title>Black Hawk Down</title><year>2002</year><imdbid>tt0265086</imdbid></movie>",
+                "Black Hawk Down",
+                2001,
+                None,
+            ),
+            // The same name and year with another ID is another film.
+            (
+                "Black Hawk Down (2001) {imdb-tt0265086}",
+                "<movie><title>Black Hawk Down</title><year>2001</year><imdbid>tt0000001</imdbid></movie>",
+                "Black Hawk Down",
+                2001,
+                Some(CONFLICT),
+            ),
+            // Without an ID in the path, another year stays a conflict.
+            (
+                "Black Hawk Down (2001)",
+                "<movie><title>Black Hawk Down</title><year>2002</year><imdbid>tt0265086</imdbid></movie>",
+                "Black Hawk Down",
+                2001,
+                Some(CONFLICT),
+            ),
+        ] {
+            let hints = super::super::sidecar::parse(xml, false).unwrap();
+            let name = folder.split(" {").next().unwrap();
+            let (entry, found) = identify(
+                Kind::Movies,
+                &format!("{folder}/{name}.mkv"),
+                &HashMap::from([(format!("{folder}/movie.nfo"), hints)]),
+                None,
+            );
+            let entry = entry.unwrap();
+            assert_eq!(found, issue, "{xml}");
+            assert_eq!((&entry.title[..], entry.year), (title, Some(year)), "{xml}");
+        }
     }
 
     #[test]

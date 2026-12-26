@@ -422,6 +422,77 @@ async fn image_for(
     Ok(None)
 }
 
+/// A picture of a title that Heya shows, for the folder of its media.
+#[cfg(unix)]
+pub(crate) struct Shown {
+    /// poster, backdrop, logo or still.
+    pub(crate) slot: &'static str,
+    pub(crate) source: String,
+    /// Somebody else's picture of this kind is there already.
+    pub(crate) beside: bool,
+    /// The original, when it is stored here.
+    pub(crate) data: Option<Vec<u8>>,
+}
+
+#[cfg(unix)]
+impl Shown {
+    pub(crate) fn extension(&self) -> &'static str {
+        self.data.as_deref().map_or("jpg", library::extension)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) async fn shown(pool: &PgPool, id: Uuid) -> sqlx::Result<Vec<Shown>> {
+    let Some(item) = sources::Item::any(pool, id).await? else {
+        return Ok(Vec::new());
+    };
+    let roles: &[Role] = match item.kind.as_str() {
+        "movie" | "tv" | "anime" => &[Role::Poster, Role::Backdrop, Role::Logo],
+        "season" => &[Role::Poster],
+        "episode" => &[Role::Still],
+        "album" => &[Role::Cover],
+        "artist" => &[Role::Portrait, Role::Backdrop, Role::Logo],
+        _ => &[],
+    };
+    let mut found = Vec::new();
+    for &role in roles {
+        let Some(place) = item.place(role) else {
+            continue;
+        };
+        let better: Option<String> = if matches!(role, Role::Cover) {
+            sqlx::query_scalar(
+                "SELECT url FROM music_cover_choices WHERE entity_id=$1 AND url IS NOT NULL",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await?
+        } else {
+            None
+        };
+        let source = match (item.provider(role), better) {
+            (Some((source, true)), _) | (_, Some(source)) | (Some((source, _)), None) => source,
+            (None, None) => continue,
+        };
+        let beside = item.local_sources(pool, id, role).await?;
+        let beside = beside.iter().any(sources::Source::beside);
+        let data = if source.starts_with("upload:") {
+            upload::read(&source).await
+        } else {
+            let source = source.clone();
+            tokio::task::spawn_blocking(move || library::original(&place, &source))
+                .await
+                .unwrap_or_default()
+        };
+        found.push(Shown {
+            slot: role.slot(),
+            source,
+            beside,
+            data,
+        });
+    }
+    Ok(found)
+}
+
 enum Judged {
     None,
     Unreadable,

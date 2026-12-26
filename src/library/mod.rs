@@ -19,6 +19,7 @@ pub(crate) use scan::{
     sweep_reports, unread as unread_paths,
 };
 pub(crate) mod short_songs;
+pub(crate) mod trickplay;
 pub(crate) use catalog::{
     Credited, absolute_only, alike, arrange, artist_key, credited_songs, is_joint,
     join_artist_entries, join_songs, mend_album_artists, pieces, place_episodes, retry_aired,
@@ -49,6 +50,10 @@ pub(crate) async fn lock_inventory(
 }
 mod remove;
 pub(crate) use remove::{Remover, remove};
+#[cfg(unix)]
+mod nfo;
+#[cfg(unix)]
+mod save;
 mod sidecar;
 pub(crate) mod volume;
 pub mod watch;
@@ -256,11 +261,12 @@ pub enum Command {
     },
     /// Remove an empty path from a library with more than one path.
     RemovePath { name: String, path_id: Uuid },
-    /// Validate one movie NFO for the private export directory.
-    ExportSidecar {
+    /// List the details and pictures that Heya would write beside the media of one title.
+    SaveBeside {
         name: String,
+        /// A movie, series, season, album or artist.
         item: Uuid,
-        /// Write a new file. Never replace an existing file.
+        /// Write the files. Without it, nothing is changed.
         #[arg(long)]
         write: bool,
     },
@@ -596,10 +602,13 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             crate::smb::forget(path_id);
             Ok(())
         }
-        Command::ExportSidecar { name, item, write } => {
+        #[cfg(unix)]
+        Command::SaveBeside { name, item, write } => {
             let library = get(pool, &name).await?;
-            sidecar::export_movie(pool, library.id, item, write).await
+            save::title(pool, library.id, item, write).await
         }
+        #[cfg(not(unix))]
+        Command::SaveBeside { .. } => bail!("writing beside the media needs a Unix server"),
         Command::Configure {
             name,
             scheduled,

@@ -128,6 +128,33 @@ impl Item {
         .bind(user)
         .fetch_all(pool)
         .await?;
+        Self::of(pool, id, chain).await
+    }
+
+    /// The same for the server itself, which every library is open to.
+    #[cfg(unix)]
+    pub(super) async fn any(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Self>> {
+        let chain = sqlx::query_as(concat!(
+            "WITH RECURSIVE chain(id,parent_id,library_id,depth) AS (
+                SELECT i.id,i.parent_id,i.library_id,0 FROM entities i
+                WHERE i.id=$1 AND i.available
+                UNION ALL SELECT p.id,p.parent_id,p.library_id,h.depth+1
+                FROM chain h JOIN entities p ON p.id=h.parent_id AND p.library_id=h.library_id
+                WHERE h.depth<2
+             ) SELECT c.library_id,lib.kind AS library_kind,",
+            node_columns!(),
+            " FROM chain h JOIN entities c ON c.id=h.id
+              JOIN libraries lib ON lib.id=c.library_id AND lib.removed_at IS NULL ",
+            node_joins!(),
+            "ORDER BY h.depth DESC",
+        ))
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+        Self::of(pool, id, chain).await
+    }
+
+    async fn of(pool: &PgPool, id: Uuid, chain: Vec<ItemNode>) -> sqlx::Result<Option<Self>> {
         let Some(item) = chain.last() else {
             return Ok(None);
         };
@@ -255,7 +282,11 @@ impl Item {
                    AND path < CASE WHEN dirs.folder='' THEN U&'\\+10FFFF' ELSE dirs.folder||'0' END
                    AND regexp_replace(path,'(^|/)[^/]*$','')=dirs.folder
                  OFFSET 0) f
-             WHERE f.library_id=$3 AND NOT EXISTS (SELECT FROM libraries_config c
+             -- A picture that Heya saved there is a copy of the provider's.
+             WHERE f.library_id=$3 AND NOT EXISTS (SELECT FROM saved_files s
+                 WHERE s.library_path_id=f.library_path_id AND s.path=f.path
+                   AND s.kind='picture' AND s.size_bytes=f.size_bytes)
+               AND NOT EXISTS (SELECT FROM libraries_config c
                  WHERE c.library_id=$3 AND c.library_path_id IS NULL
                    AND c.key='use_local_data' AND c.value='false')
              ORDER BY length(f.path),f.path,f.id",

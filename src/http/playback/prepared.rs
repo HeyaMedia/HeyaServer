@@ -1,8 +1,8 @@
-//! Versioned seek boundaries and scrub frames shared by workers and playback.
+//! Versioned seek boundaries and seek-bar pictures shared by workers and playback.
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 use tokio::{process::Command, sync::Mutex, task::spawn_blocking};
 use uuid::Uuid;
 
@@ -19,12 +19,12 @@ use super::{Profile, plan, render};
 use crate::library::{
     inventory::{Source, facts},
     probe,
+    trickplay::{self, Sheets},
     volume::{MediaInput, Purpose},
 };
 
-const MAX_SHEET: u64 = 32 << 20;
-const MAX_FRAME: u64 = 2 << 20;
-const MAX_FRAMES: usize = 1200;
+/// The folder with the sheets of one video. Older versions kept `frames`.
+const SHEETS: &str = "trickplay";
 static LOCKS: [Mutex<()>; 256] = [const { Mutex::const_new(()) }; 256];
 static USAGE: std::sync::Mutex<Option<(std::time::SystemTime, u64)>> = std::sync::Mutex::new(None);
 /// The stored limit. Zero leaves the environment or the default in charge.
@@ -63,12 +63,33 @@ pub(crate) struct Removed {
     pub kept_files: u64,
 }
 
-/// A generated file in the video cache, by content and kind.
+/// A generated file in the video cache, or a folder of sheets, by content and
+/// kind.
 struct Entry {
     path: PathBuf,
     stem: String,
     modified: std::time::SystemTime,
     bytes: u64,
+}
+
+impl Entry {
+    fn remove(&self) -> std::io::Result<()> {
+        if self.path.extension().is_some_and(|e| e == SHEETS) {
+            fs::remove_dir_all(&self.path)
+        } else {
+            fs::remove_file(&self.path)
+        }
+    }
+}
+
+/// The bytes of all files in a folder.
+fn size(folder: &Path) -> u64 {
+    walkdir::WalkDir::new(folder)
+        .into_iter()
+        .filter_map(|entry| entry.ok()?.metadata().ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| meta.len())
+        .sum()
 }
 
 fn entries(dir: &Path) -> Result<Vec<Entry>> {
@@ -88,21 +109,19 @@ fn entries(dir: &Path) -> Result<Vec<Entry>> {
         else {
             continue;
         };
-        if !entry.file_type()?.is_file()
-            || !matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("frames" | "seek")
-            )
-        {
+        let kind = path.extension().and_then(|e| e.to_str());
+        let folder = entry.file_type()?.is_dir();
+        if !(folder && kind == Some(SHEETS) || !folder && matches!(kind, Some("frames" | "seek"))) {
             continue;
         }
         let stem = stem.to_owned();
         let meta = entry.metadata()?;
+        let bytes = if folder { size(&path) } else { meta.len() };
         files.push(Entry {
             path,
             stem,
             modified: meta.modified()?,
-            bytes: meta.len(),
+            bytes,
         });
     }
     Ok(files)
@@ -122,7 +141,7 @@ pub(crate) async fn preview_names() -> Result<HashSet<String>> {
     spawn_blocking(|| {
         Ok(entries(&crate::storage::dir("video"))?
             .into_iter()
-            .filter(|f| f.path.extension().is_some_and(|e| e == "frames"))
+            .filter(|f| f.path.extension().is_some_and(|e| e == SHEETS))
             .map(|f| f.stem)
             .collect())
     })
@@ -151,7 +170,7 @@ fn evict(dir: &Path, target: u64, keep: &HashSet<String>) -> Result<Removed> {
         if total <= target {
             break;
         }
-        if keep.contains(&file.stem) || fs::remove_file(&file.path).is_err() {
+        if keep.contains(&file.stem) || file.remove().is_err() {
             removed.kept_files += 1;
             continue;
         }
@@ -214,6 +233,33 @@ async fn names(pool: &PgPool, files: &[(Uuid, String)]) -> Result<HashMap<Uuid, 
         }
     }
     Ok(result)
+}
+
+/// The sheets that Heya made of a file and still keeps, by their place in the
+/// set, such as `320 - 10x10/0.jpg`.
+#[cfg(unix)]
+pub(crate) async fn kept_sheets(
+    pool: &PgPool,
+    id: Uuid,
+    stamp: &str,
+) -> Result<Vec<(String, PathBuf)>> {
+    let Some(name) = names(pool, &[(id, stamp.to_owned())]).await?.remove(&id) else {
+        return Ok(Vec::new());
+    };
+    let folder = crate::storage::dir("video")
+        .join(name)
+        .with_extension(SHEETS);
+    let found = spawn_blocking(move || {
+        let sheets = Sheets::own(&folder, 0)?;
+        sheets
+            .paths()
+            .map(|path| {
+                let place = path.strip_prefix(&folder).ok()?.to_str()?;
+                Some((place.to_owned(), path.to_owned()))
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    Ok(found.await?.unwrap_or_default())
 }
 
 /// The cache name of each of these files that playback can plan.
@@ -460,49 +506,48 @@ impl Video {
         Ok(times)
     }
 
-    pub(super) async fn frame(self, at_ms: u64) -> Option<Vec<u8>> {
-        let path = self.path("frames");
-        spawn_blocking(move || read_frame(&path, at_ms))
+    /// The seek-bar pictures that Heya made of this video.
+    pub(super) async fn sheets(self) -> Option<Sheets> {
+        let folder = self.path(SHEETS);
+        spawn_blocking(move || Sheets::own(&folder, self.duration))
             .await
             .ok()?
     }
 }
 
-// Header: sampling interval and count, followed by count+1 absolute byte
-// offsets. A preview needs two offsets and a single JPEG, never the full file.
-fn read_frame(path: &Path, at: u64) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
-    let mut buf = [0; 8];
-    file.read_exact(&mut buf).ok()?;
-    let interval = u32::from_le_bytes(buf[..4].try_into().ok()?) as u64;
-    let count = u32::from_le_bytes(buf[4..].try_into().ok()?) as u64;
-    if !(1..=MAX_FRAMES as u64).contains(&count) || interval == 0 {
-        return None;
+/// A new folder beside the cache, so that work does not count as a change of
+/// it. What a stopped server left there goes after a day.
+fn workplace() -> Result<TempDir> {
+    let dir = crate::storage::dir("video-making");
+    fs::create_dir_all(&dir)?;
+    for old in fs::read_dir(&dir)?.flatten() {
+        let age = old
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed());
+        if matches!(age, Ok(Ok(age)) if age > Duration::from_secs(86_400)) {
+            let _ = fs::remove_dir_all(old.path());
+        }
     }
-    let index = (at / interval).min(count - 1);
-    file.seek(SeekFrom::Start(8 + index * 4)).ok()?;
-    file.read_exact(&mut buf).ok()?;
-    let start = u32::from_le_bytes(buf[..4].try_into().ok()?) as u64;
-    let end = u32::from_le_bytes(buf[4..].try_into().ok()?) as u64;
-    if start < 8 + (count + 1) * 4 || !(1..=MAX_FRAME).contains(&end.checked_sub(start)?) {
-        return None;
-    }
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut bytes = vec![0; (end - start) as usize];
-    file.read_exact(&mut bytes).ok()?;
-    (bytes.starts_with(b"\xff\xd8") && bytes.ends_with(b"\xff\xd9")).then_some(bytes)
+    Ok(TempDir::new_in(dir)?)
 }
 
-async fn frames(
+/// Make the seek-bar pictures in the form of Jellyfin. The folder goes
+/// when it is dropped.
+async fn sheets(
     input: &MediaInput,
     video: Video,
     workload: &str,
     budget: Duration,
-) -> Result<Vec<u8>> {
+) -> Result<TempDir> {
     let (program, reshape) = render::stills(workload);
-    let seconds = video.duration.div_ceil(MAX_FRAMES as u64 * 1000).max(10);
+    let made = spawn_blocking(workplace).await??;
     let filter = format!(
-        "fps=1/{seconds}:start_time=0:round=up:eof_action=pass,scale='min(320,iw)':-2{reshape}"
+        "fps=1/{}:start_time=0:round=up:eof_action=pass,\
+         scale='trunc(min({},iw)/2)*2':-2{reshape},tile={GRID}x{GRID}",
+        trickplay::SECONDS,
+        trickplay::WIDTH,
+        GRID = trickplay::GRID,
     );
     let mut cmd = Command::new(program);
     cmd.args([
@@ -531,8 +576,8 @@ async fn frames(
         "-sn",
         "-vf",
         &filter,
-        "-frames:v",
-        &MAX_FRAMES.to_string(),
+        "-fps_mode",
+        "passthrough",
         "-q:v",
         "5",
         "-c:v",
@@ -540,40 +585,18 @@ async fn frames(
         "-threads",
         "1",
         "-f",
-        "image2pipe",
-        "pipe:1",
-    ]);
-    let bytes = probe::output_or_reason(cmd, MAX_SHEET, budget)
+        "image2",
+        "-start_number",
+        "0",
+        "%d.jpg",
+    ])
+    .current_dir(made.path());
+    probe::output_or_reason(cmd, 1 << 10, budget)
         .await
-        .context("no preview frames")?;
-    ensure!(
-        bytes.starts_with(b"\xff\xd8") && bytes.ends_with(b"\xff\xd9"),
-        "invalid previews"
-    );
-    let mut offsets = vec![0usize];
-    for (i, marker) in bytes.windows(4).enumerate() {
-        if marker == b"\xff\xd9\xff\xd8" {
-            ensure!(offsets.len() < MAX_FRAMES, "too many previews");
-            offsets.push(i + 2);
-        }
-    }
-    let count = offsets.len();
-    offsets.push(bytes.len());
-    ensure!(
-        offsets
-            .windows(2)
-            .all(|p| p[1] - p[0] <= MAX_FRAME as usize),
-        "oversized preview"
-    );
-    let header = 8 + offsets.len() * 4;
-    let mut result = Vec::with_capacity(header + bytes.len());
-    result.extend(u32::try_from(seconds * 1000)?.to_le_bytes());
-    result.extend((count as u32).to_le_bytes());
-    for start in offsets {
-        result.extend(((start + header) as u32).to_le_bytes());
-    }
-    result.extend(bytes);
-    Ok(result)
+        .context("no preview pictures")?;
+    let (folder, duration) = (made.path().to_owned(), video.duration);
+    spawn_blocking(move || trickplay::settle(&folder, duration)).await??;
+    Ok(made)
 }
 
 pub(crate) async fn prepare(pool: &PgPool, id: Uuid, stamp: &str, preview: bool) -> Result<()> {
@@ -592,6 +615,10 @@ pub(crate) async fn prepare(pool: &PgPool, id: Uuid, stamp: &str, preview: bool)
             .probe;
         (source, probe)
     };
+    // Ready-made pictures beside the video spare reading all of it.
+    if preview && Sheets::find(pool, id).await?.is_some() {
+        return note(pool, id, stamp, preview, "made").await;
+    }
     let file = source.checked(pool, Purpose::Scan).await?;
     let extension = file
         .target()
@@ -620,12 +647,12 @@ pub(crate) async fn prepare(pool: &PgPool, id: Uuid, stamp: &str, preview: bool)
         return Err(anyhow::anyhow!("no video").context(Unfit));
     };
     let video = Video::new(id, stamp, stream, plan.duration_ms);
-    if preview && video.frame(0).await.is_some() || !preview && video.stored().await.is_some() {
+    if preview && video.sheets().await.is_some() || !preview && video.stored().await.is_some() {
         return note(pool, id, stamp, preview, "made").await;
     }
     let input = file.input().await?;
     let made = if preview {
-        frames(&input, video, &plan.workload, budget)
+        sheets(&input, video, &plan.workload, budget)
             .await
             .map(Some)
     } else {
@@ -645,10 +672,20 @@ pub(crate) async fn prepare(pool: &PgPool, id: Uuid, stamp: &str, preview: bool)
         }
     };
     match data {
-        Some(data) => {
+        Some(made) => {
             let current = source.checked(pool, Purpose::Scan).await?;
             ensure!(current.target() == file.target(), "source changed");
-            save(video.path("frames"), data).await?;
+            // Somebody who plays a video gets its pictures. Work ahead must
+            // not push out what it has just made.
+            let played: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT FROM playback_sessions WHERE file_id=$1)")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await?;
+            if !keep_sheets(video.path(SHEETS), made, played).await? {
+                tracing::warn!("the video cache is full, so no more pictures are made ahead");
+                return Ok(());
+            }
         }
         // Boundaries that could not be kept are only good for one playback.
         None if video.stored().await.is_none() => return Ok(()),
@@ -658,72 +695,128 @@ pub(crate) async fn prepare(pool: &PgPool, id: Uuid, stamp: &str, preview: bool)
 }
 
 async fn save(path: PathBuf, data: Vec<u8>) -> Result<()> {
-    spawn_blocking(move || -> Result<()> {
-        let dir = path.parent().context("missing cache directory")?;
-        fs::create_dir_all(dir)?;
-        let max = cache_limit().0;
+    spawn_blocking(move || {
         let bytes = data.len() as u64;
-        ensure!(bytes <= max, "video cache budget too small");
-        // Independent queue and HTTP processes can share this directory.
-        // A write by another process invalidates our in-memory byte count.
-        let mut usage = USAGE.lock().unwrap_or_else(|e| e.into_inner());
-        let lock = File::options()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(".lock"))?;
-        lock.lock()?;
-        let modified = dir.metadata()?.modified()?;
-        let total = match usage.take() {
-            Some((time, used)) if time == modified && used <= max - bytes && !path.exists() => {
-                used + bytes
-            }
-            _ => make_room(dir, &path, max, bytes)?,
-        };
-        let mut tmp = NamedTempFile::new_in(dir)?;
-        tmp.write_all(&data)?;
-        tmp.persist(path.clone())?;
-        *usage = Some((dir.metadata()?.modified()?, total));
-        Ok(())
+        put(&path, bytes, true, |dir| {
+            let mut tmp = NamedTempFile::new_in(dir)?;
+            tmp.write_all(&data)?;
+            tmp.persist(&path)?;
+            Ok(())
+        })
+        .map(|_| ())
     })
     .await?
 }
 
-fn make_room(dir: &Path, path: &Path, max: u64, bytes: u64) -> Result<u64> {
-    let mut files = Vec::new();
-    let mut total = bytes;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let p = entry.path();
-        if p == path
-            || !entry.file_type()?.is_file()
-            || !matches!(
-                p.extension().and_then(|e| e.to_str()),
-                Some("frames" | "seek")
-            )
-            || !p
-                .file_stem()
-                .and_then(|v| v.to_str())
-                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            continue;
+/// Move new sheets to their place. `false` when they do not fit and nothing
+/// may go for them.
+async fn keep_sheets(path: PathBuf, made: TempDir, make_room: bool) -> Result<bool> {
+    spawn_blocking(move || {
+        let bytes = size(made.path());
+        put(&path, bytes, make_room, |_| {
+            if path.exists() {
+                fs::remove_dir_all(&path)?;
+            }
+            // The place is taken by the rename, so nothing is left to remove.
+            fs::rename(made.keep(), &path)?;
+            Ok(())
+        })
+    })
+    .await?
+}
+
+/// Whether work ahead still has room for pictures.
+pub(crate) async fn room_ahead() -> Result<bool> {
+    let (used, _) = cache_usage().await?;
+    let limit = cache_limit().0;
+    Ok(used < limit - limit / 20)
+}
+
+/// Add something of this size to the cache. The oldest go when it is full, if
+/// they may. Otherwise it is not added.
+fn put(
+    path: &Path,
+    bytes: u64,
+    room: bool,
+    write: impl FnOnce(&Path) -> Result<()>,
+) -> Result<bool> {
+    let dir = path.parent().context("missing cache directory")?;
+    fs::create_dir_all(dir)?;
+    let max = cache_limit().0;
+    ensure!(bytes <= max, "video cache budget too small");
+    // Independent queue and HTTP processes can share this directory.
+    // A write by another process invalidates our in-memory byte count.
+    let mut usage = USAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(".lock"))?;
+    lock.lock()?;
+    let modified = dir.metadata()?.modified()?;
+    let total = match usage.take() {
+        Some((time, used)) if time == modified && used <= max - bytes && !path.exists() => {
+            used + bytes
         }
-        let meta = entry.metadata()?;
-        total += meta.len();
-        files.push((meta.modified()?, p, meta.len()));
-    }
+        _ => {
+            let Some(total) = make_room(dir, path, max, bytes, room)? else {
+                return Ok(false);
+            };
+            total
+        }
+    };
+    write(dir)?;
+    *usage = Some((dir.metadata()?.modified()?, total));
+    Ok(true)
+}
+
+/// The size of the cache with the new entry. `None` when it does not fit and
+/// nothing may go.
+fn make_room(dir: &Path, path: &Path, max: u64, bytes: u64, room: bool) -> Result<Option<u64>> {
+    let mut files = entries(dir)?;
+    files.retain(|file| file.path != path);
+    let mut total = bytes + files.iter().map(|file| file.bytes).sum::<u64>();
     if total > max {
+        if !room {
+            return Ok(None);
+        }
         // Leave headroom so the next batch avoids another directory walk.
-        files.sort_unstable();
-        for (_, file, len) in files {
+        files.sort_unstable_by(|a, b| (a.modified, &a.path).cmp(&(b.modified, &b.path)));
+        for file in files {
             if total <= max - max / 20 {
                 break;
             }
-            fs::remove_file(file)?;
-            total -= len;
+            file.remove()?;
+            total -= file.bytes;
         }
     }
-    Ok(total)
+    Ok(Some(total))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn work_ahead_never_pushes_out_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("a".repeat(64)).with_extension(SHEETS);
+        fs::create_dir_all(old.join("320 - 10x10")).unwrap();
+        fs::write(old.join("320 - 10x10/0.jpg"), [0; 90]).unwrap();
+        let new = dir.path().join("b".repeat(64)).with_extension(SHEETS);
+        assert_eq!(make_room(dir.path(), &new, 100, 20, false).unwrap(), None);
+        assert!(old.exists());
+        assert_eq!(
+            make_room(dir.path(), &new, 100, 10, false).unwrap(),
+            Some(100)
+        );
+        // For somebody who plays, the oldest go as a whole.
+        assert_eq!(
+            make_room(dir.path(), &new, 100, 20, true).unwrap(),
+            Some(20)
+        );
+        assert!(!old.exists());
+    }
 }
 
 #[cfg(test)]

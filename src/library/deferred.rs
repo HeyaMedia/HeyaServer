@@ -101,6 +101,8 @@ struct Processed<'a> {
     entry: Option<parse::Entry>,
     issue: Option<&'static str>,
     hints: Option<Option<sidecar::Hints>>,
+    /// An NFO that only Heya wrote. It says nothing new about its title.
+    own: bool,
     failure: Option<&'static str>,
 }
 
@@ -112,6 +114,7 @@ impl<'a> Processed<'a> {
             entry: None,
             issue: None,
             hints: None,
+            own: false,
             failure: None,
         }
     }
@@ -302,7 +305,7 @@ async fn process_file<'a>(
     if work.class == "sidecar" {
         let file = volume.checked(path, &work.stamp).await?;
         let target = file.target().to_owned();
-        let hints = sidecar::read(
+        let (mut hints, hash) = sidecar::read(
             file,
             path.file_name()
                 .and_then(|name| name.to_str())
@@ -313,6 +316,30 @@ async fn process_file<'a>(
             volume.checked(path, &work.stamp).await?.target() == target,
             "source_changed"
         );
+        // What Heya wrote itself must not confirm its own match. Of a file
+        // that it added to, what the other program wrote counts.
+        let path_id = sqlx::query_scalar("SELECT library_path_id FROM library_files WHERE id=$1")
+            .bind(work.id)
+            .fetch_one(&mut *conn)
+            .await?;
+        match sidecar::written(&mut *conn, path_id, &work.path, &hash).await? {
+            Some(None) => {
+                result.own = true;
+                return Ok(Some(result));
+            }
+            Some(Some(original)) => {
+                let copy = crate::storage::dir("replaced").join(hex::encode(original));
+                hints = match tokio::fs::read_to_string(copy).await {
+                    Ok(text) => sidecar::parse(&text, false),
+                    Err(error) => {
+                        tracing::warn!(file_id = %work.id, %error, "the original of an NFO is gone");
+                        result.own = true;
+                        return Ok(Some(result));
+                    }
+                };
+            }
+            None => {}
+        }
         result.issue = hints.is_none().then_some("invalid_sidecar");
         result.hints = Some(hints);
         return Ok(Some(result));
@@ -392,7 +419,7 @@ async fn save_facts(
 ) -> Result<HashMap<Uuid, String>> {
     let new: HashMap<Uuid, &Processed<'_>> = results
         .iter()
-        .filter(|r| r.failure.is_none() && (r.probe.is_some() || r.hints.is_some()))
+        .filter(|r| r.failure.is_none() && (r.probe.is_some() || r.hints.is_some() || r.own))
         .map(|r| (r.work.id, r))
         .collect();
     if new.is_empty() {
@@ -429,11 +456,16 @@ async fn save_facts_of(conn: &mut PgConnection, kind: Kind, result: &Processed<'
     if let Some(probe) = &result.probe {
         facts::save_probe(conn, id, kind, probe).await?;
     }
-    if let Some(hints) = &result.hints {
+    let own = result.own.then_some(&None);
+    if let Some(hints) = result.hints.as_ref().or(own) {
         facts::save_hints(conn, id, hints.as_ref()).await?;
         sqlx::query("UPDATE library_files SET probed_at=clock_timestamp(),status=$2 WHERE id=$1")
             .bind(id)
-            .bind(if hints.is_some() { "ok" } else { "error" })
+            .bind(if hints.is_some() || result.own {
+                "ok"
+            } else {
+                "error"
+            })
             .execute(conn)
             .await?;
     }

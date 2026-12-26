@@ -111,8 +111,8 @@ pub(crate) fn parsed(kind: Kind, path: &str) -> Parsed {
 pub(crate) fn reason_text(code: &str) -> &'static str {
     match code {
         "unrecognized_name" => "Heya could not tell what this file is from its name or tags.",
-        "sidecar_conflict" => "A sidecar file disagrees with the file or folder name.",
-        "sidecar_unverified" => "A sidecar file could not be confirmed by the file or folder name.",
+        "sidecar_conflict" => "The NFO file and the file or folder name say different things.",
+        "sidecar_unverified" => "The NFO file could not be confirmed by the file or folder name.",
         "invalid_sidecar" => "A sidecar file could not be read.",
         "unmatched_air_date" => "No episode of the series has this air date.",
         "embedded_title_conflict" => "The files of this item carry different titles.",

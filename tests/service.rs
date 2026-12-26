@@ -113,6 +113,8 @@ mod retired_files;
 mod rights;
 #[path = "service/rooms.rs"]
 mod rooms;
+#[path = "service/save_beside.rs"]
+mod save_beside;
 #[path = "service/scanner.rs"]
 mod scanner;
 #[path = "service/scheduler.rs"]

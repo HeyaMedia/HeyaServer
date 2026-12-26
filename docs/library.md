@@ -87,7 +87,7 @@ The worker prepares media in small batches after inspection. Playback can also c
 | Task | River job | Queue | Result |
 | --- | --- | --- | --- |
 | `keyframes` | `video_keyframes` | `video_preparation` | Seek boundaries for video that the server can copy |
-| `trickplay` | `video_trickplay` | `video_preparation` | JPEG frames for the seek bar, normally ten seconds apart |
+| `trickplay` | `video_trickplay` | `video_preparation` | [Pictures for the seek bar](#pictures-for-the-seek-bar), ten seconds apart |
 | `loudness` | `track_loudness` | `audio_preparation` | Original mix loudness and true peak for a music file |
 | `fingerprint` | `track_fingerprint` | `audio_preparation` | Local Chromaprint fingerprint of up to 120 seconds of audio |
 | `artwork` | `artwork_warm` | `artwork` | The [artwork](artwork.md) sizes used by cards and detail pages |
@@ -105,9 +105,20 @@ Artwork uses the same provider restrictions and local fallbacks as the authentic
 By default, the worker prepares local video libraries and videos selected for playback, including SMB files.
 Set `HEYA_VIDEO_PREPARE=all` on the worker to include unplayed SMB videos in the automatic pass.
 Both video tasks can read the entire source. Use `--item` or `--limit` to prepare a smaller batch first.
-`HEYA_VIDEO_CACHE_BYTES` limits generated seek indexes and preview frames under `HEYA_DATA_DIR/video`. The default is 5 GiB.
-When space runs out, Heya removes the oldest generated files. It leaves library files untouched.
+`HEYA_VIDEO_CACHE_BYTES` limits generated seek indexes and seek-bar pictures under `HEYA_DATA_DIR/video`. The default is 5 GiB.
+When space runs out for a video that somebody plays, Heya removes the oldest generated files. Work ahead stops instead, so it never removes what it has just made. Library files stay untouched.
 `HEYA_DATA_DIR/subtitles` holds [downloaded subtitles](subtitles-and-events.md#stored-subtitles). Include it in backups.
+
+### Pictures for the seek bar
+
+Heya uses ready-made pictures beside a video, in the form that Jellyfin saves:
+
+- `Name.trickplay/320 - 10x10/0.jpg`, `1.jpg` and so on, for `Name.mkv`
+- `Name.mkv.trickplay/320 - 10x10/0.jpg` and so on
+
+`320` is the width of a picture and `10x10` the number of pictures in a sheet. The files do not say how much time lies between two pictures. Heya works it out from the length of the video and the pictures in the last sheet, and prefers ten seconds. It does not use a set that is incomplete, does not fit the length, or is older than the video.
+
+When there is no set, the worker makes one in the same form, 320 pixels wide and ten seconds apart. About 2.3 MB for each video is a good estimate for `HEYA_VIDEO_CACHE_BYTES`.
 
 ### Storage
 
@@ -405,18 +416,26 @@ The metadata service returns a complete edition. All three choices share its con
 They cannot force a new provider fetch for one section.
 Missing episode checks reopen eligible season scopes for local unmatched episodes. They never add media files.
 
-### Export a movie sidecar
+### Write details and pictures beside the media
 
-Sidecar export defaults to off. It requires the review schema and a private Unix export directory outside all library and link roots.
-Set `HEYA_SIDECAR_EXPORT_DIR` only for an operator command. Use a canonical local directory with mode `0700` owned by the operator.
-Only root or the operator may own its ancestors. Group and other users must have no write permission on those ancestors.
-Keep this directory outside watched folders, mount aliases and shared storage.
+`heya library save-beside NAME ITEM_UUID` lists the NFO files, pictures and seek-bar pictures that Heya would write for one title. It changes nothing.
+The title can be a movie, series, season, album or artist. Seasons and episodes of a series, and albums of an artist, are included.
+Add `--write` to write the files. The server needs write access to the folder. For an SMB library, set its local folder first.
 
-`heya library export-sidecar NAME ITEM_UUID` validates a matched local movie and its title and year.
-Only `--write` creates an NFO file named after the item UUID.
-The exporter checks the XML with the importer, synchronizes a temporary file and publishes it without replacing an existing destination.
-It rejects SMB libraries, conflicting files and pending replacements. It never writes beside media or schedules an import.
-If the destination exists, keep the file and inspect it before choosing another private export directory.
+| `action` | Meaning |
+| --- | --- |
+| `create` | No file is there yet. |
+| `replace` | Heya wrote the file, and its details have changed. |
+| `add` | Another program wrote the file. Heya adds missing fields and changes no value. |
+| `nothing` | The file is complete. |
+| `leave` | The file stays as it is. `reason` says why. |
+
+Heya writes a picture only where none of that kind exists, and replaces only its own.
+It uses originals that it has stored and downloads nothing for this command.
+Seek-bar pictures go beside a video in the form of Jellyfin, once Heya has made them.
+
+`left_out` lists titles without a file, such as a season without its own folder.
+Before the first change to a file of another program, Heya keeps a copy in `replaced` in its data directory.
 
 ### Remove a library
 

@@ -34,6 +34,8 @@ pub(in crate::http) fn resume_floor_ms(duration: Option<i64>) -> i64 {
 
 mod artwork;
 use artwork::extra_pictures;
+#[cfg(unix)]
+pub(crate) use artwork::shown as shown_pictures;
 pub(in crate::http) use artwork::{PictureQuery, credit_portraits, portrait};
 pub(in crate::http) use artwork::{
     PreviewQuery, cover_url, preview_url, prune_uploads, remote_poster, remote_poster_query,

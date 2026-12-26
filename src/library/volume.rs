@@ -8,6 +8,8 @@ mod mirror;
 mod mount;
 pub(crate) mod paths;
 mod share;
+#[cfg(unix)]
+pub(crate) mod write;
 
 use std::{
     ffi::{OsStr, OsString},
@@ -332,6 +334,38 @@ async fn mirror(
         path_id: root.id,
     });
     Ok(mirror::Mirror::new(root.id, share, book, folder.to_owned(), scan).await)
+}
+
+/// Where on this computer the files of a library may be written. The local side
+/// of a share is proven anew each time.
+#[cfg(unix)]
+pub(crate) async fn writable(
+    pool: &sqlx::PgPool,
+    root: &Root,
+) -> anyhow::Result<Result<PathBuf, String>> {
+    let folder = match (root.storage, root.local_path.as_deref()) {
+        (Storage::Local, _) => PathBuf::from(&root.root_path),
+        (Storage::Smb, None) => {
+            return Ok(Err("this share has no local folder to write to".into()));
+        }
+        (Storage::Smb, Some(folder)) => {
+            let folder = PathBuf::from(folder);
+            let mut conn = pool.acquire().await?;
+            let saved = Arc::new(witnesses(&mut conn, root.id).await?);
+            if let Err(reason) = mirror::check(root.id, &folder, saved, mirror::limit(false)).await
+            {
+                return Ok(Err(reason));
+            }
+            folder
+        }
+    };
+    Ok(match tokio::fs::canonicalize(&folder).await {
+        Ok(real) if real == folder => Ok(folder),
+        Ok(_) => Err("a link leads to the folder of this library".into()),
+        Err(error) => Err(format!(
+            "the folder of this library cannot be read: {error}"
+        )),
+    })
 }
 
 /// Learns the server's own numbers before the share is first asked.
