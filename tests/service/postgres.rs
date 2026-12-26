@@ -87,6 +87,9 @@ impl Server {
     async fn start(size: &str) -> Self {
         let password = Uuid::new_v4().simple().to_string();
         let name = format!("heya-rust-test-{}", Uuid::new_v4());
+        // Another version can be tried with the same tests.
+        let image =
+            std::env::var("HEYA_TEST_POSTGRES").unwrap_or_else(|_| "postgres:18-alpine".into());
         let container = Command::new("docker")
             .args([
                 "run",
@@ -105,7 +108,7 @@ impl Server {
                 "POSTGRES_PASSWORD",
                 "--entrypoint",
                 "sh",
-                "postgres:18-alpine",
+                &image,
                 "-c",
                 SCRIPT,
             ])

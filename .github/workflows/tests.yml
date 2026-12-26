@@ -7,15 +7,21 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      postgres:
+        description: Image of PostgreSQL to test with
+        default: postgres:18-alpine
 
 permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.ref }}
+  # A trial with another PostgreSQL does not end the run of a push.
+  group: tests-${{ github.ref }}-${{ inputs.postgres }}
   cancel-in-progress: true
 
 env:
+  HEYA_TEST_POSTGRES: ${{ inputs.postgres || 'postgres:18-alpine' }}
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
@@ -135,7 +141,7 @@ jobs:
           set -euo pipefail
           last=$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*')
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
-          docker run -d --name db -p 127.0.0.1:5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18-alpine
+          docker run -d --name db -p 127.0.0.1:5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust "$HEYA_TEST_POSTGRES"
           for _ in {1..60}; do docker exec db pg_isready -qh 127.0.0.1 -U postgres && break; sleep 1; done
           export HEYA_DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres
           docker run --rm --network host -e HEYA_DATABASE_URL "ghcr.io/heyamedia/heya-server:$last" migrate
