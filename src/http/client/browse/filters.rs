@@ -315,7 +315,7 @@ impl LibraryFilters {
         let years_lead = years && kind == "track" && self.few_years();
         if !self.genre.is_empty() {
             if years_lead {
-                song_has_genre(sql, &self.genre);
+                song_has_genre(sql, &self.genre, false);
             } else if kind == "track" {
                 song_genre_filter(sql, &self.genre);
             } else {
@@ -377,6 +377,52 @@ impl LibraryFilters {
             .push("p.play_count>0 AND p.account_id=")
             .push_bind(user)
             .push(")");
+        }
+    }
+
+    /// The conditions of `apply_music` asked of one song `b` after the other, for
+    /// a walk that ends early. `OFFSET 0` keeps PostgreSQL from reading all
+    /// songs of a format first.
+    pub(super) fn apply_to_each_song(
+        &self,
+        sql: &mut QueryBuilder<Postgres>,
+        user: Uuid,
+        libs: &[Uuid],
+    ) {
+        if !self.audio_codec.is_empty() {
+            sql.push(
+                " AND EXISTS(SELECT FROM item_audio_codecs v WHERE v.entity_id=b.id AND v.codec=ANY(",
+            )
+            .push_bind(self.audio_codec.clone())
+            .push(") OFFSET 0)");
+        }
+        if let Some(played) = self.played {
+            sql.push(if played { " AND " } else { " AND NOT " })
+                .push(
+                    "EXISTS(SELECT FROM entity_progress p
+                      WHERE p.entity_id=b.id AND p.play_count>0 AND p.account_id=",
+                )
+                .push_bind(user)
+                .push(" OFFSET 0)");
+        }
+        if !self.year.is_empty()
+            || !self.decade.is_empty()
+            || self.year_from.is_some()
+            || self.year_to.is_some()
+        {
+            // The album is `b` in here, as `years` wants it.
+            sql.push(
+                " AND EXISTS(SELECT FROM (SELECT b.parent_id AS id) song
+                    JOIN entities b ON b.id=song.id AND b.kind='album' AND b.available
+                      AND b.library_id=ANY(",
+            )
+            .push_bind(libs)
+            .push(") WHERE true");
+            self.years(sql);
+            sql.push(" OFFSET 0)");
+        }
+        if !self.genre.is_empty() {
+            song_has_genre(sql, &self.genre, true);
         }
     }
 

@@ -908,6 +908,10 @@ When sorted by title, `letters` contains `{letter, offset}` in result order.
 The offset is the zero-based row where that letter starts.
 The title index folds accents and groups digit and symbol titles under `#`.
 
+A count of many titles takes longer than one page of them. Send `later=true` with the first library page to get the titles at once.
+If the answer then has `totals_pending`, it has no `total`, `letters` or `options`. Send the same request with `part=totals` instead of `later=true` to read them without titles.
+Until they arrive, read further pages with `next_offset`. An answer without `totals_pending` is complete.
+
 `options` describes the granted group or library before active filters and list membership.
 Its `filters` contains `{id, count}` entries with positive counts.
 Its `fields` and `sorts` contain identifiers with data.

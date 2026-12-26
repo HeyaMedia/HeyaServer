@@ -53,6 +53,10 @@ pub(super) struct Page {
     pub(super) duration_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) letters: Option<Vec<Letter>>,
+    /// The titles came first: ask for `total`, `letters` and `options` with
+    /// `part=totals`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) totals_pending: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) options: Option<LibraryOptions>,
     /// Home's pinned lists, in order.

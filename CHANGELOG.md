@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Changed
+
+- A long list of songs with filters can show its first titles before it has counted them all. A client asks for this with `later=true` and reads the count, the letters and the options afterwards.
+
 ### Fixed
 
 - Heya adds its lines to an NFO file again when another program has written the file anew, at most once a day. Radarr does this to most films every day.

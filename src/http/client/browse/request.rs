@@ -106,7 +106,13 @@ pub(super) struct Browse {
     /// Home only: load one part by itself. `outline` lists the rows without
     /// their titles, `banner` and `shell` hold what is around the rows, and a
     /// row's ID gives its first titles. An empty row has no section in the answer.
+    ///
+    /// Library view: `totals` gives `total`, `letters` and `options` without
+    /// any title, after a first page with `totals_pending`.
     pub(super) part: Option<String>,
+    /// Library view: the first page may come without its count. It then says
+    /// `totals_pending`.
+    pub(super) later: bool,
     pub(super) limit: Option<u32>,
     pub(super) offset: u32,
     /// Continue a catalog page after the last result from the prior page.

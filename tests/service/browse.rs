@@ -707,6 +707,123 @@ async fn the_picks_of_the_day_follow_the_taste_of_today() {
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
+async fn titles_come_before_their_count() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    // 400 songs, two of each title. Of each tenth title, one song is a copy of
+    // the other, and only one of the two can match a format.
+    sqlx::raw_sql(
+        "INSERT INTO libraries(name,kind) VALUES ('Records','music');
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
+           SELECT md5('Ann')::uuid,id,'Ann','Ann','Ann','Ann','artist' FROM libraries;
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id,year)
+           SELECT md5('a'||a)::uuid,id,'a'||a,'a'||a,'a'||a,'a'||a,'album',md5('Ann')::uuid,1990+a
+             FROM libraries,generate_series(0,9) a;
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id,added_at)
+           SELECT md5('s'||n)::uuid,id,'s'||n,t,t,t,'track',md5('a'||n%10)::uuid,
+             now()-n%7*interval '1 day'
+             FROM libraries,generate_series(0,399) n
+             CROSS JOIN LATERAL (SELECT 'song '||lpad((n/2)::text,3,'0') AS t) title;
+         INSERT INTO item_audio_codecs(entity_id,codec)
+           SELECT md5('s'||n)::uuid,CASE WHEN n%40 IN (0,21) THEN 'mp3' ELSE 'flac' END
+             FROM generate_series(0,399) n;
+         INSERT INTO entities_details(entity_id,key,ordinal,value)
+           SELECT md5('a'||a)::uuid,'genre',0,'Zouk' FROM generate_series(0,7) a;
+         INSERT INTO entity_copies(entity_id,group_id,library_id,kind)
+           SELECT md5('s'||n)::uuid,md5('g'||n/2)::uuid,id,'track'
+             FROM libraries,generate_series(0,399) n WHERE n/2%10=0;
+         -- One library without songs, and one with fewer than a page.
+         INSERT INTO libraries(name,kind) VALUES ('Films','movies'),('Singles','music');
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
+           SELECT md5('Bob')::uuid,id,'Bob','Bob','Bob','Bob','artist' FROM libraries WHERE name='Singles';
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+           SELECT md5('b')::uuid,id,'b','b','b','b','album',md5('Bob')::uuid FROM libraries WHERE name='Singles';
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+           SELECT md5('t'||n)::uuid,l.id,'t'||n,t,t,t,'track',md5('b')::uuid FROM libraries l,generate_series(0,9) n
+             CROSS JOIN LATERAL (SELECT 'song '||lpad((n*3)::text,3,'0')||'b' AS t) title
+             WHERE l.name='Singles';
+         INSERT INTO item_audio_codecs(entity_id,codec)
+           SELECT md5('t'||n)::uuid,'flac' FROM generate_series(0,9) n;",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let listener = service.account("listener", "Records").await;
+    for library in ["Films", "Singles"] {
+        service.cli(&["user", "grant", "listener", library]).await;
+    }
+    sqlx::query(
+        "INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count)
+         SELECT a.id,md5('s'||n)::uuid,'ms',2 FROM accounts a,generate_series(0,399,9) n
+         WHERE a.username='listener'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &listener).await;
+    let mut walked = 0;
+    for filters in [
+        json!({"audio_codec":["flac"]}),
+        json!({"audio_codec":["mp3"]}),
+        json!({"audio_codec":["flac"],"played":false}),
+        json!({"genre":["Zouk"],"year_from":1991}),
+        json!({"played":true}),
+    ] {
+        for order in ["sort=title", "sort=title&order=desc", "sort=added"] {
+            let path = |rest: &str| {
+                let mut url = Url::parse(&format!(
+                    "http://x/v1/browse?view=library&group=songs&{order}{rest}"
+                ))
+                .unwrap();
+                url.query_pairs_mut()
+                    .append_pair("filters", &filters.to_string());
+                format!("{}?{}", url.path(), url.query().unwrap())
+            };
+            // Without `later`, the statement for the whole list answers.
+            let whole = api.get(&path("&limit=60")).await;
+            let expected = rows(&whole["shelves"]["results"]);
+            assert_eq!(whole["totals_pending"], Value::Null);
+            let first = api.get(&path("&limit=30&later=true")).await;
+            assert_eq!(
+                rows(&first["shelves"]["results"]),
+                &expected[..30.min(expected.len())],
+                "{filters} {order}"
+            );
+            if first["totals_pending"] == true {
+                walked += 1;
+                assert_eq!(first["next_offset"], 30);
+                assert_eq!(first["total"], Value::Null);
+                let second = api.get(&path("&limit=30&offset=30")).await;
+                assert_eq!(
+                    rows(&second["shelves"]["results"]),
+                    &expected[30..],
+                    "{filters} {order}"
+                );
+                assert_eq!(second["totals_pending"], Value::Null);
+                let totals = api.get(&path("&limit=30&part=totals")).await;
+                assert!(rows(&totals["items"]).is_empty());
+                for field in ["total", "letters", "options"] {
+                    assert_eq!(totals[field], whole[field], "{filters} {order} {field}");
+                }
+            } else {
+                assert_eq!(first["total"], whole["total"]);
+            }
+        }
+    }
+    assert_eq!(walked, 9);
+    // A whole group waits for its count too, but not when the page is all of it.
+    let songs = page(&api, "?view=library&group=songs&limit=30&later=true").await;
+    assert_eq!(songs["totals_pending"], true);
+    let albums = page(&api, "?view=library&group=albums&limit=30&later=true").await;
+    assert_eq!(albums["totals_pending"], Value::Null);
+    assert_eq!(albums["total"], 11);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
 async fn music_takes_several_filters_at_once() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;

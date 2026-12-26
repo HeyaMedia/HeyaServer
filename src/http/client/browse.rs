@@ -27,6 +27,7 @@ mod sound;
 mod start;
 mod stats;
 mod titles;
+mod walk;
 use super::*;
 use crate::http::bulk;
 use facets::*;

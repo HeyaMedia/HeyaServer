@@ -148,8 +148,8 @@ pub(super) fn song_genre_filter(sql: &mut QueryBuilder<Postgres>, genres: &[Stri
 }
 
 /// The same question asked of each song, for a list that something else has
-/// made short already.
-pub(super) fn song_has_genre(sql: &mut QueryBuilder<Postgres>, genres: &[String]) {
+/// made short already. With `each`, PostgreSQL may not read the genre as a whole.
+pub(super) fn song_has_genre(sql: &mut QueryBuilder<Postgres>, genres: &[String], each: bool) {
     for (at, owner) in [
         "entities_details d WHERE d.entity_id=b.id",
         "entities_details d WHERE d.entity_id=b.parent_id",
@@ -167,7 +167,8 @@ pub(super) fn song_has_genre(sql: &mut QueryBuilder<Postgres>, genres: &[String]
                   AND d.value=ANY(ARRAY(SELECT heya_genre(v) FROM unnest(",
             )
             .push_bind(genres.to_vec())
-            .push("::text[]) v)))");
+            .push("::text[]) v))")
+            .push(if each { " OFFSET 0)" } else { ")" });
     }
     sql.push(")");
 }
@@ -456,6 +457,52 @@ impl Page {
         if sequence && f.after.is_some() {
             return Err(invalid());
         }
+        let totals_only = !saved && f.part.as_deref() == Some("totals");
+        if totals_only && !first {
+            return Err(invalid());
+        }
+        // Anything that narrows the list, besides the combined filters.
+        let narrowed = !words.is_empty()
+            || quick.is_some()
+            || f.genre.is_some()
+            || f.keyword.is_some()
+            || f.year.is_some()
+            || f.decade.is_some()
+            || f.country.is_some()
+            || f.studio.is_some()
+            || f.collection.is_some()
+            || f.person.is_some()
+            || f.sound_filtered()
+            || f.content_rating.is_some();
+        if music == Some("track")
+            && matches!(sort, "title" | "added")
+            && !narrowed
+            && !totals_only
+            && (!first || f.later)
+            && f.after.is_none()
+            && f.id.is_none()
+            && f.role.is_none()
+            && f.row_type.is_none()
+        {
+            let walk = walk::Walk {
+                user,
+                libs,
+                copies: &f.copies,
+                key: sort_key,
+                order,
+            };
+            if let Some(ids) = walk
+                .page(pool, &combined, f.offset as usize, limit as usize)
+                .await?
+            {
+                self.list_page(f, limit, ids, sequence);
+                if first {
+                    self.totals_pending = Some(true);
+                    self.filters = Some(combined);
+                }
+                return Ok(());
+            }
+        }
 
         let mut sql = QueryBuilder::new("");
         let roots = if saved { &visible } else { &selected };
@@ -488,19 +535,7 @@ impl Page {
         if saved {
             saved::members(&mut sql, user, named.as_ref());
         }
-        let filtered = !words.is_empty()
-            || quick.is_some()
-            || f.genre.is_some()
-            || f.keyword.is_some()
-            || f.year.is_some()
-            || f.decade.is_some()
-            || f.country.is_some()
-            || f.studio.is_some()
-            || f.collection.is_some()
-            || f.person.is_some()
-            || f.sound_filtered()
-            || f.content_rating.is_some()
-            || f.filters.is_some();
+        let filtered = narrowed || f.filters.is_some();
         let merge_hits = !saved && !f.copies.hidden().is_empty() && filtered;
         // A whole group in some order. Its totals are read apart, and its page
         // in the order of an index where there is one.
@@ -739,34 +774,49 @@ impl Page {
             };
             Ok::<_, ApiError>(rows)
         };
-        let options = async {
-            Ok(match first {
-                true => Some(library_options(pool, user, libs, &group, &f.copies).await?),
-                false => None,
-            })
+        let extra = async || {
+            let options = async {
+                Ok(match first {
+                    true => Some(library_options(pool, user, libs, &group, &f.copies).await?),
+                    false => None,
+                })
+            };
+            let totals = async {
+                Ok(match whole && first {
+                    true => {
+                        whole_totals(pool, libs, &selected, &f.copies, letters.then_some(order))
+                            .await?
+                    }
+                    false => (None, None),
+                })
+            };
+            tokio::try_join!(options, totals)
         };
-        let totals = async {
-            Ok(match whole && first {
-                true => {
-                    whole_totals(pool, libs, &selected, &f.copies, letters.then_some(order)).await?
-                }
-                false => (None, None),
-            })
+        let (rows, extra) = if whole && totals_only {
+            ((Vec::new(), None, None, None, true), Some(extra().await?))
+        } else if whole && first && f.later {
+            let rows = rows.await?;
+            // A page that is not full is the whole list, and says so.
+            let full = rows.0.len() > limit as usize;
+            let extra = if full { None } else { Some(extra().await?) };
+            (rows, extra)
+        } else {
+            let (rows, extra) = tokio::try_join!(rows, extra())?;
+            (rows, Some(extra))
         };
-        let (rows, options, totals) = tokio::try_join!(rows, options, totals)?;
+        self.totals_pending = extra.is_none().then_some(true);
+        let (options, totals) = extra.unwrap_or_default();
         let (mut ids, mut total, mut letters, counts, anchor_found) = rows;
         if whole {
             (total, letters) = totals;
         }
+        if totals_only {
+            ids.clear();
+        }
         if !anchor_found {
             return Err(invalid());
         }
-        if ids.len() > limit as usize {
-            ids.truncate(limit as usize);
-            self.next_offset = f.after.is_none().then_some(f.offset + limit);
-            self.next_cursor = (!sequence).then(|| ids.last().copied()).flatten();
-        }
-        self.put("results", ids);
+        self.list_page(f, limit, ids, sequence);
         self.total = total;
         self.letters = letters.map(|SqlJson(letters)| letters);
         if let Some(SqlJson(counts)) = counts {
@@ -778,6 +828,16 @@ impl Page {
             self.filters = f.filters.is_some().then_some(combined);
         }
         Ok(())
+    }
+
+    /// The titles of a page. `ids` may hold one past it, which says that more follow.
+    fn list_page(&mut self, f: &Browse, limit: u32, mut ids: Vec<Uuid>, sequence: bool) {
+        if ids.len() > limit as usize {
+            ids.truncate(limit as usize);
+            self.next_offset = f.after.is_none().then_some(f.offset + limit);
+            self.next_cursor = (!sequence).then(|| ids.last().copied()).flatten();
+        }
+        self.put("results", ids);
     }
 }
 
