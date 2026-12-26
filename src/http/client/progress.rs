@@ -112,7 +112,12 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
             m.duration AS duration_ms,
             CASE WHEN NOT m.done AND m.ms>=",resume_floor!("m.duration")," THEN m.ms ELSE 0 END AS position
         FROM episode_summary g JOIN entities i ON i.id=g.next_id
-        JOIN members m ON m.root=g.root AND m.id=g.next_id"
+        -- Not from `members`: that compares every show with every episode.
+        CROSS JOIN LATERAL (
+            SELECT ts.season_number AS season,te.episode_number AS number,i.duration_ms AS duration,
+                   coalesce(p.finished,false) AS done,coalesce(p.position,0) AS ms
+            FROM tv_episodes te JOIN tv_seasons ts ON ts.id=i.parent_id
+            LEFT JOIN episodes_seen p ON p.entity_id=te.id WHERE te.id=i.id OFFSET 0) m"
     );
     let rows = sqlx::query_as::<_, Summary>(sql)
         .bind(user)

@@ -9,6 +9,13 @@ season_scope AS (
     JOIN tv_seasons ts ON ts.id=s.id
     WHERE EXISTS (SELECT FROM entities e WHERE e.parent_id=s.id AND e.library_id=s.library_id
                     AND e.kind='episode' AND e.available)
+), episodes_seen AS MATERIALIZED (
+    -- The account's few places, read once instead of asked for each episode.
+    -- A place at the start says nothing. The index `entity_progress_watched`.
+    SELECT p.entity_id,p.finished,p.position,p.updated_at,p.continue_hidden
+    FROM entity_progress p
+    WHERE p.account_id=(SELECT account_id FROM viewer) AND p.position_unit='ms' AND NOT p.of_song
+      AND (p.finished OR p.position>0 OR p.reading_progression>0)
 ), members AS (
     SELECT s.root, e.id, s.number AS season, te.episode_number AS number, e.duration_ms AS duration,
            coalesce(p.finished,false) AS done, coalesce(p.position,0) AS ms,
@@ -18,8 +25,7 @@ season_scope AS (
     FROM season_scope s
     JOIN entities e ON e.parent_id=s.id AND e.library_id=s.library_id AND e.kind='episode' AND e.available
     JOIN tv_episodes te ON te.id=e.id
-    CROSS JOIN viewer v
-    LEFT JOIN entity_progress p ON p.entity_id=e.id AND p.account_id=v.account_id AND p.position_unit='ms'
+    LEFT JOIN episodes_seen p ON p.entity_id=e.id
     WHERE s.kind='season' OR s.number <> 0 OR NOT s.regular
 ), ordered_members AS (
     SELECT m.*, lead(id) OVER (PARTITION BY root ORDER BY season,number,id) AS following
