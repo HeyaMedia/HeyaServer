@@ -159,6 +159,7 @@ async fn run(
         );
         db::share(pool).await?;
     }
+    db::name_newer(pool).await?;
     let stop = CancellationToken::new();
     let mut tasks = JoinSet::<Result<()>>::new();
     runtime::watch(stop.clone());

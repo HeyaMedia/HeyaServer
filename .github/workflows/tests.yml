@@ -127,6 +127,8 @@ jobs:
       - name: Compare the API with the types of the client
         run: LD_LIBRARY_PATH="$PWD/target/debug" make -C client api-check HEYA="$PWD/target/debug/heya"
       - name: Migrate a database of the last release
+        # The types of the client can come later; this always matters.
+        if: ${{ !cancelled() }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

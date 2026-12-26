@@ -1,15 +1,21 @@
-use std::{env, time::Duration};
+use std::{collections::HashMap, env, sync::LazyLock, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use riverqueue::migrate::PostgresMigrator;
 use sqlx::{
-    PgConnection, PgPool, Transaction,
+    Connection, PgConnection, PgPool, Transaction,
     migrate::Migrator,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use uuid::Uuid;
 
-static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
+/// A newer server can have migrated the database already. Its tables are there
+/// in addition, so an older one goes on, and can start again, until its update.
+static MIGRATIONS: LazyLock<Migrator> = LazyLock::new(|| {
+    let mut known = sqlx::migrate!("./migrations");
+    known.set_ignore_missing(true);
+    known
+});
 
 pub async fn connect() -> Result<PgPool> {
     connect_up_to(limit("HEYA_DB_MAX_CONNS", 56)?, 0, 100).await
@@ -161,24 +167,74 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
         .await?;
         ensure!(owned, "database does not have the Heya server baseline");
     }
-    MIGRATIONS.run(pool).await?;
+    let before = if managed {
+        installed(pool).await?
+    } else {
+        HashMap::new()
+    };
+    // SQLx keeps its lock on the connection when it refuses a migration, so the
+    // connection ends here and does not go back to the pool.
+    let mut own = pool.acquire().await?.detach();
+    let done = MIGRATIONS.run(&mut own).await;
+    own.close().await?;
+    done?;
+    for new in MIGRATIONS
+        .iter()
+        .filter(|m| managed && !before.contains_key(&m.version))
+    {
+        tracing::info!("applied migration {:04} {}", new.version, new.description);
+    }
     PostgresMigrator::new(pool.clone()).migrate_up().await?;
-    ready(pool).await
+    ready(pool).await?;
+    name_newer(pool).await
+}
+
+/// The checksum of every applied migration, and whether it succeeded.
+async fn installed(pool: &PgPool) -> sqlx::Result<HashMap<i64, (Vec<u8>, bool)>> {
+    let rows: Vec<(i64, Vec<u8>, bool)> =
+        sqlx::query_as("SELECT version, checksum, success FROM _sqlx_migrations")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(version, checksum, success)| (version, (checksum, success)))
+        .collect())
+}
+
+/// The applied migrations that this program does not know.
+async fn newer(pool: &PgPool) -> sqlx::Result<Vec<String>> {
+    let known: Vec<i64> = MIGRATIONS.iter().map(|m| m.version).collect();
+    sqlx::query_scalar(
+        "SELECT lpad(version::text,4,'0')||' '||description FROM _sqlx_migrations
+         WHERE version<>ALL($1) ORDER BY version",
+    )
+    .bind(known)
+    .fetch_all(pool)
+    .await
+}
+
+/// Say once when the database comes from a newer server.
+pub async fn name_newer(pool: &PgPool) -> Result<()> {
+    let newer = newer(pool).await?;
+    if !newer.is_empty() {
+        tracing::warn!(
+            migrations = newer.join(", "),
+            "the database is newer than this server: update the server soon"
+        );
+    }
+    Ok(())
 }
 
 pub async fn ready(pool: &PgPool) -> Result<()> {
-    // The full ordered checksum list also identifies the service owning this database.
-    let installed: Vec<(i64, Vec<u8>, bool)> =
-        sqlx::query_as("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(pool)
-            .await?;
+    // The checksums also identify the service owning this database.
+    let installed = installed(pool).await?;
     ensure!(
-        MIGRATIONS
-            .iter()
-            .map(|m| (m.version, m.checksum.as_ref(), true))
-            .eq(installed
-                .iter()
-                .map(|(id, hash, ok)| (*id, hash.as_slice(), *ok))),
+        installed.values().all(|(_, success)| *success)
+            && MIGRATIONS.iter().all(|m| {
+                installed
+                    .get(&m.version)
+                    .is_some_and(|(checksum, _)| checksum.as_slice() == m.checksum.as_ref())
+            }),
         "database migrations differ from this binary"
     );
     let river = PostgresMigrator::new(pool.clone()).validate(None).await?;
@@ -243,6 +299,45 @@ pub(crate) async fn audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_newer_database_is_accepted_and_a_changed_or_older_one_is_not() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("newer_test").await;
+        assert!(newer(&pool).await?.is_empty());
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time)
+             VALUES(9999,'from tomorrow',true,'\\x00',0)",
+        )
+        .execute(&pool)
+        .await?;
+        migrate(&pool).await?;
+        ready(&pool).await?;
+        assert_eq!(newer(&pool).await?, ["9999 from tomorrow"]);
+
+        // One that broke off, also a newer one, left the tables half changed.
+        let broken = "UPDATE _sqlx_migrations SET success=NOT success WHERE version=9999";
+        sqlx::query(broken).execute(&pool).await?;
+        assert!(ready(&pool).await.is_err());
+        assert!(migrate(&pool).await.is_err());
+        sqlx::query(broken).execute(&pool).await?;
+        ready(&pool).await?;
+
+        let last = MIGRATIONS.iter().map(|m| m.version).max().unwrap();
+        sqlx::query("UPDATE _sqlx_migrations SET checksum='\\x00' WHERE version=$1")
+            .bind(last)
+            .execute(&pool)
+            .await?;
+        assert!(ready(&pool).await.is_err());
+        assert!(migrate(&pool).await.is_err());
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version=$1")
+            .bind(last)
+            .execute(&pool)
+            .await?;
+        assert!(ready(&pool).await.is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires Docker and disposable PostgreSQL"]

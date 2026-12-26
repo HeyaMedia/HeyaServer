@@ -79,7 +79,8 @@ struct Server {
     name: String,
     base: String,
     container: Child,
-    template: OnceCell<()>,
+    /// A migration that fails is the reason for every test that follows.
+    template: OnceCell<Result<(), String>>,
 }
 
 impl Server {
@@ -180,23 +181,25 @@ impl Server {
     /// Migrate the template once. PostgreSQL copies only a database that
     /// nobody uses, so it takes no connections afterwards.
     async fn template(&self) {
-        self.template
+        let made = self
+            .template
             .get_or_init(|| async {
                 self.run(&[format!("CREATE DATABASE {TEMPLATE}")]).await;
                 let mut db = PgConnection::connect(&format!("{}/{TEMPLATE}", self.base))
                     .await
                     .expect("connect to the template");
-                sqlx::migrate!("./migrations")
-                    .run(&mut db)
-                    .await
-                    .expect("migrate the template");
+                let migrated = sqlx::migrate!("./migrations").run(&mut db).await;
                 db.close().await.expect("leave the template");
                 self.run(&[format!(
                     "ALTER DATABASE {TEMPLATE} WITH ALLOW_CONNECTIONS false"
                 )])
                 .await;
+                migrated.map_err(|error| format!("{error}"))
             })
             .await;
+        if let Err(error) = made {
+            panic!("the migrations fail: {error}");
+        }
     }
 }
 
