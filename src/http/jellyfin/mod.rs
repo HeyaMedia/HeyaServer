@@ -18,6 +18,8 @@ mod params;
 mod playback;
 mod playlists;
 mod profile;
+pub(super) mod quick;
+mod reports;
 mod server;
 mod session;
 mod settings;
@@ -107,7 +109,10 @@ fn routes() -> Router<PgPool> {
         .route("/system/endpoint", get(server::endpoint))
         .route("/system/ping", get(server::ping).post(server::ping))
         .route("/branding/configuration", get(server::branding))
-        .route("/quickconnect/enabled", get(server::quick_connect))
+        .route("/quickconnect/enabled", get(quick::enabled))
+        .route("/quickconnect/initiate", post(quick::start))
+        .route("/quickconnect/connect", get(quick::state))
+        .route("/users/authenticatewithquickconnect", post(quick::sign_in))
         .route("/plugins", get(server::none))
         .route("/packages", get(server::none))
         .route("/users/public", get(server::no_accounts))
@@ -236,6 +241,7 @@ fn routes() -> Router<PgPool> {
             "/users/{user}/items/{item}/userdata",
             get(marks::read).post(marks::change),
         )
+        .route("/clientlog/document", post(reports::keep))
         .route("/sessions/playing", post(marks::started))
         .route("/sessions/playing/progress", post(marks::moved))
         .route("/sessions/playing/stopped", post(marks::stopped))

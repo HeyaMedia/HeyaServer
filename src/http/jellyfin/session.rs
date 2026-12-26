@@ -106,9 +106,11 @@ impl Caller {
 
 /// What an app says about itself: `MediaBrowser Client="…", Token="…"`.
 #[derive(Default)]
-struct Device {
-    client: Option<String>,
-    device: Option<String>,
+pub(super) struct Device {
+    pub(super) client: Option<String>,
+    pub(super) device: Option<String>,
+    pub(super) id: Option<String>,
+    pub(super) version: Option<String>,
     token: Option<String>,
 }
 
@@ -131,6 +133,8 @@ impl Device {
             let slot = match name.trim_matches([',', ' ']).to_ascii_lowercase().as_str() {
                 "client" => Some(&mut found.client),
                 "device" => Some(&mut found.device),
+                "deviceid" => Some(&mut found.id),
+                "version" => Some(&mut found.version),
                 "token" => Some(&mut found.token),
                 _ => None,
             };
@@ -150,19 +154,36 @@ impl Device {
             .map(Self::read)
     }
 
-    /// The name in the list of devices, such as `Infuse, Living Room`. It comes
-    /// from outside, so it has no control characters and a limited length.
-    fn label(&self) -> Option<String> {
+    /// What an app that is not signed in says about itself, to be shown. None
+    /// when it does not say what it is.
+    pub(super) fn sent(headers: &HeaderMap) -> Option<Self> {
+        let said = Self::headers(headers).find(|device| device.client.is_some())?;
+        Some(Self {
+            client: said.client.as_deref().and_then(plain),
+            device: said.device.as_deref().and_then(plain),
+            id: said.id.as_deref().and_then(plain),
+            version: said.version.as_deref().and_then(plain),
+            token: None,
+        })
+    }
+
+    /// The name in the list of devices, such as `Infuse, Living Room`.
+    pub(super) fn label(&self) -> Option<String> {
         let text = [&self.client, &self.device]
             .into_iter()
             .flatten()
             .map(String::as_str)
             .collect::<Vec<_>>()
             .join(", ");
-        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-        let short: String = clean.trim().chars().take(80).collect();
-        Some(short.trim_end().to_owned()).filter(|label| !label.is_empty())
+        plain(&text)
     }
+}
+
+/// Text from outside, without control characters and with a limited length.
+fn plain(text: &str) -> Option<String> {
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    let short: String = clean.trim().chars().take(80).collect();
+    Some(short.trim_end().to_owned()).filter(|text| !text.is_empty())
 }
 
 /// Players and picture loaders cannot always send headers. Nothing else takes
@@ -303,7 +324,12 @@ pub(super) async fn sign_in(
             });
         }
     };
-    let caller = Caller::find(&pool, &token).await?;
+    welcome(&pool, token).await
+}
+
+/// The answer to a sign-in, with its new token.
+pub(super) async fn welcome(pool: &PgPool, token: String) -> Answer {
+    let caller = Caller::find(pool, &token).await?;
     let server = server::id()?;
     Ok(Json(json!({
         "User": user(&caller)?,
@@ -470,7 +496,7 @@ mod tests {
         let device = Device {
             client: Some("A\u{7}pp\r\n".into()),
             device: Some("ø".repeat(200)),
-            token: None,
+            ..Device::default()
         };
         let label = device.label().unwrap();
         assert!(label.starts_with("App, ø"));

@@ -32,6 +32,7 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use super::jellyfin::quick;
 use super::{
     ApiError, Problem,
     client::{Identity, Session, hidden, protected, signed_in},
@@ -64,6 +65,26 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .summary("Revoke one session of the current account and its file tickets")
                     .response::<204, ()>()
                     .response::<400, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/devices/codes/{code}",
+            get_with(quick::look, |op| {
+                use super::admin::errors;
+                errors::<429>(signed_in(op), &["too_many_attempts"])
+                    .id("waitingDevice")
+                    .tag("Sessions")
+                    .summary("Show the device that waits with this code")
+                    .description("A television shows six digits for five minutes. Show the user what asks before they allow it.")
+                    .response::<200, Json<quick::WaitingDevice>>()
+            })
+            .post_with(quick::allow, |op| {
+                use super::admin::errors;
+                errors::<429>(signed_in(op), &["too_many_attempts"])
+                    .id("allowDevice")
+                    .tag("Sessions")
+                    .summary("Sign the device with this code in to the current account")
+                    .response::<204, ()>()
             }),
         )
         .api_route(

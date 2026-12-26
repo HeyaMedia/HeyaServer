@@ -99,11 +99,6 @@ pub(super) async fn none(_: Caller) -> Json<[(); 0]> {
     Json([])
 }
 
-/// Sign-in with a code from another device.
-pub(super) async fn quick_connect() -> Json<bool> {
-    Json(false)
-}
-
 pub(super) async fn branding() -> Json<Value> {
     Json(json!({"SplashscreenEnabled": false}))
 }

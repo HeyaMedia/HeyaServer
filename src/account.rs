@@ -499,6 +499,36 @@ pub(crate) async fn login(
     Ok((result.rows_affected() == 1).then_some(token))
 }
 
+/// Sign an app in without a password, because `by`, a sign-in of the same
+/// account, allowed it. None when that sign-in has ended meanwhile.
+pub(crate) async fn admit(
+    pool: &PgPool,
+    account: Uuid,
+    by: Uuid,
+    app: App,
+    client_name: Option<String>,
+) -> sqlx::Result<Option<String>> {
+    let token = app.token();
+    let mut tx = pool.begin().await?;
+    let added = sqlx::query(
+        "INSERT INTO account_sessions(token_hash,account_id,device_name,app,expires_at)
+         SELECT $1,a.id,$4,$5,now()+interval '90 days'
+         FROM accounts a JOIN account_sessions s ON s.account_id=a.id
+         WHERE a.id=$2 AND NOT a.disabled AND s.id=$3 AND s.revoked_at IS NULL
+           AND s.expires_at>now() FOR SHARE",
+    )
+    .bind(app.digest(&token))
+    .bind(account)
+    .bind(by)
+    .bind(&client_name)
+    .bind(app.name())
+    .execute(&mut *tx)
+    .await?;
+    end_left_behind(&mut tx, account, app, client_name.as_deref()).await?;
+    tx.commit().await?;
+    Ok((added.rows_affected() == 1).then_some(token))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

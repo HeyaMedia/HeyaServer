@@ -6,6 +6,10 @@ Then sign in from the app with the address of the server and a Heya account.
 
 Not every app was tried. See [the apps that were](#apps-that-were-tried).
 
+On a television you can sign in without typing the password. Choose "Quick Connect" in the app. It shows six digits.
+In Heya, open your profile on a phone or computer, type the digits and allow the device. The code works for five minutes.
+Only allow a device that stands in front of you: it can then use your account.
+
 ## What works
 
 - Sign in with the name and the password of the Heya account
@@ -43,14 +47,20 @@ Live TV and watching together are missing.
 | [Jellyfin Web](https://github.com/jellyfin/jellyfin-web) 12.4, in Chrome | Films and shows work: signing in, the home page, search, watched marks, favorites, playing a file as it is and a converted one, seeking, resuming, the next episode, another audio track, both kinds of subtitle and a lower quality. Three people with different rights played at once. Pictures show, and music does not appear |
 | [Feishin](https://github.com/jeffvli/feishin) 1.17.0, its web version | Music works: signing in, browsing, search, playing, seeking, the next song, lyrics, favorites and playlists. Some covers are missing. Its desktop version was not tried |
 | [Infuse](https://firecore.com/infuse) 8.5.13, on a Mac and an Apple TV | Shows work: signing in, browsing, pictures, playing an episode as the file is, and skipping the intro that Heya knows. An episode stopped on the Mac went on at the same place on the Apple TV. Films and subtitles were not looked at |
+| [Wholphin](https://github.com/damontecres/Wholphin) 1.1.2, on Android TV | Shows work: signing in, the home page, browsing, playing an AV1 episode as a converted stream, and its subtitles. Resuming was not looked at. Films were not looked at |
 
 Feishin plays songs through the address for downloads. So the account needs the right to download.
 The browser stops web apps that run on another address, such as Feishin's web version. Apps for a computer or a phone are not affected.
 
 After a change from a text subtitle to a picture subtitle, Jellyfin Web can show the old line once more.
-No app for a phone was tried yet, and for a television only Infuse.
+No app for a phone was tried yet, and for a television only Infuse and Wholphin.
 Dolby Vision, and HEVC video that an app gets without conversion of the picture, were not tried with an app either.
 Text subtitles from inside a file were tried with a slow source, and not with a large film.
+
+## When an app fails
+
+Some apps, such as Wholphin, can send their own log to the server. Heya keeps the newest 20 as files in `app-reports` in its data directory, with up to 1 MB each.
+Such a log can name titles, addresses and accounts. Read it before you pass it on.
 
 ## Pictures
 

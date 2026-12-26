@@ -8,6 +8,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Added
 
 - An administrator can name the home networks and the trusted proxies of the server, under `/v1/admin/network`. Behind a trusted proxy the server knows each client by its own address, so one wrong password no longer slows down everybody.
+- A television can sign in to the API for Jellyfin apps with a code of six digits ("Quick Connect"). Somebody who is signed in to Heya types the code and allows the device.
+- An app for Jellyfin can send its log after a failure. Heya keeps the newest 20 in `app-reports` in its data directory.
 - An administrator can move unwanted files into a trash and put them back, under `/v1/admin/trash`. A preview shows the files, their size, and the plays, marks and playlists of each title. Heya never empties the trash.
 
 ### Changed
