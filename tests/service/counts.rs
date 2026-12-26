@@ -306,8 +306,7 @@ async fn the_kept_lists_cost_a_scan_little() {
          ALTER TABLE entities DISABLE TRIGGER entities_unlisted_new;
          ALTER TABLE entities DISABLE TRIGGER entities_letters_added;
          ALTER TABLE entities DISABLE TRIGGER entities_letters_changed;
-         ALTER TABLE entity_metadata DISABLE TRIGGER entity_metadata_listed;
-         DROP INDEX library_files_primaries;";
+         ALTER TABLE entity_metadata DISABLE TRIGGER entity_metadata_listed;";
     // Each new file becomes a song, as in an import.
     const STEPS: [(&str, &str); 5] = [
         (
@@ -327,8 +326,9 @@ async fn the_kept_lists_cost_a_scan_little() {
         (
             "512 titles, one by one",
             "DO $$ BEGIN FOR n IN 1..512 LOOP
-                 INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
-                 SELECT md5('song'||n)::uuid,id,'song'||n,'song'||n,chr(97+n%26)||n,'song'||n,'track'
+                 INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+                 SELECT md5('song'||n)::uuid,id,'song'||n,'song'||n,chr(97+n%26)||n,'song'||n,'track',
+                        md5('album')::uuid
                  FROM libraries;
              END LOOP; END $$",
         ),
@@ -359,6 +359,9 @@ async fn the_kept_lists_cost_a_scan_little() {
              class,status,content_stamp)
          SELECT md5('old'||n)::uuid,p.library_id,p.id,'old'||n,1,now(),'primary','ok','s'
          FROM library_paths p CROSS JOIN generate_series(1,20000) n;
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+         SELECT md5(k)::uuid,l.id,k,k,k,k,k,md5(parent)::uuid FROM libraries l
+         CROSS JOIN (VALUES ('artist',NULL),('album','artist')) s(k,parent);
          ANALYZE;",
     )
     .execute(&db)

@@ -716,7 +716,7 @@ async fn music_takes_several_filters_at_once() {
     sqlx::raw_sql(
         "INSERT INTO libraries(name,kind) VALUES ('Records','music');
          INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id,year)
-           SELECT md5(k)::uuid,l.id,k,k,k,k,kind,md5(parent)::uuid,year FROM libraries l
+           SELECT md5(k)::uuid,l.id,k,k,k,k,s.kind,md5(parent)::uuid,year FROM libraries l
            CROSS JOIN (VALUES
              ('Ann','artist',NULL,NULL::int),('Bob','artist',NULL,NULL),
              ('Dawn','album','Ann',1994),('Dusk','album','Bob',2003),

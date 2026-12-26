@@ -778,12 +778,17 @@ async fn processing(
         .fetch_one(db)
     };
     assert!(uninspected().await.unwrap());
+    // The titles of the scan can be identified at the same time.
     let running = admin
         .get("jobs?queue=library_processing&state=running")
-        .await[0]
-        .take();
+        .await;
+    let running = running
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["kind"] == "library_process")
+        .unwrap_or_else(|| panic!("{running}"));
     assert_eq!(running["library_id"], attempt["library_id"]);
-    assert_eq!(running["kind"], "library_process");
     admin.queue("library_processing", true, 204).await;
     admin.job(&running["id"], "cancel", 200).await;
     admin.status(&running["id"], "cancelled").await;
