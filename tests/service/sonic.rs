@@ -230,8 +230,144 @@ async fn run(real: bool) {
     } else {
         analysis_controls(&check).await;
         queue_capacity(&check, &first).await;
+        stop_and_cancel(&check).await;
+        played_first(&check).await;
     }
     running.stop().await;
+}
+
+/// The songs that somebody knows come first, the last played one before all.
+async fn played_first(check: &Check<'_>) {
+    sqlx::query("DELETE FROM river_job WHERE queue='sonic'")
+        .execute(check.db)
+        .await
+        .unwrap();
+    // The walk through the library would reach these last.
+    let songs: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT m.entity_id,f.id FROM library_files f JOIN entity_files m ON m.file_id=f.id
+         JOIN entities t ON t.id=m.entity_id AND t.kind='track' AND t.available
+         LEFT JOIN sonic_analysis p ON p.file_id=f.id
+         WHERE f.library_id=$1 AND f.class='primary' AND p.clap_embedding IS NULL
+         ORDER BY f.id DESC LIMIT 2",
+    )
+    .bind(check.library)
+    .fetch_all(check.db)
+    .await
+    .unwrap();
+    for (days, (song, _)) in songs.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,
+                 play_count,last_played_at,updated_at)
+             SELECT id,$1,0,'ms',true,1,now()-make_interval(days=>$2),now() FROM accounts
+             WHERE username='viewer'",
+        )
+        .bind(song)
+        .bind(days as i32)
+        .execute(check.db)
+        .await
+        .unwrap();
+    }
+    let queued = async || -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT args#>>'{target,file_id}' FROM river_job WHERE queue='sonic'
+               AND args#>>'{target,scope}'='file' ORDER BY priority,scheduled_at,id",
+        )
+        .fetch_all(check.db)
+        .await
+        .unwrap()
+    };
+    let known: Vec<String> = songs.iter().map(|(_, file)| file.to_string()).collect();
+    assert_eq!(check.cli_queue("music").await, 2);
+    assert_eq!(queued().await, known);
+    // The others follow, and none is there twice.
+    check.cli_queue("music").await;
+    let mut all = queued().await;
+    assert_eq!(all[..2], known);
+    assert!(all.len() > 60, "{}", all.len());
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), queued().await.len());
+}
+
+/// A server that stops leaves the analysis of a library waiting for the next
+/// one. Only an administrator ends it.
+async fn stop_and_cancel(check: &Check<'_>) {
+    sqlx::query("DELETE FROM river_job WHERE queue='sonic'")
+        .execute(check.db)
+        .await
+        .unwrap();
+    check.queue(json!({})).await;
+    // No song may start here, because there is no model.
+    sqlx::query("DELETE FROM river_job WHERE queue='sonic' AND args#>>'{target,scope}'='file'")
+        .execute(check.db)
+        .await
+        .unwrap();
+    // The job waits for this lock while it runs.
+    let hold = async || {
+        let mut held = check.db.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('heya.sonic.dispatch'))")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        held
+    };
+    let pause = async |paused: bool| {
+        check
+            .admin
+            .request(
+                Method::PUT,
+                "/v1/admin/queues/sonic",
+                Some(&json!({"paused":paused})),
+                204,
+            )
+            .await;
+    };
+    let state = async || -> (i64, String) {
+        sqlx::query_as("SELECT id,state::text FROM river_job WHERE queue='sonic'")
+            .fetch_one(check.db)
+            .await
+            .unwrap()
+    };
+    let running = async || {
+        eventually("the finder of songs runs", async || {
+            (state().await.1 == "running").then_some(())
+        })
+        .await;
+    };
+    let held = hold().await;
+    pause(false).await;
+    let worker = check.service.start("worker").await;
+    running().await;
+    // The worker closes its connections only once the lock is free.
+    tokio::join!(worker.stop(), async {
+        eventually("the job gives up", async || {
+            (state().await.1 != "running").then_some(())
+        })
+        .await;
+        held.rollback().await.unwrap();
+    });
+    let (id, waits) = state().await;
+    assert!(waits == "scheduled" || waits == "available", "{waits}");
+
+    let held = hold().await;
+    let worker = check.service.start("worker").await;
+    running().await;
+    check
+        .admin
+        .request(
+            Method::POST,
+            &format!("/v1/admin/jobs/{id}"),
+            Some(&json!({"action":"cancel"})),
+            200,
+        )
+        .await;
+    eventually("an administrator ends the analysis", async || {
+        (state().await.1 == "cancelled").then_some(())
+    })
+    .await;
+    held.rollback().await.unwrap();
+    worker.stop().await;
+    pause(true).await;
 }
 
 /// The settings, model list and coverage that administrators control. No
@@ -370,6 +506,16 @@ async fn queue_capacity(check: &Check<'_>, first: &Path) {
     // whose jobs are older than it, and a new one covers the rest.
     assert_eq!(check.queue(json!({})).await, 3);
     assert_eq!(check.queue(json!({"retry":true})).await, 61);
+    // The job that finds the next songs comes before those it found.
+    let (finder, songs): (i16, i16) = sqlx::query_as(
+        "SELECT max(priority) FILTER (WHERE args#>>'{target,scope}'='dispatch'),
+                min(priority) FILTER (WHERE args#>>'{target,scope}'='file')
+         FROM river_job WHERE queue='sonic' AND state='available'",
+    )
+    .fetch_one(check.db)
+    .await
+    .unwrap();
+    assert!(finder < songs, "{finder} {songs}");
 
     // No model exists in this server's data directory. An existing vector
     // must not suppress the legacy measured-label path.

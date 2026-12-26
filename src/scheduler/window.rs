@@ -235,12 +235,13 @@ pub(crate) async fn request(db: impl PgExecutor<'_>, job: i64) -> sqlx::Result<(
     Ok(())
 }
 
-/// Mark the music analysis jobs of one library as requested by a person.
+/// Mark the music analysis jobs of one library as requested by a person. Its
+/// songs come before those of others, and stay behind the job that finds them.
 pub(crate) async fn request_analysis(db: impl PgExecutor<'_>, library: Uuid) -> sqlx::Result<()> {
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "{REQUEST} AND queue='sonic' AND kind='sonic_analysis' AND args->>'id'=$2"
     )))
-    .bind(1_i16)
+    .bind(2_i16)
     .bind(library.to_string())
     .execute(db)
     .await?;

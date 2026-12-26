@@ -34,7 +34,11 @@ impl Worker<Reindex> for Reindexer {
 
     async fn work(&self, ctx: WorkContext, job: Job<Reindex>) -> Result<WorkOutcome> {
         tokio::select! {
-            _ = ctx.cancellation_token().cancelled() => Ok(WorkOutcome::Cancel),
+            // A server that stops starts it again. A cancel by an administrator
+            // still ends the job.
+            _ = ctx.cancellation_token().cancelled() => {
+                Ok(WorkOutcome::Snooze(std::time::Duration::from_secs(1)))
+            }
             result = rebuild(&self.0, &job.args.index) => {
                 result?;
                 Ok(WorkOutcome::Complete)

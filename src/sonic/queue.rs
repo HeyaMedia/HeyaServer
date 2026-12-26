@@ -17,6 +17,7 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::{
     collections::BTreeMap,
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -24,6 +25,10 @@ use uuid::Uuid;
 pub(super) const SCHEDULED_KEY: &str = "sonic_scheduled";
 /// Twice the most songs at once, so that none waits for the next search.
 const WINDOW: i64 = 2 * crate::jobs::settings::MOST_SONIC_TRACKS as i64;
+/// In the queue of the libraries the dispatcher has 1, songs that a person
+/// requested have 2 and the others 3. With the same priority as the songs, the
+/// dispatcher would find the next ones only after the last one has ended.
+const FILE_PRIORITY: i16 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
@@ -168,8 +173,6 @@ async fn enroll(
                 target: Target::Dispatch { retry },
             })
             .opts(
-                // Ahead of the songs, or it would find the next ones only
-                // after the last one has ended.
                 InsertOpts::default()
                     .with_queue("sonic")
                     .with_priority(1)
@@ -202,6 +205,12 @@ async fn fill(
     .await?;
     if busy >= WINDOW {
         return Ok((0, true));
+    }
+    let known = wanted(tx, id).await?;
+    if !known.is_empty() {
+        let count = known.len() as i64;
+        insert(pool, tx, id, known).await?;
+        return Ok((count, true));
     }
     let room = WINDOW - busy;
     // Take a page of songs first and read only their jobs. In one step, the
@@ -269,26 +278,93 @@ async fn fill(
         }
     }
     let count = files.len() as i64;
-    if room > 0 && count > 0 {
-        let client = Client::builder(pool.clone()).build()?;
-        for (file_id, stamp) in files.into_iter().take(room as usize) {
-            client
-                .insert(Analyze {
-                    id,
-                    version: VERSION.into(),
-                    target: Target::File { file_id, stamp },
-                })
-                .opts(
-                    InsertOpts::default()
-                        .with_queue("sonic")
-                        .with_priority(2)
-                        .with_max_attempts(3),
-                )
-                .tx(&mut *tx)
-                .await?;
-        }
-    }
+    files.truncate(room as usize);
+    insert(pool, tx, id, files).await?;
     Ok((count.min(room), count > room))
+}
+
+async fn insert(
+    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    files: Vec<(Uuid, String)>,
+) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let client = Client::builder(pool.clone()).build()?;
+    for (file_id, stamp) in files {
+        client
+            .insert(Analyze {
+                id,
+                version: VERSION.into(),
+                target: Target::File { file_id, stamp },
+            })
+            .opts(
+                InsertOpts::default()
+                    .with_queue("sonic")
+                    .with_priority(FILE_PRIORITY)
+                    .with_max_attempts(3),
+            )
+            .tx(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Songs that somebody played or loves, the latest first: mixes and similar
+/// songs begin with them, long before a large library is through. The search
+/// takes a second or two there, so it gives many at once, and after it found
+/// none it rests. A song that had a job already is left to the walk through the
+/// library, or one that never gets a result would keep all others waiting.
+async fn wanted(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Vec<(Uuid, String)>> {
+    const MOST: i64 = 512;
+    const REST: Duration = Duration::from_secs(600);
+    static NONE: Mutex<BTreeMap<Uuid, Instant>> = Mutex::new(BTreeMap::new());
+    let none = || NONE.lock().unwrap_or_else(PoisonError::into_inner);
+    if none().get(&id).is_some_and(|at| at.elapsed() < REST) {
+        return Ok(Vec::new());
+    }
+    const WANTED: &str = concat!(
+        "WITH wanted AS MATERIALIZED (
+             SELECT m.file_id,max(w.at) AS at FROM (
+                 SELECT entity_id,last_played_at AS at FROM entity_progress WHERE play_count>0
+                 UNION ALL
+                 SELECT i.entity_id,uuid_extract_timestamp(i.id) FROM lists l
+                 JOIN list_items i ON i.list_id=l.id WHERE l.type='loved'
+             ) w JOIN entity_files m ON m.entity_id=w.entity_id GROUP BY 1
+         ), open AS MATERIALIZED (
+             SELECT w.* FROM wanted w WHERE NOT EXISTS (
+                 SELECT FROM sonic_analysis p WHERE p.file_id=w.file_id AND p.model_version=$2
+                   AND p.clap_version=$3 AND p.clap_embedding IS NOT NULL)
+         ), eligible AS NOT MATERIALIZED (",
+        eligible_files!(),
+        "), page AS MATERIALIZED (
+             SELECT f.file_id,f.content_stamp,w.at FROM open w
+             JOIN eligible f ON f.file_id=w.file_id WHERE f.library_id=$1
+             ORDER BY w.at DESC NULLS LAST,f.file_id LIMIT $4
+         )
+         SELECT f.file_id,f.content_stamp FROM page f
+         WHERE NOT EXISTS (
+             SELECT FROM river_job WHERE queue='sonic' AND kind='sonic_analysis'
+               AND args->>'id'=$1::uuid::text AND args->>'version'=$2
+               AND args#>>'{target,scope}'='file'
+               AND args @> jsonb_build_object('target',jsonb_build_object('file_id',f.file_id))
+               AND args#>>'{target,stamp}'=f.content_stamp
+         )
+         ORDER BY f.at DESC NULLS LAST,f.file_id"
+    );
+    let files: Vec<(Uuid, String)> = sqlx::query_as(WANTED)
+        .bind(id)
+        .bind(VERSION)
+        .bind(CLAP_VERSION)
+        .bind(MOST)
+        .fetch_all(&mut **tx)
+        .await?;
+    if files.is_empty() {
+        none().insert(id, Instant::now());
+    }
+    Ok(files)
 }
 
 pub async fn scheduled(pool: &PgPool, requested: bool) -> Result<i64> {
@@ -872,16 +948,15 @@ impl Worker<Analyze> for Analyzer {
                     .context("model_setup_failed"),
             }
         };
-        // A server that stops must not end the job of a song somebody waits
-        // for. A cancel by an administrator still ends it.
-        let waited_for = matches!(
-            job.args.target,
-            Target::Now { .. } | Target::Loudness { .. } | Target::Levels { .. }
-        );
         // The song that plays has priority 1 for its loudness and 3 for the
-        // other steps. Loudness with 3 is of a song further down a list.
-        let playing = job.row.priority == 1
-            || job.row.priority == 3 && !matches!(job.args.target, Target::Loudness { .. });
+        // other steps. Loudness with 3 is of a song further down a list. The
+        // songs of a library are in a queue of their own, and nobody waits for
+        // them, whichever priority they have.
+        let playing = match job.args.target {
+            Target::Loudness { .. } => job.row.priority == 1,
+            Target::Now { .. } | Target::Levels { .. } => matches!(job.row.priority, 1 | 3),
+            _ => false,
+        };
         let file = match job.args.target {
             Target::File { file_id, .. }
             | Target::Now { file_id, .. }
@@ -893,11 +968,10 @@ impl Worker<Analyze> for Analyzer {
         let started = Instant::now();
         let result = tokio::select! {
             _ = ctx.cancellation_token().cancelled() => {
-                return Ok(if waited_for {
-                    WorkOutcome::Snooze(Duration::from_secs(1))
-                } else {
-                    WorkOutcome::Cancel
-                });
+                // A server that stops must not end the analysis of a library, nor
+                // the job of a song somebody waits for. A cancel by an
+                // administrator still ends the job.
+                return Ok(WorkOutcome::Snooze(Duration::from_secs(1)));
             }
             result = run => result,
         };
