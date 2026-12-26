@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.5 - 2026-12-26
+
 ### Changed
 
 - Lists and other text travel compressed (Zstandard, Brotli or gzip), whichever the client reads. Films, songs, pictures and streams stay as they are.
