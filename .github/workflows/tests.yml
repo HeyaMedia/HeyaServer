@@ -63,7 +63,9 @@ jobs:
             done
           ls -lL target/tests target/debug/heya target/debug/*.so*
           # The tests start the server at the path it was compiled to.
-          tar --zstd -chf "$RUNNER_TEMP/tests.tar.zst" target/tests target/debug/heya target/debug/*.so*
+          # A debug build reads the page of the API from its package, so that comes along.
+          tar --zstd -chPf "$RUNNER_TEMP/tests.tar.zst" target/tests target/debug/heya target/debug/*.so* \
+            "$HOME"/.cargo/registry/src/*/scalar_api_reference-*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-tests
@@ -88,7 +90,7 @@ jobs:
         with:
           name: server-tests
           path: ${{ runner.temp }}
-      - run: tar -xf "$RUNNER_TEMP/tests.tar.zst"
+      - run: tar -xPf "$RUNNER_TEMP/tests.tar.zst"
       - run: scripts/test-tools
       - run: scripts/test-part ${{ matrix.part }}
 
@@ -110,7 +112,7 @@ jobs:
         with:
           name: server-tests
           path: ${{ runner.temp }}
-      - run: tar -xf "$RUNNER_TEMP/tests.tar.zst"
+      - run: tar -xPf "$RUNNER_TEMP/tests.tar.zst"
       - id: client
         run: echo "ref=$(grep -vE '^[[:space:]]*(#|$)' web-client.ref | head -n 1)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

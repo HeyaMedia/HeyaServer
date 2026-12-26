@@ -8,7 +8,8 @@ curl --retry 3 -fsSL -o "$deb" \
 echo "22e3bbb6ca67f4d7badb16ae4a3c677940b97cb76eb273af7d70f6cb2b9b62bf  $deb" | sha256sum --check
 chmod -R a+rX "$(dirname "$deb")"
 sudo apt-get update -q
-sudo apt-get install -yq --no-install-recommends "$deb"
+# bsdtar reads books, as in the images. One test plays with mpv where it exists.
+sudo apt-get install -yq --no-install-recommends "$deb" libarchive-tools mpv
 sudo ln -sf /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/lib/jellyfin-ffmpeg/ffprobe /usr/local/bin/
 ffmpeg -version | head -n 1
 for _ in 1 2 3; do docker pull -q postgres:18-alpine && exit; sleep 5; done

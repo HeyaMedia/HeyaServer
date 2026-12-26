@@ -14,7 +14,7 @@ left_out=(
     # Pictures and songs in testdata/library that the repository leaves out.
     library::library_inventory_and_scan_lifecycle
     browse::large_music_browse
-    browse_video::large_video_browse
+    browse::video::large_video_browse
     hierarchy::unmatched_music_hierarchy_scale
     sonic_recommendations::ranked_music_scale
 )
@@ -33,9 +33,15 @@ if [[ "$part" == unit ]]; then
     run target/tests/unit --include-ignored --skip compare_clap_reference
 else
     mapfile -t all < <(target/tests/service --list --format terse | sed -n 's/: test$//p' | sort)
+    # A test that was renamed must not slip out of this list, or into it.
+    unknown=0
     for name in "${alone[@]}" "${left_out[@]}"; do
-        grep -qxF -- "$name" <<< "$(printf "%s\n" "${all[@]}")" || { echo "There is no test $name." >&2; exit 1; }
+        grep -qxF -- "$name" <<< "$(printf '%s\n' "${all[@]}")" && continue
+        echo "There is no test $name. Close names:" >&2
+        printf '%s\n' "${all[@]}" | grep -F -- "${name##*::}" >&2 || true
+        unknown=1
     done
+    [[ $unknown == 0 ]] || exit 1
     if [[ "$part" == alone ]]; then
         for name in "${alone[@]}"; do
             run target/tests/service --include-ignored --exact "$name"

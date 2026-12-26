@@ -345,7 +345,8 @@ mod tests {
                 .await
                 .unwrap();
             assert!(res.headers().contains_key("x-request-id"));
-            assert_eq!(res.status(), if path == "/missing" { 404 } else { 200 });
+            let wanted = if path == "/missing" { 404 } else { 200 };
+            assert_eq!(res.status(), wanted, "{path}");
             let body = to_bytes(res.into_body(), 16 << 20).await.unwrap();
             assert!(!body.is_empty());
             if path == "/openapi.json" {
