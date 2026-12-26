@@ -218,6 +218,17 @@ async fn songs_that_are_about_to_play_are_analyzed() {
     .await
     .unwrap();
     assert!(complete);
+    // The tone of FFmpeg has an eighth of the full level.
+    let (loudness, peak): (f32, f32) = sqlx::query_as(
+        "SELECT p.loudness_lufs,p.true_peak_dbtp FROM sonic_analysis p
+         JOIN entity_files l ON l.file_id=p.file_id WHERE l.entity_id=$1",
+    )
+    .bind(first)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!((-24.0..-18.0).contains(&loudness), "{loudness}");
+    assert!((peak + 18.06).abs() < 0.2, "{peak}");
     eventually("the models follow the levels", async || {
         (waiting(&db, "sonic_now").await == 1).then_some(())
     })

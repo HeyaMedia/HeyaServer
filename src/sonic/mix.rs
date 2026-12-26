@@ -1,6 +1,7 @@
 //! Measure the complete source mix. The mono signal used by the embedding
 //! model can have a different peak and even cancel out in antiphase.
 use crate::library::{probe, volume::MediaInput};
+use ebur128::{EbuR128, Mode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{path::Path, process::Stdio, time::Duration};
@@ -31,17 +32,60 @@ pub(crate) struct Meter {
     pub blocks: Vec<i32>,
 }
 
-fn peak(log: &[u8]) -> Option<f64> {
-    let log = String::from_utf8_lossy(log);
-    let (_, summary) = log.rsplit_once("True peak:")?;
-    summary
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Peak:"))?
-        .split_whitespace()
-        .next()?
-        .parse::<f64>()
-        .ok()
-        .filter(|peak| peak.is_finite())
+/// The true peak of audio in the AU format with 32-bit floats, as it arrives.
+/// FFmpeg resamples to 192 kHz in double precision for it, which costs more than
+/// the rest of the measurement together.
+#[derive(Default)]
+struct Peak {
+    /// What is not yet a whole header or frame.
+    rest: Vec<u8>,
+    meter: Option<(EbuR128, usize)>,
+    samples: Vec<f32>,
+}
+
+impl Peak {
+    fn add(&mut self, bytes: &[u8]) -> Option<()> {
+        self.rest.extend_from_slice(bytes);
+        if self.meter.is_none() {
+            let words = self.rest.as_chunks::<4>().0;
+            let &[magic, offset, _, encoding, rate, channels, ..] = words else {
+                return Some(());
+            };
+            let [offset, encoding, rate, channels] =
+                [offset, encoding, rate, channels].map(u32::from_be_bytes);
+            if &magic != b".snd" || encoding != 6 || !(24..=4096).contains(&offset) {
+                return None;
+            }
+            if self.rest.len() < offset as usize {
+                return Some(());
+            }
+            self.rest.drain(..offset as usize);
+            let meter = EbuR128::new(channels, rate, Mode::TRUE_PEAK).ok()?;
+            self.meter = Some((meter, channels as usize));
+        }
+        let (meter, channels) = self.meter.as_mut()?;
+        let whole = self.rest.len() / (4 * *channels) * (4 * *channels);
+        self.samples.clear();
+        self.samples.extend(
+            self.rest[..whole]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&bytes| f32::from_be_bytes(bytes)),
+        );
+        self.rest.drain(..whole);
+        meter.add_frames_f32(&self.samples).ok()
+    }
+
+    /// In dBTP. Digital silence has none.
+    fn level(&self) -> Option<f64> {
+        let (meter, channels) = self.meter.as_ref()?;
+        let mut highest = 0.0_f64;
+        for channel in 0..*channels as u32 {
+            highest = highest.max(meter.true_peak(channel).ok()?);
+        }
+        Some(20.0 * highest.log10()).filter(|level| level.is_finite())
+    }
 }
 
 /// The momentary loudness every 100 ms, which is each gating block of EBU R128.
@@ -52,12 +96,12 @@ fn momentary(printed: &[u8]) -> Vec<f64> {
         .collect()
 }
 
-fn read(log: &[u8], printed: &[u8]) -> Option<Meter> {
-    let blocks = super::album::histogram(&momentary(printed));
+fn read(peak: &Peak, log: &[u8]) -> Option<Meter> {
+    let blocks = super::album::histogram(&momentary(log));
     Some(Meter {
         mix: Mix {
             integrated_lufs: super::album::integrated([blocks.as_slice()])?,
-            true_peak_dbtp: peak(log)?,
+            true_peak_dbtp: peak.level()?,
         },
         blocks,
     })
@@ -105,9 +149,10 @@ pub(super) async fn measure(
     }
     meter
         .args([
-            "-hide_banner",
             "-nostdin",
             "-nostats",
+            "-v",
+            "error",
             "-y",
             "-protocol_whitelist",
             input.protocols(),
@@ -124,11 +169,13 @@ pub(super) async fn measure(
             "-map_metadata",
             "-1",
             "-af",
-            "ebur128=metadata=1:peak=true:framelog=verbose,\
-             ametadata=mode=print:key=lavfi.r128.M:file=-",
+            "ebur128=metadata=1:peak=none:framelog=verbose,\
+             ametadata=mode=print:key=lavfi.r128.M:file=pipe\\\\:2",
+            "-c:a",
+            "pcm_f32be",
             "-f",
-            "null",
-            "-",
+            "au",
+            "pipe:1",
         ]);
     if let Some(path) = print {
         meter
@@ -144,26 +191,34 @@ pub(super) async fn measure(
         .kill_on_drop(true)
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
     // Ten lines a second: 32 MiB holds more than ten hours.
-    let mut stdout = child.stdout.take()?.take(32 << 20);
-    let mut stderr = child.stderr.take()?.take(1 << 20);
+    let mut stderr = child.stderr.take()?.take(32 << 20);
     // Long works get longer than the ninety seconds of a song.
     let seconds = (duration_ms.unwrap_or_default().max(0) as u64 / 20_000).clamp(90, 600);
     timeout(Duration::from_secs(seconds), async {
-        let (mut printed, mut log) = (Vec::new(), Vec::new());
-        let (out, err) = tokio::join!(
-            stdout.read_to_end(&mut printed),
-            stderr.read_to_end(&mut log)
-        );
-        out.ok()?;
+        let mut log = Vec::new();
+        let sound = async {
+            let mut peak = Peak::default();
+            // About a second of music, a millisecond of work at a time.
+            let mut bytes = vec![0; 256 << 10];
+            loop {
+                match stdout.read(&mut bytes).await.ok()? {
+                    0 => return Some(peak),
+                    n => peak.add(&bytes[..n])?,
+                }
+            }
+        };
+        let (peak, err) = tokio::join!(sound, stderr.read_to_end(&mut log));
+        let peak = peak?;
         err.ok()?;
-        if stdout.limit() == 0 || stderr.limit() == 0 || !child.wait().await.ok()?.success() {
+        if stderr.limit() == 0 || !child.wait().await.ok()?.success() {
             return None;
         }
         if recovered_duration.is_some_and(|seconds| !complete(&log, seconds)) {
             return None;
         }
-        read(&log, &printed)
+        read(&peak, &log)
     })
     .await
     .ok()
@@ -183,11 +238,29 @@ mod tests {
     }
     #[test]
     fn read_the_blocks_and_the_true_peak() {
-        let log = b"Summary:\n  True peak:\n    Peak:       -1.1 dBFS\n";
-        let printed = b"frame:0 pts:0\nlavfi.r128.M=-23.000\nframe:1\nlavfi.r128.M=-23.000\n";
-        let meter = read(log, printed).unwrap();
-        assert!((meter.mix.integrated_lufs + 23.0).abs() < 0.06);
-        assert_eq!(meter.mix.true_peak_dbtp, -1.1);
-        assert!(read(log, b"lavfi.r128.M=-120.7\n").is_none());
+        // A tone at a quarter of the rate, sampled 3 dB beside its peaks.
+        let mut sound = b".snd".to_vec();
+        for word in [28_u32, u32::MAX, 6, 48_000, 2, 0] {
+            sound.extend(word.to_be_bytes());
+        }
+        for i in 0..48_000 {
+            let left = if i % 4 < 2 { 0.5_f32 } else { -0.5 };
+            sound.extend(left.to_be_bytes());
+            sound.extend((left / 2.0).to_be_bytes());
+        }
+        let log = b"frame:0 pts:0\nlavfi.r128.M=-23.000\nframe:1\nlavfi.r128.M=-23.000\n";
+        // Pipes cut the header and the samples anywhere.
+        for size in [7, 4096, sound.len()] {
+            let mut peak = Peak::default();
+            for bytes in sound.chunks(size) {
+                peak.add(bytes).unwrap();
+            }
+            let meter = read(&peak, log).unwrap();
+            assert!((meter.mix.integrated_lufs + 23.0).abs() < 0.06);
+            assert!((meter.mix.true_peak_dbtp + 3.01).abs() < 0.2, "{meter:?}");
+            assert!(read(&peak, b"lavfi.r128.M=-120.7\n").is_none());
+        }
+        assert!(Peak::default().add(&[0; 24]).is_none());
+        assert!(read(&Peak::default(), log).is_none());
     }
 }
