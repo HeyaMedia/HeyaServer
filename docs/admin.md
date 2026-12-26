@@ -768,6 +768,10 @@ Each row that waits for a selection has a `group`:
 | `none` | No candidates |
 | `unread` | The server has not read the candidates yet |
 
+The counts take longer than a page of rows. Send `later=true` to get the rows at once.
+If the answer then has `counts_pending`, its `counts` is null. Send the same request with `part=counts` instead of `later=true` to read the counts without rows.
+A page that isn't full always has its counts.
+
 `reason_text` says in plain words why the item waits, for example that its matched album lists no song of this length. Show it to the person as it is.
 The first entry of `candidates` is the best one, and its `why` lists what agrees and what doesn't.
 

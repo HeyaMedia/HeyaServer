@@ -8,6 +8,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Changed
 
 - A long list of songs with filters can show its first titles before it has counted them all. A client asks for this with `later=true` and reads the count, the letters and the options afterwards.
+- The review of matches can show its rows before it has counted everything that waits. A client asks for this with `later=true` and reads the counts afterwards with `part=counts`.
 - Titles matched before metadata 0.1.23 lose genres that are none, such as "interview" or the name of a chart. Heya reads only the genres again, once, in the background.
 
 ### Fixed

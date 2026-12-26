@@ -107,6 +107,8 @@ macro_rules! issues {
 /// `review_issues` for a library, or for the item `$2`: the notes that no ID
 /// answers.
 pub(super) const ISSUES: &str = issues!("($2::uuid IS NULL OR link.entity_id = $2)");
+/// The same for the items of `front`.
+pub(super) const FRONT_ISSUES: &str = issues!("link.entity_id = ANY(ARRAY(SELECT id FROM front))");
 /// The same for the items `$3` of a page.
 pub(super) const PAGE_ISSUES: &str = issues!("link.entity_id = ANY($3::uuid[])");
 

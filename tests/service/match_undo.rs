@@ -804,6 +804,19 @@ async fn an_nfo_with_the_id_of_the_record_asks_nothing() {
     };
 
     let page = review("attention").await;
+    // A full page can come before its counts. One that is not full has them.
+    let first = review("attention&limit=1&later=true").await;
+    assert_eq!(first["counts_pending"], true, "{first}");
+    assert_eq!(first["counts"], Value::Null);
+    assert_eq!(first["rows"][0]["id"], page["rows"][0]["id"]);
+    let second = review("attention&limit=1&offset=1&later=true").await;
+    assert_eq!(second["rows"][0]["id"], page["rows"][1]["id"]);
+    let whole = review("attention&later=true").await;
+    assert_eq!(whole["counts_pending"], Value::Null);
+    assert_eq!(whole["counts"], page["counts"]);
+    let counted = review("attention&part=counts").await;
+    assert_eq!(counted["counts"], page["counts"]);
+    assert_eq!(counted["rows"], json!([]));
     // The second film, and the third one, which waits for its lookup.
     assert_eq!(page["counts"]["pending"], 2, "{page}");
     assert_eq!(page["counts"]["matched"], 1, "{page}");

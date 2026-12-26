@@ -26,7 +26,7 @@ use crate::metadata::{
 use futures_util::{StreamExt, stream};
 pub(crate) use grouping::sort_reviews;
 use heya_metadata_client::api::{Hit, StoppedProvider};
-use notes::{ISSUES, PAGE_ISSUES};
+use notes::{FRONT_ISSUES, ISSUES, PAGE_ISSUES};
 pub(super) use settles::settles;
 pub(crate) use sure::accept_sure;
 pub(crate) use undo::remember_rule;
@@ -184,6 +184,10 @@ struct ReviewFilter {
     songs: Option<bool>,
     limit: Option<i64>,
     offset: Option<i64>,
+    /// The rows may come without the counts. The page then says `counts_pending`.
+    later: Option<bool>,
+    /// `counts`: the counts without any row, after a page with `counts_pending`.
+    part: Option<String>,
 }
 
 const KINDS: [&str; 9] = [
@@ -307,7 +311,11 @@ struct ReviewRow {
 
 #[derive(Serialize, JsonSchema)]
 struct ReviewPage {
-    counts: ReviewCounts,
+    /// Null while `counts_pending`.
+    counts: Option<ReviewCounts>,
+    /// The rows came first: ask for the counts with `part=counts`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    counts_pending: Option<bool>,
     rows: Vec<ReviewRow>,
     /// With `accepted`, send this to the library's undo to take rows back.
     batch: Option<Uuid>,
@@ -390,10 +398,14 @@ use {edition_asks, plain_title};
 // optimistic concurrency check on a submitted decision. It reads
 // `review_issues`, which `notes` makes.
 const REVIEW_ONE: &str = ", selected AS (SELECT *,false AS part_conflict FROM catalog)";
+// The numbers and the edited title are asked for in place, not joined: the
+// counts need them only for what a person dismissed, and not for all that waits.
 const REVIEW_QUEUE: &str = concat!(
     r#",
     review_facts AS (
-        SELECT q.*, coalesce(s.season_number, ep.episode_number, t.track_number) AS number,
+        SELECT q.*, coalesce((SELECT season_number FROM tv_seasons WHERE id = q.id),
+                   (SELECT episode_number FROM tv_episodes WHERE id = q.id),
+                   (SELECT track_number FROM music_tracks WHERE id = q.id)) AS number,
                q.state IS NOT NULL AS has_lookup,
                q.entity_id IS NOT NULL AND q.state IN ('queued', 'pending') AS replacing,
                coalesce(q.season_order = 'absolute', false) AS absolute_order,
@@ -405,17 +417,18 @@ const REVIEW_QUEUE: &str = concat!(
                CASE WHEN q.state = 'ready' THEN q.last_error END AS refresh_error,
                CASE WHEN q.state IS DISTINCT FROM 'ready' THEN q.last_error END AS error_code,
                coalesce(f.issue, CASE WHEN q.part_conflict THEN 'embedded_title_conflict' END) AS issue,
-               title_edit.value AS local_title,
+               (SELECT value FROM entity_overrides WHERE entity_id = q.id AND key = 'title') AS local_title,
                coalesce(q.evidence_fingerprint, md5(ROW(q.entity_key, q.title, q.year,
-                   f.issue, f.content_stamp, s.season_number, ep.episode_number,
-                   t.track_number)::text)) AS fingerprint,
+                   f.issue, f.content_stamp,
+                   (SELECT season_number FROM tv_seasons WHERE id = q.id),
+                   (SELECT episode_number FROM tv_episodes WHERE id = q.id),
+                   (SELECT track_number FROM music_tracks WHERE id = q.id))::text)) AS fingerprint,
                md5(ROW(q.entity_version, q.metadata_version, q.enabled, f.issue, f.content_stamp,
-                   s.season_number, ep.episode_number, t.track_number, title_edit.value)::text) AS version
+                   (SELECT season_number FROM tv_seasons WHERE id = q.id),
+                   (SELECT episode_number FROM tv_episodes WHERE id = q.id),
+                   (SELECT track_number FROM music_tracks WHERE id = q.id),
+                   (SELECT value FROM entity_overrides WHERE entity_id = q.id AND key = 'title'))::text) AS version
         FROM selected q
-        LEFT JOIN entity_overrides title_edit ON title_edit.entity_id = q.id AND title_edit.key = 'title'
-        LEFT JOIN tv_seasons s ON s.id = q.id
-        LEFT JOIN tv_episodes ep ON ep.id = q.id
-        LEFT JOIN music_tracks t ON t.id = q.id
         LEFT JOIN review_issues f ON f.entity_id=q.id
     ), review_queue AS (
         SELECT r.*, CASE
@@ -459,12 +472,21 @@ const REVIEW_OPEN: &str = concat!(
                             WHERE id = x.album_id AND library_id = $1 OFFSET 0) e
         WHERE "#,
     edition_asks!("e.title"),
-    r#"
-    ), selected AS (
+    ")"
+);
+/// `selected` for all these items.
+const REVIEW_WAITING: &str = ", selected AS (
         SELECT q.*, q.id = ANY($4::uuid[]) AS part_conflict FROM catalog q
         WHERE $3::text IS NULL AND q.id IN (SELECT id FROM open)
-    )"#
-);
+    )";
+/// `selected` for the first of these items alone. Rows go by ID, so a page that
+/// these fill is the page of them all.
+const REVIEW_FRONT: &str = ",
+    front AS MATERIALIZED (SELECT id FROM open ORDER BY id LIMIT 2000),
+    selected AS (
+        SELECT q.*, q.id = ANY($4::uuid[]) AS part_conflict FROM catalog q
+        WHERE $3::text IS NULL AND q.id IN (SELECT id FROM front)
+    )";
 
 const DUPLICATE_KEYS: &str = r#",
     duplicate_keys AS MATERIALIZED (
@@ -568,7 +590,19 @@ async fn review_page(
         && item.is_none()
         && accepted.is_none()
         && !matches!(name, "all" | "matched" | "duplicates" | "seasons");
-    let selected = if open { REVIEW_OPEN } else { &searched };
+    let selected = if open {
+        format!("{REVIEW_OPEN}{REVIEW_WAITING}")
+    } else {
+        searched
+    };
+    let counts_only = match filter.part.as_deref() {
+        None => false,
+        Some("counts") => true,
+        Some(_) => return Err(invalid()),
+    };
+    let later = open && !counts_only && filter.later == Some(true);
+    let rows = limit(filter.limit).min(50);
+    let start = offset(filter.offset, None)?;
     // One pass finds the status of each item, for the counts and for the page.
     // An item that settles itself or was not found is counted there and in no
     // other place.
@@ -591,46 +625,85 @@ async fn review_page(
         None if chooses => "q.bucket IS NULL",
         None => "true",
     };
-    let summary = format!(
-        "{CATALOG}{selected}{ISSUES}{REVIEW_QUEUE}{duplicates}, buckets AS MATERIALIZED (
+    let buckets = |selected: &str, issues: &str| {
+        format!(
+            "{CATALOG}{selected}{issues}{REVIEW_QUEUE}{duplicates}, buckets AS MATERIALIZED (
             SELECT q.id, q.status, q.local_kind, q.review_group, {bucket} AS bucket,
                    coalesce(({scope}), false) AS scoped
             FROM review_queue q
-        ), tallies AS (
-            SELECT status, local_kind, CASE WHEN bucket IS NULL THEN review_group END AS review_group,
-                   bucket, scoped, count(*) AS count
-            FROM buckets GROUP BY 1, 2, 3, 4, 5
         ), page AS (
             SELECT q.id, q.bucket, row_number() OVER (ORDER BY {order}) AS place
             FROM buckets q WHERE q.scoped
                 AND ($7::text IS NULL OR q.local_kind = $7)
                 AND ($8::text IS NULL OR true) AND ({of_group})
             ORDER BY place LIMIT $5 OFFSET $6
+        )"
+        )
+    };
+    let mut front = None;
+    if later {
+        let first = format!(
+            "{} SELECT ARRAY(SELECT id FROM page ORDER BY place),
+                    ARRAY(SELECT bucket FROM page ORDER BY place)",
+            buckets(&format!("{REVIEW_OPEN}{REVIEW_FRONT}"), FRONT_ISSUES)
+        );
+        let found: (Vec<Uuid>, Vec<Option<String>>) = sqlx::query_as(sqlx::AssertSqlSafe(first))
+            .bind(id)
+            .bind(item)
+            .bind(search)
+            .bind(&conflicts)
+            .bind(rows)
+            .bind(start)
+            .bind(kind)
+            .bind(group)
+            .fetch_one(&mut *tx)
+            .await?;
+        // Fewer can have others behind them.
+        if found.0.len() as i64 == rows {
+            front = Some(found);
+        }
+    }
+    let summary = format!(
+        "{}, tallies AS (
+            SELECT status, local_kind, CASE WHEN bucket IS NULL THEN review_group END AS review_group,
+                   bucket, scoped, count(*) AS count
+            FROM buckets GROUP BY 1, 2, 3, 4, 5
         )
         SELECT (SELECT coalesce(jsonb_agg(t), '[]') FROM tallies t),
                ARRAY(SELECT id FROM page ORDER BY place),
-               ARRAY(SELECT bucket FROM page ORDER BY place)"
+               ARRAY(SELECT bucket FROM page ORDER BY place)",
+        buckets(&selected, ISSUES)
     );
-    let (sqlx::types::Json(tallies), ids, buckets) = sqlx::query_as::<
-        _,
-        (
-            sqlx::types::Json<Vec<Tally>>,
-            Vec<Uuid>,
-            Vec<Option<String>>,
-        ),
-    >(sqlx::AssertSqlSafe(summary))
-    .bind(id)
-    .bind(item)
-    .bind(search)
-    .bind(&conflicts)
-    .bind(limit(filter.limit).min(50))
-    .bind(offset(filter.offset, None)?)
-    .bind(kind)
-    .bind(group)
-    .fetch_one(&mut *tx)
-    .await?;
+    let counts_pending = front.is_some();
+    let (tallies, mut ids, mut buckets) = if let Some((ids, buckets)) = front {
+        (Vec::new(), ids, buckets)
+    } else {
+        let (sqlx::types::Json(tallies), ids, buckets) = sqlx::query_as::<
+            _,
+            (
+                sqlx::types::Json<Vec<Tally>>,
+                Vec<Uuid>,
+                Vec<Option<String>>,
+            ),
+        >(sqlx::AssertSqlSafe(summary))
+        .bind(id)
+        .bind(item)
+        .bind(search)
+        .bind(&conflicts)
+        .bind(rows)
+        .bind(start)
+        .bind(kind)
+        .bind(group)
+        .fetch_one(&mut *tx)
+        .await?;
+        (tallies, ids, buckets)
+    };
+    if counts_only {
+        ids.clear();
+        buckets.clear();
+    }
     let mut counts = ReviewCounts::default();
-    if open {
+    if open && !counts_pending {
         let items: i64 = sqlx::query_scalar(
             "SELECT coalesce(sum(items),0)::bigint FROM library_counts WHERE library_id=$1",
         )
@@ -773,7 +846,8 @@ async fn review_page(
         sure::describe(&pool, &mut rows).await?;
     }
     Ok(Json(ReviewPage {
-        counts,
+        counts: (!counts_pending).then_some(counts),
+        counts_pending: counts_pending.then_some(true),
         rows,
         batch: accepted,
     }))
