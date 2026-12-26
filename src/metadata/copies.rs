@@ -248,7 +248,7 @@ mod tests {
                          INSERT INTO entities(library_id,entity_key,title,sort_title,display_title,kind,available)
                          SELECT md5(CASE WHEN random()<0.5 THEN 'one' ELSE 'two' END)::uuid,
                                 step||'-'||n,'t',letters[1+floor(random()*8)::int]||n,'t',
-                                CASE WHEN random()<0.5 THEN 'album' ELSE 'artist' END,random()<0.8
+                                CASE WHEN random()<0.5 THEN 'movie' ELSE 'artist' END,random()<0.8
                          FROM generate_series(1,3) n;
                      END CASE;
                  END LOOP;
