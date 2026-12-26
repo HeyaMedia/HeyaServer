@@ -4,7 +4,7 @@
 # backend-production` calls it from the workspace root.
 #
 # It applies new migrations to that database when it starts. The server on the
-# NAS then does not start again until it has the same ones.
+# NAS goes on with them, so they must leave its version working.
 set -eu
 cd "$(dirname "$0")/../.."
 root=$PWD
@@ -32,7 +32,7 @@ forward() {
     child=
     trap '[ -z "$child" ] || kill "$child" 2>/dev/null; exit 0' TERM INT
     while :; do
-        on_nas port-forward --address 127.0.0.1 deploy/heya-server "$port:5432" >/dev/null 2>&1 &
+        on_nas port-forward --address 127.0.0.1 deploy/heya-postgres "$port:5432" >/dev/null 2>&1 &
         child=$!
         wait "$child" || true
         sleep 2
@@ -54,7 +54,7 @@ done
 # came later. The rows name them, so the disks there need no search.
 old=$root/.data/metadata
 records() {
-    on_nas exec deploy/heya-server -c postgres -- psql -U heya -d heya -XAtc \
+    on_nas exec deploy/heya-postgres -- psql -U heya -d heya -XAtc \
         'SELECT document_key FROM entity_metadata WHERE document_key IS NOT NULL' \
         </dev/null | LC_ALL=C sort -u >"$data/records.wanted"
     LC_ALL=C comm -23 "$data/records.wanted" "$data/records.here" >"$data/records.missing"
@@ -90,7 +90,8 @@ export HEYA_DEVELOPMENT_RECORDS="$old"
 HEYA_DEVELOPMENT_MIGRATIONS=$(git -C backend ls-tree --name-only HEAD migrations/ |
     sed -nE 's#^migrations/0*([0-9]+)_.*#\1#p' | sort -n | tail -n 1)
 export HEYA_DEVELOPMENT_MIGRATIONS
-# The server on the NAS holds up to 80 of 100 connections.
+# The server on the NAS holds up to 80 of 200 connections, and two run while it
+# is updated.
 export HEYA_DB_MAX_CONNS=4 HEYA_DB_PAGE_CONNS=4
 export CARGO_BUILD_JOBS=4
 nice -n 10 sh metadata/scripts/dev "$root/metadata/Cargo.toml" "$root/target" \

@@ -39,6 +39,21 @@ Mount `/var/lib/heya` with write access for user 10001. Publish the port only on
 Run `worker` and `cron` separately or pass `serve --worker --cron`. Disable the image HTTP health check for non-HTTP roles.
 Use one scheduler. Give every worker the same read-only media paths and access to required shared data.
 
+### Update without a gap
+
+The old server can answer until the new one is ready. Both then run for a moment on one database and one data directory.
+
+1. Run `heya migrate` of the new version while the old server serves. It accepts a database that is newer than itself.
+2. Start the new server. Send it requests once `/health/ready` answers 200.
+3. Stop the old server with SIGTERM. It hands back its jobs and ends within 20 seconds. Clients connect again.
+
+- **Connections:** PostgreSQL must allow those of both servers together, 160 with the default limits.
+- **Migrations:** a migration must leave the version before it working. Add tables and columns first. Remove or rename what the old version uses one version later.
+- **Jobs and schedules:** locks in the database keep two workers and two schedulers from doing the same work.
+- **Rooms:** everyone in a room shows as away until they are connected to the new server.
+
+Never run two PostgreSQL servers on one data directory. In containers, `postmaster.pid` does not prevent it, because PostgreSQL is process 1 in each.
+
 ### Work at the server
 
 These commands need the database and no sign-in. Each change appears in the activity list as `command line`, with no account.
