@@ -439,7 +439,7 @@ pub(crate) async fn missing_rows(
 // Runs into lists.
 
 /// Where a run puts a list.
-#[derive(Deserialize, JsonSchema, Clone, Debug)]
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "ImportTarget")]
 pub(crate) enum Target {

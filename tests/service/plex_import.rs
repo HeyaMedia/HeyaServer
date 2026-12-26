@@ -73,6 +73,8 @@ struct Plex {
     /// Where it listens, and the machine ID it gives when it is another.
     port: u16,
     machine: Option<&'static str>,
+    /// The entries of this list are not answered while it is set.
+    hold: Option<u32>,
     /// What plex.tv lists, when not just this server.
     offers: Option<Value>,
 }
@@ -227,6 +229,9 @@ async fn items(
     Path(id): Path<u32>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    while shared.lock().unwrap().hold == Some(id) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let mut plex = shared.lock().unwrap();
     if let Some(refused) = refusal(&plex, &headers) {
         return refused;
@@ -1899,4 +1904,162 @@ async fn plex_reads_the_songs_once_for_a_run() {
         async || (here(&db, late).await == ["Song 9"]).then_some(()),
     )
     .await;
+
+    // A server that is killed goes on with an import, says of a preview that it
+    // was interrupted, and leaves alone what the person stopped.
+    let start = async |api: &Api<'_>, body: Value| {
+        api.request(Method::POST, "/v1/services/plex/runs", Some(&body), 202)
+            .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let held_at = async |api: &Api<'_>, run: &str| {
+        let path = format!("/v1/services/plex/runs/{run}");
+        eventually("the third list is read", async || {
+            (api.get(&path).await["lists"][2]["state"] == "reading").then_some(())
+        })
+        .await;
+    };
+    let ended = async |api: &Api<'_>, run: &str| {
+        let path = format!("/v1/services/plex/runs/{run}");
+        eventually("run finished", async || {
+            let run = api.get(&path).await;
+            (run["state"] != "running").then_some(run)
+        })
+        .await
+    };
+    let five = || -> Vec<Value> { (1..=5).map(|list| new_list(list, Uuid::now_v7())).collect() };
+    let lists_here = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM lists")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let row = async || -> (String, Option<String>, i32) {
+        sqlx::query_as("SELECT state,error,starts FROM account_imports WHERE source='plex_lists'")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let before = lists_here().await;
+
+    shared.lock().unwrap().hold = Some(3);
+    let run = start(&api, json!({"preview": false, "lists": five()})).await;
+    held_at(&api, &run).await;
+    drop(api);
+    drop(owner);
+    drop(server);
+    shared.lock().unwrap().hold = None;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &listener_login).await;
+    let done = ended(&api, &run).await;
+    assert_eq!(done["state"], "done", "{done}");
+    for list in done["lists"].as_array().unwrap() {
+        assert_eq!(list["state"], "done", "{done}");
+        // One song was renamed above.
+        assert_eq!(list["found"], 4, "{done}");
+        assert!(list["list_id"].is_string(), "{done}");
+    }
+    assert_eq!(lists_here().await, before + 5);
+    assert_eq!(row().await.0, "done");
+
+    shared.lock().unwrap().hold = Some(3);
+    let lists: Vec<Value> = (1..=5)
+        .map(|list| json!({"remote_id": list.to_string()}))
+        .collect();
+    let run = start(&api, json!({"preview": true, "lists": lists})).await;
+    held_at(&api, &run).await;
+    drop(api);
+    drop(server);
+    shared.lock().unwrap().hold = None;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &listener_login).await;
+    let gone = ended(&api, &run).await;
+    assert_eq!(gone["state"], "failed", "{gone}");
+    assert_eq!(gone["lists"][0]["error"], "interrupted", "{gone}");
+
+    shared.lock().unwrap().hold = Some(3);
+    let run = start(&api, json!({"preview": false, "lists": five()})).await;
+    held_at(&api, &run).await;
+    let stop = format!("/v1/services/plex/runs/{run}/stop");
+    api.request(Method::POST, &stop, None, 200).await;
+    drop(api);
+    server.stop().await;
+    let stopped_with = lists_here().await;
+    shared.lock().unwrap().hold = None;
+    let server = service.start("serve").await;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert_eq!(row().await.0, "stopped");
+    assert_eq!(lists_here().await, stopped_with);
+    server.stop().await;
+
+    // Killed after a list was written and before the run kept that: the next
+    // server writes the same list again, not a second one.
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &listener_login).await;
+    let count = async |table: &str| -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let (lists_before, items_before) = (count("lists").await, count("list_items").await);
+    shared.lock().unwrap().hold = Some(8);
+    let lists: Vec<Value> = (6..=10)
+        .map(|list| new_list(list, Uuid::now_v7()))
+        .collect();
+    let run = start(&api, json!({"preview": false, "lists": lists})).await;
+    held_at(&api, &run).await;
+    let mut blocked = db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE account_imports IN EXCLUSIVE MODE")
+        .execute(&mut *blocked)
+        .await
+        .unwrap();
+    shared.lock().unwrap().hold = None;
+    eventually(
+        "the list is written and the run waits to keep it",
+        async || {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks
+             WHERE NOT granted AND relation='account_imports'::regclass",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            (waiting > 0 && count("lists").await == lists_before + 3).then_some(())
+        },
+    )
+    .await;
+    drop(api);
+    drop(server);
+    // The statement that waits would still be kept by the database.
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_locks
+         WHERE NOT granted AND relation='account_imports'::regclass",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    blocked.rollback().await.unwrap();
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &listener_login).await;
+    let done = ended(&api, &run).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(count("lists").await, lists_before + 5);
+    assert_eq!(count("list_items").await, items_before + 5 * 4);
+
+    // A row that cannot be read is ended, and does not stop the others.
+    sqlx::query(
+        "UPDATE account_imports SET state='running',starts=0,place='{\"x\":1}'
+         WHERE source='plex_lists'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    eventually("the unreadable row is ended", async || {
+        (row().await.1.as_deref() == Some("interrupted")).then_some(())
+    })
+    .await;
+    server.stop().await;
 }

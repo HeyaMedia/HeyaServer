@@ -9,9 +9,14 @@ use tokio_util::sync::CancellationToken;
 
 /// Starts without any progress, after which an import is given up, so that one
 /// that brings the server down does not do so for ever.
-const STARTS: i32 = 5;
+pub(crate) const STARTS: i32 = 5;
 /// The pause after a failed try, by the number of tries without progress.
 const PAUSES: [u64; 4] = [5, 60, 300, 900];
+
+/// The pause after this many tries without progress.
+pub(crate) fn pause(tries: i32) -> Duration {
+    Duration::from_secs(PAUSES[(tries.max(1) as usize - 1).min(PAUSES.len() - 1)])
+}
 /// How long a stopping server waits for its runs to let go.
 const LET_GO: Duration = Duration::from_millis(1500);
 /// How often the running rows without a runner here are tried again.
@@ -73,14 +78,19 @@ pub(super) async fn read(
     account: Uuid,
     device: &str,
 ) -> sqlx::Result<Option<Import>> {
-    let row: Option<(String, Option<String>, sqlx::types::Json<Tally>)> = sqlx::query_as(
-        "SELECT state,error,counts FROM account_imports WHERE account_id=$1 AND source=$2",
-    )
-    .bind(account)
-    .bind(row_name(device))
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|(state, error, sqlx::types::Json(tally))| Import {
+    let row: Option<(String, Option<String>, sqlx::types::Json<serde_json::Value>)> =
+        sqlx::query_as(
+            "SELECT state,error,counts FROM account_imports WHERE account_id=$1 AND source=$2",
+        )
+        .bind(account)
+        .bind(row_name(device))
+        .fetch_optional(pool)
+        .await?;
+    let row = row.map(|(state, error, counts)| {
+        let tally: Tally = serde_json::from_value(counts.0).unwrap_or_default();
+        (state, error, tally)
+    });
+    Ok(row.map(|(state, error, tally)| Import {
         state: match state.as_str() {
             "running" => State::Running,
             "done" => State::Done,
@@ -129,7 +139,7 @@ pub(super) async fn resume(pool: &PgPool, stop: CancellationToken) {
     let _ = tokio::time::timeout(LET_GO, gone).await;
 }
 
-async fn take_up(pool: &PgPool) -> sqlx::Result<()> {
+async fn take_up(pool: &PgPool) -> anyhow::Result<()> {
     let rows: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
         "SELECT account_id,source,id FROM account_imports
          WHERE state='running' AND source=ANY($1)",
@@ -142,11 +152,65 @@ async fn take_up(pool: &PgPool) -> sqlx::Result<()> {
             spawn(pool.clone(), account, row, id);
         }
     }
+    crate::services::runs::take_up(pool).await?;
     Ok(())
 }
 
 fn here() -> std::sync::MutexGuard<'static, HashSet<Uuid>> {
     HERE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The server is stopping: runs let go.
+pub(crate) fn stopping() -> &'static CancellationToken {
+    &STOP
+}
+
+/// Take note of a run here, which a stopping server waits for. False if it has
+/// a task already.
+pub(crate) fn enter(id: Uuid) -> bool {
+    here().insert(id)
+}
+
+/// Whether a task here has this run.
+pub(crate) fn entered(id: Uuid) -> bool {
+    here().contains(&id)
+}
+
+pub(crate) fn leave(id: Uuid) {
+    here().remove(&id);
+}
+
+/// The connection that holds the lock of a run, unless another one runs it.
+pub(crate) async fn lock(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<PgConnection>> {
+    let mut lock = PgConnection::connect_with(&pool.connect_options()).await?;
+    let held: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtextextended('heya.import.'||$1::text,0))",
+    )
+    .bind(id)
+    .fetch_one(&mut lock)
+    .await?;
+    Ok(held.then_some(lock))
+}
+
+/// Count a try. `None` when the row is no longer this run's.
+pub(crate) async fn count_try(lock: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<i32>> {
+    sqlx::query_scalar(
+        "UPDATE account_imports SET starts=starts+1 WHERE id=$1 AND state='running'
+         RETURNING starts",
+    )
+    .bind(id)
+    .fetch_optional(lock)
+    .await
+}
+
+/// An ordered stop says nothing about the import.
+pub(crate) async fn uncount(pool: &PgPool, id: Uuid) {
+    let uncount = sqlx::query(
+        "UPDATE account_imports SET starts=greatest(starts-1,0) WHERE id=$1 AND state='running'",
+    )
+    .bind(id)
+    .execute(pool);
+    let _ = tokio::time::timeout(Duration::from_secs(1), uncount).await;
 }
 
 fn spawn(pool: PgPool, account: Uuid, source: &'static str, id: Uuid) {
@@ -169,7 +233,7 @@ fn spawn(pool: PgPool, account: Uuid, source: &'static str, id: Uuid) {
     });
 }
 
-async fn end(pool: &PgPool, id: Uuid, error: Option<&str>) -> sqlx::Result<()> {
+pub(crate) async fn end(pool: &PgPool, id: Uuid, error: Option<&str>) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE account_imports SET state=CASE WHEN $2::text IS NULL THEN 'done' ELSE 'failed' END,
              error=$2,place=NULL,updated_at=now()
@@ -183,29 +247,15 @@ async fn end(pool: &PgPool, id: Uuid, error: Option<&str>) -> sqlx::Result<()> {
 }
 
 async fn run(pool: &PgPool, account: Uuid, source: &str, id: Uuid) -> Result<()> {
-    let options = pool.connect_options();
-    let mut lock = tokio::select! {
+    let held = tokio::select! {
         () = STOP.cancelled() => return Ok(()),
-        lock = PgConnection::connect_with(&options) => lock?,
+        held = lock(pool, id) => held?,
     };
-    let held: bool = sqlx::query_scalar(
-        "SELECT pg_try_advisory_lock(hashtextextended('heya.import.'||$1::text,0))",
-    )
-    .bind(id)
-    .fetch_one(&mut lock)
-    .await?;
-    if !held {
+    let Some(mut lock) = held else {
         return Ok(());
-    }
+    };
     loop {
-        let Some(tries) = sqlx::query_scalar::<_, i32>(
-            "UPDATE account_imports SET starts=starts+1 WHERE id=$1 AND state='running'
-             RETURNING starts",
-        )
-        .bind(id)
-        .fetch_optional(&mut lock)
-        .await?
-        else {
+        let Some(tries) = count_try(&mut lock, id).await? else {
             return Ok(());
         };
         if tries > STARTS {
@@ -219,14 +269,7 @@ async fn run(pool: &PgPool, account: Uuid, source: &str, id: Uuid) -> Result<()>
         };
         let Some(read) = read else {
             drop(lock);
-            // An ordered stop says nothing about the import.
-            let uncount = sqlx::query(
-                "UPDATE account_imports SET starts=greatest(starts-1,0)
-                 WHERE id=$1 AND state='running'",
-            )
-            .bind(id)
-            .execute(pool);
-            let _ = tokio::time::timeout(Duration::from_secs(1), uncount).await;
+            uncount(pool, id).await;
             return Ok(());
         };
         let error = match read {
@@ -249,11 +292,11 @@ async fn run(pool: &PgPool, account: Uuid, source: &str, id: Uuid) -> Result<()>
             return Ok(());
         }
         // Progress has set the count back, to 0: the shortest pause.
-        let pause = PAUSES[(tried.max(1) as usize - 1).min(PAUSES.len() - 1)];
-        tracing::warn!(%error, source, pause, "history import tries again");
+        let pause = pause(tried);
+        tracing::warn!(%error, source, ?pause, "history import tries again");
         tokio::select! {
             () = STOP.cancelled() => return Ok(()),
-            () = tokio::time::sleep(Duration::from_secs(pause)) => {}
+            () = tokio::time::sleep(pause) => {}
         }
     }
 }
@@ -295,14 +338,19 @@ async fn pages(
         .iter()
         .find(|(row, _)| *row == source)
         .map_or(LISTENBRAINZ, |(_, device)| device);
-    let (sqlx::types::Json(mut tally), place): (
-        sqlx::types::Json<Tally>,
-        Option<sqlx::types::Json<Pages>>,
-    ) = sqlx::query_as("SELECT counts,place FROM account_imports WHERE id=$1")
-        .bind(id)
-        .fetch_one(&mut *lock)
-        .await?;
-    let mut pages = place.map_or_else(Pages::new, |place| place.0);
+    // As text: a row that this version cannot read ends the run, and is not
+    // taken for a database that is away.
+    let (counts, place): (String, Option<String>) =
+        sqlx::query_as("SELECT counts::text,place::text FROM account_imports WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut *lock)
+            .await?;
+    let unreadable = |_| Stop("interrupted");
+    let mut tally: Tally = serde_json::from_str(&counts).map_err(unreadable)?;
+    let mut pages = match place {
+        Some(place) => serde_json::from_str(&place).map_err(unreadable)?,
+        None => Pages::new(),
+    };
     let mut catalog = None;
     loop {
         let (entries, total) = match from(pool, account, source).await? {

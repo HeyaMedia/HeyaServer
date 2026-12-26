@@ -8,7 +8,7 @@ use std::{
 };
 
 mod pages;
-mod runs;
+pub(crate) mod runs;
 pub(super) use pages::Entry;
 use pages::{Pages, Song as Told};
 

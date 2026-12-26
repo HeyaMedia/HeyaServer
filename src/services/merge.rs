@@ -14,7 +14,7 @@ use super::{
 /// quarter of the list.
 const MAX_REMOVED: usize = 20;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum State {
     Found,
     Unsure,
@@ -51,7 +51,7 @@ impl State {
 }
 
 /// One entry of the other side and what became of it here.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Item {
     pub(crate) entry: Entry,
     /// Null while missing. A title that was deleted here leaves a found item

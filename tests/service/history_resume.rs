@@ -200,6 +200,14 @@ async fn history_import_goes_on_after_a_kill() {
     let given_up = finished(&api, "failed").await;
     assert_eq!(given_up["error"], "interrupted", "{given_up}");
 
+    // A place that this version cannot read ends the run, and no other way.
+    let row = "UPDATE account_imports SET state='running',starts=0,place='{\"x\":1}'
+        WHERE source='listenbrainz'
+        AND account_id=(SELECT id FROM accounts WHERE username='broken')";
+    sqlx::query(row).execute(&db).await.unwrap();
+    let unreadable = finished(&api, "failed").await;
+    assert_eq!(unreadable["error"], "interrupted", "{unreadable}");
+
     // Unlinked while it runs: it ends with that reason.
     gate.send(false).unwrap();
     api.request(Method::POST, IMPORT, None, 202).await;

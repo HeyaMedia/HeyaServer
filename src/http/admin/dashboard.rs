@@ -110,7 +110,8 @@ struct RunningImport {
     username: String,
     #[schemars(extend("enum" = ["listenbrainz","lastfm","plex_lists","plex_plays"]))]
     source: String,
-    /// Listens the service reports. Null until it answers.
+    /// Listens the service reports, or the lists of a Plex list import. Null
+    /// until it is known.
     total: Option<i64>,
     read: i64,
     added: i64,

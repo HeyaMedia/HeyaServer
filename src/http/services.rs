@@ -141,7 +141,7 @@ async fn disconnect(
     SignedIn(session): SignedIn,
     State(pool): State<PgPool>,
 ) -> Result<StatusCode, ApiError> {
-    runs::forget(session.user);
+    runs::forget(&pool, session.user).await.map_err(database)?;
     connect::disconnect(&pool, session.user)
         .await
         .map_err(database)?;
@@ -341,11 +341,13 @@ async fn read_run(
 
 async fn stop_run(
     SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
     Path(path): Path<RunPath>,
 ) -> Result<Json<runs::View>, ApiError> {
-    runs::stop(session.user, path.run)
+    runs::stop(&pool, session.user, path.run)
+        .await
         .map(Json)
-        .map_err(|stop| failed(stop.into()))
+        .map_err(failed)
 }
 
 #[derive(Deserialize, JsonSchema)]

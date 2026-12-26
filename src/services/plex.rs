@@ -560,14 +560,27 @@ pub(crate) struct Playlist {
     pub(crate) changed_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Clone, Debug, Default)]
+/// Named, so that serde does not take it as borrowed.
+pub(crate) type Kind = &'static str;
+
+/// A stored kind, as one that an entry can have.
+fn kind<'de, D: serde::Deserializer<'de>>(from: D) -> Result<&'static str, D::Error> {
+    let kind = <String as serde::Deserialize>::deserialize(from)?;
+    Ok(["track", "movie", "episode"]
+        .into_iter()
+        .find(|known| *known == kind)
+        .unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Entry {
     /// The title there.
     pub(crate) item: String,
     /// The place in the list there. A smart list has none.
     pub(crate) entry: Option<String>,
     /// `track`, `movie` or `episode`.
-    pub(crate) kind: &'static str,
+    #[serde(deserialize_with = "kind")]
+    pub(crate) kind: Kind,
     pub(crate) title: String,
     /// The artist of a song, the show of an episode.
     pub(crate) artist: String,
