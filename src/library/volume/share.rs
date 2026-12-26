@@ -50,6 +50,12 @@ fn stat(entry: &smb::Entry) -> Stat {
         modified_ns: entry.modified_ns.unwrap_or_default(),
         changed_ns: entry.changed_ns,
         created_ns: entry.created_ns,
+        // Samba gives the oldest time that it knows. When that is the time of
+        // change, it says nothing about the arrival: other programs set it to
+        // the day of release.
+        arrived_ns: entry
+            .created_ns
+            .filter(|_| entry.created_ns != entry.modified_ns),
         file_id: entry.file_id.filter(|&id| id != 0),
         device: None,
     }
@@ -312,10 +318,14 @@ mod tests {
                 modified_ns: 1_700_000_000_000_000_000,
                 changed_ns: Some(42),
                 created_ns: Some(1_600_000_000_000_000_000),
+                arrived_ns: Some(1_600_000_000_000_000_000),
                 file_id: Some(7),
                 device: None,
             }
         );
+        let mut oldest = entry("oldest", false, false, None);
+        oldest.modified_ns = oldest.created_ns;
+        assert_eq!(stat(&oldest).arrived_ns, None);
         assert_eq!(stat(&entry("TV", true, false, None)).kind, Kind::Directory);
         assert_eq!(stat(&entry("link", true, true, None)).kind, Kind::Symlink);
         assert_eq!(stat(&entry("zero", false, false, Some(0))).file_id, None);

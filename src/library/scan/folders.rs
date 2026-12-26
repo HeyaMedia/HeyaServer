@@ -1104,6 +1104,7 @@ mod tests {
                     modified_ns: 0,
                     changed_ns: None,
                     created_ns: None,
+                    arrived_ns: None,
                     file_id: None,
                     device: None,
                 })
@@ -1575,6 +1576,26 @@ mod tests {
         assert_eq!(tokio::time::timeout(look, claim(3)).await??, (1, 0));
         episode(&folder, "Gamma", 1);
         assert_eq!(tokio::time::timeout(look, claim(4)).await??, (1, 0));
+        // Another file under the name of a video is another video. Details that
+        // are written anew are the same file as before.
+        let nfo = folder.join("Alpha/tvshow.nfo");
+        fs::write(&nfo, "<tvshow/>")?;
+        assert_eq!(tokio::time::timeout(look, claim(5)).await??, (1, 0));
+        let details = "SELECT id FROM library_files WHERE path='Alpha/tvshow.nfo'";
+        let before: Uuid = sqlx::query_scalar(details).fetch_one(&pool).await?;
+        let fresh = folder.join("Alpha/.heya-1.part");
+        fs::write(&fresh, "<tvshow><title>Alpha</title></tvshow>")?;
+        fs::rename(&fresh, &nfo)?;
+        assert_eq!(tokio::time::timeout(look, claim(6)).await??.0, 0);
+        let after: Vec<Uuid> = sqlx::query_scalar(details).fetch_all(&pool).await?;
+        assert_eq!(after, [before]);
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT size_bytes FROM library_files WHERE path='Alpha/tvshow.nfo' AND status='ok'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(kept, 37);
+
         let saved: Vec<String> = sqlx::query_scalar(
             "SELECT branch_fingerprint FROM scan_checkpoints WHERE branch_path=''",
         )

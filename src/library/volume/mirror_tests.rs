@@ -206,6 +206,7 @@ fn a_file_is_the_saved_one_by_inode_size_and_time() {
         changed_ns: Some(1),
         // Another creation time than the server keeps.
         created_ns: Some(123),
+        arrived_ns: Some(123),
         // The inode alone, without the word that the server puts above it.
         file_id: Some(7),
         device: Some(3),
@@ -351,6 +352,11 @@ async fn saved_files_are_answered_without_the_server() {
     let listed = scan.list(Path::new("a")).await.unwrap();
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].stat, Some(stat));
+    // The arrival is what the disk knows, not the old time that the share gives.
+    let disk = local::stat(&fs::metadata(right.path().join("a/one.mkv")).unwrap()).unwrap();
+    assert_eq!(stat.created_ns, Some(1_000));
+    assert_eq!(stat.arrived_ns, disk.created_ns);
+    assert!(stat.arrived_ns > stat.created_ns);
     // What the folder cannot answer needs the server.
     for result in [
         play.stat(Path::new("a/missing.mkv")).await.map(|_| ()),

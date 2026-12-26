@@ -449,35 +449,59 @@ pub(super) async fn replace_links(
     .bind(editions)
     .fetch_one(&mut *conn)
     .await?;
-    date_titles(conn, files).await?;
+    date_titles(conn, files, false).await?;
     Ok(changed)
 }
 
 /// Give the titles of these files the day on which the first file came to the
 /// storage, instead of the day on which Heya found it. A date only goes back,
-/// so a better copy does not make an old title new.
+/// so a better copy does not make an old title new. `afresh` is for files whose
+/// arrival was not known: the date of the title may then go forward, up to the
+/// day on which Heya found it, which its ID holds.
 pub(in crate::library) async fn date_titles(
     conn: &mut PgConnection,
     files: &[Uuid],
+    afresh: bool,
 ) -> sqlx::Result<()> {
-    sqlx::query(
-        "WITH came AS (
-             SELECT ef.entity_id AS id,min(f.created_at) AS at
-             FROM library_files f JOIN entity_files ef ON ef.file_id=f.id
-             WHERE f.id=ANY($1) AND f.class='primary' AND f.created_at IS NOT NULL GROUP BY 1
-         ), own AS (
-             UPDATE entities e SET added_at=c.at FROM came c WHERE e.id=c.id AND e.added_at>c.at
-             RETURNING e.parent_id,e.added_at
-         ), above AS (
-             UPDATE entities e SET added_at=c.at
-             FROM (SELECT parent_id AS id,min(added_at) AS at FROM own GROUP BY 1) c
-             WHERE e.id=c.id AND e.added_at>c.at RETURNING e.parent_id,e.added_at
-         ) UPDATE entities e SET added_at=c.at
-           FROM (SELECT parent_id AS id,min(added_at) AS at FROM above GROUP BY 1) c
-           WHERE e.id=c.id AND e.added_at>c.at",
+    let mut above: Vec<Uuid> = sqlx::query_scalar(
+        "WITH title AS MATERIALIZED (
+             SELECT DISTINCT ef.entity_id AS id FROM library_files f
+             JOIN entity_files ef ON ef.file_id=f.id
+             WHERE f.id=ANY($1) AND f.class='primary' AND f.arrived_at IS NOT NULL
+         ), came AS MATERIALIZED (
+             SELECT t.id,(SELECT min(f.arrived_at) FROM entity_files ef
+                 JOIN library_files f ON f.id=ef.file_id
+                 WHERE ef.entity_id=t.id AND f.class='primary') AS at FROM title t
+         ), dated AS (
+             UPDATE entities e SET added_at=least(c.at,uuid_extract_timestamp(e.id))
+             FROM came c WHERE e.id=c.id AND (e.added_at>c.at
+                 OR ($2 AND e.added_at<>least(c.at,uuid_extract_timestamp(e.id))))
+         )
+         SELECT DISTINCT e.parent_id FROM entities e JOIN title t ON t.id=e.id
+         WHERE e.parent_id IS NOT NULL",
     )
     .bind(files)
-    .execute(conn)
+    .bind(afresh)
+    .fetch_all(&mut *conn)
     .await?;
+    // A season and its series, or an album and its artist.
+    while !above.is_empty() {
+        above = sqlx::query_scalar(
+            "WITH came AS MATERIALIZED (
+                 SELECT p.id,(SELECT min(e.added_at) FROM entities e WHERE e.parent_id=p.id) AS at
+                 FROM unnest($1::uuid[]) p(id)
+             ), dated AS (
+                 UPDATE entities e SET added_at=least(c.at,uuid_extract_timestamp(e.id))
+                 FROM came c WHERE e.id=c.id AND (e.added_at>c.at
+                     OR ($2 AND e.added_at<>least(c.at,uuid_extract_timestamp(e.id))))
+             )
+             SELECT DISTINCT e.parent_id FROM entities e JOIN came c ON c.id=e.id
+             WHERE e.parent_id IS NOT NULL",
+        )
+        .bind(&above)
+        .bind(afresh)
+        .fetch_all(&mut *conn)
+        .await?;
+    }
     Ok(())
 }

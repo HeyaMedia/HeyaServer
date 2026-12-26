@@ -284,7 +284,7 @@ async fn a_title_arrives_with_its_file_and_a_season_has_a_number() {
 
     // Files and titles from before Heya kept the arrival get it with a scan.
     let known: i64 = sqlx::query_scalar(
-        "WITH files AS (UPDATE library_files SET created_at=NULL RETURNING 1)
+        "WITH files AS (UPDATE library_files SET arrived_at=NULL RETURNING 1)
          , titles AS (UPDATE entities SET added_at=now()+interval '1 day' RETURNING 1)
          SELECT count(*) FROM titles",
     )
@@ -294,13 +294,44 @@ async fn a_title_arrives_with_its_file_and_a_season_has_a_number() {
     assert_eq!(known, 3);
     service.cli(&["library", "scan", "tv"]).await;
     let (dated, late): (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM library_files WHERE created_at<=now()),
+        "SELECT (SELECT count(*) FROM library_files WHERE arrived_at<=now()),
                 (SELECT count(*) FROM entities WHERE added_at>now())",
     )
     .fetch_one(&db)
     .await
     .unwrap();
     assert_eq!((dated, late), (1, 0));
+
+    // Another program sets the change to the day of airing. That is no arrival,
+    // and a title that was dated by it goes forward again. macOS moves the
+    // birth of the file along with an older change.
+    if cfg!(target_os = "linux") {
+        let aired = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(season.join("Aoi (2020) - S01E01.mkv"))
+            .unwrap()
+            .set_modified(aired)
+            .unwrap();
+    }
+    sqlx::query("UPDATE entities SET added_at='1970-01-02'")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE library_files SET arrived_at=NULL")
+        .execute(&db)
+        .await
+        .unwrap();
+    service.cli(&["library", "scan", "tv"]).await;
+    service.cli(&["library", "scan", "tv"]).await;
+    let old: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM entities WHERE added_at<now()-interval '1 day')
+              + (SELECT count(*) FROM library_files WHERE arrived_at<now()-interval '1 day')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(old, 0);
 
     for (season, repeats) in [
         ("86 Eighty-Six (2021)", true),

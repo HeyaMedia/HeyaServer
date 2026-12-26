@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use chrono::Datelike;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,8 +35,8 @@ pub struct File {
     pub asset: Option<&'static str>,
     pub size_bytes: i64,
     pub modified_ns: i64,
-    /// When the storage made the file, where it says so.
-    pub created_ns: Option<i64>,
+    /// When the file came to the storage, where that is known.
+    pub arrived_ns: Option<i64>,
     pub stamp: String,
     pub object_key: Option<String>,
 }
@@ -307,8 +308,15 @@ fn observe_file(
         asset,
         size_bytes: stat.size.try_into()?,
         modified_ns: stat.modified_ns,
-        created_ns: stat.created_ns.filter(|&ns| ns > 0),
+        arrived_ns: stat.arrived_ns.filter(|&ns| can_be_true(ns)),
     })
+}
+
+/// Whether a file can have come at this time. A clock that was not set gives a
+/// day near 1970 or 1980, and one that is wrong can give the future.
+fn can_be_true(ns: i64) -> bool {
+    let arrived = modified_at(ns);
+    arrived.year() > 1980 && arrived <= chrono::Utc::now() + chrono::TimeDelta::days(1)
 }
 
 fn relative_path(relative: &Path) -> Result<String> {
@@ -1274,6 +1282,7 @@ mod tests {
             modified_ns: 0,
             changed_ns: None,
             created_ns: None,
+            arrived_ns: None,
             file_id: (id != 0).then_some(id),
             device: None,
         }

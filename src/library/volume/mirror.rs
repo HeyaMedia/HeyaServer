@@ -178,6 +178,7 @@ impl Saved {
             modified_ns: self.modified_ns,
             changed_ns: None,
             created_ns: (self.created_ns != 0).then_some(self.created_ns),
+            arrived_ns: None,
             file_id: Some(self.file_id),
             device: None,
         }
@@ -321,7 +322,12 @@ pub(super) fn prove(folder: &Path, saved: &[Witness]) -> Result<Found, Refused> 
         if file.unchanged(&disk) {
             same += 1;
             let word = file.file_id >> 32;
-            if as_share(&meta, word) == Some(file.stat()) {
+            // The disk knows the arrival, and a saved row does not hold it.
+            let shown = as_share(&meta, word).map(|stat| Stat {
+                arrived_ns: None,
+                ..stat
+            });
+            if shown == Some(file.stat()) {
                 *words.entry(word).or_default() += 1;
             } else {
                 unlike += 1;
@@ -614,7 +620,10 @@ impl Mirror {
     /// identity.
     fn told(&self, row: Option<&Witness>, disk: &Stat, translated: Option<Stat>) -> Option<Stat> {
         if let Some(stat) = row.and_then(|row| known(self.share.as_ref(), row, disk)) {
-            return Some(stat);
+            return Some(Stat {
+                arrived_ns: disk.arrived_ns,
+                ..stat
+            });
         }
         let mut stat = translated?;
         if let Some(saved) = row

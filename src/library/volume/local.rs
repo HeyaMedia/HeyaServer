@@ -117,6 +117,7 @@ pub(super) fn stat(meta: &fs::Metadata) -> io::Result<Stat> {
         modified_ns,
         changed_ns,
         created_ns,
+        arrived_ns: created_ns,
         file_id,
         device,
     })

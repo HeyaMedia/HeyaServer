@@ -240,6 +240,7 @@ mod tests {
             modified_ns: 1,
             changed_ns: None,
             created_ns: None,
+            arrived_ns: None,
             file_id: Some(1),
             device: None,
         }
