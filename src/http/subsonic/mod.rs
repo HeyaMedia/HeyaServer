@@ -33,9 +33,6 @@ use session::Caller;
 pub(super) const SWITCH: Switch = Switch {
     setting: "subsonic_api",
     app: "subsonic",
-    // What has to be done and tried before anybody can turn the API on. Take a
-    // line out when it is. Tests set the value in their own database.
-    missing: &[],
 };
 
 /// The calls below `/rest/` while the setting is on, and `others` for the rest.

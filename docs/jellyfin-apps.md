@@ -1,7 +1,10 @@
 # Jellyfin apps
 
 Apps made for Jellyfin can show and play the films, series and music in Heya.
-This is not ready. Heya does not let an administrator turn it on yet.
+It is off until an administrator turns it on under Administration, Network.
+Then sign in from the app with the address of the server and a Heya account.
+
+Not every app was tried. See [the apps that were](#apps-that-were-tried).
 
 ## What works
 

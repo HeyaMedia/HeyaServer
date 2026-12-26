@@ -75,6 +75,8 @@ mod missing_films;
 mod music_people;
 #[path = "service/namesake_moves.rs"]
 mod namesake_moves;
+#[path = "service/network.rs"]
+mod network;
 #[path = "service/person_redirect.rs"]
 mod person_redirect;
 #[path = "service/play_audio.rs"]

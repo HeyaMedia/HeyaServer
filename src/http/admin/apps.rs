@@ -1,7 +1,6 @@
 //! The APIs for apps of other servers.
 
 use aide::axum::routing::ApiMethodRouter;
-use axum::response::{IntoResponse, Response};
 
 use super::*;
 use crate::http::{apps::Switch, jellyfin, subsonic};
@@ -42,12 +41,8 @@ fn route(switch: &'static Switch, name: &str, ids: [&'static str; 2]) -> ApiMeth
         |op| {
             admin(op, ids[1])
                 .summary(&format!("Let {name} apps use this server, or stop them"))
-                .description(
-                    "Turning it off ends what the apps are playing. Their sign-ins stay. \
-                     Turning it on is refused with `not_ready` while `missing` has entries.",
-                )
+                .description("Turning it off ends what the apps are playing. Their sign-ins stay.")
                 .response::<200, Json<CompatibleApps>>()
-                .response::<409, Json<NotReady>>()
         },
     )
 }
@@ -55,8 +50,6 @@ fn route(switch: &'static Switch, name: &str, ids: [&'static str; 2]) -> ApiMeth
 #[derive(Serialize, JsonSchema)]
 struct CompatibleApps {
     enabled: bool,
-    /// What Heya still lacks. The setting cannot be turned on until this is empty.
-    missing: &'static [&'static str],
     /// Apps that are signed in now.
     sign_ins: i64,
 }
@@ -65,13 +58,6 @@ struct CompatibleApps {
 #[serde(deny_unknown_fields)]
 struct SetCompatibleApps {
     enabled: bool,
-}
-
-#[derive(Serialize, JsonSchema)]
-struct NotReady {
-    /// Always `not_ready`.
-    code: &'static str,
-    missing: &'static [&'static str],
 }
 
 async fn read(
@@ -88,7 +74,6 @@ async fn read(
     .await?;
     Ok(Json(CompatibleApps {
         enabled: switch.enabled(&pool).await?,
-        missing: switch.missing,
         sign_ins,
     }))
 }
@@ -98,14 +83,7 @@ async fn change(
     State(pool): State<PgPool>,
     Json(input): Json<SetCompatibleApps>,
     switch: &'static Switch,
-) -> Result<Response> {
-    if input.enabled && !switch.missing.is_empty() {
-        let answer = NotReady {
-            code: "not_ready",
-            missing: switch.missing,
-        };
-        return Ok((StatusCode::CONFLICT, Json(answer)).into_response());
-    }
+) -> Result<Json<CompatibleApps>> {
     let mut tx = pool.begin().await?;
     switch.set(&mut tx, input.enabled).await?;
     let action = match (switch.app, input.enabled) {
@@ -116,5 +94,5 @@ async fn change(
     };
     audit(&mut tx, &actor, action, switch.app).await?;
     tx.commit().await?;
-    Ok(read(actor, State(pool), switch).await?.into_response())
+    read(actor, State(pool), switch).await
 }

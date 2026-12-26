@@ -503,7 +503,7 @@ SWITCH = "/v1/admin/apps/subsonic"
 expect("not for everybody", heya(SWITCH, {"enabled": True}, token=token, method="PUT")[0], 403)
 sql(BOX, "UPDATE accounts SET is_admin=true")
 got = heya(SWITCH, {"enabled": True}, token=token, method="PUT")
-expect("turned on", (got[0], got[1]["enabled"], got[1]["missing"]), (200, True, []))
+expect("turned on", (got[0], got[1]["enabled"]), (200, True))
 call("ping", ME)
 expect("turned off", heya(SWITCH, {"enabled": False}, token=token, method="PUT")[0], 200)
 expect("off again", ask(f"/rest/ping?{ME}")[0], 404)

@@ -297,8 +297,6 @@ expect("nor for an app", switch(second["AccessToken"], False)[0], 401)
 sql(BOX, "UPDATE accounts SET is_admin=true,may_download=true WHERE username<>'other'")
 status, state = switch(own)
 expect("on now", (status, state["enabled"]), (200, True))
-if state["missing"]:
-    expect("cannot be turned on yet", switch(own, True), (409, {"code": "not_ready", "missing": state["missing"]}))
 big = max(films.values(), key=lambda f: f["MediaSources"][0]["Size"])["Id"]
 again = json.loads(ask(f"/Items/{big}/PlaybackInfo", second["AccessToken"], {})[1])["MediaSources"][0]["Id"]
 expect("turning it off cuts a film off", slowly(lambda: switch(own, False), again), True)
@@ -309,7 +307,8 @@ expect("no tickets are left", rows("account_session_id IN (SELECT id FROM accoun
 expect("written down", sql(BOX, "SELECT count(*) FROM audit_log WHERE action='jellyfin.disabled'"), "1")
 sql(BOX, "UPDATE config SET value='yes' WHERE key='jellyfin_api'")
 expect("a damaged value is off", code(item, source=info["Id"]), 404)
-sql(BOX, "UPDATE config SET value='true' WHERE key='jellyfin_api'")
+status, state = switch(own, True)
+expect("turned on again", (status, state["enabled"]), (200, True))
 expect("the sign-in is still there", code(item, token=second["AccessToken"]), 206)
 
 log = pathlib.Path(os.environ["HEYA_TEST_LOG"]).read_text()

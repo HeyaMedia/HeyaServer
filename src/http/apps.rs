@@ -12,8 +12,6 @@ pub(super) struct Switch {
     pub(super) setting: &'static str,
     /// What its sign-ins have in `account_sessions.app`.
     pub(super) app: &'static str,
-    /// Nobody can turn the API on while this has entries.
-    pub(super) missing: &'static [&'static str],
 }
 
 impl Switch {
@@ -28,7 +26,7 @@ impl Switch {
         .await
     }
 
-    /// Store the setting. The caller checks `missing`, audits and commits.
+    /// Store the setting. The caller audits and commits.
     /// Turning it off also stops what the apps are playing. Their sign-ins stay,
     /// so nobody has to type a password when it is turned on again.
     pub(super) async fn set(&self, conn: &mut PgConnection, on: bool) -> sqlx::Result<()> {

@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- An administrator can turn on the API for Jellyfin apps, with a plain switch like the one for Subsonic.
 - A long list of songs with filters can show its first titles before it has counted them all. A client asks for this with `later=true` and reads the count, the letters and the options afterwards.
 - The review of matches can show its rows before it has counted everything that waits. A client asks for this with `later=true` and reads the counts afterwards with `part=counts`.
 - One choice decides for all libraries when trickplay pictures are made: when somebody plays the video, or ahead of time. Local folders were always prepared ahead before.

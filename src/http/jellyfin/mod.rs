@@ -41,12 +41,6 @@ use answer::Refusal;
 pub(super) const SWITCH: Switch = Switch {
     setting: "jellyfin_api",
     app: "jellyfin",
-    // What has to be done and tried before anybody can turn the API on. Take a
-    // line out when it is. Tests set the value in their own database.
-    missing: &[
-        // One real app that has signed in, listed, played, sought, resumed and marked.
-        "real_app",
-    ],
 };
 
 /// First parts of the addresses that Jellyfin's apps ask for.
