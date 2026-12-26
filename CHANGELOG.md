@@ -5,10 +5,6 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
-### Added
-
-- An administrator can try from outside whether a port leads to this server, under `/v1/admin/network/reach`. heya.media tells the public address and calls the port there. It stores neither.
-
 ## 0.1.12 - 2026-12-26
 
 ### Added
@@ -19,6 +15,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - A search for music by its sound says the parts of its reason one by one in `reason_say`, for clients in other languages.
 - The credit of lyrics, the name of a listening party and the playback summary say the name or number inside them on its own, for clients in other languages.
 - A mix says what its English title and description are about, in `title_say` and `description_say`, so that a client in another language can write them itself. Mixes from before say it once they are made anew.
+- An administrator can try from outside whether a port leads to this server, under `/v1/admin/network/reach`. heya.media tells the public address and calls the port there. It stores neither.
 
 ### Changed
 
