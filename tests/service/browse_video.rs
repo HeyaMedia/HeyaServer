@@ -304,6 +304,37 @@ async fn arrivals(db: &PgPool, api: &Api<'_>) {
     .execute(db)
     .await
     .unwrap();
+    // The newest file decides, whichever episode was found first.
+    sqlx::raw_sql(
+        "INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+         SELECT md5(k.key)::uuid,e.library_id,k.key,k.key,k.key,k.key,k.kind,md5(k.parent)::uuid
+         FROM entities e CROSS JOIN (VALUES ('other','series',NULL),('other season','season','other'),
+             ('other episode','episode','other season')) k(key,kind,parent)
+         WHERE e.entity_key='show';
+         INSERT INTO tv_series(id) VALUES(md5('other')::uuid);
+         INSERT INTO tv_seasons(id,season_number) VALUES(md5('other season')::uuid,1);
+         INSERT INTO tv_episodes(id,episode_number) VALUES(md5('other episode')::uuid,1);
+         UPDATE entities SET added_at='2026-01-15' WHERE entity_key='other episode'",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    for (first, second) in [(old, new), (new, old)] {
+        arrived(first, second).await;
+        let home = page(api, "?view=home&part=series").await;
+        let wanted = json!([id("show").await, id("other").await]);
+        assert_eq!(home["shelves"]["tv"], wanted, "{first} {second}");
+        let list = page(api, "?view=library&group=series&sort=added&order=desc").await;
+        assert_eq!(list["shelves"]["results"], wanted, "{first} {second}");
+    }
+    sqlx::raw_sql(
+        "DELETE FROM entities WHERE entity_key='other episode';
+         DELETE FROM entities WHERE entity_key='other season';
+         DELETE FROM entities WHERE entity_key='other'",
+    )
+    .execute(db)
+    .await
+    .unwrap();
     for (id, at) in before {
         sqlx::query("UPDATE entities SET added_at=$2 WHERE id=$1")
             .bind(id)

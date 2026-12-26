@@ -63,18 +63,16 @@ const PLACED: [(&str, &str, bool); 2] =
 const ARRIVAL_GAP_HOURS: i32 = 12;
 
 /// Every show of the libraries in `$1`, without the copies in `$2`, with the
-/// time its newest episode got a file. `added_at` is set when the catalog first
-/// sees an episode, so scans, metadata and replaced files keep it. IDs are
-/// UUIDv7, so the highest available ID of a season is its newest arrival and
-/// each season costs one index probe.
+/// time its newest episode got a file. `added_at` is the day on which that file
+/// came to the storage, so the order of the IDs says nothing about it. An index
+/// has the days of each season.
 macro_rules! ranked_shows {
     () => {
         concat!(
             "WITH arrived AS MATERIALIZED (
                 SELECT s.parent_id AS id,max(n.added_at) AS at FROM entities s
-                CROSS JOIN LATERAL (SELECT e.added_at FROM entities e
-                    WHERE e.parent_id=s.id AND e.kind='episode' AND e.available
-                    ORDER BY e.id DESC LIMIT 1) n
+                CROSS JOIN LATERAL (SELECT max(e.added_at) AS added_at FROM entities e
+                    WHERE e.parent_id=s.id AND e.kind='episode' AND e.available OFFSET 0) n
                 WHERE s.kind='season' AND s.available AND s.library_id=ANY($1)
                 GROUP BY s.parent_id
              ), ranked AS MATERIALIZED (
@@ -198,9 +196,8 @@ pub(super) fn by_arrival(kinds: &[&str]) -> bool {
 pub(super) fn arrival_key(sql: &mut QueryBuilder<Postgres>, order: Direction, hidden: &[Uuid]) {
     sql.push(
         "CASE b.kind WHEN 'series' THEN coalesce((SELECT max(n.added_at) FROM entities s
-            CROSS JOIN LATERAL (SELECT e.added_at FROM entities e
-                WHERE e.parent_id=s.id AND e.kind='episode' AND e.available
-                ORDER BY e.id DESC LIMIT 1) n
+            CROSS JOIN LATERAL (SELECT max(e.added_at) AS added_at FROM entities e
+                WHERE e.parent_id=s.id AND e.kind='episode' AND e.available OFFSET 0) n
             WHERE s.parent_id=b.id AND s.kind='season' AND s.available),b.added_at)
          WHEN 'artist' THEN coalesce((SELECT max(r.added_at) FROM entities r
             WHERE r.parent_id=b.id AND r.kind='album' AND r.available AND r.id NOT IN (SELECT unnest(",

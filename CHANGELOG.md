@@ -21,6 +21,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Fixed
 
+- "Recently added" puts shows in the order of their newest file. Since titles have the day of their file, some shows had the day of another episode.
 - Watching passes over new rights and owners of files. A server that sets them for all files each hour started a scan of whole libraries each time.
 - A server that is told to stop no longer ends with an error because a job did not finish in time. The job goes back to its queue, as before.
 
