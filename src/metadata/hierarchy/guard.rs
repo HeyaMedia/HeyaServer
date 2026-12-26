@@ -108,7 +108,8 @@ async fn titled_another(
                 series,
                 &LinkQuery {
                     language: Some(record.language.clone()),
-                    relation: Some("episode".into()),
+                    // A show lists its episodes as places; only a season lists episodes.
+                    relation: Some("placement".into()),
                     offset: Some(page * PAGE_SIZE),
                     limit: Some(PAGE_SIZE),
                     ..Default::default()

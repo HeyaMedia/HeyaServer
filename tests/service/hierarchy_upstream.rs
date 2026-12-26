@@ -1345,7 +1345,8 @@ async fn an_episode_id_outweighs_a_tmdb_slot() {
         index.records.get_mut(&id).unwrap()["record"]["ids"] =
             json!({"tvdb":format!("2{number}"),"tmdb_order":format!("777/1/{slot}")});
         index.link(season, "episode", id, json!({"position":number}));
-        index.link(tv, "episode", id, json!({}));
+        // As the real service answers: a show has places, not episodes.
+        index.link(tv, "placement", id, json!({}));
     }
     let metadata = Metadata::start(index).await;
     metadata.configure(&mut service, cache.path());
