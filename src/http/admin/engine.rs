@@ -761,15 +761,29 @@ async fn queue_previews(
 
 #[derive(Serialize, JsonSchema)]
 struct MusicAnalysis {
-    /// Tracks analyzed at once by each worker, from 1 to 8.
+    /// Tracks analyzed at once by each worker, from 1 to `most_tracks_at_once`.
     tracks_at_once: usize,
+    /// Without a setting: one for each processor core.
+    default_tracks_at_once: usize,
+    most_tracks_at_once: usize,
+    /// Memory that these tracks may hold together, in GB. No new track begins
+    /// when either limit is reached.
+    memory_gb: u64,
+    /// Without a setting: a quarter of the memory that was free, up to 4 GB.
+    default_memory_gb: u64,
     models: Vec<sonic::Model>,
     libraries: Vec<sonic::TextCoverage>,
 }
 
 async fn music_analysis(_: Admin, State(pool): State<PgPool>) -> Result<Json<MusicAnalysis>> {
+    let engine = load(&pool).await?;
+    let default_memory_gb = sonic::room::default_gb();
     Ok(Json(MusicAnalysis {
-        tracks_at_once: load(&pool).await?.sonic_tracks,
+        tracks_at_once: engine.sonic_tracks,
+        default_tracks_at_once: settings::default_sonic_tracks(),
+        most_tracks_at_once: settings::MOST_SONIC_TRACKS,
+        memory_gb: engine.sonic_memory_gb.unwrap_or(default_memory_gb),
+        default_memory_gb,
         models: sonic::inventory().await.map_err(ApiError::unavailable)?,
         libraries: sonic::text_coverage(&pool)
             .await
@@ -780,7 +794,10 @@ async fn music_analysis(_: Admin, State(pool): State<PgPool>) -> Result<Json<Mus
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SetMusicAnalysis {
-    tracks_at_once: u64,
+    /// Absent leaves it as it is.
+    tracks_at_once: Option<u64>,
+    /// Absent leaves it as it is.
+    memory_gb: Option<u64>,
 }
 
 async fn set_music_analysis(
@@ -788,16 +805,14 @@ async fn set_music_analysis(
     State(pool): State<PgPool>,
     Json(data): Json<SetMusicAnalysis>,
 ) -> Result<StatusCode> {
-    save(
-        &pool,
-        &actor,
-        "music_analysis.configured",
-        &[(
-            settings::SONIC_TRACKS,
-            Some(data.tracks_at_once.to_string()),
-        )],
-    )
-    .await?;
+    let values: Vec<_> = [
+        (settings::SONIC_TRACKS, data.tracks_at_once),
+        (settings::SONIC_MEMORY, data.memory_gb),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name, Some(value?.to_string()))))
+    .collect();
+    save(&pool, &actor, "music_analysis.configured", &values).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

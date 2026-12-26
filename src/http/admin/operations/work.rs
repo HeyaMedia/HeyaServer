@@ -4,12 +4,11 @@
 use std::collections::HashMap;
 
 use super::*;
-use crate::jobs::settings::{self, DEFAULT_SONIC_TRACKS};
+use crate::jobs::settings::{self, MOST_SONIC_TRACKS, default_sonic_tracks};
 
 /// The running jobs that the answer lists.
 const RUNNING: i64 = 50;
 const SONIC_QUEUE: &str = "sonic";
-const SONIC_MOST: usize = 8;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -189,7 +188,11 @@ async fn work(_: Admin, State(pool): State<PgPool>) -> Result<Json<Work>> {
         .map(|queue| {
             let count = counts.iter().find(|row| row.queue == queue);
             let (workers, default_workers, max_workers) = if queue == SONIC_QUEUE {
-                (config.sonic_tracks, DEFAULT_SONIC_TRACKS, SONIC_MOST)
+                (
+                    config.sonic_tracks,
+                    default_sonic_tracks(),
+                    MOST_SONIC_TRACKS,
+                )
             } else {
                 settings::QUEUES
                     .iter()

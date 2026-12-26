@@ -54,7 +54,7 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
         Err(error) => {
             tracing::warn!(%error, "could not read the engine settings");
             (
-                settings::DEFAULT_SONIC_TRACKS,
+                settings::default_sonic_tracks(),
                 settings::QUEUES.map(|queue| queue.default),
             )
         }

@@ -75,6 +75,7 @@ pub(crate) enum ValueKind {
     VideoJobs,
     VideoEngine,
     SonicTracks,
+    SonicMemory,
     /// Seconds that one run of a background task may take.
     RuntimeLimit,
     WorkWindow,
@@ -117,6 +118,7 @@ impl<'name> Key<'name> {
                 "translation_month" | "translation_day" | "subtitle_downloads_day" | "missing_days",
             ) => NonnegativeInteger,
             (Server, "sonic_tracks") => SonicTracks,
+            (Server, "sonic_memory_gb") => SonicMemory,
             (Server, name)
                 if let Some(queue) =
                     crate::jobs::settings::QUEUES.iter().find(|q| q.key == name) =>
@@ -700,7 +702,14 @@ impl ValueKind {
                     }))
                 .then_some(raw)?,
             ),
-            Self::SonicTracks => Unsigned(positive_integer(raw, 8)?),
+            Self::SonicTracks => Unsigned(positive_integer(
+                raw,
+                crate::jobs::settings::MOST_SONIC_TRACKS as _,
+            )?),
+            Self::SonicMemory => Unsigned(positive_integer(
+                raw,
+                crate::jobs::settings::MOST_SONIC_MEMORY,
+            )?),
             Self::RuntimeLimit => Unsigned(
                 positive_integer(raw, *crate::jobs::settings::LIMIT_RANGE.end() as _).filter(
                     |seconds| crate::jobs::settings::LIMIT_RANGE.contains(&(*seconds as u64)),

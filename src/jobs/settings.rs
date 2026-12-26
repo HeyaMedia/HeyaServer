@@ -25,7 +25,15 @@ pub(crate) const VIDEO_ENGINE: &str = "video_engine";
 pub(crate) const VIDEO_PREPARE: &str = "video_prepare";
 pub(crate) const SONIC_TRACKS: &str = "sonic_tracks";
 
-pub(crate) const DEFAULT_SONIC_TRACKS: usize = 1;
+/// Memory that songs under analysis may hold together, in GB.
+pub(crate) const SONIC_MEMORY: &str = "sonic_memory_gb";
+pub(crate) const MOST_SONIC_TRACKS: usize = 32;
+pub(crate) const MOST_SONIC_MEMORY: u64 = 1024;
+
+/// One song for each core. The analysis runs at low priority.
+pub(crate) fn default_sonic_tracks() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| cores.get().min(MOST_SONIC_TRACKS))
+}
 
 /// A job queue whose number of workers is a setting.
 pub(crate) struct Queue {
@@ -129,6 +137,8 @@ pub(crate) struct Settings {
     /// Prepare seek indexes and previews for network libraries too.
     pub prepare_all: bool,
     pub sonic_tracks: usize,
+    /// None keeps the default, a part of the free memory.
+    pub sonic_memory_gb: Option<u64>,
     /// Workers of each of `QUEUES`, in its order.
     pub workers: [usize; QUEUES.len()],
 }
@@ -158,7 +168,8 @@ impl Settings {
                 .is_some_and(|v| v == "all"),
             sonic_tracks: value(SONIC_TRACKS)
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(DEFAULT_SONIC_TRACKS),
+                .unwrap_or_else(default_sonic_tracks),
+            sonic_memory_gb: value(SONIC_MEMORY).and_then(|v| v.parse().ok()),
             workers: QUEUES.each_ref().map(|queue| {
                 value(queue.key)
                     .and_then(|v| v.parse().ok())
@@ -175,6 +186,7 @@ pub(crate) async fn load(pool: &PgPool) -> Result<Settings> {
         VIDEO_ENGINE,
         VIDEO_PREPARE,
         SONIC_TRACKS,
+        SONIC_MEMORY,
     ]
     .into_iter()
     .chain(QUEUES.iter().map(|queue| queue.key))
@@ -227,6 +239,8 @@ pub(crate) async fn apply(pool: &PgPool) -> Result<Settings> {
     prepared::set_cache_limit(settings.video_cache_bytes);
     accelerator::configure(settings.video_jobs, &settings.video_engine);
     accelerator::find_reshaper().await;
+    let memory = settings.sonic_memory_gb;
+    crate::sonic::room::configure(memory.unwrap_or_else(crate::sonic::room::default_gb));
     PREPARE_ALL.store(settings.prepare_all, Ordering::Relaxed);
     Ok(settings)
 }
@@ -266,7 +280,8 @@ mod tests {
                 video_jobs: 6,
                 video_engine: "auto".into(),
                 prepare_all: false,
-                sonic_tracks: 1,
+                sonic_tracks: default_sonic_tracks(),
+                sonic_memory_gb: None,
                 workers: [4, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1],
             }
         );
@@ -279,6 +294,7 @@ mod tests {
                 row(VIDEO_ENGINE, "cuda:1"),
                 row(VIDEO_PREPARE, "on_demand"),
                 row(SONIC_TRACKS, "4"),
+                row(SONIC_MEMORY, "30"),
             ],
             Some("all"),
         );
@@ -287,5 +303,6 @@ mod tests {
         assert_eq!(stored.video_engine, "cuda:1");
         assert!(!stored.prepare_all, "the setting wins over the environment");
         assert_eq!(stored.sonic_tracks, 4);
+        assert_eq!(stored.sonic_memory_gb, Some(30));
     }
 }

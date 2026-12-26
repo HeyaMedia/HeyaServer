@@ -240,7 +240,9 @@ async fn analysis_controls(check: &Check<'_>) {
     let path = "/v1/admin/music-analysis";
     check.viewer.request(Method::GET, path, None, 403).await;
     let found = check.admin.get(path).await;
-    assert_eq!(found["tracks_at_once"], 1);
+    assert_eq!(found["tracks_at_once"], found["default_tracks_at_once"]);
+    assert_eq!(found["memory_gb"], found["default_memory_gb"]);
+    assert!((1..=4).contains(&found["memory_gb"].as_u64().unwrap()));
     let models = rows(&found["models"]);
     assert_eq!(models.len(), 13);
     assert!(models.iter().all(|model| model["installed"] == false));
@@ -251,22 +253,30 @@ async fn analysis_controls(check: &Check<'_>) {
         (&json!("music"), &json!(4))
     );
     assert_eq!(libraries[0]["with_text_embedding"], 0);
-    for tracks in [0, 9] {
+    let most = found["most_tracks_at_once"].as_u64().unwrap();
+    for wrong in [
+        json!({"tracks_at_once":0}),
+        json!({"tracks_at_once":most + 1}),
+        json!({"memory_gb":0}),
+    ] {
         check
             .admin
-            .request(
-                Method::PUT,
-                path,
-                Some(&json!({"tracks_at_once":tracks})),
-                400,
-            )
+            .request(Method::PUT, path, Some(&wrong), 400)
             .await;
     }
     check
         .admin
         .request(Method::PUT, path, Some(&json!({"tracks_at_once":3})), 204)
         .await;
-    assert_eq!(check.admin.get(path).await["tracks_at_once"], 3);
+    check
+        .admin
+        .request(Method::PUT, path, Some(&json!({"memory_gb":2})), 204)
+        .await;
+    let set = check.admin.get(path).await;
+    assert_eq!(
+        (&set["tracks_at_once"], &set["memory_gb"]),
+        (&json!(3), &json!(2))
+    );
     let models = format!("{path}/models");
     let first = check.admin.request(Method::POST, &models, None, 202).await;
     assert_eq!(first["missing"], 13);

@@ -7,6 +7,7 @@ pub(crate) use mix::Mix;
 mod models;
 pub(crate) mod now;
 pub(crate) mod projection;
+pub(crate) mod room;
 mod semantic;
 pub(crate) mod text;
 

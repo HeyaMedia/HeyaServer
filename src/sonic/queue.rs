@@ -22,7 +22,8 @@ use std::{
 use uuid::Uuid;
 
 pub(super) const SCHEDULED_KEY: &str = "sonic_scheduled";
-const WINDOW: i64 = 64;
+/// Twice the most songs at once, so that none waits for the next search.
+const WINDOW: i64 = 2 * crate::jobs::settings::MOST_SONIC_TRACKS as i64;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
@@ -701,6 +702,14 @@ async fn process(
     let Some(source) = source.filter(|source| source.stamp == stamp) else {
         return Ok(WorkOutcome::Complete);
     };
+    let duration: Option<i64> =
+        sqlx::query_scalar("SELECT duration_ms FROM library_files WHERE id=$1")
+            .bind(file_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+    let waits = super::LOW.try_with(|low| *low).unwrap_or(false);
+    let _room = super::room::enter(duration, waits).await;
     let file = source
         .checked(pool, Purpose::Playback)
         .await
