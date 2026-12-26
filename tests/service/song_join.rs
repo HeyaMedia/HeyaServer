@@ -394,6 +394,8 @@ const GOES: &[&str] = &[
     // The row stays without its title. A song never has one.
     "review_fix_items.entity_id",
     "saved_files.entity_id",
+    // Holds films, series and artists only.
+    "saved_titles.entity_id",
     "music_works.entity_id",
     "tv_episodes.id,kind",
     "tv_seasons.id,kind",

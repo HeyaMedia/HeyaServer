@@ -445,7 +445,7 @@ Heya can also do this by itself. Turn it on for each library:
 - `save_nfo`: save details in NFO files beside the media. Off unless turned on.
 
 The queue `beside` then looks at each title once, and again when something changes, at most once a day. An edit in Heya counts at once.
-When a video gets another name or folder, Heya saves the files at the new place and removes its own at the old one. It never removes a file that somebody else wrote or changed.
+When a video gets another name or folder, Heya saves the files at the new place and removes its own at the old one. Seek-bar pictures move along and are not drawn again. Heya never removes a file that somebody else wrote or changed.
 `left_out` lists titles without a file, such as a season without its own folder.
 Before the first change to a file of another program, Heya keeps a copy in `replaced` in its data directory.
 

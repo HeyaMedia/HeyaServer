@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 mod queue;
-pub(crate) use queue::{Saver, look_again, maintain};
+pub(crate) use queue::{Saver, look_again, look_again_at_file, maintain};
 
 use super::{
     nfo::{self, Nfo},
@@ -24,6 +24,8 @@ use super::{
 
 /// Larger files are no picture that Heya wrote.
 const PICTURE_BYTES: u64 = 64 * 1024 * 1024;
+/// Why a picture waits.
+const NOT_STORED: &str = "the original is not stored yet";
 /// Larger files are no NFO.
 const NFO_BYTES: u64 = 1024 * 1024;
 
@@ -61,6 +63,9 @@ struct Step {
     /// The address that a picture came from.
     #[serde(skip)]
     source: Option<String>,
+    /// The video that a sheet belongs to.
+    #[serde(skip)]
+    file_id: Option<Uuid>,
     #[serde(skip)]
     home: String,
     #[serde(skip)]
@@ -419,11 +424,11 @@ async fn perform(pool: &PgPool, side: &Side, step: &Step) -> Result<()> {
         .map(|before| Mark::of(before).sha256.to_vec());
     let row = |finished: bool| {
         sqlx::query(
-            "INSERT INTO saved_files(library_path_id,path,kind,entity_id,original_sha256,size_bytes,sha256,before_sha256,source,finished_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,CASE WHEN $10 THEN now() END)
+            "INSERT INTO saved_files(library_path_id,path,kind,entity_id,original_sha256,size_bytes,sha256,before_sha256,source,file_id,finished_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,(SELECT id FROM library_files WHERE id=$11),CASE WHEN $10 THEN now() END)
              ON CONFLICT (library_path_id,path) DO UPDATE SET kind=excluded.kind,source=excluded.source,entity_id=excluded.entity_id,
                  original_sha256=excluded.original_sha256,size_bytes=excluded.size_bytes,sha256=excluded.sha256,
-                 before_sha256=excluded.before_sha256,finished_at=excluded.finished_at",
+                 before_sha256=excluded.before_sha256,file_id=excluded.file_id,finished_at=excluded.finished_at",
         )
         .bind(step.library_path_id)
         .bind(&step.path)
@@ -435,6 +440,7 @@ async fn perform(pool: &PgPool, side: &Side, step: &Step) -> Result<()> {
         .bind(before_hash.clone().filter(|_| !finished))
         .bind(&step.source)
         .bind(finished)
+        .bind(step.file_id)
     };
     let (root, home, path) = (
         root.clone(),
@@ -527,6 +533,7 @@ async fn pictures(pool: &PgPool, side: &Side, path_id: Uuid, target: &Target) ->
             written: false,
             adds: Vec::new(),
             source: Some(shown.source),
+            file_id: None,
             home,
             data: Vec::new(),
             before: None,
@@ -551,7 +558,7 @@ async fn pictures(pool: &PgPool, side: &Side, path_id: Uuid, target: &Target) ->
         } else if let Some(data) = shown.data {
             compare(pool, side, &mut step, data).await?;
         } else {
-            step.reason = Some("the original is not stored yet".into());
+            step.reason = Some(NOT_STORED.into());
         }
         steps.push(step);
     }
@@ -568,8 +575,11 @@ async fn sheets(pool: &PgPool, file: &Held) -> Result<Vec<(String, PathBuf)>> {
     let folder = format!("{stem}.trickplay");
     let theirs: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM unnest($2::text[]) AS folder
-             JOIN library_files f ON f.library_path_id=$1 AND f.status<>'missing'
-               AND f.path>=folder||'/' AND f.path<folder||'0'
+             -- One index range per folder. As a join it reads the whole table.
+             CROSS JOIN LATERAL (
+                 SELECT f.path FROM library_files f
+                 WHERE f.library_path_id=$1 AND f.status<>'missing'
+                   AND f.path>=folder||'/' AND f.path<folder||'0' OFFSET 0) f
              WHERE NOT EXISTS (SELECT FROM saved_files s
                  WHERE s.library_path_id=$1 AND s.path=f.path AND s.kind='trickplay'))",
     )
@@ -604,6 +614,7 @@ async fn sheet_step(
         written: false,
         adds: Vec::new(),
         source: None,
+        file_id: Some(file.file_id),
         home: parent(&file.path).to_owned(),
         data: Vec::new(),
         before: None,
@@ -859,6 +870,7 @@ async fn plan(
             let mut step = Step {
                 kind: "nfo",
                 source: None,
+                file_id: None,
                 library_path_id: path_id,
                 path: target.path,
                 entity_id: target.about[0],

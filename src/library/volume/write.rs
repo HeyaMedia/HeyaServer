@@ -281,10 +281,6 @@ pub(crate) fn put(
 
 /// Move a file that Heya wrote to `home`, where its video is now. `false` when it is not
 /// there any more.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "moved videos come with the queue")
-)]
 pub(crate) fn rename(
     root: &Path,
     from: &Path,

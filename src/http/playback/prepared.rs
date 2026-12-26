@@ -434,6 +434,9 @@ pub(crate) async fn note(
     .bind(outcome)
     .execute(pool)
     .await?;
+    if preview && outcome == "made" {
+        crate::library::look_again_at_file(pool, file).await?;
+    }
     Ok(())
 }
 

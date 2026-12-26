@@ -178,7 +178,7 @@ async fn a_video_is_prepared_once_and_only_its_own_fault_is_kept() {
     server.stop().await;
 }
 
-async fn drawn(input: &str, more: &[&str], target: &Path) {
+pub(super) async fn drawn(input: &str, more: &[&str], target: &Path) {
     let status = timeout(
         Duration::from_secs(30),
         Command::new("ffmpeg")

@@ -55,10 +55,14 @@ mod nfo;
 #[cfg(unix)]
 mod save;
 #[cfg(unix)]
-pub(crate) use save::{Saver, look_again, maintain as maintain_saved};
+pub(crate) use save::{Saver, look_again, look_again_at_file, maintain as maintain_saved};
 #[cfg(not(unix))]
 pub(crate) async fn maintain_saved(_: &sqlx::PgPool) -> anyhow::Result<()> {
     std::future::pending().await
+}
+#[cfg(not(unix))]
+pub(crate) async fn look_again_at_file(_: &sqlx::PgPool, _: uuid::Uuid) -> sqlx::Result<()> {
+    Ok(())
 }
 #[cfg(not(unix))]
 pub(crate) async fn look_again(_: &mut sqlx::PgConnection, _: uuid::Uuid) -> sqlx::Result<()> {

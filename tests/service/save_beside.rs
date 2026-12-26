@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 use serde_json::Value;
 use sqlx::PgPool;
 
-use super::support::{Postgres, Service, eventually};
+use super::support::{Api, Postgres, Service, eventually};
 
 /// The action for each file, by its path.
 fn actions(plan: &Value) -> BTreeMap<String, String> {
@@ -233,4 +233,158 @@ async fn a_library_that_asks_for_it_is_saved_beside_and_files_follow_their_video
     worker.stop().await;
     assert!(folder.join("Quiet Hill (2021) [1080p].nfo").exists());
     assert!(!first.exists());
+}
+
+/// Every file below a folder, by its path from there.
+fn below(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    walkdir::WalkDir::new(folder)
+        .into_iter()
+        .map(|entry| entry.unwrap().into_path())
+        .filter(|path| path.is_file())
+        .map(|path| {
+            let name = path.strip_prefix(folder).unwrap().to_str().unwrap();
+            (name.to_owned(), fs::read(&path).unwrap())
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn pictures_and_sheets_go_along_with_a_moved_video() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("save_moves").await;
+    let mut service = Service::new(url);
+    let scratch = tempfile::tempdir().unwrap();
+    let base = scratch.path().canonicalize().unwrap();
+    let data = base.join("data");
+    service.setting("HEYA_DATA_DIR", data.to_str().unwrap());
+    let root = base.join("films");
+    let old = root.join("Quiet Hill (2021)");
+    fs::create_dir_all(&old).unwrap();
+    let video = old.join("Quiet Hill (2021).mp4");
+    super::video_made::drawn(
+        "testsrc2=size=320x180:rate=24:d=12",
+        &["-c:v", "libx264", "-pix_fmt", "yuv420p"],
+        &video,
+    )
+    .await;
+    service.cli(&["migrate"]).await;
+    service
+        .json(&["library", "add", "films", "movies", root.to_str().unwrap()])
+        .await;
+    service.cli(&["library", "scan", "films"]).await;
+    let (film, library): (uuid::Uuid, uuid::Uuid) =
+        sqlx::query_as("SELECT id,library_id FROM entities WHERE kind='movie'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let ready = async || {
+        sqlx::raw_sql(
+            "INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key)
+             SELECT id,'ready',gen_random_uuid() FROM entities WHERE kind='movie'
+             ON CONFLICT (entity_id) DO UPDATE SET match_state='ready',
+                 provider_entity_key=excluded.provider_entity_key",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+    };
+    ready().await;
+    // A poster that a person chose.
+    let hash = "0123456789abcdef0123456789abcdef";
+    let uploads = data.join("uploads/artwork").join(film.to_string());
+    fs::create_dir_all(&uploads).unwrap();
+    image::RgbImage::from_pixel(20, 30, image::Rgb([200, 40, 40]))
+        .save(uploads.join(format!("{hash}.webp")))
+        .unwrap();
+    sqlx::query("INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,'artwork_poster',$2)")
+        .bind(film)
+        .bind(format!("upload:{film}/{hash}"))
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO libraries_config(library_id,key,value)
+         VALUES($1,'save_nfo','true'),($1,'save_pictures','true')",
+    )
+    .bind(library)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    // The film is saved first and looked at again once its sheets are drawn.
+    let owner = service.create_account("owner", true).await;
+    let server = service.start("serve").await;
+    let admin = Api::login(&service, &server, &owner).await;
+    let queue = format!("/v1/admin/libraries/{library}/previews");
+    admin
+        .request(reqwest::Method::POST, &queue, None, 202)
+        .await;
+    let worker = service.start("worker").await;
+    eventually("the sheets are drawn", async || {
+        let made: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM video_made WHERE kind='trickplay' AND outcome='made')",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        made.then_some(())
+    })
+    .await;
+    worker.stop().await;
+    let looked = async || -> bool {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM saved_titles)")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let save = async || {
+        sqlx::raw_sql("DELETE FROM saved_titles; DELETE FROM river_job")
+            .execute(&db)
+            .await
+            .unwrap();
+        let worker = service.start("worker").await;
+        eventually("the film is saved", async || looked().await.then_some(())).await;
+        worker.stop().await;
+    };
+    save().await;
+    let first = below(&old);
+    let names: Vec<&str> = first.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "Quiet Hill (2021).mp4",
+            "Quiet Hill (2021).nfo",
+            "Quiet Hill (2021).trickplay/320 - 10x10/0.jpg",
+            "poster.webp",
+        ]
+    );
+
+    // Another program takes the video alone, and a person changed nothing.
+    // Heya's own sheets are gone, so the saved ones must have moved.
+    let new = root.join("Quiet Hill (2021) [tmdb-1]");
+    fs::create_dir_all(&new).unwrap();
+    fs::rename(&video, new.join("Quiet Hill (2021) HD.mp4")).unwrap();
+    fs::remove_dir_all(data.join("video")).unwrap();
+    service.cli(&["library", "scan", "films"]).await;
+    ready().await;
+    save().await;
+    let second = below(&new);
+    let names: Vec<&str> = second.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "Quiet Hill (2021) HD.mp4",
+            "Quiet Hill (2021) HD.nfo",
+            "Quiet Hill (2021) HD.trickplay/320 - 10x10/0.jpg",
+            "poster.webp",
+        ]
+    );
+    let sheet = "trickplay/320 - 10x10/0.jpg";
+    assert_eq!(
+        second[&format!("Quiet Hill (2021) HD.{sheet}")],
+        first[&format!("Quiet Hill (2021).{sheet}")]
+    );
+    assert_eq!(below(&old), BTreeMap::new());
+    server.stop().await;
 }
