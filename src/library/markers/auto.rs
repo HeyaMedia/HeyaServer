@@ -65,8 +65,9 @@ async fn fill(pool: &PgPool, client: &Client) -> Result<()> {
         .fetch_one(&mut *tx)
         .await?;
         let room = OUTSTANDING - outstanding;
-        if room > 0 {
-            // This looks at every episode. The next pass can try again.
+        // This looks at every episode that still waits, so it is not worth it for
+        // one season. The next pass can try again.
+        if room * 2 >= OUTSTANDING {
             sqlx::query("SET LOCAL statement_timeout='60s'")
                 .execute(&mut *tx)
                 .await?;

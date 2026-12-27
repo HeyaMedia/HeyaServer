@@ -11,6 +11,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- The search for seasons that still need skip marks asks the database about an eighth as often. It waits until half of the 16 places are free, not one.
 - Lists of songs, albums and artists by plays start from what was played, not from the whole library. With 374,000 songs, a page takes about 20 ms, not 540. The albums of a decade are found by an index in 10 ms, not 170.
 - **More in** a genre, the start page of the search, the review of matches and the admin overview read less. The genre row draws at most three albums of an artist before it takes more of them.
 - Home, the TV page and the lists of shows by watch state read much less. Each watched episode knows its season, and each season knows how many episodes it has and when the newest came. Triggers keep both up to date.
