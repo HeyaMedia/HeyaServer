@@ -23,11 +23,14 @@ pub(crate) const SETTING: &str = "online_markers";
 /// A library run waits this long by itself, for a service that asks for it.
 const PAUSE: Duration = Duration::from_secs(60);
 
-/// The longest time that the start of playback waits for a lookup.
+/// The longest time that the start of playback waits for a lookup, from the
+/// moment when it began.
 const PATIENCE: Duration = Duration::from_millis(300);
 
-/// Running lookups. A channel closes when its lookup ends.
-static RUNNING: LazyLock<Mutex<HashMap<Uuid, watch::Receiver<()>>>> = LazyLock::new(Mutex::default);
+/// A channel that closes when its lookup ends, and when that one began.
+type Ends = (watch::Receiver<()>, Instant);
+
+static RUNNING: LazyLock<Mutex<HashMap<Uuid, Ends>>> = LazyLock::new(Mutex::default);
 
 struct Running(Uuid);
 
@@ -105,8 +108,8 @@ pub(super) async fn known(
 /// Look the file up when that is due. Wait a short time for the result, then
 /// leave the lookup to finish in the background.
 pub(crate) async fn refresh(pool: &PgPool, file: Uuid) {
-    let mut done = start(pool, file);
-    let _ = tokio::time::timeout(PATIENCE, done.changed()).await;
+    let (mut done, began) = start(pool, file);
+    let _ = tokio::time::timeout_at((began + PATIENCE).into(), done.changed()).await;
 }
 
 /// Look up a file that plays soon, without waiting.
@@ -114,13 +117,14 @@ pub(crate) fn prefetch(pool: &PgPool, file: Uuid) {
     start(pool, file);
 }
 
-fn start(pool: &PgPool, file: Uuid) -> watch::Receiver<()> {
+fn start(pool: &PgPool, file: Uuid) -> Ends {
     let mut running = RUNNING.lock().unwrap();
     if let Some(done) = running.get(&file) {
         return done.clone();
     }
     let (sender, done) = watch::channel(());
-    running.insert(file, done.clone());
+    let ends = (done, Instant::now());
+    running.insert(file, ends.clone());
     let pool = pool.clone();
     tokio::spawn(async move {
         // Locals drop in reverse order: the entry goes before the waiters wake.
@@ -130,7 +134,7 @@ fn start(pool: &PgPool, file: Uuid) -> watch::Receiver<()> {
             tracing::warn!(%error, "online marker lookup could not use the database");
         }
     });
-    done
+    ends
 }
 
 #[derive(sqlx::FromRow)]

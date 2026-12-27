@@ -249,6 +249,8 @@ async fn build(
     };
     let (index, within) = work.locate(resume, request.file_id)?;
     let file_id = work.parts[index].file_id;
+    // Ask for skip marks now: the answer comes while the rest is made ready.
+    crate::library::markers::online::prefetch(pool, file_id);
     let src = source(pool, session, file_id).await?;
     steps.done("file");
     if src.probe["encrypted"] == true {

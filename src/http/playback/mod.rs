@@ -666,25 +666,32 @@ async fn prepare_video(
     warm: Option<&intent::Warm>,
 ) -> Result<Prepared> {
     let mut plan = decision(&src, profile)?;
-    let markers = if plan.video.is_some() {
+    let shown = plan.video.is_some();
+    // Online skip marks can take a while. The file is made ready meanwhile.
+    let markers = async {
+        if !shown {
+            return Ok(vec![]);
+        }
         crate::library::markers::online::refresh(pool, id).await;
-        crate::library::markers::for_file(pool, id, &src.probe).await?
-    } else {
-        vec![]
+        Result::Ok(crate::library::markers::for_file(pool, id, &src.probe).await?)
     };
-    let input = files::input(pool, &src.file).await?;
-    if plan.action != Action::Direct || tracks::needs_vtt(&plan) {
-        require_ffmpeg().await?;
-    }
-    let boundaries =
-        if let Some(warm) = warm.filter(|w| w.reuse(id, &src.file.stamp, &mut plan, profile)) {
-            warm.boundaries.clone()
-        } else {
-            render::boundaries(&input, &mut plan, profile, id, &src.file.stamp)
-                .await
-                .map_err(bad)?
-        };
-    files::open(pool, &src.file).await?;
+    let boundaries = async {
+        let input = files::input(pool, &src.file).await?;
+        if plan.action != Action::Direct || tracks::needs_vtt(&plan) {
+            require_ffmpeg().await?;
+        }
+        let boundaries =
+            if let Some(warm) = warm.filter(|w| w.reuse(id, &src.file.stamp, &mut plan, profile)) {
+                warm.boundaries.clone()
+            } else {
+                render::boundaries(&input, &mut plan, profile, id, &src.file.stamp)
+                    .await
+                    .map_err(bad)?
+            };
+        files::open(pool, &src.file).await?;
+        Result::Ok(boundaries)
+    };
+    let (markers, boundaries) = tokio::try_join!(markers, boundaries)?;
     Ok(Prepared {
         copy_only: false,
         app: false,
