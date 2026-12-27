@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+use super::Tracks;
+
 /// The formats of the audio devices, which all of them read.
 pub(super) fn song_profile() -> Value {
     json!({
@@ -63,12 +65,66 @@ pub(super) struct Title {
     pub(super) listened: Duration,
     pub(super) next: Option<Uuid>,
     pub(super) previous: Option<Uuid>,
+    /// How loud the page plays it, from 0 to 1.
+    pub(super) level: f64,
+    pub(super) tracks: Option<Tracks>,
     /// It failed once and was loaded again.
     pub(super) again: bool,
 }
 
 fn id(value: &Value) -> Option<Uuid> {
     value.as_str()?.parse().ok()
+}
+
+/// The tracks that an answer about a film marks as selected.
+pub(super) fn tracks(file_id: Uuid, answer: &Value) -> Tracks {
+    let selected = |kind: &str| {
+        let all = answer[kind].as_array()?;
+        let track = all.iter().find(|track| track["selected"] == true)?;
+        i32::try_from(track["id"].as_i64()?).ok()
+    };
+    Tracks {
+        file_id,
+        audio_track: selected("audio_tracks"),
+        subtitle_track: selected("subtitle_tracks"),
+    }
+}
+
+/// How an account wants its songs leveled.
+pub(super) struct Leveling {
+    pub(super) mode: String,
+    /// In LUFS.
+    pub(super) target: f64,
+}
+
+/// The level of the server's own gain, in LUFS.
+const SERVER_LUFS: f64 = -18.0;
+
+/// How loud a song plays, as part of full volume. The rules are those of the
+/// app, but a Chromecast cannot make a song louder than it is.
+pub(super) fn level(loudness: &Value, leveling: &Leveling) -> f64 {
+    let Some(own) = loudness["gain_db"].as_f64() else {
+        return 1.0;
+    };
+    let gain = |level: &Value| {
+        let r128 = || level["r128_gain_db"].as_f64().map(|gain| gain + 5.0);
+        level["replay_gain_db"].as_f64().or_else(r128)
+    };
+    let (track, album) = (&loudness["track"], &loudness["album"]);
+    let by_album = match leveling.mode.as_str() {
+        "album" => true,
+        "track" => false,
+        _ => loudness["mode"] == "album",
+    };
+    let measured = &loudness["measured"]["integrated_lufs"];
+    let db = if let Some(gain) = gain(album).filter(|_| by_album).or_else(|| gain(track)) {
+        gain + leveling.target - SERVER_LUFS
+    } else if let Some(lufs) = measured.as_f64() {
+        leveling.target - lufs
+    } else {
+        own
+    };
+    10_f64.powf(db.clamp(-96.0, 0.0) / 20.0)
 }
 
 impl Title {
@@ -99,6 +155,8 @@ impl Title {
             listened: Duration::ZERO,
             next: None,
             previous: None,
+            level: 1.0,
+            tracks: None,
             again: false,
         }
     }
@@ -120,6 +178,7 @@ impl Title {
         title.start_ms = answer["parts"][part]["start_ms"].as_u64().unwrap_or(0);
         title.duration_ms = answer["duration_ms"].as_u64();
         title.position_ms = answer["part_position_ms"].as_u64().unwrap_or_default();
+        title.tracks = Some(tracks(title.file, answer));
         Some(title)
     }
 
@@ -196,7 +255,7 @@ pub(super) fn load(title: &Title, answer: &Value, base: &str, picture: Option<St
         media["hlsVideoSegmentFormat"] = "fmp4".into();
     }
     let mut load = json!({
-        "type": "LOAD", "autoplay": true,
+        "type": "LOAD", "autoplay": !title.paused,
         "currentTime": title.position_ms as f64 / 1000.0,
     });
     if let Some(subtitle) = playback["subtitle_url"].as_str() {
@@ -207,4 +266,28 @@ pub(super) fn load(title: &Title, answer: &Value, base: &str, picture: Option<St
     }
     load["media"] = media;
     load
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_song_is_turned_down_and_never_up() {
+        let like = |mode: &str, target| Leveling {
+            mode: mode.into(),
+            target,
+        };
+        let loud = json!({"mode": "track", "gain_db": -6.0,
+            "track": {"replay_gain_db": -6.0}, "album": {"replay_gain_db": -12.0}});
+        let near = |level: f64, db: f64| (20.0 * level.log10() - db).abs() < 0.001;
+        assert!(near(level(&loud, &like("auto", -18.0)), -6.0));
+        assert!(near(level(&loud, &like("album", -18.0)), -12.0));
+        assert!(near(level(&loud, &like("track", -14.0)), -2.0));
+        assert_eq!(level(&loud, &like("track", -11.0)), 1.0);
+        let measured = json!({"mode": "track", "gain_db": -9.0, "track": {}, "album": {},
+            "measured": {"integrated_lufs": -9.0, "true_peak_dbtp": -0.5}});
+        assert!(near(level(&measured, &like("auto", -20.0)), -11.0));
+        assert_eq!(level(&json!({"gain_db": null}), &like("auto", -18.0)), 1.0);
+    }
 }

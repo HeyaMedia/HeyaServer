@@ -4,6 +4,7 @@
 //! any other, with a sign-in of its own.
 mod driver;
 mod inside;
+mod known;
 mod link;
 mod title;
 
@@ -18,7 +19,7 @@ use aide::axum::{ApiRouter, routing::put_with};
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, Request},
+    extract::{Path, Request, State as Stored},
     http::{HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -34,10 +35,12 @@ use uuid::Uuid;
 use super::{
     ApiError, Problem,
     client::{SignedIn, protected},
+    network::Asked,
     players::{self, Command, Instruction, Signal},
     server::{self, Place},
 };
 use crate::addresses::private_ip;
+pub(super) use known::look;
 
 /// The server setting with the address that devices fetch from.
 pub(super) const ADDRESS: &str = "cast_address";
@@ -63,6 +66,45 @@ pub(super) enum State {
     Unreachable,
 }
 
+/// What follows the last song, or this one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "DeviceRepeat")]
+pub(super) enum Repeat {
+    #[default]
+    Off,
+    One,
+    All,
+}
+
+impl Repeat {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::One => "one",
+            Self::All => "all",
+        }
+    }
+
+    fn named(name: &str) -> Self {
+        match name {
+            "one" => Self::One,
+            "all" => Self::All,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// The file of a film on a device and the tracks that play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "DeviceTracks")]
+pub(super) struct Tracks {
+    file_id: Uuid,
+    audio_track: Option<i32>,
+    /// Null without subtitles.
+    subtitle_track: Option<i32>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Device {
     /// What the device calls itself for ever, unlike its address.
@@ -71,6 +113,8 @@ pub(super) struct Device {
     pub(super) model: String,
     pub(super) video: bool,
     pub(super) state: State,
+    pub(super) repeat: Repeat,
+    pub(super) tracks: Option<Tracks>,
     address: SocketAddr,
     /// The address of this server as the app that saw it uses it.
     server: String,
@@ -98,6 +142,15 @@ impl Device {
         self.seen.insert(session, Instant::now());
     }
 
+    /// No account may use it through an earlier report.
+    pub(super) fn unseen(&mut self) {
+        self.seen.clear();
+    }
+
+    pub(super) fn has_key(&self, key: &str) -> bool {
+        self.key == key
+    }
+
     pub(super) fn unseen_by(&mut self, session: Uuid) {
         self.seen.remove(&session);
     }
@@ -112,7 +165,13 @@ impl Device {
         let before = shown(self);
         let mut seen = std::mem::take(&mut self.seen);
         seen.extend(new.seen.iter());
-        *self = Self { state, seen, ..new };
+        *self = Self {
+            state,
+            seen,
+            repeat: self.repeat,
+            tracks: self.tracks,
+            ..new
+        };
         shown(self) != before
     }
 }
@@ -126,7 +185,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .id("reportNearbyDevices")
                     .tag("Playback")
                     .summary("Report the Chromecasts that this app sees on its network")
-                    .description("The list replaces the last one of this sign-in. Send it when it changes and every five minutes. A device is a player of the account while one of its apps sees it, and while the server plays there. `not_a_private_address` means that a device is not at home.")
+                    .description("The list replaces the last one of this sign-in. Send it when it changes and every five minutes, also when it is empty: an app at home then gets the devices that an administrator added by hand. Devices that the account may not use are left out. A device is a player of the account while one of its apps sees it, and while the server plays there. `not_a_private_address` means that a device is not at home.")
                     .response::<204, ()>()
                     .response::<400, Json<Problem>>()
                     .response::<403, Json<Problem>>()
@@ -172,13 +231,15 @@ struct Nearby {
 
 /// An address at home. This computer counts only in a debug build, where a
 /// stand-in for a device runs on it.
-fn at_home(ip: IpAddr) -> bool {
+pub(super) fn at_home(ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
     private_ip(ip) && (!ip.is_loopback() || cfg!(debug_assertions))
 }
 
 async fn nearby(
     SignedIn(session): SignedIn,
+    Stored(pool): Stored<PgPool>,
+    Asked(client): Asked,
     Json(input): Json<Nearby>,
 ) -> Result<StatusCode, ApiError> {
     let refused = |code| ApiError::new(StatusCode::BAD_REQUEST, code);
@@ -197,18 +258,22 @@ async fn nearby(
             return Err(refused("not_a_private_address"));
         }
         found.push(Device {
-            key: device.key,
+            key: known::key(&device.key),
             // The name of a sign-in has at most 80 characters.
             name: device.name.trim().chars().take(80).collect(),
             model: device.model,
             video: device.video,
             state: State::Ready,
-            address: SocketAddr::new(device.address, device.port),
+            repeat: Repeat::Off,
+            tracks: None,
+            address: SocketAddr::new(device.address.to_canonical(), device.port),
             server: server.clone(),
             seen: HashMap::new(),
         });
     }
-    players::nearby(session.user, session.id, found);
+    let (user, admin) = (session.user, session.admin);
+    let found = known::allowed(&pool, user, admin, found, &server, client.home).await?;
+    players::nearby(user, session.id, found);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -387,6 +452,8 @@ mod tests {
             model: "Chromecast".into(),
             video: true,
             state: State::Unreachable,
+            repeat: Repeat::Off,
+            tracks: None,
             address: "192.168.1.9:8009".parse().unwrap(),
             server: "http://192.168.1.2:3070".into(),
             seen: HashMap::new(),

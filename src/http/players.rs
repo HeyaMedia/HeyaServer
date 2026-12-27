@@ -264,6 +264,35 @@ pub(super) fn nearby(account: Uuid, session: Uuid, found: Vec<cast::Device>) {
     }
 }
 
+/// Only these accounts may still use the device with this key. What another
+/// one plays there stops.
+pub(super) fn keep_device_for(key: &str, allowed: &[Uuid]) {
+    let mut stop = Vec::new();
+    let mut news = Vec::new();
+    for (&account, players) in accounts().iter_mut() {
+        if allowed.contains(&account) {
+            continue;
+        }
+        for (&id, player) in players {
+            let Some(device) = player.device.as_mut().filter(|device| device.has_key(key)) else {
+                continue;
+            };
+            device.unseen();
+            news.push(account);
+            if player.playing.item.is_some() {
+                stop.push(id);
+            }
+        }
+    }
+    for player in stop {
+        let _ = HUB.send.send(Signal::Command {
+            player,
+            command: Instruction::Control(Command::Stop {}),
+        });
+    }
+    news.into_iter().for_each(changed);
+}
+
 /// The device behind a player and the account that has it.
 pub(super) fn device(id: Uuid) -> Option<(Uuid, cast::Device)> {
     accounts().iter().find_map(|(&account, players)| {
@@ -289,8 +318,8 @@ pub(super) fn device_is(
         at: Instant::now(),
         device: Some(device.clone()),
     });
-    if let Some(device) = &mut player.device {
-        device.state = state;
+    if let Some(known) = &mut player.device {
+        (known.state, known.repeat, known.tracks) = (state, device.repeat, device.tracks);
     }
     if let Some((item, position_ms)) = opens {
         player.at = Instant::now();
@@ -352,6 +381,12 @@ struct PlayerView {
     state: Option<cast::State>,
     #[serde(flatten)]
     playing: Playing,
+    /// What follows in the queue on a device. Absent for an app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeat: Option<cast::Repeat>,
+    /// Only while a device plays a film or an episode.
+    #[serde(flatten)]
+    tracks: Option<cast::Tracks>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -383,6 +418,8 @@ pub(super) fn view(account: Uuid, session: Uuid) -> Players {
             video: player.device.as_ref().map(|device| device.video),
             state: player.device.as_ref().map(|device| device.state),
             playing: player.now(),
+            repeat: player.device.as_ref().map(|device| device.repeat),
+            tracks: player.device.as_ref().and_then(|device| device.tracks),
         })
         .collect();
     players.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
@@ -411,12 +448,30 @@ pub(super) enum Command {
     /// Play the account's queue on this player.
     Start {
         position_ms: Option<u64>,
+        /// Only for a device. Without it nothing changes.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        repeat: Option<cast::Repeat>,
     },
     /// Play a movie or an episode. Only for a device that shows films. Without
     /// a position it goes on where the account stopped.
     Open {
         item: Uuid,
         position_ms: Option<u64>,
+        file_id: Option<Uuid>,
+        /// As in `GET /v1/items/{id}/tracks`.
+        audio_track: Option<i32>,
+        /// -1 turns subtitles off.
+        subtitle_track: Option<i32>,
+    },
+    /// Play other tracks of the film. Only for a device.
+    Tracks {
+        audio_track: Option<i32>,
+        /// -1 turns subtitles off.
+        subtitle_track: Option<i32>,
+    },
+    /// Only for a device.
+    Repeat {
+        repeat: cast::Repeat,
     },
 }
 
@@ -426,11 +481,16 @@ impl Command {
             Self::Seek { position_ms }
             | Self::Start {
                 position_ms: Some(position_ms),
+                ..
             }
             | Self::Open {
                 position_ms: Some(position_ms),
                 ..
             } => *position_ms <= MAX_POSITION,
+            Self::Tracks {
+                audio_track,
+                subtitle_track,
+            } => audio_track.is_some() || subtitle_track.is_some(),
             Self::Volume { level } => (0.0..=1.0).contains(level),
             _ => true,
         }
@@ -554,8 +614,16 @@ async fn command(
     Path(Identity { id }): Path<Identity>,
     Json(command): Json<Command>,
 ) -> Result<StatusCode, ApiError> {
-    let films = device(id).is_some_and(|(_, device)| device.video);
-    if !command.valid() || matches!(command, Command::Open { .. }) && !films {
+    let device = device(id).map(|(_, device)| device);
+    let fits = match command {
+        Command::Open { .. } | Command::Tracks { .. } => device.is_some_and(|d| d.video),
+        Command::Repeat { .. }
+        | Command::Start {
+            repeat: Some(_), ..
+        } => device.is_some(),
+        _ => true,
+    };
+    if !command.valid() || !fits {
         return Err(invalid());
     }
     if !send_to(session.user, id, Instruction::Control(command)) {

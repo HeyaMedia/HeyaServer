@@ -143,6 +143,16 @@ Set another one with `PUT /v1/admin/network/casting` and `{"address":"http://192
 
 Use an IP address. A Chromecast asks a public DNS server, so it does not find a name that only your network knows.
 
+### Chromecasts
+
+`GET /v1/admin/devices` lists the Chromecasts that apps found.
+
+- **Add one by hand** with `POST /v1/admin/devices` and `{"address":"192.168.1.9"}`, when no app finds it. `port` is 8009 without a value. The server has to reach the device, or it answers `device_unreachable`. All apps at home then show it.
+- **Choose who may use it** with `PUT /v1/admin/devices/{id}` and `{"everyone":false,"accounts":["ID"]}`. Administrators always may. What another account plays there stops.
+- **Remove it** with `DELETE /v1/admin/devices/{id}`. A device that an app still finds comes back, open to everyone. To keep it from others, limit it instead.
+
+The limit holds in Heya. Somebody in your network can still play on the device with another app.
+
 ### HTTPS
 
 The server answers HTTPS and HTTP at the same port. There are three ways to get a certificate.

@@ -5,6 +5,12 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- On a Chromecast you can choose the audio track and the subtitles, and repeat a song or the queue. Songs follow your setting for volume leveling, as far as the device can turn them down.
+- An administrator can add a Chromecast by its address, and choose which accounts may use each one.
+- A speaker group goes on when it moves to another of its devices.
+
 ## 0.1.24 (2026-12-27)
 
 Versions 0.1.22 and 0.1.23 were not published. Their changes are here.

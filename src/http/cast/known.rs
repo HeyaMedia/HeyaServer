@@ -1,0 +1,195 @@
+//! The devices that the server remembers, and which accounts may use them.
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+
+use serde_json::json;
+use sqlx::PgPool;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+use super::{
+    Device, Repeat, State,
+    link::{DEVICE, Link, RECEIVER},
+};
+
+const DISCOVERY: &str = "urn:x-cast:com.google.cast.receiver.discovery";
+/// Somebody waits at a button.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// The part of [`PATIENCE`] for the name, which not every device tells.
+const NAME: Duration = Duration::from_millis(1500);
+/// More than any home has. Beyond it a report adds nothing here.
+const MOST: i64 = 500;
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    device_key: String,
+    name: String,
+    model: String,
+    address: String,
+    port: i32,
+    shows_video: bool,
+    by_hand: bool,
+    allowed: bool,
+}
+
+/// Take from the report of an app what its account may use, remember it, and
+/// add the devices typed by hand when the app is at home.
+pub(super) async fn allowed(
+    pool: &PgPool,
+    account: Uuid,
+    admin: bool,
+    found: Vec<Device>,
+    server: &str,
+    home: bool,
+) -> sqlx::Result<Vec<Device>> {
+    let keys: Vec<_> = found.iter().map(|d| d.key.clone()).collect();
+    let ips: Vec<_> = found.iter().map(|d| d.address.ip().to_string()).collect();
+    let ports: Vec<_> = found.iter().map(|d| i32::from(d.address.port())).collect();
+    let known: Vec<Row> = sqlx::query_as(
+        "SELECT d.device_key,d.name,d.model,host(d.address) AS address,d.port,d.shows_video,
+                d.by_hand,$2 OR d.everyone OR EXISTS (SELECT FROM cast_device_accounts a
+                    WHERE a.device_id=d.id AND a.account_id=$1) AS allowed
+         FROM cast_devices d
+         WHERE d.device_key IN (SELECT unnest($3::text[])) OR $6 AND d.by_hand
+            OR (d.address,d.port) IN (SELECT a::inet,p FROM unnest($4::text[],$5::int[]) t(a,p))
+         ORDER BY d.device_key",
+    )
+    .bind(account)
+    .bind(admin)
+    .bind(&keys)
+    .bind(&ips)
+    .bind(&ports)
+    .bind(home)
+    .fetch_all(pool)
+    .await?;
+    let at = |row: &Row| {
+        let ip: IpAddr = row.address.parse().ok()?;
+        Some(SocketAddr::new(ip, u16::try_from(row.port).ok()?))
+    };
+    // Another key does not open a device that the account may not use.
+    let refused = |device: &Device| {
+        known.iter().any(|row| {
+            !row.allowed && (row.device_key == device.key || at(row) == Some(device.address))
+        })
+    };
+    let mut devices: Vec<_> = found.into_iter().filter(|d| !refused(d)).collect();
+    remember(pool, &devices).await?;
+    if home {
+        for row in known.iter().filter(|row| row.by_hand && row.allowed) {
+            let Some(address) = at(row) else { continue };
+            let there = |d: &Device| d.key == row.device_key || d.address == address;
+            if !devices.iter().any(there) {
+                devices.push(Device {
+                    key: row.device_key.clone(),
+                    name: row.name.clone(),
+                    model: row.model.clone(),
+                    video: row.shows_video,
+                    state: State::Ready,
+                    repeat: Repeat::Off,
+                    tracks: None,
+                    address,
+                    server: server.to_owned(),
+                    seen: HashMap::new(),
+                });
+            }
+        }
+    }
+    Ok(devices)
+}
+
+async fn remember(pool: &PgPool, devices: &[Device]) -> sqlx::Result<()> {
+    if devices.is_empty() {
+        return Ok(());
+    }
+    let mut keys = std::collections::HashSet::new();
+    let devices: Vec<_> = devices.iter().filter(|d| keys.insert(&d.key)).collect();
+    // Apps report every few minutes, so only news is written.
+    sqlx::query(
+        "INSERT INTO cast_devices AS d (device_key,name,model,address,port,shows_video)
+         SELECT k,n,m,a::inet,p,v
+         FROM unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::int[],$6::bool[])
+              t(k,n,m,a,p,v)
+         WHERE (SELECT count(*) FROM cast_devices)<$7
+            OR EXISTS (SELECT FROM cast_devices WHERE device_key=k)
+         ORDER BY k
+         ON CONFLICT (device_key) DO UPDATE SET name=excluded.name,model=excluded.model,
+             address=excluded.address,port=excluded.port,shows_video=excluded.shows_video,
+             seen_at=now()
+         WHERE d.seen_at<now()-interval '1 hour'
+            OR (d.name,d.model,d.address,d.port,d.shows_video) IS DISTINCT FROM
+               (excluded.name,excluded.model,excluded.address,excluded.port,excluded.shows_video)",
+    )
+    .bind(devices.iter().map(|d| d.key.clone()).collect::<Vec<_>>())
+    .bind(devices.iter().map(|d| d.name.clone()).collect::<Vec<_>>())
+    .bind(devices.iter().map(|d| d.model.clone()).collect::<Vec<_>>())
+    .bind(
+        devices
+            .iter()
+            .map(|d| d.address.ip().to_string())
+            .collect::<Vec<_>>(),
+    )
+    .bind(
+        devices
+            .iter()
+            .map(|d| i32::from(d.address.port()))
+            .collect::<Vec<_>>(),
+    )
+    .bind(devices.iter().map(|d| d.video).collect::<Vec<_>>())
+    .bind(MOST)
+    .execute(pool)
+    .await?;
+    // A device of a guest, or one that is gone. A limit on it is kept.
+    sqlx::query(
+        "DELETE FROM cast_devices
+         WHERE everyone AND NOT by_hand AND seen_at<now()-interval '90 days'",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// What a device says about itself.
+pub(in crate::http) struct About {
+    pub(in crate::http) key: String,
+    pub(in crate::http) name: String,
+    pub(in crate::http) model: String,
+    pub(in crate::http) video: bool,
+}
+
+/// The same device has its key with or without dashes.
+pub(super) fn key(text: &str) -> String {
+    text.trim().replace('-', "").to_lowercase()
+}
+
+/// Ask who is at this address. None when it is no Chromecast.
+pub(in crate::http) async fn look(at: SocketAddr) -> Option<About> {
+    let ask = async {
+        let mut link = Link::open(at).await?;
+        let status = json!({"type": "GET_STATUS"});
+        let right = |body: &serde_json::Value| body["type"] == "RECEIVER_STATUS";
+        link.answer((DEVICE, RECEIVER), status, PATIENCE, right)
+            .await?;
+        let info = json!({"type": "GET_DEVICE_INFO"});
+        let right = |body: &serde_json::Value| body["deviceId"].is_string();
+        let info = link.answer((DEVICE, DISCOVERY), info, NAME, right).await;
+        anyhow::Ok(info.unwrap_or_default())
+    };
+    let info = timeout(PATIENCE, ask).await.ok()?.ok()?;
+    let text = |name: &str| {
+        let text = info[name].as_str().unwrap_or_default().trim();
+        text.chars().take(80).collect::<String>()
+    };
+    let or = |text: String, other: String| if text.is_empty() { other } else { text };
+    Some(About {
+        key: or(key(&text("deviceId")), at.to_string()),
+        name: or(text("friendlyName"), format!("Chromecast {}", at.ip())),
+        model: text("deviceModel"),
+        // The first bit stands for a picture.
+        video: info["deviceCapabilities"]
+            .as_u64()
+            .is_none_or(|all| all & 1 == 1),
+    })
+}

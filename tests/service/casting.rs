@@ -38,6 +38,9 @@ struct State {
     place: f64,
     media: i64,
     volume: f64,
+    /// How loud the page plays the titles, each time that somebody said so.
+    levels: Vec<f64>,
+    subtitles: Option<String>,
     connections: u32,
 }
 
@@ -243,10 +246,20 @@ impl Device {
                 match kind {
                     "PLAY" => state.player = "PLAYING".into(),
                     "PAUSE" => state.player = "PAUSED".into(),
+                    "SET_VOLUME" => {
+                        let level = body["volume"]["level"].as_f64().unwrap();
+                        state.levels.push(level);
+                    }
                     "SEEK" => state.place = body["currentTime"].as_f64().unwrap(),
                     _ => {}
                 }
                 Some((PAGE, state.media(request)))
+            }
+            (space, "GET_DEVICE_INFO") if space.ends_with("receiver.discovery") => {
+                let info = json!({"type": "DEVICE_INFO", "requestId": request, "deviceId": "A-bc",
+                    "friendlyName": "Living room", "deviceModel": "Chromecast Ultra",
+                    "deviceCapabilities": 6149});
+                Some(("receiver-0", info))
             }
             (space, "PING") if space.ends_with("heartbeat") => {
                 Some(("receiver-0", json!({"type": "PONG"})))
@@ -273,11 +286,23 @@ impl Device {
         if let Some(url) = load["media"]["metadata"]["images"][0]["url"].as_str() {
             picture = Some(origin(client.get(url)).await.unwrap().status().as_u16());
         }
+        let mut subtitles = None;
+        if load["activeTrackIds"] == json!([1]) {
+            let url = load["media"]["tracks"][0]["trackContentId"]
+                .as_str()
+                .unwrap();
+            let answer = origin(client.get(url)).await.unwrap();
+            assert_eq!(answer.headers()["access-control-allow-origin"], "*");
+            subtitles = Some(answer.text().await.unwrap());
+        }
         let request = load["requestId"].clone();
         {
             let mut state = self.state.lock().unwrap();
             state.place = load["currentTime"].as_f64().unwrap();
-            (state.player, state.reason) = ("PLAYING".into(), None);
+            let begins = load["autoplay"] == true;
+            let player = if begins { "PLAYING" } else { "PAUSED" };
+            (state.player, state.reason) = (player.into(), None);
+            state.subtitles = subtitles;
             (state.media, state.picture) = (state.media + 1, picture);
             state.loaded.push((load, status, bytes));
         }
@@ -325,7 +350,14 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
     let data = tempfile::tempdir().unwrap();
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     album(music.path()).await;
-    let encode = ["-c:v", "libx264", "-pix_fmt", "yuv420p"];
+    #[rustfmt::skip]
+    let encode = [
+        "-f", "lavfi", "-i", "sine=f=440:d=60", "-f", "lavfi", "-i", "sine=f=880:d=60",
+        "-map", "0", "-map", "1", "-map", "2", "-c:a", "aac", "-metadata:s:a:0", "language=eng",
+        "-metadata:s:a:1", "language=deu", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+    ];
+    let cue = "1\n00:00:01,000 --> 00:00:50,000\nA line to read\n";
+    std::fs::write(films.path().join("Clip (2024).en.srt"), cue).unwrap();
     let clip = films.path().join("Clip (2024).mp4");
     drawn("color=blue:size=320x180:rate=24:d=60", &encode, &clip).await;
     service.cli(&["migrate"]).await;
@@ -415,6 +447,27 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
         .unwrap();
     assert_eq!(open, 1);
 
+    // The same song again, not louder than the account wants it.
+    let wish = "INSERT INTO config(account_id,key,value)
+        SELECT id,'loudness_target','-23' FROM accounts WHERE username='owner'";
+    sqlx::query(wish).execute(&db).await.unwrap();
+    command(&api, &id, json!({"command": "repeat", "repeat": "one"})).await;
+    player(&api, |p| p["repeat"] == "one").await;
+    let loads = device.with(|state| state.loaded.len());
+    for turn in 1..=2 {
+        device.events.send(Event::Finish).ok().unwrap();
+        eventually("the song begins again", async || {
+            (device.with(|state| state.loaded.len()) == loads + turn).then_some(())
+        })
+        .await;
+        player(&api, |p| {
+            p["item"] == json!(songs[1]) && p["paused"] == false
+        })
+        .await;
+    }
+    let level = device.with(|state| *state.levels.last().unwrap());
+    assert!((0.1..1.0).contains(&level), "{level}");
+
     // A lost connection comes back without a new load.
     let loads = device.with(|state| state.loaded.len());
     device.events.send(Event::Drop).ok().unwrap();
@@ -439,6 +492,8 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
         (&*id, &json!(songs[1]))
     );
     assert_eq!(device.with(|state| state.loaded.len()), loads);
+    assert_eq!(again["repeat"], "one");
+    command(&api, &id, json!({"command": "repeat", "repeat": "off"})).await;
     // This server has another port now, which the app reports.
     let near = device.report(&server.url(""), "127.0.0.1");
     api.request(Method::PUT, nearby, Some(&near), 204).await;
@@ -462,6 +517,50 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
         assert_eq!(load["currentTime"], 20.0);
         assert_eq!(load["media"]["metadata"]["metadataType"], 1);
     });
+
+    // Other tracks load it again at its place, and it stays paused.
+    let all = api.get(&format!("/v1/items/{film}/tracks")).await;
+    let (german, text) = (
+        &all["audio_tracks"][1]["id"],
+        &all["subtitle_tracks"][0]["id"],
+    );
+    let first = player(&api, |p| p["state"] == "ready").await;
+    assert_eq!(first["file_id"], all["file_id"]);
+    assert_ne!(&first["audio_track"], german);
+    let pick = json!({"command": "tracks", "audio_track": german, "subtitle_track": text});
+    command(&api, &id, pick).await;
+    player(&api, |p| {
+        p["audio_track"] == *german && p["subtitle_track"] == *text && p["state"] == "ready"
+    })
+    .await;
+    device.with(|state| {
+        let place = state.loaded.last().unwrap().0["currentTime"]
+            .as_f64()
+            .unwrap();
+        assert!((20.0..30.0).contains(&place), "{place}");
+        let read = state.subtitles.as_ref().unwrap();
+        assert!(
+            read.starts_with("WEBVTT") && read.contains("A line to read"),
+            "{read}"
+        );
+    });
+    command(&api, &id, json!({"command": "pause"})).await;
+    player(&api, |p| p["paused"] == true).await;
+    command(
+        &api,
+        &id,
+        json!({"command": "tracks", "subtitle_track": -1}),
+    )
+    .await;
+    let still = player(&api, |p| {
+        p["subtitle_track"].is_null() && p["state"] == "ready"
+    })
+    .await;
+    assert_eq!(
+        (&still["paused"], &still["audio_track"]),
+        (&json!(true), german)
+    );
+    assert!(device.with(|state| state.subtitles.is_none()));
 
     // Stop closes the page and keeps the place.
     command(&api, &id, json!({"command": "stop"})).await;
@@ -513,5 +612,82 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
     let list = api.get("/v1/players").await;
     assert_eq!(list["players"], json!([]));
     tokio::time::sleep(Duration::from_millis(50)).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_administrator_adds_a_device_and_chooses_who_may_use_it() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let guest = service.create_account("guest", false).await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    let other = Api::login(&service, &server, &guest).await;
+    let device = Device::start().await;
+    let (devices, nearby) = ("/v1/admin/devices", "/v1/players/nearby");
+    let sees = async |api: &Api<'_>, report: &Value| {
+        api.request(Method::PUT, nearby, Some(report), 204).await;
+        let list = api.get("/v1/players").await;
+        list["players"].as_array().unwrap().len()
+    };
+
+    let typed = |address: &str, port| json!({"address": address, "port": port});
+    for (address, port, status, code) in [
+        ("8.8.8.8", 8009, 400, "not_a_private_address"),
+        ("127.0.0.1", 1, 409, "device_unreachable"),
+    ] {
+        let body = typed(address, port);
+        let no = api
+            .request(Method::POST, devices, Some(&body), status)
+            .await;
+        assert_eq!(no["code"], code);
+    }
+    let body = typed("127.0.0.1", device.port);
+    other.request(Method::POST, devices, Some(&body), 403).await;
+    let made = api.request(Method::POST, devices, Some(&body), 201).await;
+    assert_eq!(made["name"], "Living room");
+    assert_eq!(
+        (&made["video"], &made["by_hand"]),
+        (&json!(true), &json!(true))
+    );
+
+    // An app at home gets it without a find of its own, and only once.
+    let none = json!({"server": server.url(""), "devices": []});
+    let found = device.report(&server.url(""), "127.0.0.1");
+    assert_eq!(sees(&other, &none).await, 1);
+    assert_eq!(sees(&other, &found).await, 1);
+    let all = api.get(devices).await;
+    assert_eq!(all.as_array().unwrap().len(), 1);
+
+    // A limit counts at once, also under another name.
+    let path = format!("{devices}/{}", made["id"].as_str().unwrap());
+    let few = json!({"everyone": false, "accounts": []});
+    api.request(Method::PUT, &path, Some(&few), 204).await;
+    assert_eq!(other.get("/v1/players").await["players"], json!([]));
+    let mut disguised = found.clone();
+    disguised["devices"][0]["key"] = "another".into();
+    for report in [&none, &found, &disguised] {
+        assert_eq!(sees(&other, report).await, 0);
+    }
+    assert_eq!(sees(&api, &none).await, 1);
+    let account: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE username='guest'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let named = json!({"everyone": false, "accounts": [account]});
+    api.request(Method::PUT, &path, Some(&named), 204).await;
+    assert_eq!(sees(&other, &none).await, 1);
+    assert_eq!(api.get(devices).await[0]["accounts"], json!([account]));
+    let nobody = json!({"everyone": false, "accounts": [Uuid::now_v7()]});
+    api.request(Method::PUT, &path, Some(&nobody), 400).await;
+
+    api.request(Method::DELETE, &path, None, 204).await;
+    assert_eq!(other.get("/v1/players").await["players"], json!([]));
+    assert_eq!(sees(&other, &none).await, 0);
+    assert_eq!(sees(&other, &found).await, 1);
     server.stop().await;
 }

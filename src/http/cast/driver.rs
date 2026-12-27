@@ -11,11 +11,11 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    Device, State, fetch_address,
+    Device, Repeat, State, Tracks, fetch_address,
     inside::{self, Reply},
     link::{DEVICE, Link, MEDIA, Message, RECEIVER},
     pictures, show,
-    title::{Title, film_profile, load, song_profile},
+    title::{Leveling, Title, film_profile, level, load, song_profile, tracks},
 };
 use crate::{
     account,
@@ -74,6 +74,8 @@ struct Page {
     transport: String,
     /// The ID of what is loaded.
     media: Option<i64>,
+    /// How loud it plays titles. None: not known after a reconnect.
+    level: Option<f64>,
 }
 
 struct Driver {
@@ -173,11 +175,15 @@ pub(super) async fn resume(pool: &PgPool, stop: &CancellationToken) -> sqlx::Res
         duration_ms: Option<i64>,
         play_id: Uuid,
         started_at: crate::Timestamp,
+        repeats: String,
+        audio_track: Option<i32>,
+        subtitle_track: Option<i32>,
     }
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT s.account_id,s.device_name AS name,c.device_key,c.model,host(c.address) AS address,
                 c.port,c.shows_video,c.server_url,c.app_session,c.entity_id,c.file_id,
-                c.playback_id,c.is_video,c.start_ms,c.duration_ms,c.play_id,c.started_at
+                c.playback_id,c.is_video,c.start_ms,c.duration_ms,c.play_id,c.started_at,
+                c.repeats,c.audio_track,c.subtitle_track
          FROM cast_playbacks c JOIN account_sessions s ON s.id=c.session_id
          JOIN accounts a ON a.id=s.account_id
          WHERE s.revoked_at IS NULL AND s.expires_at>now() AND NOT a.disabled",
@@ -188,12 +194,19 @@ pub(super) async fn resume(pool: &PgPool, stop: &CancellationToken) -> sqlx::Res
         let Ok(ip) = row.address.parse() else {
             continue;
         };
+        let tracks = row.is_video.then_some(Tracks {
+            file_id: row.file_id,
+            audio_track: row.audio_track,
+            subtitle_track: row.subtitle_track,
+        });
         let device = Device {
             key: row.device_key,
             name: row.name.unwrap_or_default(),
             model: row.model,
             video: row.shows_video,
             state: State::Connecting,
+            repeat: Repeat::named(&row.repeats),
+            tracks,
             address: SocketAddr::new(ip, u16::try_from(row.port).unwrap_or_default()),
             server: row.server_url,
             seen: Default::default(),
@@ -202,6 +215,7 @@ pub(super) async fn resume(pool: &PgPool, stop: &CancellationToken) -> sqlx::Res
         title.start_ms = u64::try_from(row.start_ms).unwrap_or_default();
         title.duration_ms = row.duration_ms.and_then(|ms| u64::try_from(ms).ok());
         (title.play, title.started) = (row.play_id, row.started_at);
+        title.tracks = tracks;
         let before = Before {
             session: row.app_session,
             title,
@@ -282,22 +296,33 @@ impl Driver {
     async fn begin(&mut self, command: Command) -> Step {
         self.failures = 0;
         match command {
-            Command::Start { position_ms } => {
+            Command::Start {
+                position_ms,
+                repeat,
+            } => {
                 let queued = profile::queued_song(&self.pool, self.account).await;
                 let Some((song, waits)) = queued.ok().flatten() else {
                     return Err(End::Done);
                 };
+                self.device.repeat = repeat.unwrap_or(self.device.repeat);
                 let at = position_ms.unwrap_or(u64::try_from(waits).unwrap_or_default());
                 self.say(State::Connecting, Some((song, at)));
                 self.sign_in(true).await?;
                 self.connect().await?;
                 self.songs_from(song, at).await
             }
-            Command::Open { item, position_ms } => {
+            Command::Open {
+                item,
+                position_ms,
+                file_id,
+                audio_track,
+                subtitle_track,
+            } => {
                 self.say(State::Connecting, Some((item, position_ms.unwrap_or(0))));
                 self.sign_in(true).await?;
                 self.connect().await?;
-                self.open_film(item, position_ms).await
+                let picked = (file_id, audio_track, subtitle_track);
+                self.open_film(item, position_ms, picked).await
             }
             _ => Err(End::Done),
         }
@@ -330,6 +355,7 @@ impl Driver {
                     session,
                     transport,
                     media: None,
+                    level: None,
                 });
                 Ok(())
             }
@@ -353,6 +379,11 @@ impl Driver {
         self.say(State::Connecting, Some(at));
         for wait in TRIES {
             tokio::time::sleep(Duration::from_secs(wait)).await;
+            // A speaker group moves to another of its devices, and an app may
+            // have seen that.
+            if let Some((_, device)) = players::device(self.id) {
+                self.device.address = device.address;
+            }
             let Ok(mut link) = Link::open(self.device.address).await else {
                 continue;
             };
@@ -390,6 +421,7 @@ impl Driver {
                 session: session.to_owned(),
                 transport,
                 media: on["mediaSessionId"].as_i64(),
+                level: None,
             });
             self.say(State::Ready, None);
             if on.is_null() || !ours {
@@ -490,21 +522,73 @@ impl Driver {
                 self.failures = 0;
                 self.songs_from(item, 0).await
             }
-            Command::Start { position_ms } => {
+            Command::Start {
+                position_ms,
+                repeat,
+            } => {
                 let queued = profile::queued_song(&self.pool, self.account).await;
                 let Some((song, waits)) = queued.ok().flatten() else {
                     return Ok(());
                 };
+                self.device.repeat = repeat.unwrap_or(self.device.repeat);
                 self.failures = 0;
                 let waits = u64::try_from(waits).unwrap_or_default();
                 self.songs_from(song, position_ms.unwrap_or(waits)).await
             }
-            Command::Open { item, position_ms } => {
+            Command::Open {
+                item,
+                position_ms,
+                file_id,
+                audio_track,
+                subtitle_track,
+            } => {
                 self.failures = 0;
-                self.open_film(item, position_ms).await
+                let picked = (file_id, audio_track, subtitle_track);
+                self.open_film(item, position_ms, picked).await
+            }
+            Command::Tracks {
+                audio_track,
+                subtitle_track,
+            } => self.switch(audio_track, subtitle_track).await,
+            Command::Repeat { repeat } => {
+                self.device.repeat = repeat;
+                self.say(State::Ready, None);
+                self.remember().await;
+                Ok(())
             }
             Command::Stop {} => Err(End::Done),
         }
+    }
+
+    /// Other tracks of this film. The page cannot change them itself, so it
+    /// loads the film again at its place.
+    async fn switch(&mut self, audio: Option<i32>, subtitle: Option<i32>) -> Step {
+        let Some(title) = self.title.as_ref().filter(|title| title.film) else {
+            return Ok(());
+        };
+        let (paused, file) = (title.paused, title.file);
+        let path = format!("/v1/play/{}/tracks", title.playback);
+        let body = json!({"audio_track": audio, "subtitle_track": subtitle,
+            "part_position_ms": title.now_ms()});
+        let mut answer = match self.ask(Method::POST, &path, body).await.json() {
+            Ok(answer) => answer,
+            Err((status, code)) => {
+                tracing::info!(%status, code, "a Chromecast could not change the tracks");
+                return Ok(());
+            }
+        };
+        let replacement = answer["replacement"].take();
+        if replacement.is_null() {
+            let now = Some(tracks(file, &answer));
+            if let Some(title) = &mut self.title {
+                title.tracks = now;
+            }
+            self.device.tracks = now;
+            self.say(State::Ready, None);
+            self.remember().await;
+            return Ok(());
+        }
+        self.opened_film(replacement, None, paused).await
     }
 
     async fn previous(&mut self) -> Step {
@@ -519,7 +603,7 @@ impl Driver {
             let path = format!("/v1/play/{playback}/previous");
             let answer = self.ask(Method::POST, &path, json!({})).await.json();
             return match answer {
-                Ok(answer) => self.opened_film(answer, None).await,
+                Ok(answer) => self.opened_film(answer, None, false).await,
                 Err(_) => self.media(json!({"type": "SEEK", "currentTime": 0})).await,
             };
         }
@@ -607,7 +691,14 @@ impl Driver {
         let first = !std::mem::replace(&mut title.again, true);
         if first {
             if film {
-                self.open_film(item, Some(at)).await?;
+                // The same file with the same tracks.
+                let own = title.tracks;
+                let picked = (
+                    own.map(|own| own.file_id),
+                    own.and_then(|own| own.audio_track),
+                    own.map(|own| own.subtitle_track.unwrap_or(-1)),
+                );
+                self.open_film(item, Some(at), picked).await?;
             } else {
                 self.songs_from(item, at).await?;
             }
@@ -629,7 +720,7 @@ impl Driver {
             let path = format!("/v1/play/{}/next", title.playback);
             let body = json!({ "automatic": automatic });
             return match self.ask(Method::POST, &path, body).await.json() {
-                Ok(answer) => self.opened_film(answer, None).await,
+                Ok(answer) => self.opened_film(answer, None, false).await,
                 // Nothing follows, or the person wants to be asked first.
                 Err(_) if automatic => Err(End::Done),
                 Err(_) => Ok(()),
@@ -650,7 +741,8 @@ impl Driver {
 
     /// The place of a song in the queue as it is now.
     async fn order(&self, song: Uuid) -> Option<Value> {
-        let body = json!({"item": song, "intent": "start", "context": "queue"});
+        let body = json!({"item": song, "intent": "start", "context": "queue",
+            "repeat": self.device.repeat});
         let path = "/v1/play/audio/order";
         self.ask(Method::POST, path, body).await.json().ok()
     }
@@ -667,6 +759,8 @@ impl Driver {
                     self.failures += 1;
                     let next = self.order(song).await;
                     let next = next.and_then(|order| id(&order["next_id"]));
+                    // Repeating a song that does not play leads nowhere.
+                    let next = next.filter(|next| *next != song);
                     match next.filter(|_| self.failures < FAILURES) {
                         Some(next) => (song, at) = (next, 0),
                         None => return Err(End::Done),
@@ -678,11 +772,14 @@ impl Driver {
 
     async fn open_song(&mut self, song: Uuid, at: u64) -> Result<(), Failed> {
         let body = json!({"item": song, "intent": "start", "context": "queue",
-            "profile": song_profile()});
+            "repeat": self.device.repeat, "profile": song_profile()});
         let answer = self.ask(Method::POST, "/v1/play/audio", body).await;
         let answer = answer.json().map_err(refusal)?;
         let mut title = Title::song(&answer).ok_or_else(|| Failed::Title("answer".into()))?;
         title.position_ms = title.duration_ms.map_or(at, |end| at.min(end));
+        if let Some(leveling) = self.leveling().await {
+            title.level = level(&answer["loudness"], &leveling);
+        }
         // The queue shows this song as its current one everywhere.
         let select = json!({"op_id": Uuid::now_v7(), "op": "select", "item": song});
         self.queue(select).await;
@@ -720,12 +817,40 @@ impl Driver {
         }
     }
 
-    async fn open_film(&mut self, item: Uuid, at: Option<u64>) -> Step {
+    /// How the account wants its songs leveled. None when it does not.
+    async fn leveling(&self) -> Option<Leveling> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT key,value FROM config WHERE account_id=$1
+             AND key IN ('normalize','loudness_mode','loudness_target')",
+        )
+        .bind(self.account)
+        .fetch_all(&self.pool)
+        .await
+        .ok()?;
+        let of = |key: &str| {
+            let row = rows.iter().find(|row| row.0 == key);
+            row.map(|row| row.1.as_str())
+        };
+        (of("normalize") != Some("false")).then(|| Leveling {
+            mode: of("loudness_mode").unwrap_or("auto").into(),
+            target: of("loudness_target")
+                .and_then(|target| target.parse().ok())
+                .unwrap_or(-18.0),
+        })
+    }
+
+    async fn open_film(
+        &mut self,
+        item: Uuid,
+        at: Option<u64>,
+        (file, audio, subtitle): (Option<Uuid>, Option<i32>, Option<i32>),
+    ) -> Step {
         let intent = if at.is_some() { "start" } else { "resume" };
-        let body = json!({"item": item, "intent": intent,
+        let body = json!({"item": item, "intent": intent, "file_id": file,
+            "audio_track": audio, "subtitle_track": subtitle,
             "profile": film_profile(&self.device.model)});
         match self.ask(Method::POST, "/v1/play", body).await.json() {
-            Ok(answer) => self.opened_film(answer, at).await,
+            Ok(answer) => self.opened_film(answer, at, false).await,
             Err((status, code)) => {
                 tracing::info!(%status, code, "a Chromecast could not play a film");
                 Err(End::Done)
@@ -733,8 +858,9 @@ impl Driver {
         }
     }
 
-    async fn opened_film(&mut self, answer: Value, at: Option<u64>) -> Step {
+    async fn opened_film(&mut self, answer: Value, at: Option<u64>, paused: bool) -> Step {
         let mut title = Title::film(&answer).ok_or(End::Done)?;
+        title.paused = paused;
         if let Some(at) = at {
             title.position_ms = at.saturating_sub(title.start_ms);
         }
@@ -753,6 +879,8 @@ impl Driver {
         self.keep_place(false).await;
         self.close_playback().await;
         let place = title.position_ms + title.start_ms;
+        self.device.tracks = title.tracks;
+        let (level, paused) = (title.level, title.paused);
         self.say(State::Connecting, Some((title.item, place)));
         // An app may have reported another address since the last title.
         if let Some((_, device)) = players::device(self.id) {
@@ -779,10 +907,17 @@ impl Driver {
             Err(error) => return Err(Failed::Title(error.to_string())),
         };
         page.media = status["status"][0]["mediaSessionId"].as_i64();
+        // A page may begin each title at full volume, so a quiet one is told
+        // each time.
+        if level < 1.0 || page.level != Some(1.0) {
+            page.level = Some(level);
+            let quiet = json!({"type": "SET_VOLUME", "volume": {"level": level}});
+            self.media(quiet).await?;
+        }
         self.remember().await;
         self.say(State::Ready, None);
         if let Some(title) = &mut self.title {
-            title.heard(title.position_ms, true, false);
+            title.heard(title.position_ms, !paused, paused);
         }
         // Whatever it says about the state is read as any other word of it.
         if let Some(page) = &mut self.page {
@@ -800,15 +935,16 @@ impl Driver {
         let kept = sqlx::query(
             "INSERT INTO cast_playbacks(session_id,device_key,model,address,port,shows_video,
                  server_url,app_session,entity_id,file_id,playback_id,is_video,start_ms,
-                 duration_ms,play_id,started_at)
-             VALUES($1,$2,$3,$4::inet,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+                 duration_ms,play_id,started_at,repeats,audio_track,subtitle_track)
+             VALUES($1,$2,$3,$4::inet,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
              ON CONFLICT (session_id) DO UPDATE SET (device_key,model,address,port,shows_video,
                  server_url,app_session,entity_id,file_id,playback_id,is_video,start_ms,
-                 duration_ms,play_id,started_at)=(excluded.device_key,excluded.model,
+                 duration_ms,play_id,started_at,repeats,audio_track,subtitle_track)=(excluded.device_key,excluded.model,
                  excluded.address,excluded.port,excluded.shows_video,excluded.server_url,
                  excluded.app_session,excluded.entity_id,excluded.file_id,excluded.playback_id,
                  excluded.is_video,excluded.start_ms,excluded.duration_ms,excluded.play_id,
-                 excluded.started_at)",
+                 excluded.started_at,excluded.repeats,excluded.audio_track,
+                 excluded.subtitle_track)",
         )
         .bind(self.id)
         .bind(&self.device.key)
@@ -826,6 +962,9 @@ impl Driver {
         .bind(title.duration_ms.map(ms))
         .bind(title.play)
         .bind(title.started)
+        .bind(self.device.repeat.name())
+        .bind(title.tracks.and_then(|tracks| tracks.audio_track))
+        .bind(title.tracks.and_then(|tracks| tracks.subtitle_track))
         .execute(&self.pool)
         .await;
         if let Err(error) = kept {
@@ -921,6 +1060,7 @@ impl Driver {
         }
         let idle = json!({"volume": self.volume.clamp(0.0, 1.0)});
         self.ask(Method::PUT, "/v1/players/current", idle).await;
+        (self.device.repeat, self.device.tracks) = (Repeat::Off, None);
         players::device_rests(self.account, self.id);
         self.say(
             match end {

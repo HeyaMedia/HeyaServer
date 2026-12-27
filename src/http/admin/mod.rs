@@ -11,6 +11,7 @@ mod certificate;
 mod clean_up;
 mod dashboard;
 mod database;
+mod devices;
 mod domain;
 mod engine;
 mod folders;
@@ -385,6 +386,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(network::routes())
         .merge(addresses::routes())
         .merge(casting::routes())
+        .merge(devices::routes())
         .merge(certificate::routes())
         .merge(domain::routes())
         .merge(secure::routes())

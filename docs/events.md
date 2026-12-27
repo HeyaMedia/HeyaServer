@@ -90,8 +90,10 @@ A player that starts to play pauses the others. Send a command to another player
 | `seek` | `position_ms` |
 | `volume` | `level`, from 0 to 1 |
 | `select` | `item`, a song of the account's queue |
-| `start` | Optional `position_ms`. Plays the account's queue on that player |
-| `open` | `item`, a movie or an episode, and optional `position_ms`. Only for a Chromecast with `video` |
+| `start` | Optional `position_ms`. Plays the account's queue on that player. For a Chromecast also optional `repeat` |
+| `open` | `item`, a movie or an episode, and optional `position_ms`, `file_id`, `audio_track` and `subtitle_track`. Only for a Chromecast with `video` |
+| `tracks` | `audio_track`, `subtitle_track` or both. `-1` turns subtitles off. Only for a Chromecast with `video` |
+| `repeat` | `repeat`: `off`, `one` or `all`. Only for a Chromecast |
 
 The server delivers commands to open WebSockets only and does not store them. It carries out the commands for a Chromecast itself.
 
@@ -102,7 +104,7 @@ The app finds the devices, because the search often does not reach the server's 
 
 1. Search for `_googlecast._tcp` with mDNS.
 2. Send what you find with `PUT /v1/players/nearby`. The list replaces the last one of this sign-in.
-3. Send it again when it changes, when the WebSocket opens and every five minutes. The server forgets a device 15 minutes after the last report.
+3. Send it again when it changes, when the WebSocket opens and every five minutes, also when it is empty. The server forgets a device 15 minutes after the last report.
 
 ```json
 {"server":"http://192.168.1.2:3070","devices":[{"kind":"cast","key":"ID","name":"Living room","model":"Chromecast","address":"192.168.1.9","port":8009,"video":true}]}
@@ -110,6 +112,8 @@ The app finds the devices, because the search often does not reach the server's 
 
 `key` is the `id` in the announcement, and `server` is the address that the app uses for Heya. At most 50 devices are allowed.
 An address outside the home networks returns HTTP 400 with `not_a_private_address`. An API token cannot report devices.
+
+An app at home also gets the devices that an administrator [added by hand](admin.md#chromecasts). Devices that the account may not use are left out.
 
 A reported device is a player of that account with `kind` set to `cast`. `video` says whether it has a screen.
 
@@ -122,7 +126,11 @@ A reported device is a player of that account with `kind` set to `cast`. `video`
 `start` and `open` make a sign-in for the device with its name. The rights, limits and history are those of the account. If someone ends the sign-in, playback stops.
 `stop` saves the place and closes the page on the device. Heya also lets go when somebody opens another app there.
 
-A Chromecast plays the audio track and subtitles that the server chooses. An administrator can set [the address it fetches from](admin.md#address-for-chromecasts).
+The entry also has `repeat`. While a film plays, it has `file_id`, `audio_track` and `subtitle_track`, which is `null` without subtitles. `GET /v1/items/{id}/tracks` gives the names for these IDs.
+`tracks` loads the film again at its place, because the page on the device cannot change them. The choice is kept as in the app.
+
+Songs follow `normalize`, `loudnessMode` and `loudnessTarget` of the account. A Chromecast can play a song quieter but never louder than it is.
+A speaker group is a device of its own with another port. An administrator can set [the address it fetches from](admin.md#address-for-chromecasts).
 
 ### Administrator commands
 
