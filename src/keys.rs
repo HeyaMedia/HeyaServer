@@ -130,7 +130,12 @@ impl<'name> Key<'name> {
                 | "ai_model_covers"
                 | "ai_model_host"
                 | "ai_model_host_words"
-                | "ai_model_tidy",
+                | "ai_model_tidy"
+                | "ai_voice_easy_going"
+                | "ai_voice_cheeky"
+                | "ai_voice_late_night"
+                | "ai_voice_big_energy"
+                | "ai_voice_just_the_facts",
             ) => Text,
             (
                 Server,
@@ -266,7 +271,8 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         | "eq_on"
         | "host_on" => Bool,
         "host_from" | "host_to" => NonnegativeInteger,
-        "host_voice" | "host_character" | "host_place" | "host_place_spot" => PreferenceText(20),
+        "host_voice" => PreferenceText(100),
+        "host_character" | "host_place" | "host_place_spot" => PreferenceText(20),
         "host_place_name" | "host_place_region" | "host_place_country" => PreferenceText(80),
         "language" | "host_language" | "audio_language" | "subtitles" | "eq_preset" => {
             PreferenceText(40)

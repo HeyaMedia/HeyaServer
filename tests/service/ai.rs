@@ -2,11 +2,15 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{
+        State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -33,6 +37,14 @@ pub(super) struct Told {
     listed: usize,
     /// It takes no wish for how long the model thinks.
     plain: bool,
+    /// The voices that it does not have.
+    no_voice: Vec<&'static str>,
+    /// What it says in place of the script.
+    mumbles: Option<&'static str>,
+    /// It talks until somebody hangs up.
+    talks_on: bool,
+    /// The performances that were ended by the one who asked.
+    hung_up: usize,
 }
 pub(super) type Provider = Arc<Mutex<Told>>;
 
@@ -140,6 +152,8 @@ pub(super) async fn stand_in() -> (Provider, String, tokio::task::JoinHandle<()>
         .route("/v1/responses", post(responses))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(spoken))
+        .route("/v1/live/sessions", get(live))
+        .route("/v1/audio/voices", get(own_voices))
         .route(
             "/v1/images/generations",
             post(super::ai_pictures::generations),
@@ -414,6 +428,10 @@ async fn ai_models_are_chosen_from_a_list() {
     // Refused once, asked again without the wish, and remembered.
     assert_eq!(told.lock().unwrap().asked.len() - sent, 3);
     let speech = test(json!({"task": "host"}), 200).await;
+    // Three seconds, at five cents for a minute.
+    assert_eq!(speech, json!({"result": "ready", "cents": 0.25}));
+    let older = json!({"task": "host", "model": "gpt-audio-1.5"});
+    let speech = test(older, 200).await;
     assert_eq!(speech, json!({"result": "ready", "cents": 2.17}));
     let picture = test(json!({"task": "covers"}), 200).await;
     assert_eq!(picture["result"], "ready");
@@ -830,7 +848,85 @@ async fn an_evening_and_a_recap_use_only_what_is_allowed() {
     assert_eq!(told.lock().unwrap().asked.len(), asked);
     provider.abort();
 }
-/// Speak a break. The sound is "mp3".
+async fn own_voices() -> Json<Value> {
+    Json(json!({"object": "list", "data": [{"id": "voice_7", "name": "Uncle Bo"}]}))
+}
+
+async fn live(State(told): State<Provider>, headers: HeaderMap, up: WebSocketUpgrade) -> Response {
+    let key = headers
+        .get(header::AUTHORIZATION)
+        .map(|value| value.to_str().unwrap().to_owned())
+        .unwrap_or_default();
+    up.on_upgrade(move |socket| perform(told, key, socket))
+}
+
+/// Say the script of a session: half a second of a tone, and its words.
+async fn perform(told: Provider, key: String, mut socket: WebSocket) {
+    let Some(Ok(Message::Text(start))) = socket.recv().await else {
+        return;
+    };
+    let start: Value = serde_json::from_str(&start).unwrap();
+    assert_eq!(start["type"], "session.start");
+    let session = &start["session"];
+    let voice = &session["audio"]["output"]["voice"];
+    let voice = voice.as_str().or(voice["id"].as_str()).unwrap().to_owned();
+    let text = session["input"][0]["content"][0]["text"].as_str().unwrap();
+    let script = text.split_once("\n\n").unwrap().1.to_owned();
+    let (missing, mumbles, talks_on) = {
+        let mut told = told.lock().unwrap();
+        told.asked.push((key, start.clone()));
+        let missing = told.no_voice.contains(&voice.as_str());
+        (missing, told.mumbles, told.talks_on)
+    };
+    let mut say = Vec::new();
+    if missing {
+        say.push(
+            json!({"type": "error", "error": {"type": "invalid_request_error",
+            "code": "forbidden", "message": "Session access denied."}}),
+        );
+    } else {
+        let tone: Vec<u8> = (0..12_000_i32)
+            .flat_map(|n| ((n % 100 - 50) as i16 * 200).to_le_bytes())
+            .collect();
+        say.push(json!({"type": "session.started"}));
+        say.push(json!({"type": "session.output_audio.delta", "delta": STANDARD.encode(&tone)}));
+        let heard = mumbles.map_or(script, str::to_owned);
+        for piece in ["[laugh] ", &heard] {
+            say.push(json!({"type": "session.output_transcript.delta", "delta": piece}));
+        }
+    }
+    let loud = say.get(1).cloned();
+    for event in say {
+        if socket.send(Message::text(event.to_string())).await.is_err() {
+            return;
+        }
+    }
+    while let Some(Ok(message)) = socket.recv().await {
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let event: Value = serde_json::from_str(&text).unwrap();
+        let answer = match event["type"].as_str().unwrap() {
+            "session.close" => {
+                told.lock().unwrap().hung_up += 1;
+                json!({"type": "session.closed", "reason": "close_requested",
+                    "usage": {"seconds": 3}})
+            }
+            "session.input_audio.append" if talks_on => loud.clone().unwrap(),
+            "session.input_audio.append" => continue,
+            other => panic!("{other}"),
+        };
+        if socket
+            .send(Message::text(answer.to_string()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Speak a break with an older model. The sound is "mp3".
 async fn spoken(State(told): State<Provider>, Json(body): Json<Value>) -> Response {
     let mut told = told.lock().unwrap();
     told.asked.push((String::new(), body));
@@ -932,7 +1028,7 @@ async fn the_radio_host_speaks_from_what_heya_knows() {
             &first["songs_to"],
             &first["voice"]
         ),
-        (&json!(false), &json!(5), &json!(8), &json!("marin"))
+        (&json!(false), &json!(5), &json!(8), &json!("meridian"))
     );
     let breaks = "/v1/assistant/breaks";
     let wish = json!({"after": one, "before": two, "language": "en"});
@@ -942,7 +1038,7 @@ async fn the_radio_host_speaks_from_what_heya_knows() {
     for odd in [
         choice(10, "cedar", Value::Null),
         choice(0, "cedar", Value::Null),
-        choice(5, "nobody", Value::Null),
+        choice(5, "no\nbody", Value::Null),
         choice(5, "cedar", json!("da. Swear")),
     ] {
         owner.request(Method::PUT, host, Some(&odd), 400).await;
@@ -983,19 +1079,24 @@ async fn the_radio_host_speaks_from_what_heya_knows() {
     assert_eq!(other.get(host).await["place"], Value::Null);
 
     // What the model writes is looked at before it is spoken.
-    let says = |text: &str| told.lock().unwrap().says = Some(json!({"spoken": text}).to_string());
-    says("Next is Two. Go to www.example.com.");
+    let says = |text: &str, script: &str| {
+        let answer = json!({"spoken": text, "script": script});
+        told.lock().unwrap().says = Some(answer.to_string());
+    };
+    says("Next is Two. Go to www.example.com.", "");
     let refused = owner.request(Method::POST, breaks, Some(&wish), 409).await;
     assert_eq!(refused["code"], "failed");
     assert_eq!(told.lock().unwrap().asked.len(), 1);
     told.lock().unwrap().asked.clear();
 
-    says("Next is Two.");
+    says("Next is Two.", "[a grin] Next is... TWO.");
     let made = owner.request(Method::POST, breaks, Some(&wish), 200).await;
     assert_eq!(
-        (&made["text"], &made["duration_ms"], &made["ai_voice"]),
-        (&json!("Next is Two."), &json!(12000), &json!(true))
+        (&made["text"], &made["ai_voice"]),
+        (&json!("Next is Two."), &json!(true))
     );
+    let length = made["duration_ms"].as_i64().unwrap();
+    assert!((450..=850).contains(&length), "{length}");
     {
         let told = told.lock().unwrap();
         let written = &told.asked[0].1;
@@ -1017,9 +1118,19 @@ async fn the_radio_host_speaks_from_what_heya_knows() {
         );
         // What was played goes out only with the leave of the account.
         assert!(!facts.contains("The listener has") && !facts.contains("2020"));
-        let spoken = &told.asked[1].1;
-        assert_eq!(spoken["audio"]["voice"], "cedar");
-        assert_eq!(spoken["messages"][1]["content"], "Script:\nNext is Two.");
+        let directed = told.asked[1].1["input"][0]["content"].as_str().unwrap();
+        assert!(directed.ends_with("The words:\nNext is Two."), "{directed}");
+        let spoken = &told.asked[2].1["session"];
+        assert_eq!(
+            (&spoken["model"], &spoken["audio"]["output"]["voice"]),
+            (&json!("gpt-live-1.2"), &json!("cedar"))
+        );
+        assert!(
+            spoken["input"]
+                .to_string()
+                .contains("[a grin] Next is... TWO.")
+        );
+        assert!(spoken["instructions"].as_str().unwrap().contains("code da"));
         let sky = asked_sky.lock().unwrap();
         // It is asked for the time of day there as well.
         assert_eq!(sky.len(), 2);
@@ -1029,17 +1140,19 @@ async fn the_radio_host_speaks_from_what_heya_knows() {
     // The same break costs nothing more, and only its owner can load it.
     let again = owner.request(Method::POST, breaks, Some(&wish), 200).await;
     assert_eq!(again["id"], made["id"]);
-    assert_eq!(told.lock().unwrap().asked.len(), 2);
+    assert_eq!(told.lock().unwrap().asked.len(), 3);
     // The address needs its ticket and nothing else, and gives parts.
     let sound = made["url"].as_str().unwrap();
     let anyone = Api::public(&service, &running);
     let loaded = anyone.exchange(Method::GET, sound, None, None, 200).await;
     assert_eq!(loaded.headers()["content-type"], "audio/mpeg");
-    assert_eq!(loaded.bytes().await.unwrap(), "mp3");
+    let whole = loaded.bytes().await.unwrap().len();
+    assert!(whole > 3_000, "{whole}");
     let part = anyone
         .exchange(Method::GET, sound, None, Some("bytes=1-"), 206)
         .await;
-    assert_eq!(part.headers()["content-range"], "bytes 1-2/3");
+    let range = format!("bytes 1-{}/{whole}", whole - 1);
+    assert_eq!(part.headers()["content-range"], range.as_str());
     let (path, _) = sound.split_once('?').unwrap();
     owner
         .request(Method::GET, &format!("{path}?ticket=x"), None, 404)
@@ -1055,7 +1168,7 @@ async fn the_radio_host_speaks_from_what_heya_knows() {
         )
         .await;
     other.request(Method::POST, breaks, Some(&wish), 404).await;
-    assert_eq!(told.lock().unwrap().asked.len(), 2);
+    assert_eq!(told.lock().unwrap().asked.len(), 3);
 
     // The next break of the session knows what was said, and does not say again
     // what it is. With another leave, nothing of before goes along.
@@ -1070,11 +1183,11 @@ async fn the_radio_host_speaks_from_what_heya_knows() {
     };
     let wish = json!({"after": two, "before": one, "language": "en"});
     owner.request(Method::POST, breaks, Some(&wish), 200).await;
-    let (rules, sent) = data(2);
+    let (rules, sent) = data(3);
     assert_eq!(sent["your_last_breaks"], json!(["Next is Two."]));
     assert!(rules.contains("Do not say what you are"));
     // The weather waits for the third break, and then for an hour.
-    for (after, at, rain) in [(Value::Null, 4, true), (json!(one), 6, false)] {
+    for (after, at, rain) in [(Value::Null, 6, true), (json!(one), 9, false)] {
         let wish = json!({"after": after, "before": one, "language": "en"});
         owner.request(Method::POST, breaks, Some(&wish), 200).await;
         let facts = data(at).1["facts"].to_string();
@@ -1087,7 +1200,7 @@ async fn the_radio_host_speaks_from_what_heya_knows() {
         .await;
     let wish = json!({"after": null, "before": two, "language": "en"});
     owner.request(Method::POST, breaks, Some(&wish), 200).await;
-    let (_, sent) = data(8);
+    let (_, sent) = data(12);
     assert_eq!(sent["your_last_breaks"], json!([]));
     let facts = sent["facts"].to_string();
     assert!(facts.contains("since 2020"), "{facts}");
@@ -1095,7 +1208,7 @@ async fn the_radio_host_speaks_from_what_heya_knows() {
     // On a compilation the performer counts, and without one nobody is named.
     let wish = json!({"after": id("Four").await, "before": id("Three").await, "language": "en"});
     owner.request(Method::POST, breaks, Some(&wish), 200).await;
-    let (_, sent) = data(10);
+    let (_, sent) = data(15);
     assert_eq!(
         (&sent["just_played"]["artist"], &sent["next"]["artist"]),
         (&Value::Null, &json!("Band"))
@@ -1146,7 +1259,8 @@ async fn a_voice_is_heard_before_the_host_is_on_and_paid_once() {
     let wish = |voice: &str, language: &str| json!({"voice": voice, "language": language});
     let asked = || told.lock().unwrap().asked.len();
     let cedar = wish("cedar", "da");
-    told.lock().unwrap().says = Some(json!({"spoken": "Next is Two."}).to_string());
+    told.lock().unwrap().says =
+        Some(json!({"spoken": "Next is Two.", "script": "Next is TWO."}).to_string());
 
     let refused = owner.request(Method::POST, voices, Some(&cedar), 409).await;
     assert_eq!(refused["code"], "off");
@@ -1159,7 +1273,7 @@ async fn a_voice_is_heard_before_the_host_is_on_and_paid_once() {
         .execute(&db)
         .await
         .unwrap();
-    for odd in [wish("nobody", "da"), wish("cedar", "da. Swear")] {
+    for odd in [wish(" ", "da"), wish("cedar", "da. Swear")] {
         owner.request(Method::POST, voices, Some(&odd), 400).await;
     }
     assert_eq!(asked(), 0);
@@ -1169,25 +1283,26 @@ async fn a_voice_is_heard_before_the_host_is_on_and_paid_once() {
         owner.request(Method::POST, voices, Some(&cedar), 200),
         other.request(Method::POST, voices, Some(&cedar), 200)
     );
-    // One request for the words and one for the voice.
-    assert_eq!(asked(), 2);
+    // One request for the words, one for how to say them, and one for the voice.
+    assert_eq!(asked(), 3);
     assert_eq!(
-        (&first["text"], &first["duration_ms"], &first["ai_voice"]),
-        (&json!("Next is Two."), &json!(12000), &json!(true))
+        (&first["text"], &first["ai_voice"]),
+        (&json!("Next is Two."), &json!(true))
     );
     assert_ne!(first["url"], second["url"]);
     let anyone = Api::public(&service, &running);
     for made in [&first, &second] {
         let sound = made["url"].as_str().unwrap();
         let loaded = anyone.exchange(Method::GET, sound, None, None, 200).await;
-        assert_eq!(loaded.bytes().await.unwrap(), "mp3");
+        assert!(loaded.bytes().await.unwrap().len() > 3_000);
     }
     {
         let told = told.lock().unwrap();
         let sent = told.asked[0].1.to_string();
         assert!(sent.contains("code da") && sent.contains("you are an AI voice"));
         assert!(sent.contains("Slow Tram Home"));
-        assert_eq!(told.asked[1].1["audio"]["voice"], "cedar");
+        let session = &told.asked[2].1["session"];
+        assert_eq!(session["audio"]["output"]["voice"], "cedar");
     }
     // Another voice, language, character or wording is another sample.
     let mut late = cedar.clone();
@@ -1195,14 +1310,28 @@ async fn a_voice_is_heard_before_the_host_is_on_and_paid_once() {
     for other in [wish("marin", "da"), wish("cedar", "en"), late] {
         owner.request(Method::POST, voices, Some(&other), 200).await;
     }
-    assert_eq!(asked(), 8);
+    assert_eq!(asked(), 12);
     sqlx::query("UPDATE host_samples SET request=sha256('old') WHERE voice='marin'")
         .execute(&db)
         .await
         .unwrap();
     let marin = wish("marin", "da");
     owner.request(Method::POST, voices, Some(&marin), 200).await;
-    assert_eq!(asked(), 10);
+    assert_eq!(asked(), 15);
+    // An older model speaks in one request, without directions.
+    let model = |id: &str| {
+        let mut change = settings(true, 100);
+        change["tasks"] = json!([{"name": "host", "model": id}]);
+        change
+    };
+    owner
+        .request(Method::PUT, admin, Some(&model("gpt-audio-1.5")), 200)
+        .await;
+    let old = owner.request(Method::POST, voices, Some(&cedar), 200).await;
+    assert_eq!((asked(), &old["duration_ms"]), (17, &json!(12000)));
+    owner
+        .request(Method::PUT, admin, Some(&model("gpt-live-1.2")), 200)
+        .await;
 
     // Without money, the kept ones still play.
     owner
@@ -1217,6 +1346,187 @@ async fn a_voice_is_heard_before_the_host_is_on_and_paid_once() {
         .await;
     let refused = owner.request(Method::POST, voices, Some(&cedar), 409).await;
     assert_eq!(refused["code"], "off");
-    assert_eq!(asked(), 10);
+    assert_eq!(asked(), 17);
+    provider.abort();
+}
+
+#[tokio::test]
+async fn any_voice_can_be_chosen_and_the_radio_never_waits_for_one() {
+    let (told, base, provider) = stand_in().await;
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_str().unwrap();
+    service
+        .cli(&["library", "add", "music", "music", path])
+        .await;
+    let owner = service.create_account("owner", true).await;
+    service.cli(&["user", "grant", "owner", "music"]).await;
+    let running = service.start("serve").await;
+    let owner = Api::login(&service, &running, &owner).await;
+    sqlx::raw_sql(
+        "INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,year,parent_id)
+         SELECT md5(x.key)::uuid,l.id,x.key,x.key,x.key,x.key,x.kind,1999,md5(x.parent)::uuid
+         FROM (VALUES ('Band','artist',NULL),('Record','album','Band'),
+             ('One','track','Record'),('Two','track','Record'),
+             ('Three','track','Record'),('Four','track','Record')) x(key,kind,parent),libraries l
+         ORDER BY array_position(ARRAY['artist','album','track'],x.kind)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let id = async |title: &str| -> uuid::Uuid {
+        sqlx::query_scalar("SELECT md5($1)::uuid")
+            .bind(title)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let (admin, host) = ("/v1/admin/ai", "/v1/account/radio-host");
+    let (breaks, samples) = ("/v1/assistant/breaks", "/v1/assistant/voices");
+    let ai = |voices: Value| json!({"on": true, "address": base, "cents_per_month": 100, "host_voices": voices});
+    let mine = |voice: Value| json!({"on": true, "songs_from": 3, "songs_to": 9, "voice": voice, "language": "en", "character": "cheeky"});
+    let now = async || -> (Value, Value, Value) {
+        let host = owner.get(host).await;
+        let of = |name: &str| host[name].clone();
+        (of("voice"), of("voice_chosen"), of("voice_suggested"))
+    };
+    let used = async || -> i64 {
+        sqlx::query_scalar("SELECT coalesce(sum(micros),0)::bigint FROM ai_use WHERE task='host'")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    told.lock().unwrap().says =
+        Some(json!({"spoken": "Next is Two.", "script": "Next is TWO."}).to_string());
+
+    // The suggestion, then what the administrator chose, then the person's own.
+    owner
+        .request(Method::PUT, admin, Some(&ai(json!([]))), 200)
+        .await;
+    owner
+        .request(Method::PUT, host, Some(&mine(Value::Null)), 200)
+        .await;
+    assert_eq!(now().await, (json!("halo"), Value::Null, json!("halo")));
+    for odd in [
+        json!([{"character": "rude", "voice": "ash"}]),
+        json!([{"character": "cheeky", "voice": ""}]),
+    ] {
+        owner.request(Method::PUT, admin, Some(&ai(odd)), 400).await;
+    }
+    let gleam = json!([{"character": "cheeky", "voice": "gleam"}]);
+    let set = owner
+        .request(Method::PUT, admin, Some(&ai(gleam)), 200)
+        .await;
+    assert_eq!(
+        set["host_voices"][1],
+        json!({"character": "cheeky", "voice": "gleam", "suggested": "halo"})
+    );
+    assert_eq!(now().await, (json!("gleam"), Value::Null, json!("gleam")));
+    // It stays when it is left out.
+    owner
+        .request(Method::PUT, admin, Some(&ai(json!([]))), 200)
+        .await;
+    let set = owner
+        .request(Method::PUT, host, Some(&mine(json!(" A new one "))), 200)
+        .await;
+    assert_eq!(
+        (&set["voice"], &set["voice_fits"], &set["voice_problem"]),
+        (&json!("A new one"), &json!(false), &Value::Null)
+    );
+    // The own voices of the key come first.
+    let key = json!({ "key": KEY });
+    owner
+        .request(Method::PUT, "/v1/admin/ai/key", Some(&key), 200)
+        .await;
+    let listed = owner.get("/v1/admin/ai/models").await["voice_list"].clone();
+    assert_eq!(
+        listed[0],
+        json!({"name": "voice_7", "title": "Uncle Bo", "language": null})
+    );
+    assert_eq!(
+        listed[1],
+        json!({"name": "meridian", "title": null, "language": "en"})
+    );
+
+    // The provider does not have it: the tester says so, and nothing is kept.
+    told.lock().unwrap().no_voice = vec!["A new one"];
+    let sample = json!({"voice": "A new one", "language": "en"});
+    let refused = owner
+        .request(Method::POST, samples, Some(&sample), 409)
+        .await;
+    assert_eq!(
+        refused,
+        json!({"code": "voice_refused", "value": "Session access denied."})
+    );
+    assert_eq!(used().await, 0);
+    let set = owner.get(host).await;
+    assert_eq!(
+        set["voice_problem"],
+        json!({"voice": "A new one", "reason": "refused", "message": "Session access denied."})
+    );
+    assert_eq!(
+        now().await,
+        (json!("gleam"), json!("A new one"), json!("gleam"))
+    );
+
+    // The radio finds that out by itself, and the next voice speaks.
+    let other = json!("Another one");
+    owner
+        .request(Method::PUT, host, Some(&mine(other)), 200)
+        .await;
+    told.lock().unwrap().no_voice.push("Another one");
+    told.lock().unwrap().asked.clear();
+    let wish = json!({"after": id("One").await, "before": id("Two").await, "language": "en"});
+    let made = owner.request(Method::POST, breaks, Some(&wish), 200).await;
+    let sent_key = told.lock().unwrap().asked[2].0.clone();
+    assert_eq!(sent_key, format!("Bearer {KEY}"));
+    let voices: Vec<Value> = told.lock().unwrap().asked[2..]
+        .iter()
+        .map(|(_, sent)| sent["session"]["audio"]["output"]["voice"].clone())
+        .collect();
+    assert_eq!(voices, [json!("Another one"), json!("gleam")]);
+    // The provider counted three seconds, and the refusal nothing.
+    assert_eq!(used().await, 2_500);
+    let again = owner.request(Method::POST, breaks, Some(&wish), 200).await;
+    assert_eq!(again["id"], made["id"]);
+
+    // It says something else than the script: no break, and the time is paid.
+    told.lock().unwrap().mumbles = Some("Next is Three, from 1987.");
+    let wish = json!({"after": id("Two").await, "before": id("One").await, "language": "en"});
+    let wrong = owner.request(Method::POST, breaks, Some(&wish), 409).await;
+    assert_eq!(wrong["code"], "failed");
+    assert!(used().await > 2_500);
+
+    // The client goes away: the server hangs up, pays for the time so far, and
+    // the account can ask again at once.
+    {
+        let mut told = told.lock().unwrap();
+        told.mumbles = None;
+        told.talks_on = true;
+        told.asked.clear();
+        told.hung_up = 0;
+    }
+    let before = used().await;
+    let wish = json!({"after": id("Three").await, "before": id("Four").await, "language": "en"});
+    let skipped = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        owner.request(Method::POST, breaks, Some(&wish), 200),
+    )
+    .await;
+    assert!(skipped.is_err());
+    eventually("it hangs up", async || {
+        (told.lock().unwrap().hung_up == 1).then_some(())
+    })
+    .await;
+    eventually("the time is paid", async || {
+        let paid = used().await - before;
+        (2_000..6_000).contains(&paid).then_some(())
+    })
+    .await;
+    told.lock().unwrap().talks_on = false;
+    owner.request(Method::POST, breaks, Some(&wish), 200).await;
     provider.abort();
 }

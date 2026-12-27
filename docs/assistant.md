@@ -107,10 +107,16 @@ The host speaks a few sentences between two songs. It is off until the person tu
 | --- | --- | --- |
 | `on` | `false` | The host speaks |
 | `songs_from`, `songs_to` | 5, 8 | After how many songs, 1 to 50. The client picks a new number in this range after each break |
-| `voice` | `marin` | One of `voices` |
+| `voice` | The one that fits | The voice that speaks. `PUT` takes any name that the provider knows, up to 100 characters. Null, or left out, is the one that fits the character |
 | `language` | null | A code such as `da`. Null is the language of the app |
 | `character` | `easy_going` | One of `characters`: also `cheeky`, `late_night`, `big_energy` and `just_the_facts`. It shapes the words and the voice |
 | `place` | null | The town whose weather the host can mention, with `id`, `name`, `region` and `country` |
+
+`GET` says more about the voice:
+
+- `voice_list` holds the voices that Heya knows for the present model, with `name`, `title` and `language`. A key with voices of its own has them first. `voices` holds the names alone.
+- `voice_suggested` speaks when the person chooses none. It is what an administrator chose for the character, or else what Heya suggests. `voice_fits` is true while the person has chosen none.
+- `voice_chosen` is what the person chose. When it cannot speak, `voice` is another one, and `voice_problem` says why with `reason`, `refused` or `not_in_model`, and the words of the provider in `message`. The choice stays, and speaks again when it can.
 
 `PUT` takes the `id` of a town as `place`, and null removes it. `character` and `place` stay as they are when they are left out.
 `GET /v1/assistant/places?q=&language=` finds towns. An `id` from there can be chosen for an hour. When the weather service does not answer, the code is `places_unreachable`.
@@ -118,17 +124,22 @@ The host speaks a few sentences between two songs. It is off until the person tu
 `POST /v1/assistant/breaks` makes a break. It takes `after`, the song before it or null, `before`, the next song, and `language`, the language of the app.
 The answer has `id`, `text`, `url`, `duration_ms` and `ai_voice`. `url` loads the sound as MP3. It holds a ticket, needs no other sign-in, works for an hour and takes `Range`.
 
-- A break takes about eight seconds to make. Ask while the song before still plays. When the break is not there in time, play on without it.
+- A break takes 20 to 30 seconds to make, because the voice speaks it live. Ask in the last 75 seconds of the song before, and not with less than 50 seconds left. When the break is not there in time, play on without it.
+- Ask only when the break will most likely be heard. Ending the request, such as after a skip, stops the voice, and only the time until then is paid.
+- When a voice is refused, the next one speaks in the same request: the choice of the administrator, then the suggestion.
 - It lasts up to 20 seconds, for the beginning of the next song. It is shorter for a short song. A song under 19 seconds gets none, with the code `song_short`.
 - The same two songs give the same break again for an hour. It is kept in memory only.
 - The client has to show that the voice is made by AI. The host says so itself in the first break of a session.
 - The host remembers its last ten breaks of a session for two hours, so that it does not repeat itself. It forgets them when the account turns AI or its history off, or can open other libraries.
 - An account gets one break at a time, and at most 20 an hour. The codes are `host_busy` and `host_resting`. `host_off` means that the person has not turned the host on.
 
-Two models work together. The task `host_words` writes the text, and the task `host` speaks it. Both must be on. Heya does not let a text be spoken that holds an address or a number to call.
+Two models work together. The task `host_words` writes the text, and then how an actor would play it. The task `host` performs that. Both must be on. A break costs about 2 cents with the suggested models.
+Heya compares what the voice said with the text. A break with another name or number, or with other words, is not played, and the code is `failed`. Heya does not let a text be spoken that holds an address or a number to call.
 
 `POST /v1/assistant/voices` lets a voice speak between two invented songs, so that a person can choose one before the host is on. It takes `voice`, `language` and `character`, answers like a break, and needs a real sign-in.
 
+- Any name can be tried. A voice that the provider refuses gives `voice_refused`, with the words of the provider in `value`. No other voice takes its place here.
+- A new sample takes 20 to 30 seconds and comes in one piece.
 - The server keeps each sample by voice, language, character and model, so that it is paid for once. A kept one also plays when the limit of the month is reached.
 - An account can ask for 30 new samples an hour. After that the code is `host_resting`. They do not count as breaks.
 

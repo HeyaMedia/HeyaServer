@@ -608,12 +608,16 @@ The address needs HTTPS. A machine of the home network can use HTTP, and needs n
 The server counts the most that a request can cost before it sends it, and takes off afterwards what it did not cost.
 A request that broke off stays counted in full, because the provider does not say what it charges.
 When a person stops an answer, the server reads it to its end without showing it, so that the real cost is counted.
-A model whose prices Heya doesn't know needs them, in cents for a million tokens. Without them no limit holds, and the server answers HTTP 400.
+A model that speaks live is paid by the time: `minute_cents` is its price for a minute. When it breaks off, the time until then counts.
+A model whose prices Heya doesn't know needs them, in cents for a million tokens, or as `minute_cents`. Without them no limit holds, and the server answers HTTP 400.
 
 The list of models comes from the provider and is kept for a day, or until the address or the key changes. It costs nothing.
 Each task gets the models that can do it. `group` is `fits` for those that Heya knows to do it well, and `other` for the rest. `mark` is `recommended`, `best` or `cheapest`.
 `gone` says that the provider doesn't list the chosen model. The server keeps asking for it. `ends_on` is the day on which the provider shuts a model down.
 `listed` is false when the provider names no models. `problem` says why it didn't answer, and the last list stays.
+
+`host_voices` holds the voice of the radio host for each character: `voice`, or null, and `suggested`, which speaks then. `PUT` takes any name that the provider knows, null goes back to the suggestion, and characters that are left out stay.
+`voice_list` of `GET /v1/admin/ai/models` holds the voices that Heya knows for the model of the host, with those of the key first. A person can choose another one in [the radio host](assistant.md#the-radio-host).
 
 A test returns `result` and what it cost in `cents`. It counts for the limit. `no_tools` means that the model answers, but doesn't use the tools that the assistant needs.
 

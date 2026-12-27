@@ -1,7 +1,7 @@
 //! Whether Heya may ask an AI provider, with which key, and for how much.
 use super::*;
 use crate::{
-    http::ai::{self, Fit, Model, Offered, Prices, Question, Settings, Task, Trouble},
+    http::ai::{self, Fit, Model, Offered, Prices, Question, Settings, Task, Trouble, Voice},
     jobs::settings,
     smb::Password,
 };
@@ -79,6 +79,18 @@ struct View {
     tasks: Vec<TaskView>,
     /// The models that need no prices.
     models: Vec<KnownView>,
+    /// Who speaks for each character of the radio host.
+    host_voices: Vec<VoiceView>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "AiHostVoice")]
+struct VoiceView {
+    character: &'static str,
+    /// The chosen voice. Null is the suggested one. A person can choose
+    /// another one for their own host.
+    voice: Option<String>,
+    suggested: &'static str,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -111,7 +123,7 @@ struct ModelView {
     prices: Cents,
 }
 
-/// Cents for a million tokens.
+/// Cents for a million tokens, and for a minute.
 #[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "AiPrices")]
@@ -120,6 +132,9 @@ struct Cents {
     /// Input that the provider still has from the question before.
     cached_cents: f64,
     output_cents: f64,
+    /// For a model that is paid by the time it listens and speaks.
+    #[serde(default)]
+    minute_cents: f64,
 }
 
 impl From<Prices> for Cents {
@@ -129,6 +144,7 @@ impl From<Prices> for Cents {
             input_cents: cents(prices.input),
             cached_cents: cents(prices.cached),
             output_cents: cents(prices.output),
+            minute_cents: cents(prices.minute),
         }
     }
 }
@@ -145,6 +161,7 @@ impl Cents {
             input: micros(self.input_cents)?,
             cached: micros(self.cached_cents)?,
             output: micros(self.output_cents)?,
+            minute: micros(self.minute_cents)?,
         })
     }
 }
@@ -162,6 +179,18 @@ struct Change {
     /// Those that are left out stay as they are.
     #[serde(default)]
     tasks: Vec<Choice>,
+    /// Those that are left out stay as they are.
+    #[serde(default)]
+    host_voices: Vec<VoiceChoice>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "AiHostVoiceChoice")]
+struct VoiceChoice {
+    character: String,
+    /// Any name, also one that is not in the list. Null is the suggested one.
+    voice: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -228,6 +257,9 @@ struct Choosable {
     /// `no_credit`, `waiting`, `unreachable` or `failed`. The last list stays.
     problem: Option<&'static str>,
     tasks: Vec<TaskModels>,
+    /// The voices of the chosen model for the radio host. Another name can be
+    /// chosen as well.
+    voice_list: Vec<Voice>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -276,11 +308,15 @@ async fn models(
     Query(wish): Query<Wish>,
 ) -> Result<Json<Choosable>> {
     let settings = Settings::read(&pool).await?;
-    let offered = Offered::read(&settings, wish.again).await;
+    let (offered, voice_list) = tokio::join!(
+        Offered::read(&settings, wish.again),
+        ai::voices(&settings, wish.again)
+    );
     Ok(Json(Choosable {
         asked_at: offered.asked_at,
         listed: offered.listed(),
         problem: offered.trouble.map(Trouble::code),
+        voice_list,
         tasks: Task::ALL
             .into_iter()
             .map(|task| {
@@ -346,6 +382,14 @@ async fn read(_: Admin, State(pool): State<PgPool>) -> Result<Json<View>> {
                 },
             })
             .collect(),
+        host_voices: ai::CHARACTERS
+            .iter()
+            .map(|one| VoiceView {
+                character: one.code,
+                voice: settings.voice(one.code).map(str::to_owned),
+                suggested: ai::suggested(one.code, &settings.model(Task::Host)),
+            })
+            .collect(),
         address: settings.address,
     }))
 }
@@ -376,6 +420,21 @@ async fn set(
             values.push((task.off_setting(), (!on).to_string()));
         }
     }
+    let mut voices: Vec<(String, Option<String>)> = Vec::new();
+    for choice in data.host_voices {
+        let character = ai::CHARACTERS
+            .iter()
+            .find(|one| one.code == choice.character)
+            .ok_or_else(invalid)?;
+        let name = ai::voice_setting(character.code);
+        let voice = choice.voice.map(|voice| voice.trim().to_owned());
+        if voice.as_deref().is_some_and(|voice| !ai::is_voice(voice))
+            || voices.iter().any(|(one, _)| *one == name)
+        {
+            return Err(invalid());
+        }
+        voices.push((name, voice));
+    }
     let moved = Settings::read(&pool).await?.address != address;
     let mut tx = pool.begin().await?;
     if moved {
@@ -388,6 +447,13 @@ async fn set(
             .await
             .map_err(ApiError::unavailable)?;
         audit(&mut tx, &actor, "ai.configured", format!("{name}={value}")).await?;
+    }
+    for (name, voice) in voices {
+        settings::store(&mut tx, &name, voice.as_deref())
+            .await
+            .map_err(ApiError::unavailable)?;
+        let voice = voice.unwrap_or_default();
+        audit(&mut tx, &actor, "ai.configured", format!("{name}={voice}")).await?;
     }
     ai::tell_accounts(&mut tx).await?;
     tx.commit().await?;

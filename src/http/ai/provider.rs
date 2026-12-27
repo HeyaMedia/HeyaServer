@@ -6,13 +6,16 @@ use std::{
     time::Duration,
 };
 
-use reqwest::{Client, RequestBuilder, StatusCode, header};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rand_core::{OsRng, RngCore};
+use reqwest::{Client, RequestBuilder, StatusCode, Upgraded, header};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use zeroize::Zeroizing;
 
-use super::{Model, Settings, Task, Tokens, Trouble, count, rest, settle};
+use super::{Model, Settings, Task, Tokens, Trouble, count, rest, settle, voices};
 
 /// A model that thinks can say nothing for a while.
 const SILENCE: Duration = Duration::from_secs(90);
@@ -132,6 +135,7 @@ pub(in crate::http) async fn ask(
         kept: size,
         cached: 0,
         output: question.most,
+        ms: 0,
     };
     let counted = count(pool, settings, question.task, &model, most)
         .await
@@ -212,6 +216,8 @@ struct Refused {
     tokens: Option<Tokens>,
     /// The model does not take what was said about its thinking.
     reasoning: bool,
+    /// What it said about a voice that it does not take.
+    voice: Option<String>,
 }
 
 impl Refused {
@@ -221,6 +227,7 @@ impl Refused {
             trouble,
             tokens: Some(Tokens::default()),
             reasoning: false,
+            voice: None,
         }
     }
 }
@@ -259,6 +266,73 @@ pub(super) async fn models(settings: &Settings) -> Result<Value, Trouble> {
     }
 }
 
+/// Something that the provider lists for the key, or nothing. It costs nothing.
+pub(super) async fn list(settings: &Settings, path: &str) -> Option<Value> {
+    let request = CLIENT
+        .as_ref()?
+        .get(format!("{}/{path}", settings.address))
+        .timeout(Duration::from_secs(10));
+    let response = signed(settings, request).ok()?.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    whole(response).await
+}
+
+/// Open a WebSocket, with the key and through the proxy like every request.
+pub(super) async fn socket(settings: &Settings, path: &str) -> Result<Upgraded, Trouble> {
+    let client = CLIENT.as_ref().ok_or(Trouble::Failed)?;
+    let mut key = [0; 16];
+    OsRng.fill_bytes(&mut key);
+    let key = STANDARD.encode(key);
+    let request = client
+        .get(format!("{}/{path}", settings.address))
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, &key);
+    let response = signed(settings, request)?
+        .send()
+        .await
+        .map_err(|_| Trouble::Unreachable)?;
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return Err(refused(settings, response).await.trouble);
+    }
+    let accepts = response
+        .headers()
+        .get(header::SEC_WEBSOCKET_ACCEPT)
+        .is_some_and(|value| value.as_bytes() == derive_accept_key(key.as_bytes()).as_bytes());
+    if !accepts {
+        return Err(Trouble::Failed);
+    }
+    response.upgrade().await.map_err(|_| Trouble::Unreachable)
+}
+
+/// What an error means that came over an open connection.
+pub(super) fn broken(settings: &Settings, error: &Value) -> Trouble {
+    let code = error["code"].as_str().unwrap_or_default();
+    let after = |seconds| Some(Duration::from_secs(seconds));
+    let (trouble, pause) = match code {
+        _ if about_voice(error) => (Trouble::VoiceRefused, None),
+        "insufficient_quota" | "credit_balance_exhausted" => (Trouble::NoCredit, after(300)),
+        "rate_limit_exceeded" | "slow_down" => (Trouble::Waiting, after(20)),
+        "model_not_found" => (Trouble::ModelUnknown, None),
+        "forbidden" => (Trouble::KeyRefused, None),
+        _ => (Trouble::Failed, None),
+    };
+    tracing::warn!(code, "the AI provider broke off");
+    if pause.is_some() {
+        rest(settings, trouble, pause);
+    }
+    trouble
+}
+
+fn about_voice(error: &Value) -> bool {
+    error["param"]
+        .as_str()
+        .is_some_and(|name| name.contains("voice"))
+}
+
 /// What an answer in one piece cost, in millionths of a dollar.
 pub(super) fn cost(model: &Model, answer: &Value) -> Option<i64> {
     Some(model.cost(tokens(&answer["usage"])?))
@@ -272,15 +346,21 @@ async fn post(settings: &Settings, path: &str, body: &Value) -> Result<reqwest::
         .json(body);
     let request = signed(settings, request).map_err(Refused::free)?;
     // Without a connection it got nothing.
-    let mut response = request.send().await.map_err(|error| Refused {
+    let response = request.send().await.map_err(|error| Refused {
         trouble: Trouble::Unreachable,
         tokens: error.is_connect().then(Tokens::default),
         reasoning: false,
+        voice: None,
     })?;
-    let status = response.status();
-    if status.is_success() {
+    if response.status().is_success() {
         return Ok(response);
     }
+    Err(refused(settings, response).await)
+}
+
+/// Read why the provider did not do it, and rest when it wants that.
+async fn refused(settings: &Settings, mut response: reqwest::Response) -> Refused {
+    let status = response.status();
     let wait = response
         .headers()
         .get(header::RETRY_AFTER)
@@ -288,19 +368,27 @@ async fn post(settings: &Settings, path: &str, body: &Value) -> Result<reqwest::
         .unwrap_or(20)
         .clamp(1, 3_600);
     let answer = error_body(&mut response).await;
-    let (trouble, pause) = refusal(status, &answer["error"], wait);
+    let (mut trouble, pause) = refusal(status, &answer["error"], wait);
+    let voice = (status == StatusCode::BAD_REQUEST && about_voice(&answer["error"])).then(|| {
+        trouble = Trouble::VoiceRefused;
+        answer["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    });
     if let Some(pause) = pause {
         rest(settings, trouble, pause);
     }
     // One that broke down may have done some of the work.
-    Err(Refused {
+    Refused {
         trouble,
+        voice,
         tokens: (!status.is_server_error()).then(Tokens::default),
         reasoning: status == StatusCode::BAD_REQUEST
             && answer["error"]["param"]
                 .as_str()
                 .is_some_and(|name| name.starts_with("reasoning")),
-    })
+    }
 }
 
 /// Ask with a request that is answered in one piece, such as a picture. The
@@ -330,6 +418,7 @@ pub(super) async fn ask_whole(
         kept: 0,
         cached: 0,
         output: most,
+        ms: 0,
     };
     let counted = count(pool, settings, task, &model, most)
         .await
@@ -343,7 +432,14 @@ pub(super) async fn ask_whole(
             }
             None => (Err(Trouble::Unreachable), None),
         },
-        Err(refused) => (Err(refused.trouble), refused.tokens),
+        Err(refused) => {
+            if let Some(said) = &refused.voice {
+                let voice = &body["audio"]["voice"];
+                let voice = voice.as_str().or(voice["id"].as_str()).unwrap_or_default();
+                voices::refuse(settings, &model.id, voice, said);
+            }
+            (Err(refused.trouble), refused.tokens)
+        }
     };
     if let Some(tokens) = tokens {
         settle(pool, &counted, &model, tokens)
@@ -470,6 +566,7 @@ fn tokens(usage: &Value) -> Option<Tokens> {
         cached: details["cached_tokens"].as_i64().unwrap_or_default(),
         kept: details["cache_write_tokens"].as_i64().unwrap_or_default(),
         output: of("output_tokens", "completion_tokens")?,
+        ms: 0,
     })
 }
 

@@ -1713,6 +1713,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tokio-util",
  "tower",
  "tower-http",

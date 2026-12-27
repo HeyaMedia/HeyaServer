@@ -4,13 +4,16 @@ mod account;
 mod assistant;
 mod facts;
 mod host;
+mod live;
 mod models;
 mod pictures;
 mod provider;
 mod recap;
 mod script;
+mod sound;
 mod titles;
 mod tonight;
+mod voices;
 mod weather;
 
 use std::{
@@ -34,6 +37,9 @@ pub(super) use assistant::{Event, events};
 pub(super) use models::{Fit, Offered, attempt};
 use provider::ask_whole;
 pub(in crate::http) use provider::{Question, Shaped, ask, ask_shaped};
+pub(super) use script::CHARACTERS;
+
+pub(super) use voices::{Voice, ask as voices, sound as is_voice, suggested};
 
 pub(super) fn routes() -> aide::axum::ApiRouter<PgPool> {
     account::routes()
@@ -55,6 +61,12 @@ const MONTH: i64 = 500;
 /// The most that an administrator can allow: 10,000 dollars.
 pub(super) const MOST_CENTS: i64 = 1_000_000;
 const MICROS_PER_CENT: i64 = 10_000;
+const VOICE_SETTING: &str = "ai_voice_";
+
+/// Holds the voice of the radio host for a character.
+pub(super) fn voice_setting(character: &str) -> String {
+    format!("{VOICE_SETTING}{character}")
+}
 
 /// Something that Heya uses a model for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,12 +203,14 @@ impl Task {
     }
 }
 
-/// Millionths of a dollar for a million tokens.
+/// Millionths of a dollar for a million tokens, and for a minute.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Prices {
     pub(super) input: i64,
     pub(super) cached: i64,
     pub(super) output: i64,
+    /// For models that are paid by the time they listen and speak.
+    pub(super) minute: i64,
 }
 
 pub(super) struct Known {
@@ -222,6 +236,7 @@ const fn known(id: &'static str, input: i64, cached: i64, output: i64) -> Known 
             input,
             cached,
             output,
+            minute: 0,
         },
     }
 }
@@ -242,9 +257,23 @@ const fn speaks(id: &'static str, input: i64, output: i64) -> Known {
     }
 }
 
+/// Talks with a person, and is paid by the minute.
+const fn talks(id: &'static str, minute: i64) -> Known {
+    Known {
+        id,
+        makes: Makes::Speech,
+        prices: Prices {
+            input: 0,
+            cached: 0,
+            output: 0,
+            minute,
+        },
+    }
+}
+
 /// The models of OpenAI for this, with the standard prices of 27 December 2026:
 /// <https://developers.openai.com/api/docs/pricing>.
-pub(super) const MODELS: [Known; 8] = [
+pub(super) const MODELS: [Known; 9] = [
     known("gpt-6.3-astra", 8_000_000, 400_000, 40_000_000),
     known("gpt-6.2-sol", 2_000_000, 100_000, 10_000_000),
     known("gpt-6.1-terra", 1_000_000, 50_000, 5_000_000),
@@ -252,6 +281,7 @@ pub(super) const MODELS: [Known; 8] = [
     paints("gpt-image-2.5-flare"),
     paints("gpt-image-2.6-flare"),
     paints("gpt-image-2.6-sunburst"),
+    talks("gpt-live-1.2", 50_000),
     speaks("gpt-audio-1.5", 2_500_000, 64_000_000),
 ];
 
@@ -277,13 +307,18 @@ impl Model {
         }
         let prices = prices.filter(|_| named(id))?;
         // 1,000 dollars for a million tokens is more than any model costs.
-        [prices.input, prices.cached, prices.output]
+        [prices.input, prices.cached, prices.output, prices.minute]
             .iter()
             .all(|price| (0..=1_000_000_000).contains(price))
             .then(|| Self {
                 id: id.into(),
                 prices,
             })
+    }
+
+    /// Whether it is talked with, over a connection that stays open.
+    pub(super) fn live(&self) -> bool {
+        self.id.starts_with("gpt-live")
     }
 
     /// As it is stored: the name, and the prices of one that is not listed.
@@ -295,8 +330,9 @@ impl Model {
             input,
             cached,
             output,
+            minute,
         } = self.prices;
-        format!("{} {input} {cached} {output}", self.id)
+        format!("{} {input} {cached} {output} {minute}", self.id)
     }
 
     fn read(text: &str) -> Option<Self> {
@@ -304,10 +340,11 @@ impl Model {
         let id = parts.next()?;
         let numbers: Vec<i64> = parts.map_while(|part| part.parse().ok()).collect();
         let prices = match numbers[..] {
-            [input, cached, output] => Some(Prices {
+            [input, cached, output, ref minute @ ..] if minute.len() < 2 => Some(Prices {
                 input,
                 cached,
                 output,
+                minute: minute.first().copied().unwrap_or_default(),
             }),
             _ => None,
         };
@@ -321,6 +358,7 @@ impl Model {
             input,
             cached,
             output,
+            minute,
         } = self.prices;
         let part = |tokens: i64, price: i64| i128::from(tokens.max(0)) * i128::from(price);
         let fresh = tokens.input - tokens.cached - tokens.kept;
@@ -328,7 +366,8 @@ impl Model {
             + part(tokens.cached, cached) * 4
             + part(tokens.kept, input) * 5
             + part(tokens.output, output) * 4;
-        i64::try_from((quarters + 3_999_999) / 4_000_000).unwrap_or(i64::MAX)
+        let time = (part(tokens.ms, minute) + 59_999) / 60_000;
+        i64::try_from((quarters + 3_999_999) / 4_000_000 + time).unwrap_or(i64::MAX)
     }
 }
 
@@ -343,6 +382,8 @@ struct Tokens {
     kept: i64,
     /// With the thinking.
     output: i64,
+    /// How long it listened and spoke.
+    ms: i64,
 }
 
 /// Why there is no answer. The codes are part of the API.
@@ -367,6 +408,8 @@ pub(in crate::http) enum Trouble {
     TooLong,
     /// It is against the rules of the provider.
     Declined,
+    /// It does not have the voice, or the key may not use it.
+    VoiceRefused,
     Failed,
 }
 
@@ -385,6 +428,7 @@ impl Trouble {
             Self::Unreachable => "unreachable",
             Self::TooLong => "too_long",
             Self::Declined => "declined",
+            Self::VoiceRefused => "voice_refused",
             Self::Failed => "failed",
         }
     }
@@ -437,6 +481,8 @@ pub(in crate::http) struct Settings {
     models: Vec<(Task, Model)>,
     off: Vec<Task>,
     key: Option<Password>,
+    /// The voice that an administrator chose for a character.
+    voices: Vec<(&'static str, String)>,
 }
 
 /// A key is sealed for its address, so that it cannot go to another one.
@@ -446,10 +492,12 @@ fn scope(address: &str) -> Vec<u8> {
 
 impl Settings {
     pub(in crate::http) async fn read(pool: &PgPool) -> sqlx::Result<Self> {
+        let voices = CHARACTERS.each_ref().map(|one| voice_setting(one.code));
         let names: Vec<&str> = [ON_SETTING, ADDRESS_SETTING, MONTH_SETTING, KEY_SETTING]
             .into_iter()
             .chain(Task::ALL.map(Task::setting))
             .chain(Task::ALL.map(Task::off_setting))
+            .chain(voices.iter().map(String::as_str))
             .collect();
         let rows: Vec<(String, String)> =
             sqlx::query_as("SELECT key,value FROM config WHERE account_id IS NULL AND key=ANY($1)")
@@ -487,9 +535,20 @@ impl Settings {
                 .into_iter()
                 .filter(|task| value(task.off_setting()) == Some("true"))
                 .collect(),
+            voices: CHARACTERS
+                .iter()
+                .zip(&voices)
+                .filter_map(|(one, name)| Some((one.code, value(name)?.to_owned())))
+                .collect(),
             address,
             key,
         })
+    }
+
+    /// What an administrator chose for the character.
+    pub(super) fn voice(&self, character: &str) -> Option<&str> {
+        let found = self.voices.iter().find(|(of, _)| *of == character);
+        found.map(|(_, voice)| voice.as_str())
     }
 
     pub(super) fn model(&self, task: Task) -> Model {
@@ -549,6 +608,7 @@ impl Settings {
         let short = self.model(task).cost(Tokens {
             input: 10_000,
             output: 500,
+            ms: 30_000,
             ..Tokens::default()
         });
         let left = self.month * MICROS_PER_CENT - used(pool).await?;
@@ -739,6 +799,7 @@ mod tests {
             cached,
             kept,
             output,
+            ms: 0,
         }
     }
 
@@ -753,6 +814,16 @@ mod tests {
         // Never less than it was.
         assert_eq!(MODELS[3].model().cost(tokens(1, 0, 0, 0)), 1);
         assert_eq!(sol.cost(tokens(0, 0, 0, 0)), 0);
+        // Five cents for a minute.
+        let live = Task::Host.default_model();
+        assert!(live.live());
+        let time = |ms| Tokens {
+            ms,
+            ..tokens(9, 0, 0, 9)
+        };
+        assert_eq!(live.cost(time(60_000)), 50_000);
+        assert_eq!(live.cost(time(20_001)), 16_668);
+        assert_eq!(sol.cost(time(20_001)), sol.cost(time(0)));
     }
 
     #[test]
@@ -761,10 +832,14 @@ mod tests {
             input: 0,
             cached: 0,
             output: 150_000,
+            minute: 7,
         };
         assert!(Model::new("llama-4", None).is_none());
         assert!(Model::new("a b", Some(prices)).is_none());
         let other = Model::new("llama-4", Some(prices)).unwrap();
+        // It was stored before there were prices for a minute.
+        assert_eq!(Model::read("a 1 2 3").unwrap().prices.minute, 0);
+        assert!(Model::read("a 1 2 3 4 5").is_none());
         assert_eq!(Model::read(&other.stored()), Some(other));
         // The prices of a listed one are not for the caller to say.
         let listed = Model::new("gpt-6-luna", Some(prices)).unwrap();

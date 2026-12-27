@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 
 use super::{
     Known, MICROS_PER_CENT, MODELS, Makes, Model, OPENAI, Question, Settings, Task, Tokens,
-    Trouble, ask, ask_whole, known, paints, provider, speaks,
+    Trouble, ask, ask_whole, known, live, paints, provider, speaks, talks, voices,
 };
 use crate::Timestamp;
 
@@ -27,7 +27,7 @@ const MOST: usize = 1_000;
 
 /// Other models of OpenAI, with their prices of 27 December 2026. They
 /// can be chosen, and Heya does not suggest them.
-pub(super) const OLDER: [Known; 24] = [
+pub(super) const OLDER: [Known; 25] = [
     known("gpt-6.2-astra", 8_000_000, 400_000, 40_000_000),
     known("gpt-6.1-sol", 2_000_000, 100_000, 10_000_000),
     known("gpt-6-astra", 10_000_000, 1_000_000, 50_000_000),
@@ -50,6 +50,7 @@ pub(super) const OLDER: [Known; 24] = [
     known("gpt-4.1-mini", 400_000, 100_000, 1_600_000),
     paints("gpt-image-2.5-sunburst"),
     paints("gpt-image-2"),
+    talks("gpt-live-1.1", 50_000),
     speaks("gpt-audio", 2_500_000, 64_000_000),
     speaks("gpt-audio-mini", 600_000, 20_000_000),
 ];
@@ -299,7 +300,8 @@ fn makes(id: &str) -> Option<Makes> {
         "transcribe",
         "tts",
         "realtime",
-        "gpt-live",
+        "live-transcribe",
+        "live-translate",
         "search-api",
         "sora",
         // Only for those who have a contract for it.
@@ -317,7 +319,7 @@ fn makes(id: &str) -> Option<Makes> {
             "sdxl",
         ]) {
             Makes::Pictures
-        } else if has(&["gpt-audio", "audio-preview"]) {
+        } else if has(&["gpt-audio", "audio-preview", "gpt-live"]) {
             Makes::Speech
         } else {
             Makes::Text
@@ -346,6 +348,7 @@ fn a_try(task: Task) -> Tokens {
     Tokens {
         input,
         output,
+        ms: 5_000,
         ..Tokens::default()
     }
 }
@@ -439,8 +442,20 @@ async fn a_picture(pool: &PgPool, settings: &Settings, task: Task, model: &Model
 }
 
 async fn a_word(pool: &PgPool, settings: &Settings, task: Task, model: &Model) -> Asked {
+    // One that every model of its kind has.
+    let voice = voices::suggested("", model);
+    if model.live() {
+        let part = live::Part {
+            voice,
+            instructions: "You are a voice actor. Say the script and nothing else.",
+            script: "Hello.",
+        };
+        let whole = |heard: &str| !heard.is_empty();
+        let (_, micros) = live::perform(pool, settings, part, whole).await?;
+        return Ok((READY, Some(micros)));
+    }
     let body = json!({"modalities": ["text", "audio"],
-        "audio": {"voice": "alloy", "format": "mp3"},
+        "audio": {"voice": voice, "format": "mp3"},
         "max_completion_tokens": 300, "store": false,
         "messages": [{"role": "user", "content": "Say only: Hello."}]});
     let answer = ask_whole(pool, settings, task, "chat/completions", body, 300).await?;
@@ -493,6 +508,9 @@ mod tests {
             ("gpt-image-2.5-flare", None),
             ("gpt-image-2.6-sunburst", None),
             ("gpt-audio-1.5", None),
+            ("gpt-live-1.2", None),
+            ("gpt-live-1.3", None),
+            ("gpt-live-transcribe", None),
             ("gpt-audio", Some("2027-01-20")),
             ("no name", None),
         ]);
@@ -520,8 +538,10 @@ mod tests {
         assert_eq!(
             names(&offered.fits_on(Task::Host, day)),
             [
-                ("gpt-audio-1.5", true, Some("recommended")),
+                ("gpt-live-1.2", true, Some("recommended")),
+                ("gpt-audio-1.5", true, None),
                 ("gpt-audio", false, None),
+                ("gpt-live-1.3", false, None),
             ]
         );
         assert!(offered.gone("gpt-6.1-terra") && !offered.gone("gpt-5.5-2026-04-23"));

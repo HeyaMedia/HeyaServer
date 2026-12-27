@@ -34,6 +34,7 @@ use super::{
     recap::language,
     refused,
     script::{self, ANGLES, CHARACTERS, Character, Spoken, Wish as Script},
+    voices::{self, Problem as VoiceProblem, Voice},
     weather::{self, Place, Spot, Town},
 };
 use crate::{
@@ -53,14 +54,10 @@ const KEPT: Duration = Duration::from_secs(60 * 60);
 const MOST_KEPT: usize = 60;
 /// More than any radio needs. A client that asks without end stops here.
 const MOST_AN_HOUR: usize = 20;
-/// New samples of voices for one account: each voice in three languages.
+/// New samples of voices for one account.
 const MOST_SAMPLES: usize = 30;
 /// After this time without a break the host says again what it is.
 const AWAY: Duration = Duration::from_secs(2 * 60 * 60);
-/// The first one is the usual one.
-const VOICES: [&str; 10] = [
-    "marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse",
-];
 const MOST_SONGS: i32 = 50;
 /// Breaks that the host remembers, so that it does not repeat itself.
 const REMEMBERED: usize = 10;
@@ -68,9 +65,9 @@ const REMEMBERED: usize = 10;
 /// one an hour after that.
 const NO_WEATHER_IN: usize = 2;
 const DRY: Duration = Duration::from_secs(60 * 60);
-/// One for each voice: who wants the same sample waits for the one who pays.
-static MAKING: [tokio::sync::Mutex<()>; VOICES.len()] =
-    [const { tokio::sync::Mutex::const_new(()) }; VOICES.len()];
+/// Who wants the same sample waits for the one who pays. Two voices that share
+/// one of these only wait for each other.
+static MAKING: [tokio::sync::Mutex<()>; 16] = [const { tokio::sync::Mutex::const_new(()) }; 16];
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -112,7 +109,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .id("speakBreak")
                     .tag("Assistant")
                     .summary("Let the radio host speak between two songs")
-                    .description("It takes about eight seconds, so ask while the song before still plays. The same two songs give the same break again for an hour. Ending the request does not stop it.")
+                    .description("It takes about as long as the host speaks, and ten seconds more, so ask in the last 75 seconds of the song before. The same two songs give the same break again for an hour. Ending the request stops it, and saves the rest of its cost.")
                     .response::<200, Json<Break>>();
                 let op = errors::<400>(op, &["invalid_input"]);
                 let op = errors::<403>(op, account::REFUSED);
@@ -129,11 +126,11 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .id("sampleVoice")
                     .tag("Assistant")
                     .summary("Hear how a voice of the radio host sounds")
-                    .description("The host speaks between two invented songs. It need not be turned on. The server keeps each sample, so that it is paid for once. A new one takes about eight seconds. Ending the request does not stop it.")
+                    .description("The host speaks between two invented songs. It need not be turned on. The server keeps each sample, so that it is paid for once. A new one takes about as long as the voice speaks, and ten seconds more. Ending the request does not stop it. With `voice_refused`, `value` holds what the provider said.")
                     .response::<200, Json<Break>>();
                 let op = errors::<400>(op, &["invalid_input"]);
                 let op = errors::<403>(op, account::REFUSED);
-                errors::<409>(op, &["host_resting", "off", "no_key", "limit_reached", "key_refused",
+                errors::<409>(op, &["host_resting", "voice_refused", "off", "no_key", "limit_reached", "key_refused",
                     "no_credit", "model_unknown", "declined", "waiting", "unreachable", "failed"])
             }),
         )
@@ -162,8 +159,10 @@ struct Choice {
     /// It speaks after so many songs, by chance from this to `songs_to`. 1 to 50.
     songs_from: i32,
     songs_to: i32,
-    /// One of `voices`.
-    voice: String,
+    /// One of `voices`, or any other name that the provider knows. Null is the
+    /// one that fits the character.
+    #[serde(default)]
+    voice: Option<String>,
     /// A code such as `da`. Null is the language of the app.
     language: Option<String>,
     /// One of `characters`. Left out, it stays as it is.
@@ -187,9 +186,21 @@ struct View {
     /// The client picks a new number from this to `songs_to` after each break.
     songs_from: i32,
     songs_to: i32,
+    /// The one that speaks.
     voice: String,
+    /// What the person chose, also when it cannot speak now.
+    voice_chosen: Option<String>,
+    /// Nobody chose one, so it follows the character.
+    voice_fits: bool,
+    /// The one that speaks when the person chooses none.
+    voice_suggested: String,
+    /// Why another voice speaks than the chosen one.
+    voice_problem: Option<VoiceProblem>,
     language: Option<String>,
-    voices: Vec<&'static str>,
+    /// The names in `voice_list`.
+    voices: Vec<String>,
+    /// Those that Heya knows for the present model.
+    voice_list: Vec<Voice>,
     /// How it talks: a code.
     character: &'static str,
     characters: Vec<&'static str>,
@@ -197,10 +208,12 @@ struct View {
     place: Option<Place>,
     #[serde(skip)]
     spot: Option<Spot>,
+    #[serde(skip)]
+    choice: voices::Choice,
 }
 
 impl View {
-    async fn of(pool: &PgPool, account: Uuid) -> sqlx::Result<Self> {
+    async fn of(pool: &PgPool, settings: &Settings, account: Uuid) -> sqlx::Result<Self> {
         let rows: HashMap<String, String> = sqlx::query_as(
             "SELECT key,value FROM config WHERE account_id=$1 AND key LIKE 'host\\_%'",
         )
@@ -228,14 +241,24 @@ impl View {
             let (north, east) = spot.split_once(' ')?;
             Some((north.parse().ok()?, east.parse().ok()?))
         });
+        let character = character(value("host_character")).code;
+        let chosen = own("host_voice");
+        let choice = voices::Choice::of(settings, character, chosen.as_deref());
+        let voice_list = voices::list(settings);
         Ok(Self {
             on: value("host_on") == Some("true"),
             songs_from: number("host_from", 5),
             songs_to: number("host_to", 8),
-            voice: value("host_voice").unwrap_or(VOICES[0]).to_owned(),
+            voice: choice.voices[0].clone(),
+            voice_fits: chosen.is_none(),
+            voice_chosen: chosen,
+            voice_suggested: choice.usual.clone(),
+            voice_problem: choice.problem.clone(),
             language: value("host_language").map(str::to_owned),
-            voices: VOICES.to_vec(),
-            character: character(value("host_character")).code,
+            voices: voice_list.iter().map(|voice| voice.name.clone()).collect(),
+            voice_list,
+            character,
+            choice,
             characters: CHARACTERS.iter().map(|one| one.code).collect(),
             spot: spot.filter(|_| place.is_some()),
             place,
@@ -249,7 +272,13 @@ fn character(code: Option<&str>) -> &'static Character {
 }
 
 async fn read(session: Session, State(pool): State<PgPool>) -> Result<Json<View>, ApiError> {
-    Ok(Json(View::of(&pool, session.user).await?))
+    let settings = Settings::read(&pool).await?;
+    let view = View::of(&pool, &settings, session.user).await?;
+    if settings.on {
+        // For the next time: nobody waits for the provider here.
+        tokio::spawn(async move { voices::ask(&settings, false).await });
+    }
+    Ok(Json(view))
 }
 
 fn invalid() -> ApiError {
@@ -262,10 +291,11 @@ async fn set(
     State(pool): State<PgPool>,
     Json(data): Json<Choice>,
 ) -> Result<Json<View>, ApiError> {
+    let voice = data.voice.map(|voice| voice.trim().to_owned());
     let sound = 1 <= data.songs_from
         && data.songs_from <= data.songs_to
         && data.songs_to <= MOST_SONGS
-        && VOICES.contains(&data.voice.as_str())
+        && voice.as_deref().is_none_or(voices::sound)
         && data.language.as_deref().is_none_or(language)
         && data
             .character
@@ -278,7 +308,7 @@ async fn set(
         ("host_on", Some(data.on.to_string())),
         ("host_from", Some(data.songs_from.to_string())),
         ("host_to", Some(data.songs_to.to_string())),
-        ("host_voice", Some(data.voice)),
+        ("host_voice", voice),
         ("host_language", data.language),
     ];
     if let Some(code) = data.character {
@@ -316,7 +346,8 @@ async fn set(
         .await?;
     }
     tx.commit().await?;
-    Ok(Json(View::of(&pool, session.user).await?))
+    let settings = Settings::read(&pool).await?;
+    Ok(Json(View::of(&pool, &settings, session.user).await?))
 }
 
 fn place_values(town: Option<Town>) -> [(&'static str, Option<String>); 5] {
@@ -617,7 +648,7 @@ async fn speak(
     if let Some(trouble) = trouble {
         return Err(refused(trouble));
     }
-    let host = View::of(&pool, session.user).await?;
+    let host = View::of(&pool, &settings, session.user).await?;
     if !host.on {
         return Err(conflict("host_off"));
     }
@@ -640,7 +671,7 @@ async fn speak(
     let between = Between {
         after: wish.after,
         before: wish.before,
-        voice: host.voice.clone(),
+        voice: host.choice.wanted.clone(),
         language: host.language.clone().unwrap_or(wish.language),
         character: host.character,
     };
@@ -648,7 +679,9 @@ async fn speak(
     if let Some(one) = studio().turn(account, &between, now).map_err(conflict)? {
         return Ok(Json(one));
     }
-    let busy = Busy(account);
+    // When the client goes away, all of this ends: the account can ask again,
+    // and the voice is not paid for the rest.
+    let _busy = Busy(account);
     let mut said = Vec::new();
     let mut angles = Vec::new();
     let mut before = HashSet::new();
@@ -658,73 +691,63 @@ async fn speak(
         before.extend(told.facts.iter().cloned());
     }
     let dry = !may_have_weather(studio().told(account, session_id, &leave, now), now);
-    // On its own, so that a client that went away finds it afterwards, and so
-    // that its real cost is counted.
-    let work = tokio::spawn(async move {
-        let _busy = busy;
-        let (clock, facts) = gather(
-            &pool,
-            account,
-            history,
-            &host,
-            (last.as_ref(), &next),
-            &before,
-            dry,
-        )
-        .await
-        .map_err(ApiError::from)?;
-        let weather = facts.iter().any(|fact| fact.key == WEATHER);
-        let data = json!({
-            "just_played": last.as_ref().map(Song::named),
-            "next": next.named(),
-            "now": facts::moment(Utc::now().with_timezone(&clock)),
-            "facts": facts.iter().map(|fact| fact.text.as_str()).collect::<Vec<_>>(),
-            "your_last_breaks": said,
-        });
-        let angle = script::angle(&angles, OsRng.next_u32());
-        let script = Script {
-            character: character(Some(host.character)),
-            voice: &between.voice,
-            language: &between.language,
-            angle: ANGLES[angle],
-            introduce: said.is_empty(),
-            duration_ms: next.duration_ms,
-        };
-        let spoken = script
-            .make(&pool, &settings, &data)
-            .await
-            .map_err(refused)?;
-        // One that told none of them did not want the first one.
-        let mut used: Vec<usize> = spoken.used.clone();
-        if !used.iter().any(|at| *at < facts.len()) {
-            used = vec![0];
-        }
-        let told = used
-            .iter()
-            .filter_map(|at| facts.get(*at))
-            // The weather has a rule of its own.
-            .filter(|fact| fact.key != WEATHER)
-            .map(|fact| fact.key.clone())
-            .collect();
-        let made = Made::new(account, spoken);
-        let one = made.one.clone();
-        let mut studio = studio();
-        studio.tell(Told {
-            account,
-            session: session_id,
-            leave,
-            at: Instant::now(),
-            text: one.text.clone(),
-            facts: told,
-            angle,
-            weather,
-        });
-        studio.keep(between, made);
-        Ok(one)
+    let (clock, facts) = gather(
+        &pool,
+        account,
+        history,
+        &host,
+        (last.as_ref(), &next),
+        &before,
+        dry,
+    )
+    .await?;
+    let weather = facts.iter().any(|fact| fact.key == WEATHER);
+    let data = json!({
+        "just_played": last.as_ref().map(Song::named),
+        "next": next.named(),
+        "now": facts::moment(Utc::now().with_timezone(&clock)),
+        "facts": facts.iter().map(|fact| fact.text.as_str()).collect::<Vec<_>>(),
+        "your_last_breaks": said,
     });
-    let one = work
+    let angle = script::angle(&angles, OsRng.next_u32());
+    let script = Script {
+        character: character(Some(host.character)),
+        voices: &host.choice.voices,
+        language: &between.language,
+        angle: ANGLES[angle],
+        introduce: said.is_empty(),
+        duration_ms: next.duration_ms,
+    };
+    let spoken = script
+        .make(&pool, &settings, &data)
         .await
-        .unwrap_or_else(|_| Err(refused(Trouble::Failed)))?;
+        .map_err(refused)?;
+    // One that told none of them did not want the first one.
+    let mut used: Vec<usize> = spoken.used.clone();
+    if !used.iter().any(|at| *at < facts.len()) {
+        used = vec![0];
+    }
+    let told = used
+        .iter()
+        .filter_map(|at| facts.get(*at))
+        // The weather has a rule of its own.
+        .filter(|fact| fact.key != WEATHER)
+        .map(|fact| fact.key.clone())
+        .collect();
+    let made = Made::new(account, spoken);
+    let one = made.one.clone();
+    let mut studio = studio();
+    studio.tell(Told {
+        account,
+        session: session_id,
+        leave,
+        at: Instant::now(),
+        text: one.text.clone(),
+        facts: told,
+        angle,
+        weather,
+    });
+    studio.keep(between, made);
     Ok(Json(one))
 }
 
@@ -759,7 +782,8 @@ async fn gather(
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "VoiceWish")]
 struct SampleWish {
-    /// One of `voices` of the radio host.
+    /// One of `voices` of the radio host, or any other name. No other voice
+    /// speaks in its place.
     voice: String,
     /// A code such as `da`.
     language: String,
@@ -774,11 +798,11 @@ async fn sample(
     State(pool): State<PgPool>,
     Json(wish): Json<SampleWish>,
 ) -> Result<Json<Break>, ApiError> {
-    let voice = VOICES
-        .iter()
-        .position(|voice| *voice == wish.voice)
-        .filter(|_| language(&wish.language))
-        .ok_or_else(invalid)?;
+    let voices = [wish.voice.trim().to_owned()];
+    if !voices::sound(&voices[0]) || !language(&wish.language) {
+        return Err(invalid());
+    }
+    let place: usize = voices[0].bytes().map(usize::from).sum();
     let character = match wish.character.as_deref() {
         Some(code) => script::character(code).ok_or_else(invalid)?,
         None => &CHARACTERS[0],
@@ -789,17 +813,17 @@ async fn sample(
     let work = tokio::spawn(async move {
         let script = Script {
             character,
-            voice: &wish.voice,
+            voices: &voices,
             language: &wish.language,
             // Each voice begins in its own way.
-            angle: ANGLES[voice % ANGLES.len()],
+            angle: ANGLES[place % ANGLES.len()],
             introduce: true,
             duration_ms: None,
         };
         let data = invented();
         let words = settings.model(Task::HostWords).id;
         let key = SampleKey {
-            voice: wish.voice.clone(),
+            voice: voices[0].clone(),
             language: wish.language.clone(),
             character: character.code,
             model: settings.model(Task::Host).id,
@@ -811,7 +835,7 @@ async fn sample(
             if let Some(trouble) = trouble {
                 return Err(refused(trouble));
             }
-            _turn = MAKING[voice].lock().await;
+            _turn = MAKING[place % MAKING.len()].lock().await;
             kept = key.read(&pool).await?;
         }
         let spoken = match kept {
@@ -819,7 +843,13 @@ async fn sample(
             None => {
                 studio().sample(account, Instant::now()).map_err(conflict)?;
                 let made = script.make(&pool, &settings, &data).await;
-                let made = made.map_err(refused)?;
+                let made = made.map_err(|trouble| match trouble {
+                    Trouble::VoiceRefused => {
+                        let said = voices::refusal(&settings, &key.model, &key.voice);
+                        refused(trouble).about(said.unwrap_or_default())
+                    }
+                    trouble => refused(trouble),
+                })?;
                 key.keep(&pool, &made).await?;
                 made
             }

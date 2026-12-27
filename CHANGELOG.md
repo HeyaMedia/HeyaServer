@@ -7,7 +7,12 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- Every voice can be chosen for the radio host, also one that Heya does not know, such as a new or a custom voice of the provider. An administrator sets one for each character, and each person can choose another. When the provider refuses a voice, the suggested one speaks.
 - The server measures how every song begins and ends: its silence, its own fade and the loudness of the first and last minute. A player gets this as `edges` with the song that it prepares, and can let the next one begin at the right moment. New songs get it with their analysis. The new task `song_edges` reads two minutes of each song from before, once an hour, after the analysis and behind playback. Songs that are about to play come first.
+
+### Changed
+
+- The radio host performs live: it laughs, whispers and holds back. A second step writes how an actor would play the words. A break costs about 2 cents in place of 3. Servers with the old voice `marin` or the old model `gpt-audio-1.5` move to the new ones. Somebody who chose one of the two on purpose has to choose it again. Every other choice stays.
 
 ## 0.1.16 (2026-12-27)
 
