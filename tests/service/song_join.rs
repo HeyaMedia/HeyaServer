@@ -383,6 +383,8 @@ const GOES: &[&str] = &[
     "music_albums.id,primary_artist_id",
     "music_artists.id,kind",
     "music_contributors.entity_id",
+    // Holds series only.
+    "known_faces.series_id",
     // Holds albums only.
     "music_cover_choices.entity_id",
     "music_credits.entity_id",

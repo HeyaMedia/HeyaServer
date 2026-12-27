@@ -443,6 +443,13 @@ const MOVES: &[&str] = &[
     "DELETE FROM music_mix_songs m WHERE m.song_id=$2 AND EXISTS (SELECT FROM music_mix_songs k
          WHERE k.account_id=m.account_id AND k.mix=m.mix AND k.song_id=$1)",
     "UPDATE music_mix_songs m SET song_id=$1 WHERE m.song_id=$2",
+    // The same for the rounds of a playlist that changes on chosen days.
+    "DELETE FROM smart_round_songs s WHERE s.song_id=$2 AND EXISTS (SELECT FROM smart_round_songs k
+         WHERE k.list_id=s.list_id AND k.round=s.round AND k.song_id=$1)",
+    "UPDATE smart_round_songs s SET song_id=$1 WHERE s.song_id=$2",
+    // Who added a song to a shared playlist.
+    "UPDATE list_additions a SET entity_id=$1 WHERE a.entity_id=$2 AND NOT EXISTS (
+         SELECT FROM list_additions k WHERE k.list_id=a.list_id AND k.entity_id=$1)",
     "UPDATE room_items SET entity_id=$1 WHERE entity_id=$2",
     "UPDATE song_lyrics l SET entity_id=$1 WHERE l.entity_id=$2 AND NOT EXISTS (
          SELECT FROM song_lyrics k WHERE k.entity_id=$1)",
