@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.17 (2026-12-27)
+
 ### Added
 
 - Every voice can be chosen for the radio host, also one that Heya does not know, such as a new or a custom voice of the provider. An administrator sets one for each character, and each person can choose another. When the provider refuses a voice, the suggested one speaks.
