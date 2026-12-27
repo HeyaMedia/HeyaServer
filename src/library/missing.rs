@@ -169,11 +169,13 @@ async fn hide(
             continue;
         }
         // A new file beside it may replace it. That is known once it was read,
-        // and no title should leave and come back until then.
+        // and no title should leave and come back until then. One that is gone
+        // itself replaces nothing, also when it was never read.
         let unread: HashSet<String> = sqlx::query_scalar(
             "SELECT DISTINCT CASE WHEN path LIKE '%/%' THEN split_part(path,'/',1) ELSE '' END
-             FROM library_files WHERE library_path_id=$1 AND status<>'missing'
-               AND inspection_pending AND class='primary'",
+             FROM library_files f WHERE library_path_id=$1 AND status<>'missing'
+               AND inspection_pending AND class='primary'
+               AND NOT EXISTS (SELECT FROM scan_missing m WHERE m.file_id=f.id)",
         )
         .bind(root.id)
         .fetch_all(&mut *conn)
@@ -1028,6 +1030,11 @@ mod tests {
             .file("Gamma/Gamma.mkv", "primary", Some(gamma))
             .await?;
         sqlx::query("UPDATE library_files SET inspection_pending=false")
+            .execute(&shelf.pool)
+            .await?;
+        // Beta goes before anybody read it, which holds nothing up.
+        sqlx::query("UPDATE library_files SET inspection_pending=true WHERE id=$1")
+            .bind(played)
             .execute(&shelf.pool)
             .await?;
         shelf.play(beta).await?;

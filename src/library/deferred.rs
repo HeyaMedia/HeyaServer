@@ -864,18 +864,21 @@ impl Worker<Process> for Processor {
                     break;
                 }
             }
-            if let Some(delay) = pause.delay() {
-                return Ok(WorkOutcome::Snooze(delay));
-            }
             // Only now is it known which of the new files replace a missing one.
-            // A scan that runs does this at its own end.
-            if let Some(mut guard) = super::scan_lock(id)
-                .try_acquire(self.0.acquire().await?)
-                .await?
-                .left()
+            // A scan that runs does this at its own end. Files that are tried
+            // again later do not hold it up.
+            let read = !pause.more || pause.asked.is_some();
+            if read
+                && let Some(mut guard) = super::scan_lock(id)
+                    .try_acquire(self.0.acquire().await?)
+                    .await?
+                    .left()
             {
                 super::missing::settle(&self.0, &mut guard, id).await?;
                 guard.release_now().await?;
+            }
+            if let Some(delay) = pause.delay() {
+                return Ok(WorkOutcome::Snooze(delay));
             }
             ctx.record_output(&stats)?;
             Ok(WorkOutcome::Complete)

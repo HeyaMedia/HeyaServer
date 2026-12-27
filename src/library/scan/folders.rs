@@ -1188,9 +1188,20 @@ mod tests {
             &opened.identity().await?.stable,
         )
         .await?;
-        // Nothing is decided until the new files were read.
+        // Nothing is decided until the new files beside them were read.
+        sqlx::query(
+            "INSERT INTO library_files(id,library_id,library_path_id,path,size_bytes,modified_at,class,content_stamp,inspection_pending)
+             VALUES(uuidv7(),$1,$2,'Beta/new.mkv',1,now(),'primary',uuidv7()::text,true)",
+        )
+        .bind(library.id)
+        .bind(root.id)
+        .execute(&mut *conn)
+        .await?;
         let settled = crate::library::missing::settle(&pool, &mut conn, library.id).await?;
         assert_eq!(settled, Default::default());
+        sqlx::query("DELETE FROM library_files WHERE path='Beta/new.mkv'")
+            .execute(&mut *conn)
+            .await?;
         sqlx::query("UPDATE library_files SET inspection_pending=false")
             .execute(&mut *conn)
             .await?;

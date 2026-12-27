@@ -15,6 +15,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - A nightly task that a stop of the server interrupts goes on after the start. Before, it waited for the next night.
 - The rebuild of an index first removes the half-made ones that earlier rebuilds left when they were cut off.
+- A file that was deleted before the server had read it no longer keeps other missing files of its folder visible for up to a day.
 
 ## 0.1.13 - 2026-12-27
 
