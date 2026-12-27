@@ -331,10 +331,7 @@ async fn lone_film(
 }
 
 pub(crate) fn review_client() -> Result<Client> {
-    let token = std::env::var("HEYA_METADATA_TOKEN").context("metadata token is not configured")?;
-    let root =
-        std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
-    Ok(crate::outbound::metadata(&root, &token)?)
+    super::service::required()
 }
 
 /// Search saved records only. Browsing options never starts a replacement or provider job.

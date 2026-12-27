@@ -4,7 +4,7 @@ use super::{
     joint_artists, listed, music_credits, music_series, other_names, person_join, ratings,
     second_try, snapshots, song_version, viewing_orders, wrong_artists,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use heya_metadata_client::{Client, Error, api::Cursor};
 use serde::Serialize;
 use sqlx::{PgPool, postgres::PgAdvisoryLock};
@@ -392,10 +392,7 @@ pub(super) async fn tick(
 /// Ask the service about the artist records that kept credits name, and print
 /// which were merged. With `apply` the credits follow.
 pub async fn merged_artists(pool: &PgPool, apply: bool) -> Result<()> {
-    let token = std::env::var("HEYA_METADATA_TOKEN").context("HEYA_METADATA_TOKEN is not set")?;
-    let root =
-        std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
-    let client = crate::outbound::metadata(&root, &token)?;
+    let client = super::service::required()?;
     for line in wrong_artists::follow_merges(pool, &client, apply).await? {
         println!("{line}");
     }
@@ -404,37 +401,31 @@ pub async fn merged_artists(pool: &PgPool, apply: bool) -> Result<()> {
 
 /// Only the series of albums, for the development server, which has no worker.
 pub async fn read_album_series(pool: &PgPool) -> Result<()> {
-    let Ok(token) = std::env::var("HEYA_METADATA_TOKEN") else {
+    let Some(client) = super::service::client()? else {
         return std::future::pending().await;
     };
-    let root =
-        std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
-    let client = crate::outbound::metadata(&root, &token)?.background();
+    let client = client.background();
     music_series::run(pool, &client).await;
     Ok(())
 }
 
 /// Name the performers that no tag names, for as long as the server runs.
 pub async fn read_performers(pool: &PgPool) -> Result<()> {
-    let Ok(token) = std::env::var("HEYA_METADATA_TOKEN") else {
+    let Some(client) = super::service::client()? else {
         return std::future::pending().await;
     };
-    let root =
-        std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
-    let client = crate::outbound::metadata(&root, &token)?.background();
+    let client = client.background();
     super::performers::run(pool, &client).await;
     Ok(())
 }
 
 pub async fn consume(pool: &PgPool) -> Result<()> {
     use crate::runtime::{after_start, guarded};
-    let Ok(token) = std::env::var("HEYA_METADATA_TOKEN") else {
+    let Some(client) = super::service::client()? else {
         return std::future::pending().await;
     };
-    let root =
-        std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
     // Unattended work leaves room for what a person asks for.
-    let client = crate::outbound::metadata(&root, &token)?.background();
+    let client = client.background();
     // Looks through all of its files, so not on a thread of the server.
     tokio::task::spawn_blocking(|| {
         heya_metadata_client::keep_documents_in(crate::storage::dir("metadata-shared"));

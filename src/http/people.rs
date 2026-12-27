@@ -330,10 +330,7 @@ fn record_key(keys: &[String]) -> Option<Uuid> {
 }
 
 fn client() -> Option<Client> {
-    let token = std::env::var("HEYA_METADATA_TOKEN").ok()?;
-    let root =
-        std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
-    crate::outbound::metadata(&root, &token).ok()
+    crate::metadata::service::client().ok().flatten()
 }
 
 struct Attempt {

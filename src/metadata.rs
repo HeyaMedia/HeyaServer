@@ -27,6 +27,7 @@ pub(crate) mod other_names;
 mod performers;
 mod person_join;
 mod ratings;
+pub(crate) mod service;
 pub(crate) mod sure_album;
 pub(crate) use ratings::{
     RATED, RATED_IDS, RATING, SETTING as RATING_COUNTRY, country as rating_country,
@@ -76,13 +77,9 @@ pub(crate) use writer::{NFO_ORDINAL, PROVIDER_ORDINAL, set_title};
 
 #[derive(Args)]
 pub struct Metadata {
-    /// Metadata HTTP root. Set HEYA_METADATA_TOKEN separately in the environment.
-    #[arg(
-        long,
-        env = "HEYA_METADATA_URL",
-        default_value = "http://127.0.0.1:3071"
-    )]
-    url: String,
+    /// Address of the metadata service, instead of the one of this server.
+    #[arg(long)]
+    url: Option<String>,
     #[arg(long, default_value = "en-US", global = true)]
     language: String,
     #[command(subcommand)]
@@ -212,9 +209,7 @@ impl Metadata {
             Action::Backfill {
                 series: Some(id), ..
             } => {
-                let token = std::env::var("HEYA_METADATA_TOKEN")
-                    .context("set HEYA_METADATA_TOKEN to your installation's metadata token")?;
-                let client = crate::outbound::metadata(&self.url, &token)?;
+                let client = service_at(self.url.as_deref())?;
                 let checked = hierarchy::reconcile_series(&local().await?, &client, id).await?;
                 return json(&serde_json::json!({"checked": checked}));
             }
@@ -259,9 +254,7 @@ impl Metadata {
             Action::Cached { item } => return json(&items::cached(&local().await?, &item).await?),
             remote => remote,
         };
-        let token = std::env::var("HEYA_METADATA_TOKEN")
-            .context("set HEYA_METADATA_TOKEN to your installation's metadata token")?;
-        let client = crate::outbound::metadata(&self.url, &token)?;
+        let client = service_at(self.url.as_deref())?;
         let lang = Some(self.language.as_str());
         match action {
             Action::Sync => json(
@@ -326,6 +319,10 @@ impl Metadata {
             Action::RecordingMatches { id } => json(&client.recording_matches(id).await?),
         }
     }
+}
+
+fn service_at(address: Option<&str>) -> Result<heya_metadata_client::Client> {
+    address.map_or_else(service::required, service::client_at)
 }
 
 async fn local() -> Result<sqlx::PgPool> {

@@ -421,6 +421,8 @@ pub(super) async fn failure(
             // The provider rests. The item waits until it is back.
             || code == "provider_paused"
             || code == "service_unavailable"
+            // So many requests that the service held them all back.
+            || code == "too_many_requests"
             || code == "queue_full"
                 && job.match_state == "ready"
                 && job.refresh_request_key.is_none());

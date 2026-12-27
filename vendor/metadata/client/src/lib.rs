@@ -617,46 +617,57 @@ fn with_locale(req: RequestBuilder, language: Option<&str>) -> RequestBuilder {
 /// Unattended work waits when it asked too often, and goes on. A person is
 /// told at once.
 async fn checked(client: &Client, req: RequestBuilder) -> Result<Response> {
-    for _ in 0..5 {
+    // The pacer holds all requests together. Unattended work comes back after
+    // that, a person learns of it.
+    for _ in 0..12 {
         let Some(again) = req.try_clone().filter(|_| client.background) else {
             break;
         };
         match once(client, again).await {
-            Err((Error::Service { code, .. }, Some(wait))) if code == "too_many_requests" => {
-                tokio::time::sleep(Duration::from_secs(wait.clamp(1, 60))).await;
-            }
-            other => return other.map_err(|(error, _)| error),
+            Err(Error::Service { code, .. }) if code == pace::TOO_MANY => {}
+            other => return other,
         }
     }
-    once(client, req).await.map_err(|(error, _)| error)
+    once(client, req).await
 }
 
 /// One request. A refusal comes with the seconds to wait.
-async fn once(
-    client: &Client,
-    req: RequestBuilder,
-) -> std::result::Result<Response, (Error, Option<u64>)> {
-    let _slot = client.pacer.slot(client.background).await;
-    let res = req.send().await.map_err(|e| (e.into(), None))?;
+async fn once(client: &Client, req: RequestBuilder) -> Result<Response> {
+    let Some(_slot) = client.pacer.slot(client.background).await else {
+        return Err(Error::Service {
+            status: 429,
+            code: pace::TOO_MANY.into(),
+            request_id: None,
+        });
+    };
+    let res = req.send().await?;
     client.pacer.observe(res.headers());
     if res.status().is_client_error() || res.status().is_server_error() {
         let status = res.status().as_u16();
         let request_id = value(&res, "x-request-id").map(str::to_owned);
         let retry_after = value(&res, "retry-after").and_then(|s| s.parse().ok());
+        // A proxy in front of the service refuses in its own words.
+        let unread = if status == 429 {
+            pace::TOO_MANY
+        } else {
+            "invalid_response"
+        };
         let code = res
             .json::<Problem>()
             .await
-            .map_or_else(|_| "invalid_response".into(), |p| p.code);
-        if status == 429 && !(client.background && code == "too_many_requests") {
-            client.pacer.refused(&code, retry_after);
+            .map_or_else(|_| unread.into(), |p| p.code);
+        match status {
+            429 if code == pace::TOO_MANY => client.pacer.pause(retry_after),
+            429 => client.pacer.refused(&code, retry_after),
+            _ => client.pacer.answered(),
         }
-        let error = Error::Service {
+        return Err(Error::Service {
             status,
             code,
             request_id,
-        };
-        return Err((error, retry_after));
+        });
     }
+    client.pacer.answered();
     Ok(res)
 }
 

@@ -20,10 +20,12 @@ The images of Heya Server use `https://heya.media`. It is open to every server a
 
 - **What Heya sends:** titles, years, numbers, artist names, lengths and IDs. For songs without a match it can also send an [audio fingerprint](#automatic-fingerprint-matching).
 - **What stays here:** file paths, accounts, progress, playlists and your edits.
+- **Identity:** For lookups the server sends a random number that it made itself, so that it finds its own answers again. The number says nothing about you or the server.
+- **Pace:** The server stays below the speed limit of the service. When the service asks it to wait, lookups wait and go on by themselves.
 - **Credentials:** The service holds the keys of the providers. This server needs none of them.
-- **Turn it off:** Turn off metadata lookups for a library, or set [`HEYA_OFFLINE`](operations.md#settings) for the whole server.
+- **Turn it off:** Turn off metadata lookups for a library, set `HEYA_METADATA_URL` to `off`, or set [`HEYA_OFFLINE`](operations.md#settings) for the whole server.
 
-To run a service of your own, see [Heya Metadata](https://github.com/HeyaMedia/HeyaMetadata). Set `HEYA_METADATA_URL` to its address, and `HEYA_METADATA_TOKEN` if it needs a token.
+To run a service of your own, see [Heya Metadata](https://github.com/HeyaMedia/HeyaMetadata). Set `HEYA_METADATA_URL` to its address, and `HEYA_METADATA_TOKEN` if its operator gave you a token.
 
 Without the service, scans, playback and saved details keep working.
 

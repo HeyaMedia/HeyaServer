@@ -24,12 +24,11 @@ You need PostgreSQL with a database of its own, FFmpeg with `ffprobe`, and `bsdt
 1. Create an empty database and a role that owns it.
 2. Set `HEYA_DATABASE_URL` to its address, such as `postgres://heya:PASSWORD@127.0.0.1:5432/heya`.
 3. Set `HEYA_DATA_DIR` to a folder that only the account of the server can write to.
-4. Set `HEYA_METADATA_URL` to `https://heya.media` for titles, texts and pictures.
-5. Run `heya migrate`.
-6. Run `heya serve --worker --cron`.
-7. Open the address of the server in the client or in a browser with the client.
-8. Enter the setup code from the log, and a name and a password for the administrator.
-9. Add a [library](library.md#add-a-library).
+4. Run `heya migrate`.
+5. Run `heya serve --worker --cron`.
+6. Open the address of the server in the client or in a browser with the client.
+7. Enter the setup code from the log, and a name and a password for the administrator.
+8. Add a [library](library.md#add-a-library).
 
 The server logs a new code at each start while no account exists. It answers five wrong codes in a minute and refuses further ones. The right code always works.
 You can also create the administrator at a terminal with `heya setup`, before step 6. It works only while no account exists.
@@ -180,8 +179,8 @@ Most settings are in the client. These environment variables are for the start o
 | `HEYA_LISTEN` | `127.0.0.1:3070` | The address and port of the server |
 | `HEYA_WORKER`, `HEYA_CRON` | Off | `true` adds the worker and the scheduler to `heya serve` |
 | `HEYA_WEB_DIR` | Off | Serve the browser client from this folder |
-| `HEYA_METADATA_URL` | `https://heya.media` in the Compose file, `http://127.0.0.1:3071` in the binary | The [metadata service](enrichment.md#the-metadata-service) |
-| `HEYA_METADATA_TOKEN` | None | A token, if a metadata service of your own needs one |
+| `HEYA_METADATA_URL` | `https://heya.media` | The [metadata service](enrichment.md#the-metadata-service). `off` asks none. A development build asks none unless you set this |
+| `HEYA_METADATA_TOKEN` | None | A token that the operator of a metadata service gave you. Without one, the server uses its own random identity |
 | `HEYA_OFFLINE` | Off | `true` lets the server connect to its own computer only. It asks no metadata, lyrics, artwork or feeds. Network shares do not open, and nothing announces the server. |
 | `HEYA_LIBRARY_ROOTS` | Any folder | The only folders in which an administrator can add a library |
 | `HEYA_MIN_FREE_MIB` | Off, 1024 in the image | The free space that the data volume must have. With less, the server does not start, or stops. |

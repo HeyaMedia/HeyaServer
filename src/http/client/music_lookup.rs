@@ -78,10 +78,7 @@ impl<T: Default + Send + Sync + 'static> Lazy<T> {
         if !lookups {
             return Ok(Some(Default::default()));
         }
-        let token = std::env::var("HEYA_METADATA_TOKEN").map_err(|_| unavailable())?;
-        let base =
-            std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
-        let client = crate::outbound::metadata(&base, &token).map_err(|_| unavailable())?;
+        let client = crate::metadata::service::required().map_err(|_| unavailable())?;
         if !lock(&self.asking).insert(artist) {
             return Ok(None);
         }

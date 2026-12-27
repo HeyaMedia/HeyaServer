@@ -5,8 +5,13 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- Titles, texts and pictures come without any setting. The server uses `https://heya.media` by itself and makes its own random identity for lookups. `HEYA_METADATA_TOKEN` goes on working, and an empty one counts as not set. Set `HEYA_METADATA_URL` to `off` to ask no metadata service.
+
 ### Changed
 
+- The server stays below the speed limit of the metadata service. When the service says that it was too much, all lookups wait together and go on afterwards. None of them counts as failed.
 - The pages of composers and other people in music cost the database less. Their full recount runs once a week at night. Changes still show within moments.
 
 ### Fixed

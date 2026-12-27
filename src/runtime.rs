@@ -74,7 +74,7 @@ pub async fn heartbeat(
     cron: bool,
 ) -> anyhow::Result<()> {
     let id = Uuid::now_v7();
-    let metadata = worker && std::env::var_os("HEYA_METADATA_TOKEN").is_some();
+    let metadata = worker && crate::metadata::service::configured();
     let role = [
         http.then_some("http"),
         worker.then_some("worker"),
