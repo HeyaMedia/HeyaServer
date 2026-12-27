@@ -7,7 +7,12 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- A search for songs by a description looks in the results of the analysis first, such as style, mood and tempo, and then by sound. In the background, the server builds an index for the sound once. This needs pgvector 0.8 or newer.
 - An update of the container image fetches only the program and the browser client, about 85 MB in place of 660 MB. The image itself is about 160 MB smaller. The first update to this version still fetches all of it.
+
+### Fixed
+
+- When the connection breaks during a copy onto a network share, no hidden half file stays behind.
 
 ## 0.1.27 (2026-12-27)
 
