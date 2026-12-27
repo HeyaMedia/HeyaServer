@@ -936,6 +936,7 @@ async fn profile_operations_queue_and_change_feed() {
             "loved",
             "loved_albums",
             "loved_artists",
+            "unlearned",
             "reactions",
             "playlists",
             "lists",

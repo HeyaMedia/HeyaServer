@@ -211,6 +211,8 @@ async fn evidence(conn: &mut PgConnection, user: Uuid, mix: Mix) -> Result<Vec<T
              WHERE p.account_id = $1 AND p.position_unit = 'ms' AND p.last_played_at IS NOT NULL
                  AND ($2 <> 'rediscover' OR p.last_played_at < now() - interval '30 days')
                  AND $2 <> 'favorites'
+                 AND p.entity_id NOT IN (
+                     SELECT entity_id FROM unlearned_songs WHERE account_id = $1)
              ORDER BY p.last_played_at DESC, p.entity_id DESC LIMIT $3
          ), positive AS MATERIALIZED (
              SELECT e.entity_id AS id FROM (VALUES ('loved'), ('liked')) f(kind)

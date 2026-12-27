@@ -76,7 +76,7 @@ pub(super) async fn more_by(
 ) -> sqlx::Result<Option<Pick>> {
     let mut taste = HashMap::new();
     for heard in listened(pool, user, libs, copies).await?.iter() {
-        if let (Some(artist), true) = (heard.artist, heard.plays > 0) {
+        if let (Some(artist), true) = (heard.artist, heard.plays > 0 && heard.taste > 0.0) {
             *taste.entry(artist).or_insert(0.0) += heard.taste;
         }
     }
@@ -145,7 +145,8 @@ pub(super) async fn more_in_genre(
         "WITH albums AS MATERIALIZED (
             SELECT album.id,album.parent_id,h.taste FROM (
                 SELECT album_id,taste FROM account_album_plays
-                WHERE account_id=$1 AND plays>0 ORDER BY taste DESC,album_id LIMIT $3) h
+                WHERE account_id=$1 AND plays>0 AND album_id NOT IN (SELECT unlearned_albums($1))
+                ORDER BY taste DESC,album_id LIMIT $3) h
             CROSS JOIN LATERAL (SELECT b.id,b.parent_id FROM entities b
                 WHERE b.id=h.album_id AND b.available AND b.library_id=ANY($2) OFFSET 0) album
          ), played AS (
@@ -230,7 +231,7 @@ pub(super) async fn more_from_label(
     let heard = listened(pool, user, libs, copies).await?;
     let (played, taste): (Vec<Uuid>, Vec<f64>) = heard
         .iter()
-        .filter(|heard| heard.plays > 0)
+        .filter(|heard| heard.plays > 0 && heard.taste > 0.0)
         .map(|heard| (heard.album, heard.taste))
         .unzip();
     sqlx::query("SELECT album_labels_fold()")

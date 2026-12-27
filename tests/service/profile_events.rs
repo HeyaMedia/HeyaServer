@@ -94,6 +94,7 @@ async fn every_part_of_a_profile_tells_of_its_changes() {
     for (kind, sections) in [
         ("saved", "saved"),
         ("loved", "loved,loved_albums,loved_artists"),
+        ("unlearned", "unlearned"),
         ("liked", "reactions"),
         ("disliked", "reactions"),
         ("playlist", "playlists"),

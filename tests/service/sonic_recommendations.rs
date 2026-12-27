@@ -517,15 +517,13 @@ async fn this_time(db: &PgPool, viewer: &Api<'_>, visible: Uuid, secret: Uuid) {
     let play = async |days: i32| {
         sqlx::query(
             "INSERT INTO play_events(account_id,entity_id,started_at,last_at,played_ms,kind,source,completed)
-             SELECT p.account_id,e.id,now()-$1*interval '1 day',now()-$1*interval '1 day',
+             SELECT p.id,e.id,now()-$1*interval '1 day',now()-$1*interval '1 day',
                  120000,'track','heya',true
-             FROM (SELECT account_id FROM entity_progress WHERE entity_id<>$2
-                   GROUP BY 1 ORDER BY count(*) DESC LIMIT 1) p,
+             FROM (SELECT id FROM accounts WHERE username='viewer') p,
                   (SELECT d.entity_id AS id FROM entities_details d
                    WHERE d.key='genre' AND d.value='ambient' ORDER BY 1 LIMIT 3) e",
         )
         .bind(days)
-        .bind(secret)
         .execute(db)
         .await
         .unwrap();
@@ -1149,6 +1147,42 @@ async fn mixes_and_feedback(
         BTreeSet::from([seed.item, sibling, quiet])
     );
     assert_eq!(queue(viewer, "rediscover", None).await, [old]);
+    // Not to be learned from, alone or with its playlist. The play stays.
+    let change = async |section: &str, mut op: Value| -> Value {
+        op["op_id"] = json!(Uuid::now_v7());
+        let path = format!("/v1/profile/{section}/ops");
+        viewer.request(Method::POST, &path, Some(&op), 200).await
+    };
+    // A mix keeps its songs for the day. The mark counts at the next drawing.
+    let rediscover = async || {
+        sqlx::query("UPDATE music_mix_lists SET renew_at=now() WHERE mix='rediscover'")
+            .execute(db)
+            .await
+            .unwrap();
+        queue(viewer, "rediscover", None).await
+    };
+    change("unlearned", json!({"op":"add","items":[old]})).await;
+    assert_eq!(queue(viewer, "rediscover", None).await, [old]);
+    assert!(rediscover().await.is_empty());
+    let marks = viewer.get("/v1/profile/unlearned").await;
+    assert_eq!(marks["entries"], json!({(old.to_string()):true}));
+    change("unlearned", json!({"op":"remove","item":old})).await;
+    assert_eq!(rediscover().await, [old]);
+    let playlists = async |op: Value| change("playlists", op).await;
+    let made = playlists(json!({"op":"create","name":"Sleep","items":[old]})).await;
+    let list = &made["id"];
+    let changed = playlists(json!({"op":"learn","id":list,"learn":false})).await;
+    assert_eq!(changed["entry"]["unlearned"], true, "{changed}");
+    assert!(rediscover().await.is_empty());
+    let albums: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM accounts a, unlearned_albums(a.id) WHERE a.username='viewer'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(albums, 1);
+    playlists(json!({"op":"learn","id":list,"learn":true})).await;
+    assert_eq!(rediscover().await, [old]);
     assert_eq!(
         set(queue(viewer, "discovery", None).await),
         BTreeSet::from([nearest, next])

@@ -19,6 +19,8 @@ pub(super) enum Section {
     Loved,
     LovedAlbums,
     LovedArtists,
+    /// Songs whose plays do not shape what Heya picks.
+    Unlearned,
     Reactions,
     Playlists,
     Lists,
@@ -29,12 +31,13 @@ pub(super) enum Section {
 }
 
 impl Section {
-    pub(super) const ALL: [Self; 12] = [
+    pub(super) const ALL: [Self; 13] = [
         Self::Preferences,
         Self::Saved,
         Self::Loved,
         Self::LovedAlbums,
         Self::LovedArtists,
+        Self::Unlearned,
         Self::Reactions,
         Self::Playlists,
         Self::Lists,
@@ -51,6 +54,7 @@ impl Section {
             Self::Loved => "loved",
             Self::LovedAlbums => "loved_albums",
             Self::LovedArtists => "loved_artists",
+            Self::Unlearned => "unlearned",
             Self::Reactions => "reactions",
             Self::Playlists => "playlists",
             Self::Lists => "lists",
@@ -61,9 +65,10 @@ impl Section {
         }
     }
 
-    pub(super) fn loved_role(self) -> Option<Role> {
+    /// What a section of single marks holds.
+    pub(super) fn mark_role(self) -> Option<Role> {
         match self {
-            Self::Loved => Some(Role::Song),
+            Self::Loved | Self::Unlearned => Some(Role::Song),
             Self::LovedAlbums => Some(Role::Album),
             Self::LovedArtists => Some(Role::Artist),
             _ => None,
@@ -71,10 +76,9 @@ impl Section {
     }
 
     pub(super) fn list_type(self) -> &'static str {
-        if self.loved_role().is_some() {
-            "loved"
-        } else {
-            self.name()
+        match self {
+            Self::LovedAlbums | Self::LovedArtists => "loved",
+            _ => self.name(),
         }
     }
 
@@ -120,6 +124,7 @@ impl Section {
             | Self::Loved
             | Self::LovedAlbums
             | Self::LovedArtists
+            | Self::Unlearned
             | Self::Subscriptions => {
                 if value.as_bool() != Some(true) {
                     return Err(invalid());
@@ -127,7 +132,7 @@ impl Section {
                 let role = match self {
                     Self::Saved => Role::Saved,
                     Self::Subscriptions => Role::Subscription,
-                    _ => self.loved_role().ok_or_else(invalid)?,
+                    _ => self.mark_role().ok_or_else(invalid)?,
                 };
                 Entry::Flag(Reference::parse(key)?, role)
             }
@@ -252,6 +257,10 @@ pub(super) struct Playlist {
     pub(super) description: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) tags: Vec<String>,
+    /// The plays of its songs do not shape what Heya picks. Only `learn`
+    /// changes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) unlearned: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -478,6 +487,9 @@ impl Entry {
                 }
                 if let Some(cover) = list.cover {
                     value["cover"] = json!(cover);
+                }
+                if list.unlearned {
+                    value["unlearned"] = json!(true);
                 }
                 value
             }

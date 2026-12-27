@@ -229,12 +229,14 @@ async fn named_entry(
         Option<String>,
         Option<String>,
         Vec<String>,
+        bool,
     );
-    let (rules, pinned, cover, description, tags): Fields =
-        sqlx::query_as("SELECT rules,pin_position,cover,description,tags FROM lists WHERE id=$1")
-            .bind(list)
-            .fetch_one(conn)
-            .await?;
+    let (rules, pinned, cover, description, tags, unlearned): Fields = sqlx::query_as(
+        "SELECT rules,pin_position,cover,description,tags,unlearned FROM lists WHERE id=$1",
+    )
+    .bind(list)
+    .fetch_one(conn)
+    .await?;
     Ok(if kind == "playlist" {
         Entry::Playlist(Playlist {
             name,
@@ -244,6 +246,7 @@ async fn named_entry(
             cover: cover.map(|value| crate::http::client::cover_url(list, &value)),
             description,
             tags,
+            unlearned,
         })
     } else {
         Entry::List(NamedList {
@@ -599,7 +602,7 @@ pub(super) async fn remove(
         Section::BookBookmarks => Role::Book,
         Section::AudioBookmarks => Role::Playable,
         Section::Saved => Role::Saved,
-        _ => section.loved_role().unwrap_or(Role::Song),
+        _ => section.mark_role().unwrap_or(Role::Song),
     };
     let media = Media::load(conn, user, std::iter::once(&reference), true, false).await?;
     let found = match section {
@@ -724,6 +727,7 @@ pub(super) async fn rows(
     let kinds: &[&str] = match section {
         Section::Saved => &["saved"],
         Section::Loved => &["loved"],
+        Section::Unlearned => &["unlearned"],
         Section::Reactions => &["liked", "disliked"],
         Section::BookBookmarks | Section::AudioBookmarks => &["bookmarks"],
         _ => return Err(invalid()),
@@ -736,7 +740,7 @@ pub(super) async fn rows(
             let key = item.entity_id.to_string();
             let (key, entry) = match section {
                 Section::Saved => (key, Entry::Flag(reference, Role::Saved)),
-                Section::Loved => (key, Entry::Flag(reference, Role::Song)),
+                Section::Loved | Section::Unlearned => (key, Entry::Flag(reference, Role::Song)),
                 Section::Reactions => (
                     key,
                     Entry::Reaction(reference, if kind == "liked" { 1 } else { -1 }),

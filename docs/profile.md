@@ -349,6 +349,7 @@ The server seals the session key and never returns it.
 | `loved` | Song reference | `true` |
 | `loved_albums` | Album UUID | `true` |
 | `loved_artists` | Artist UUID | `true` |
+| `unlearned` | Song reference | `true`: its plays do not shape what Heya picks |
 | `reactions` | Song reference, album UUID or artist UUID | `1` or `-1` |
 | `playlists` | Playlist ID | `{"name":"Evening","tracks":["<song reference>"]}` |
 | `lists` | Named list ID | `{"name":"Weekend","items":["<title UUID>"]}` |
@@ -476,6 +477,8 @@ Omit `name` on playlist creation to use the first available `New playlist N`, st
 
 Each loved section puts the newest batch first and keeps its items in request order.
 An already loved item keeps its place. Use album and artist UUIDs in their respective sections.
+
+`unlearned` takes `add` and `remove` in the same way, for "Do not learn from this". The plays of these songs stay in the history, in the statistics and at the listening services, but the mixes and the suggested albums pass over them. A thumbs up or a love for the song still counts. `{"op":"learn","id":"playlist-…","learn":false}` in `playlists` does the same for all songs of a playlist while they are in it, also for plays from elsewhere and from before. The playlist then has `unlearned: true`. A smart playlist refuses it with HTTP 400. A mix keeps its songs until the day turns or the person asks for new mixes, so the mark shows its effect then.
 
 | Op for `queue` | Fields | Effect | Required guard |
 | --- | --- | --- | --- |

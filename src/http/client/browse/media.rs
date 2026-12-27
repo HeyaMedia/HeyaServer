@@ -67,6 +67,7 @@ pub(super) struct Heard {
     /// And counts in the artist rows: an artist of the album's own library.
     in_artists: bool,
     plays: i64,
+    /// 0 when only songs were played that the account is not to be judged by.
     taste: f64,
     last: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -122,7 +123,8 @@ macro_rules! heard {
             "SELECT album.id AS album,album.parent_id AS artist,artist.id IS NOT NULL AS with_artist,
                 coalesce(album.kind='album' AND artist.kind='artist'
                     AND artist.library_id=album.library_id,false) AS in_artists,
-                h.plays,h.taste,h.last_played_at AS last
+                h.plays,CASE WHEN h.album_id IN (SELECT unlearned_albums($1)) THEN 0
+                    ELSE h.taste END AS taste,h.last_played_at AS last
              FROM account_album_plays h JOIN ",
             $albums,
             " album ON album.id=h.album_id AND album.available AND album.library_id=ANY($2)

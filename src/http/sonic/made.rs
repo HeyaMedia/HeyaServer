@@ -566,6 +566,8 @@ struct Row {
     liked: bool,
     /// Its album or artist has a thumbs up.
     backed: bool,
+    /// Its plays say nothing about what the account likes.
+    unlearned: bool,
 }
 
 impl Row {
@@ -590,12 +592,12 @@ impl Row {
         if !self.heard() {
             return backed;
         }
+        let said = f64::from(self.loved) * 3.0 + f64::from(self.liked) * 2.0 + backed;
+        if self.unlearned {
+            return said;
+        }
         let recent = self.age.map_or(0.0, |days| 1.0 / (1.0 + days / 30.0));
-        f64::from(self.plays.max(0)).ln_1p() * 1.5
-            + f64::from(self.loved) * 3.0
-            + f64::from(self.liked) * 2.0
-            + f64::from(recent)
-            + backed
+        f64::from(self.plays.max(0)).ln_1p() * 1.5 + f64::from(recent) + said
     }
 }
 
@@ -695,7 +697,8 @@ async fn load(
                 coalesce(x.loved, false) AS loved, coalesce(x.liked, false) AS liked,
                 i.id IN ",
         marked!("liked"),
-        " AS backed
+        " AS backed,
+                i.id IN (SELECT entity_id FROM unlearned_songs WHERE account_id = $1) AS unlearned
          FROM entities i
          JOIN entities a ON a.id = i.parent_id AND a.available AND a.kind = 'album'
          JOIN entities r ON r.id = a.parent_id AND r.available AND r.kind = 'artist'
@@ -1096,7 +1099,7 @@ impl Maker<'_> {
     fn unplayed(&self) -> Option<Draft> {
         let mut artists = HashMap::<Uuid, f64>::new();
         for row in &self.library.rows {
-            if row.heard() || row.backed {
+            if row.affinity() > 0.0 {
                 *artists.entry(row.artist).or_default() += row.affinity();
             }
         }
@@ -1326,7 +1329,10 @@ async fn sounds(
 ) -> Result<Vec<Draft>, ApiError> {
     let library = maker.library;
     let mut heard: Vec<usize> = (0..library.rows.len())
-        .filter(|&n| library.rows[n].heard() && library.moods.contains_key(&n))
+        .filter(|&n| {
+            let row = &library.rows[n];
+            row.heard() && row.affinity() > 0.0 && library.moods.contains_key(&n)
+        })
         .collect();
     heard.sort_by(|&a, &b| {
         library.rows[b]

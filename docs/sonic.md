@@ -87,6 +87,8 @@ Use a placeholder when no cover is listed or the artwork request fails.
 
 `GET /v1/music/mixes?utc_offset=60` begins with a mix for this time of the day, with the ID `moment`. `utc_offset` is the number of minutes that the listener's clock is ahead of UTC. The mix takes the genre that the account finished on at least four days of the last 90 in the same part of the day: night from 0, morning from 5, afternoon from 12 or evening from 17 o'clock. Without such a habit there is no mix. It stays until that part of the day ends. `POST /v1/music/mixes/refresh` takes `utc_offset` too.
 
+Plays of songs and playlists marked with ["Do not learn from this"](profile.md#operations) do not shape these mixes. The mark counts when a mix is next drawn.
+
 | `mix` | Queue content |
 | --- | --- |
 | `daily` | Tracks from listening history or positive feedback, plus sonic neighbors when a taste profile is available |

@@ -131,6 +131,8 @@ async fn habits(
              JOIN entities e ON e.id = p.entity_id AND e.available AND e.library_id = ANY($5)
              WHERE p.account_id = $1 AND p.kind = 'track' AND p.completed
                AND p.started_at > now() - interval '90 days'
+               AND p.entity_id NOT IN (
+                   SELECT entity_id FROM unlearned_songs WHERE account_id = $1)
          )
          SELECT g.value AS genre, count(*) FILTER (WHERE here) AS here, count(*) AS plays,
                 count(DISTINCT day) FILTER (WHERE here) AS days,

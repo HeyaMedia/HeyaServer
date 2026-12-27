@@ -18,6 +18,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - A mix for the time of the day, from the genre that the account often plays then. It appears only with such a habit.
 - AI apps such as Claude can use Heya through MCP: find music, films and shows, read your playlists and statistics, make and change playlists, and play songs in a running Heya app. It is off until an administrator turns it on. Each account can turn it off for itself, and an administrator can turn it off for an account. See [AI apps](docs/ai-apps.md).
 - A personal token can be read only. The server then refuses every change with it.
+- "Do not learn from this" for a song or a playlist: its plays stay in the history but no longer shape the mixes and the suggested albums.
 
 ### Fixed
 

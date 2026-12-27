@@ -67,6 +67,12 @@ enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tags: Option<Vec<String>>,
     },
+    /// Say whether the plays of a playlist's songs shape what Heya picks. Not
+    /// for a smart playlist.
+    Learn {
+        id: String,
+        learn: bool,
+    },
     /// Change the rules of a smart playlist or list.
     SetRules {
         id: String,
@@ -202,6 +208,7 @@ impl Action {
         match self {
             Self::Rename { id, .. } | Self::SetRules { id, .. } | Self::Delete { id } => Some(id),
             Self::Pin { id, .. } | Self::Unpin { id } | Self::Describe { id, .. } => Some(id),
+            Self::Learn { id, .. } => Some(id),
             Self::Add { id, .. } | Self::Remove { id, .. } | Self::Move { id, .. } => id.as_deref(),
             _ => None,
         }
@@ -237,19 +244,22 @@ impl Action {
                     section == Section::Playlists
                         && describable(description.as_deref(), tags.as_deref())
                 }
+                Self::Learn { .. } => section == Section::Playlists,
                 Self::SetRules { rules, .. } => {
                     rules.valid() && rules.titles_only() == (section == Section::Lists)
                 }
                 _ => self.id().is_some(),
             },
-            Section::Loved | Section::LovedAlbums | Section::LovedArtists => matches!(
-                self,
-                Self::Add {
-                    id: None,
-                    before: None,
-                    ..
-                } | Self::Remove { id: None, .. }
-            ),
+            Section::Loved | Section::LovedAlbums | Section::LovedArtists | Section::Unlearned => {
+                matches!(
+                    self,
+                    Self::Add {
+                        id: None,
+                        before: None,
+                        ..
+                    } | Self::Remove { id: None, .. }
+                )
+            }
             Section::Queue => matches!(
                 self,
                 Self::InsertNext { .. }
@@ -760,8 +770,8 @@ async fn record(
             let (id, changed) = store.collection(action, input.op_id).await?;
             (Some(id), changed)
         }
-        Section::Loved | Section::LovedAlbums | Section::LovedArtists => {
-            (None, store.loved(action).await?)
+        Section::Loved | Section::LovedAlbums | Section::LovedArtists | Section::Unlearned => {
+            (None, store.mark(action).await?)
         }
         Section::Queue => {
             let changed = match (action, page_result) {
@@ -895,6 +905,10 @@ impl Store<'_> {
                 let changed = self
                     .describe(&id, description.as_deref(), tags.as_deref())
                     .await?;
+                return Ok((id, changed));
+            }
+            Action::Learn { learn, .. } => {
+                let changed = self.learn(&id, *learn).await?;
                 return Ok((id, changed));
             }
             _ => {}
@@ -1050,6 +1064,31 @@ impl Store<'_> {
         Ok(true)
     }
 
+    async fn learn(&mut self, id: &str, learn: bool) -> Result<bool, Fault> {
+        let list = lists::named_id(id, lists::named_kind(self.section)).ok_or_else(invalid)?;
+        let (smart, unlearned): (bool, bool) = sqlx::query_as(
+            "SELECT rules IS NOT NULL,unlearned FROM lists
+             WHERE account_id=$1 AND type='playlist' AND id=$2",
+        )
+        .bind(self.user)
+        .bind(list)
+        .fetch_optional(&mut *self.conn)
+        .await?
+        .ok_or_else(hidden)?;
+        if smart {
+            return Err(invalid().into());
+        }
+        if unlearned != learn {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE lists SET unlearned=$2,updated_at=clock_timestamp() WHERE id=$1")
+            .bind(list)
+            .bind(!learn)
+            .execute(&mut *self.conn)
+            .await?;
+        Ok(true)
+    }
+
     /// Put a playlist or list in the pinned order, or take it out, and number the rest.
     async fn pin(&mut self, id: &str, pinned: bool, before: Option<&str>) -> Result<bool, Fault> {
         let kind = lists::named_kind(self.section);
@@ -1103,8 +1142,8 @@ impl Store<'_> {
         Ok(true)
     }
 
-    async fn loved(&mut self, action: &Action) -> Result<bool, Fault> {
-        let role = self.section.loved_role().ok_or_else(invalid)?;
+    async fn mark(&mut self, action: &Action) -> Result<bool, Fault> {
+        let role = self.section.mark_role().ok_or_else(invalid)?;
         let refs = action.references()?;
         let media = Media::load(self.conn, self.user, refs.iter(), true, false).await?;
         let (ids, add) = match action {
@@ -1671,6 +1710,7 @@ fn collection_entry(
             cover: None,
             description: None,
             tags: Vec::new(),
+            unlearned: false,
         })
     }
 }
