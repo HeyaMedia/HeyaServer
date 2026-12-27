@@ -146,6 +146,24 @@ pub(in crate::http) async fn next_episodes(
     Ok((ids, totals.values().sum()))
 }
 
+/// How far an account is in a show.
+pub(in crate::http) struct Place {
+    pub(in crate::http) show: Uuid,
+    /// An episode was begun or seen.
+    pub(in crate::http) begun: bool,
+    pub(in crate::http) finished: bool,
+}
+
+/// The places of an account in these shows. One without episodes has none.
+pub(in crate::http) async fn show_places(
+    pool: &PgPool,
+    account: Uuid,
+    shows: &[Uuid],
+) -> sqlx::Result<Vec<Place>> {
+    let places = progress::shows(pool, account, shows).await?;
+    Ok(places.iter().map(progress::Summary::place).collect())
+}
+
 /// A line of lyrics as other apps read it.
 pub(in crate::http) struct Verse {
     pub(in crate::http) at_ms: Option<i64>,

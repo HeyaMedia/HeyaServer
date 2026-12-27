@@ -892,7 +892,7 @@ pub(super) use artwork::{
 pub(super) use browse::{SmartRules, SongPage, album_copies, queue_page};
 pub(in crate::http) use browse::{left_out, listed_songs, page_of, songs_by_rules, stats_of};
 pub(super) use compat::{
-    Picture, PictureFormat, artwork_of, next_episodes, picture, portrait_picture,
+    Picture, PictureFormat, artwork_of, next_episodes, picture, portrait_picture, show_places,
 };
 pub(crate) use display::art_address as artwork_address;
 pub(crate) use display::choose as choose_artwork;

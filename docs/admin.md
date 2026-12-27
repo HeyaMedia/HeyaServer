@@ -618,7 +618,7 @@ An administrator allows it for each account with `may_use_ai`. The account has a
 
 `may_use_history` is off at first. Without it nothing that the account played or watched is sent.
 
-The tasks are `assistant` and `titles`. [Assistant](assistant.md) describes them. Each one can be turned off by itself.
+The tasks are `assistant`, `titles`, `tonight` and `recap`. [Assistant](assistant.md) describes them. Each one can be turned off by itself.
 
 ### Item editing
 

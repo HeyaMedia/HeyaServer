@@ -115,12 +115,12 @@ impl<'name> Key<'name> {
             (
                 Server,
                 "online_markers" | "lan_announcement" | "lyrics_words_first" | "ai_enabled"
-                | "ai_off_assistant" | "ai_off_titles",
+                | "ai_off_assistant" | "ai_off_titles" | "ai_off_tonight" | "ai_off_recap",
             ) => Bool,
             (
                 Server,
                 "lyrics_sources" | "translators" | "ai_address" | "ai_model_assistant"
-                | "ai_model_titles",
+                | "ai_model_titles" | "ai_model_tonight" | "ai_model_recap",
             ) => Text,
             (
                 Server,

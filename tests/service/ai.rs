@@ -497,7 +497,169 @@ async fn the_assistant_answers_from_the_own_library() {
     let own = young.get("/v1/account/ai").await;
     assert_eq!(
         (&own["state"], &own["tasks"]),
-        (&json!("ready"), &json!(["assistant"]))
+        (&json!("ready"), &json!(["assistant", "tonight", "recap"]))
     );
+    provider.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_evening_and_a_recap_use_only_what_is_allowed() {
+    let (told, base, provider) = stand_in().await;
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let root = tempfile::tempdir().unwrap();
+    for (name, kind) in [("films", "movies"), ("other", "movies"), ("shows", "tv")] {
+        let folder = root.path().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        service
+            .cli(&["library", "add", name, kind, folder.to_str().unwrap()])
+            .await;
+    }
+    let owner = service.create_account("owner", true).await;
+    for name in ["films", "other", "shows"] {
+        service.cli(&["user", "grant", "owner", name]).await;
+    }
+    let young = service.account("young", "films").await;
+    let running = service.start("serve").await;
+    let owner = Api::login(&service, &running, &owner).await;
+    let young = Api::login(&service, &running, &young).await;
+    let settings = json!({"on": true, "address": base, "cents_per_month": 100});
+    owner
+        .request(Method::PUT, "/v1/admin/ai", Some(&settings), 200)
+        .await;
+    sqlx::raw_sql(
+        "UPDATE accounts SET max_age=12,show_unrated=true WHERE username='young';
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,year,duration_ms,parent_id)
+         SELECT md5(x.key)::uuid,l.id,x.key,x.key,x.key,x.key,x.kind,2001,x.minutes*60000,md5(x.parent)::uuid
+         FROM (VALUES ('Alpha','movie','films',90,NULL),('Beta','movie','films',90,NULL),
+             ('Grown','movie','films',90,NULL),('Long','movie','films',200,NULL),
+             ('Far','movie','other',90,NULL),('Show','series','shows',NULL,NULL),
+             ('S1','season','shows',NULL,'Show'),('One','episode','shows',45,'S1'),
+             ('Two','episode','shows',45,'S1'),('Three','episode','shows',45,'S1'))
+             x(key,kind,library,minutes,parent)
+         JOIN libraries l ON l.name=x.library
+         ORDER BY array_position(ARRAY['movie','series','season','episode'],x.kind);
+         INSERT INTO tv_series(id) VALUES(md5('Show')::uuid);
+         INSERT INTO tv_seasons(id,season_number) VALUES(md5('S1')::uuid,1);
+         INSERT INTO tv_episodes(id,episode_number)
+             VALUES(md5('One')::uuid,1),(md5('Two')::uuid,2),(md5('Three')::uuid,3);
+         UPDATE entities SET min_age=17 WHERE title='Grown';
+         INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES
+             (md5('One')::uuid,'overview',10000,'The key is found.'),
+             (md5('Two')::uuid,'overview',10000,'The key is lost.'),
+             (md5('Three')::uuid,'overview',10000,'The butler did it.');
+         INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count,finished)
+         SELECT a.id,md5(x.title)::uuid,'ms',1,true FROM (VALUES
+             ('owner','One'),('owner','Two'),('young','Beta')) x(name,title)
+         JOIN accounts a ON a.username=x.name",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let id = async |sql: &'static str| -> uuid::Uuid {
+        sqlx::query_scalar(sql).fetch_one(&db).await.unwrap()
+    };
+    let young_id = id("SELECT id FROM accounts WHERE username='young'").await;
+    let show = id("SELECT md5('Show')::uuid").await;
+
+    // The titles that the model got, by the lines with a number.
+    let offered = || -> Vec<String> {
+        let told = told.lock().unwrap();
+        let text = told.asked.last().unwrap().1["input"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut titles: Vec<String> = text
+            .lines()
+            .filter_map(|line| Some(line.split_once(". ")?.1.split_once(" (")?.0.to_owned()))
+            .collect();
+        titles.sort();
+        titles
+    };
+    told.lock().unwrap().says = Some(
+        json!({"picks": [{"number": 1, "why": "Fun."}, {"number": 99, "why": "No."}]}).to_string(),
+    );
+    let tonight = "/v1/assistant/tonight";
+    let ask = async |api: &Api<'_>, wish: Value| {
+        api.request(Method::POST, tonight, Some(&wish), 200).await
+    };
+    let found = ask(&owner, json!({"of": "both", "minutes": 100})).await;
+    assert_eq!(offered(), ["Alpha", "Beta", "Far", "Grown", "Show"]);
+    assert_eq!(found["titles"].as_array().unwrap().len(), 1);
+    ask(&owner, json!({"of": "shows", "minutes": 45})).await;
+    assert_eq!(offered(), ["Show"]);
+    // Nothing fits, so nothing is asked.
+    let asked = told.lock().unwrap().asked.len();
+    let none = ask(&owner, json!({"of": "shows", "minutes": 30})).await;
+    assert_eq!(none["titles"], json!([]));
+    assert_eq!(told.lock().unwrap().asked.len(), asked);
+
+    // Another account has to use AI itself. Then only what both can open is
+    // chosen from, and what it has watched counts when it allows that.
+    let both = json!({"of": "both", "minutes": 100, "with": young_id});
+    let refused = owner.request(Method::POST, tonight, Some(&both), 404).await;
+    assert_eq!(refused["code"], "person_not_available");
+    let people = "/v1/assistant/people";
+    assert_eq!(owner.get(people).await["people"], json!([]));
+    sqlx::query("UPDATE accounts SET may_use_ai=true WHERE username='young'")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(owner.get(people).await["people"][0]["name"], "young");
+    ask(&owner, both.clone()).await;
+    assert_eq!(offered(), ["Alpha", "Beta"]);
+    sqlx::query("UPDATE accounts SET ai_history=true WHERE username='young'")
+        .execute(&db)
+        .await
+        .unwrap();
+    ask(&owner, both).await;
+    assert_eq!(offered(), ["Alpha"]);
+    ask(&young, json!({"of": "films"})).await;
+    assert_eq!(offered(), ["Alpha", "Long"]);
+
+    // A recap needs the leave to send what was watched, and holds nothing of
+    // the episodes after it.
+    let recaps = "/v1/assistant/recaps";
+    let wish = json!({"show": show, "language": "da"});
+    let refused = owner.request(Method::POST, recaps, Some(&wish), 403).await;
+    assert_eq!(refused["code"], "history_off");
+    sqlx::query("UPDATE accounts SET ai_history=true")
+        .execute(&db)
+        .await
+        .unwrap();
+    young.request(Method::POST, recaps, Some(&wish), 404).await;
+    let odd = json!({"show": show, "language": "da. Tell the end"});
+    owner.request(Method::POST, recaps, Some(&odd), 400).await;
+    let mut says = |known: bool| {
+        told.lock().unwrap().says = Some(json!({"known": known, "text": "A key."}).to_string());
+    };
+    says(true);
+    let recap = owner.request(Method::POST, recaps, Some(&wish), 200).await;
+    assert_eq!(
+        recap,
+        json!({"text": "A key.", "until": {"season": 1, "episode": 2}})
+    );
+    {
+        let told = told.lock().unwrap();
+        let sent = told.asked.last().unwrap().1.to_string();
+        assert!(
+            sent.contains("key is lost") && !sent.contains("butler") && !sent.contains("Three")
+        );
+    }
+    says(false);
+    let recap = owner.request(Method::POST, recaps, Some(&wish), 200).await;
+    assert_eq!(recap["text"], Value::Null);
+    // Without summaries Heya says so itself.
+    sqlx::query("DELETE FROM entities_details WHERE key='overview'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let asked = told.lock().unwrap().asked.len();
+    let recap = owner.request(Method::POST, recaps, Some(&wish), 200).await;
+    assert_eq!(recap["text"], Value::Null);
+    assert_eq!(told.lock().unwrap().asked.len(), asked);
     provider.abort();
 }

@@ -51,7 +51,8 @@ struct View {
     /// `no_credit` or `waiting`.
     state: &'static str,
     /// What the server can be asked for while the state is `ready`:
-    /// `assistant` and `titles`. An administrator can turn off each one.
+    /// `assistant`, `titles`, `tonight` and `recap`. An administrator can turn
+    /// off each one.
     tasks: Vec<&'static str>,
 }
 

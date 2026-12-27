@@ -169,6 +169,14 @@ pub(super) async fn shows(pool: &PgPool, user: Uuid, ids: &[Uuid]) -> sqlx::Resu
 }
 
 impl Summary {
+    pub(super) fn place(&self) -> super::compat::Place {
+        super::compat::Place {
+            show: self.root,
+            begun: self.watched > 0 || self.started > 0,
+            finished: self.watched >= self.total,
+        }
+    }
+
     pub(super) fn show(&self) -> Uuid {
         self.root
     }

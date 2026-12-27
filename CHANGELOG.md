@@ -7,6 +7,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- "Previously on …" tells what happened in a show up to the last watched episode, and nothing of what comes later.
+- "What are we watching tonight?" suggests films and shows for one or two accounts, for the time that is left and a wish in own words. Only titles that both can open.
 - "What was that film with …?" finds films and shows from a vague description, first those in the library.
 - An assistant answers questions about the own library, such as "a calm playlist for half an hour". It shows titles that are really there and proposes playlists, which are saved only when the person wants it. It needs an AI provider.
 - Playlists come from a file: the account data of Spotify, a Google Takeout with YouTube Music, CSV and M3U. A preview shows what was found, and missing songs take their places when they arrive.

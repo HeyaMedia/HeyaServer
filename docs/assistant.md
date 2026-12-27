@@ -59,6 +59,34 @@ The list is empty when nothing fits. The errors are those above.
 
 Only the description is sent, and no list of the library. An account with an [age limit](admin.md#age-limit) gets only what the limit lets through.
 
+## Choose what to watch tonight
+
+`POST /v1/assistant/tonight` suggests up to five titles that are in the library.
+
+| Field | Meaning |
+| --- | --- |
+| `of` | `films`, `shows` or `both` |
+| `minutes` | The time available, 10 to 600, or null. A show counts with an episode of the usual length |
+| `mood` | A wish in own words, at most 300 characters, or null |
+| `with` | Another account, or null |
+
+`titles` has `kind`, `id`, `begun` and `why`, the best first. `begun` tells whether the account that asked has begun the show.
+
+Heya chooses up to 120 titles that both accounts can open and that fit the time. The provider gets their names, years, lengths, ratings and genres, and picks from them. Each request looks at other titles.
+What the account that asked has seen to the end is left out. That of the other account is left out only when it has `may_use_history` on.
+
+`GET /v1/assistant/people` lists the accounts for `with`: those that accept room invitations and use AI themselves. Any other one gives HTTP 404 with `person_not_available`.
+
+## What happened so far in a show
+
+`POST /v1/assistant/recaps` takes `show`, the ID of a show, and `language`, such as `da`. A client can offer it when a show was left for some weeks.
+
+`text` tells the story up to the last watched episode, and `until` names that episode with `season` and `episode`.
+The provider gets the summaries of the last 30 watched episodes, and nothing about later ones. It must not use what it knows from elsewhere.
+`text` is null when Heya does not know enough about these episodes. The client then says so.
+
+The account needs `may_use_history`, because watched episodes are sent. Without it the answer is HTTP 403 with `history_off`.
+
 ## Source
 
 `src/http/ai/`, and the tools in `src/http/tools/`.

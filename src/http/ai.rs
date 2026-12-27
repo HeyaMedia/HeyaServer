@@ -3,7 +3,9 @@
 mod account;
 mod assistant;
 mod provider;
+mod recap;
 mod titles;
+mod tonight;
 
 use std::{
     net::IpAddr,
@@ -29,7 +31,9 @@ use provider::{Shaped, ask_shaped};
 pub(super) fn routes() -> aide::axum::ApiRouter<PgPool> {
     account::routes()
         .merge(assistant::routes())
+        .merge(recap::routes())
         .merge(titles::routes())
+        .merge(tonight::routes())
 }
 
 pub(super) const ON_SETTING: &str = "ai_enabled";
@@ -49,15 +53,21 @@ pub(in crate::http) enum Task {
     Assistant,
     /// Films and shows from a description.
     Titles,
+    /// What to watch now.
+    Tonight,
+    /// What happened in a show so far.
+    Recap,
 }
 
 impl Task {
-    pub(super) const ALL: [Self; 2] = [Self::Assistant, Self::Titles];
+    pub(super) const ALL: [Self; 4] = [Self::Assistant, Self::Titles, Self::Tonight, Self::Recap];
 
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Assistant => "assistant",
             Self::Titles => "titles",
+            Self::Tonight => "tonight",
+            Self::Recap => "recap",
         }
     }
 
@@ -66,6 +76,8 @@ impl Task {
         match self {
             Self::Assistant => "Assistant",
             Self::Titles => "Find a film or show from a description",
+            Self::Tonight => "What to watch tonight",
+            Self::Recap => "What happened in a show so far",
         }
     }
 
@@ -77,6 +89,8 @@ impl Task {
         match self {
             Self::Assistant => "ai_model_assistant",
             Self::Titles => "ai_model_titles",
+            Self::Tonight => "ai_model_tonight",
+            Self::Recap => "ai_model_recap",
         }
     }
 
@@ -85,12 +99,14 @@ impl Task {
         match self {
             Self::Assistant => "ai_off_assistant",
             Self::Titles => "ai_off_titles",
+            Self::Tonight => "ai_off_tonight",
+            Self::Recap => "ai_off_recap",
         }
     }
 
     fn default_model(self) -> Model {
         match self {
-            Self::Assistant | Self::Titles => MODELS[1].model(),
+            Self::Assistant | Self::Titles | Self::Tonight | Self::Recap => MODELS[1].model(),
         }
     }
 }
