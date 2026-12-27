@@ -719,7 +719,7 @@ async fn descriptions(check: &Check<'_>) {
     sqlx::query("UPDATE sonic_analysis s SET clap_embedding=$1 FROM entity_files f WHERE s.file_id=f.file_id AND f.entity_id=$2")
         .bind(negative).bind(noise).execute(check.db).await.unwrap();
     assert_eq!(results(prompt).await, json!([]));
-    sqlx::query("UPDATE sonic_analysis s SET clap_embedding=NULL, styles=ARRAY['Jazz'],style_scores=ARRAY[0.9]::real[]
+    sqlx::query("UPDATE sonic_analysis s SET clap_embedding=NULL, styles=ARRAY['Jazz---Bop'],style_scores=ARRAY[0.9]::real[]
         FROM entity_files f WHERE s.file_id=f.file_id AND f.entity_id=$1").bind(noise).execute(check.db).await.unwrap();
     assert_eq!(
         results("instrumental jazz under 110 BPM in A minor").await,
