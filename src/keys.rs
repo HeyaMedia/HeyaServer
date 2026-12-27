@@ -298,7 +298,7 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         "text_scale" => TextScale,
         "crossfade" => Crossfade,
         "bass" => Bass,
-        "crossfeed" => Bool,
+        "crossfeed" | "dj_mixing" => Bool,
         "loudness_mode" => Choice(&["track", "album", "auto"]),
         "loudness_target" => LoudnessTarget,
         "text_size" => TextSize,

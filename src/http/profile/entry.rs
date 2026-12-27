@@ -657,6 +657,7 @@ fn preference(key: &str) -> Option<Preference> {
         | "radioStreams"
         | "normalize"
         | "crossfeed"
+        | "djMixing"
         | "reduceTransparency"
         | "skipIntros"
         | "skipPreviews"

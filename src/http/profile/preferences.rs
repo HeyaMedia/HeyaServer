@@ -21,6 +21,7 @@ pub(super) const SCALARS: &[(&str, &str)] = &[
     ("corners", "corners"),
     ("crossfade", "crossfade"),
     ("crossfeed", "crossfeed"),
+    ("djMixing", "dj_mixing"),
     ("fit", "fit"),
     ("homeBanner", "home_banner"),
     ("flow", "flow"),
