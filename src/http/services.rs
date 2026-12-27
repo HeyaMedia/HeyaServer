@@ -17,6 +17,7 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::{
@@ -349,7 +350,14 @@ async fn preview_file(
     Query(query): Query<FileQuery>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<runs::View>), ApiError> {
-    let lists = tokio::task::spawn_blocking(move || files::read(&query.name, &body))
+    // One file at a time: unpacked, each takes much memory.
+    static READING: Semaphore = Semaphore::const_new(1);
+    let turn = READING.acquire().await.map_err(ApiError::unavailable)?;
+    let read = move || {
+        let _turn = turn;
+        files::read(&query.name, &body)
+    };
+    let lists = tokio::task::spawn_blocking(read)
         .await
         .map_err(ApiError::unavailable)?
         .map_err(|stop| failed(stop.into()))?;

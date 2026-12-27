@@ -77,7 +77,9 @@ rules, or one that the account may not change in Plex, is never written.
 A person can bring playlists from a file, without an account at the other
 service. `POST /v1/services/file/runs?name=<file>` takes the bytes, up to 64 MB,
 and answers with a preview. `POST …/runs/{run}/import` makes the playlists that
-the person wants. Nothing is made before that.
+the person wants. Nothing is made before that. The server reads one file at a
+time, and refuses more than a million objects, cells and lines in it
+(`file_too_large`), since each takes much more memory than room in the file.
 
 | File | What is read |
 | --- | --- |

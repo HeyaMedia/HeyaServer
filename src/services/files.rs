@@ -3,7 +3,7 @@
 //! M3U. Files are known by what they hold, since Google translates their names
 //! and headings. A path in a file is compared with the library, never opened.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Cursor, Read},
 };
 
@@ -15,6 +15,10 @@ use super::{Stop, plex::Entry};
 /// What is read of an archive, unpacked: each file and all together.
 const MAX_FILE: u64 = 64 << 20;
 const MAX_UNPACKED: u64 = 256 << 20;
+/// The objects, cells and lines of everything that is read. In memory each takes
+/// many times its few bytes in the file, so they are counted before.
+const MAX_PARTS: usize = 1_000_000;
+const MAX_LENGTH_MS: i64 = 1_000_000_000;
 const MAX_TEXT: usize = 500;
 const MAX_PATH: usize = 4_000;
 /// So many titles of a history show the words that Google puts around each.
@@ -54,14 +58,19 @@ pub(crate) fn read(name: &str, bytes: &[u8]) -> Result<Vec<List>, Stop> {
                 return Err(Stop("file_too_large"));
             }
             left -= text.len() as u64;
-            found.add(&name, &decode(&text));
+            found.add(&name, &decode(&text))?;
         }
     } else {
-        found.add(name, &decode(bytes));
+        found.add(name, &decode(bytes))?;
     }
+    let broken = found.broken;
     let lists = found.lists();
     if lists.is_empty() {
-        return Err(Stop("no_playlists"));
+        return Err(Stop(if broken {
+            "unreadable_file"
+        } else {
+            "no_playlists"
+        }));
     }
     Ok(lists)
 }
@@ -124,7 +133,11 @@ struct Found {
     videos: Vec<(String, Vec<String>)>,
     names: HashMap<String, Named>,
     /// The cells of the other tables. One of them lists the playlists by name.
-    cells: Vec<String>,
+    cells: HashSet<String>,
+    /// The parts that were read so far.
+    parts: usize,
+    /// A file is damaged, or not what it looks like.
+    broken: bool,
 }
 
 // Spotify.
@@ -180,7 +193,7 @@ impl ExportSong {
         // A file of the person: `spotify:local:artist:album:title:seconds`.
         let local = self.uri.as_deref()?.strip_prefix("spotify:local:")?;
         let parts: Vec<String> = local
-            .split(':')
+            .splitn(5, ':')
             .map(|part| {
                 percent_decode_str(&part.replace('+', " "))
                     .decode_utf8_lossy()
@@ -247,22 +260,36 @@ fn shared<'a>(texts: impl Iterator<Item = &'a str> + Clone, from_end: bool) -> u
 }
 
 impl Found {
-    fn add(&mut self, name: &str, text: &str) {
+    fn add(&mut self, name: &str, text: &str) -> Result<(), Stop> {
         let kind = name.rsplit('.').next().unwrap_or("").to_lowercase();
         let start = text.trim_start();
-        if kind.starts_with("m3u") || start.starts_with("#EXTM3U") {
+        let lines = kind.starts_with("m3u") || start.starts_with("#EXTM3U");
+        let json = !lines && start.starts_with(['{', '[']);
+        let marks: &[u8] = match (lines, json) {
+            (true, _) => b"\n",
+            (_, true) => b"{[",
+            _ => b",;\t\n",
+        };
+        self.parts += text.bytes().filter(|byte| marks.contains(byte)).count();
+        if self.parts > MAX_PARTS {
+            return Err(Stop("file_too_large"));
+        }
+        if lines {
             self.m3u(name, text);
-        } else if start.starts_with('{') {
-            if let Ok(export) = serde_json::from_str::<Export>(text) {
-                self.spotify(export);
+        } else if json && start.starts_with('{') {
+            match serde_json::from_str::<Export>(text) {
+                Ok(export) => self.spotify(export),
+                Err(_) => self.broken = true,
             }
-        } else if start.starts_with('[') {
-            if let Ok(watched) = serde_json::from_str::<Vec<Watched>>(text) {
-                self.history(&watched);
+        } else if json {
+            match serde_json::from_str::<Vec<Watched>>(text) {
+                Ok(watched) => self.history(&watched),
+                Err(_) => self.broken = true,
             }
         } else {
             self.table(name, text);
         }
+        Ok(())
     }
 
     fn spotify(&mut self, export: Export) {
@@ -318,7 +345,7 @@ impl Found {
             })
             .collect();
         let titles = seen.iter().map(|(_, title, _)| *title);
-        let distinct: std::collections::HashSet<&str> = titles.clone().collect();
+        let distinct: HashSet<&str> = titles.clone().collect();
         let (front, back) = if distinct.len() >= MIN_FRAMED {
             (shared(titles.clone(), false), shared(titles, true))
         } else {
@@ -405,7 +432,7 @@ impl Found {
                 cell(columns.length_ms)
                     .parse::<i64>()
                     .ok()
-                    .filter(|&ms| ms > 0),
+                    .filter(|&ms| ms > 0 && ms < MAX_LENGTH_MS),
             );
             if entry.title.is_empty() {
                 continue;
@@ -450,14 +477,13 @@ impl Found {
     fn lists(mut self) -> Vec<List> {
         for (file, ids) in std::mem::take(&mut self.videos) {
             // The file is called `<playlist>-videos`, in the account's language.
-            let known = self
-                .cells
-                .iter()
-                .filter(|cell| !cell.is_empty() && file.starts_with(cell.as_str()))
-                .max_by_key(|cell| cell.len());
-            let name = known
-                .map(String::as_str)
-                .unwrap_or_else(|| file.strip_suffix("-videos").unwrap_or(&file));
+            let known = file
+                .char_indices()
+                .take(MAX_TEXT)
+                .map(|(at, letter)| &file[..at + letter.len_utf8()])
+                .filter(|start| self.cells.contains(*start))
+                .last();
+            let name = known.unwrap_or_else(|| file.strip_suffix("-videos").unwrap_or(&file));
             let entries: Vec<Entry> = ids
                 .iter()
                 .filter_map(|id| self.names.get(id))
@@ -719,6 +745,40 @@ mod tests {
         // An old player on Windows: no UTF-8.
         let lists = read("x.m3u", b"#EXTINF:1,Bj\xf6rk - Joga\na.mp3\n").unwrap();
         assert_eq!(lists[0].entries[0].artist, "Björk");
+    }
+
+    #[test]
+    fn refuses_a_small_file_that_grows_in_memory() {
+        let many = |start: &str, part: &str| start.to_owned() + &part.repeat(MAX_PARTS + 1);
+        for (name, text) in [
+            ("a.json", many(r#"{"playlists":[{"items":["#, "{},")),
+            ("b.json", many("[", "{},")),
+            ("c.json", many("[", "[null,null,null],")),
+            ("d.csv", many("a", ",")),
+            ("e.m3u", many("", "a\n")),
+        ] {
+            assert_eq!(
+                read(name, text.as_bytes()).unwrap_err(),
+                Stop("file_too_large"),
+                "{name}"
+            );
+        }
+        let local = format!(
+            r#"{{"playlists":[{{"items":[{{"track":{{"uri":"spotify:local:{}"}}}}]}}]}}"#,
+            ":".repeat(MAX_PARTS)
+        );
+        assert!(
+            read("f.json", local.as_bytes()).unwrap()[0]
+                .entries
+                .is_empty()
+        );
+        let long = format!("title,artist,duration_ms\nTides,Mira Holt,{}\n", i64::MAX);
+        let lists = read("g.csv", long.as_bytes()).unwrap();
+        assert_eq!(lists[0].entries[0].duration_ms, None);
+        assert_eq!(
+            read("h.json", b"{\"playlists\": [").unwrap_err(),
+            Stop("unreadable_file")
+        );
     }
 
     #[test]
