@@ -5,10 +5,6 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
-### Added
-
-- The profile keeps whether a person wants DJ mixing (`djMixing`), for all their devices.
-
 ## 0.1.17 (2026-12-27)
 
 ### Added

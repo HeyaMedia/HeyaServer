@@ -130,7 +130,6 @@ Named lists accept the same title types as `saved`. Each list keeps its own orde
 | `loudnessMode` | `track`, `album`, `auto`; `normalize` turns loudness adjustment on or off |
 | `loudnessTarget` | Number, -23 to -11 LUFS |
 | `crossfeed` | Boolean |
-| `djMixing` | Boolean. Off when unset. The player matches the beats of two songs where they meet |
 | `subtitleSize` | `Small`, `Medium`, `Large` |
 | `subtitleFormat` | `any`, or `text`, `styled` and `image` in order of preference, separated by commas |
 | `subtitleStyle` | `None`, `Outline`, `Box` |
