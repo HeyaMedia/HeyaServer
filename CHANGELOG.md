@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.26 (2026-12-27)
+
 ### Added
 
 - Music analysis shows how far the beats and the tempo of your songs are: how many have them, how many are left and the pace. The two files of the model that finds beats are one entry in its list.
