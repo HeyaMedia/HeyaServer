@@ -517,6 +517,18 @@ impl Client {
         }
         self.bulk_direct(request).await
     }
+    /// The names of up to 500 songs and albums in another script than their
+    /// title. An unknown ID and any other kind of item are left out.
+    pub async fn other_names(&self, ids: Vec<Uuid>) -> Result<Vec<ItemNames>> {
+        get(
+            self,
+            self.http
+                .post(self.url("catalog/names"))
+                .json(&NameIds { ids }),
+        )
+        .await
+    }
+
     /// Only the genres of up to 500 items. An unknown ID is left out.
     pub async fn genres(&self, ids: Vec<Uuid>) -> Result<Vec<ItemGenres>> {
         get(

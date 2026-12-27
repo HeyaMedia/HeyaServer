@@ -1,7 +1,7 @@
 //! Ordered, replayable metadata feeds and one local consumer per database.
 use super::{
     Tx, acoustic, ahead, album_editions, artist_names, barcode, episodes, genres, hierarchy, items,
-    joint_artists, listed, music_credits, person_join, ratings, second_try, snapshots,
+    joint_artists, listed, music_credits, other_names, person_join, ratings, second_try, snapshots,
     song_version, viewing_orders, wrong_artists,
 };
 use anyhow::{Context, Result, ensure};
@@ -473,6 +473,10 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
         guarded("genres again", || async {
             after_start(120).await;
             genres::run(pool, &client).await
+        }),
+        guarded("names in other scripts", || async {
+            after_start(130).await;
+            other_names::run(pool, &client).await
         }),
         guarded("album editions", || album_editions::run(pool, &client)),
         guarded("album barcodes", || barcode::run(pool, &client)),

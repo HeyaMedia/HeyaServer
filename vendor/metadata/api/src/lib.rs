@@ -4,6 +4,7 @@ mod books;
 mod locales;
 mod lookup;
 mod orders;
+mod script;
 pub use books::*;
 pub use locales::{LOCALES, locale};
 pub mod model;
@@ -12,6 +13,7 @@ pub use lookup::*;
 pub use model::*;
 pub use orders::*;
 use schemars::JsonSchema;
+pub use script::{Script, script};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -559,6 +561,48 @@ impl CatalogBundle {
 pub struct GenreIds {
     /// 1 to 500 canonical IDs.
     pub ids: Vec<Uuid>,
+}
+
+/// Songs and albums whose other names are asked for.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NameIds {
+    /// 1 to 500 canonical IDs.
+    pub ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ItemNames {
+    pub id: Uuid,
+    /// The best known first, at most 30. Empty when there are none.
+    pub names: Vec<OtherName>,
+}
+
+/// A name of a song or album in another script than its title, as a source
+/// gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OtherName {
+    pub name: String,
+    /// The language that the source states. Japanese in Latin letters is
+    /// either romaji or an English name that a Japanese release uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub source: NameSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NameSource {
+    /// A release in MusicBrainz, also one that only translates or transcribes.
+    Release,
+    /// An alias or a translated title of the item, or of the work of a song.
+    Alias,
+    /// What a shop calls it.
+    Store,
+    /// What people type to find it. It can be misspelled, so do not show it.
+    Hint,
+    /// A source that this version does not know.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

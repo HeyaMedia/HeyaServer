@@ -1357,8 +1357,8 @@ async fn publish(
     collections::apply(&mut tx, job.id, &display, &record.language).await?;
     sqlx::query("UPDATE entity_metadata SET provider_entity_key=$2,document_key=$3,
         match_state='ready',language=coalesce(language,'en-US'),refreshed_at=now(),
-        next_retry_at=NULL,attempts=0,last_error=NULL,refresh_request_key=NULL,dismissed_fingerprint=NULL
-        WHERE entity_id=$1")
+        next_retry_at=NULL,attempts=0,last_error=NULL,refresh_request_key=NULL,dismissed_fingerprint=NULL,
+        names_for=NULL WHERE entity_id=$1")
         .bind(job.id).bind(record.id).bind(key).execute(&mut *tx).await?;
     // A child can close while its parent is first being published: it was not
     // among those read, and found no published parent to read again.

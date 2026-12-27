@@ -83,7 +83,9 @@ async fn title(
                         THEN e.title ELSE $2 END, e.title) AS display,
                    coalesce(creator.display_title,parent.display_title) AS creator,
                    extract(year FROM parent.release_date)::integer AS album_year,
-                   ordering.value AS ordering, original.value AS original
+                   ordering.value AS ordering, original.value AS original,
+                   (SELECT string_agg(n.name,' ' ORDER BY n.position) FROM entity_names n
+                    WHERE n.entity_id=e.id) AS others
             FROM entities e LEFT JOIN entity_overrides o ON o.entity_id=e.id AND o.key='title'
             LEFT JOIN entity_overrides ordering ON ordering.entity_id=e.id AND ordering.key='sort_title'
             LEFT JOIN entity_overrides original ON original.entity_id=e.id AND original.key='original_title'
@@ -92,7 +94,7 @@ async fn title(
          ), projection AS (
             SELECT id,display,album_year,
                    coalesce(nullif(heya_search_fold(ordering),''),heya_search_fold(display)) AS sort,
-                   heya_search_fold(concat_ws(' ',display,title,creator,original,$3::text)) AS search
+                   heya_search_fold(concat_ws(' ',display,title,creator,original,$3::text,others)) AS search
             FROM chosen
          ) UPDATE entities e SET display_title=p.display,sort_title=p.sort,search_terms=p.search,
             -- Tags of music name the year of the edition at hand. The first

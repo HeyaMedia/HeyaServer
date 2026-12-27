@@ -48,6 +48,7 @@ pub(crate) use artwork::{judge_covers, rejudge_covers, sweep_uploads};
 mod display;
 pub(in crate::http) use display::audio_label;
 mod lyrics;
+pub(crate) use lyrics::kana_spelled;
 pub(in crate::http) use lyrics::{
     SERVICES as LYRICS_SERVICES, SETTING as LYRICS_SETTING, WORDS_FIRST as LYRICS_WORDS_FIRST,
     service_names as lyrics_services, translation as lyrics_translation,

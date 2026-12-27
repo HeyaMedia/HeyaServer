@@ -23,6 +23,11 @@ use uuid::Uuid;
 pub(super) struct Display {
     overview: Option<String>,
     original_title: Option<String>,
+    /// What a song or album is known as to people who do not read the script of
+    /// its title, in the language of the library or in Latin letters. A source
+    /// gives the name. Absent when the title can be read or no source has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    known_as: Option<String>,
     release_date: Option<String>,
     runtime_minutes: Option<i64>,
     tagline: Option<String>,
@@ -1366,6 +1371,13 @@ pub(super) async fn decorate_selection(
         of(&["episode"])
     };
     let tracks = of(&["track"]);
+    let titles: Vec<_> = items
+        .iter()
+        .filter(|i| !pictures && matches!(i.kind.as_str(), "track" | "album"))
+        .filter(|i| crate::metadata::other_names::is_foreign(&i.title))
+        .map(|i| (i.id, i.title.clone()))
+        .collect();
+    let names = crate::metadata::other_names::known_as(pool, titles);
     // What needs only the IDs is read beside the reads that fill in the items
     // one after another.
     let filled = async {
@@ -1418,8 +1430,13 @@ pub(super) async fn decorate_selection(
         let (art, identities) = local_artwork(pool, &sources).await?;
         Ok::<_, sqlx::Error>((sources, art, identities))
     };
-    let ((mut index, downloaded), counts, numbers, lyrics, (sources, art, identities)) =
-        tokio::try_join!(filled, counts, numbers, lyrics, pictured)?;
+    let ((mut index, downloaded), counts, numbers, lyrics, names, (sources, art, identities)) =
+        tokio::try_join!(filled, counts, numbers, lyrics, names, pictured)?;
+    for (id, name) in names {
+        if let Some(row) = index.get_mut(&id) {
+            row.display.known_as = Some(name);
+        }
+    }
     for row in index.values_mut() {
         if matches!(row.kind.as_str(), "artist" | "album") {
             row.play_count = Some(0);

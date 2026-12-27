@@ -152,8 +152,17 @@ impl Terms {
             .push(") AND heya_search_squashed(");
         self.key(sql, "b.display_title");
         sql.push(") LIKE ")
-            .push_bind(format!("{}%", escape(&self.start())))
-            .push(")");
+            .push_bind(format!("{}%", escape(&self.start())));
+        // A name in another script ranks as a title does. Its start is indexed
+        // too. The other conditions keep to the kinds and what is available.
+        if !self.short() {
+            sql.push(
+                " UNION ALL SELECT n.entity_id FROM entity_names n WHERE heya_search_squashed(",
+            )
+            .push("n.search_name) LIKE ")
+            .push_bind(format!("{}%", escape(&self.start())));
+        }
+        sql.push(")");
     }
 
     /// True when the row `b` holds every word.
@@ -293,8 +302,9 @@ impl Terms {
         sql.push(" AS t OFFSET 0) x OFFSET 0) k)");
     }
 
-    /// The rank of the row `b`: its title, then whole words elsewhere in its
-    /// indexed text (artist, series, other titles), then parts of words.
+    /// The rank of the row `b`: its title or a name of it in another script,
+    /// then whole words elsewhere in its indexed text (artist, series, other
+    /// titles), then parts of words.
     pub(super) fn media_rank(&self, sql: &mut QueryBuilder<Postgres>) {
         self.title_rank(sql, "b.display_title", |sql| {
             // One or two letters already match only the start of a word.
@@ -307,11 +317,15 @@ impl Terms {
                 .iter()
                 .map(|w| format!("% {} %", escape(&w.text)))
                 .collect();
-            sql.push("CASE WHEN (' '||b.search_loose||' ') LIKE ALL(")
+            sql.push("least((SELECT min(");
+            self.title_rank(sql, "n.search_name", |sql| {
+                sql.push(ELSEWHERE.to_string());
+            });
+            sql.push(") FROM entity_names n WHERE n.entity_id=b.id),CASE WHEN (' '||b.search_loose||' ') LIKE ALL(")
                 .push_bind(whole)
                 .push(") THEN 5 ELSE ")
                 .push(ELSEWHERE.to_string())
-                .push(" END");
+                .push(" END)");
         });
     }
 }
@@ -321,6 +335,7 @@ fn folded(expression: &str) -> String {
     match expression {
         "b.display_title" => "b.search_title".into(),
         "p.name" => "p.search_name".into(),
+        "n.search_name" => "n.search_name".into(),
         other => format!("heya_search_title({other})"),
     }
 }

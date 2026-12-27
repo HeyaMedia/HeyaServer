@@ -5,6 +5,7 @@
 mod dictionary;
 mod online;
 mod romaji;
+pub(crate) use romaji::spelled as kana_spelled;
 mod sheet;
 mod sources;
 mod timed;

@@ -81,6 +81,8 @@ mod music_people;
 mod namesake_moves;
 #[path = "service/network.rs"]
 mod network;
+#[path = "service/other_names.rs"]
+mod other_names;
 #[path = "service/person_redirect.rs"]
 mod person_redirect;
 #[path = "service/play_audio.rs"]

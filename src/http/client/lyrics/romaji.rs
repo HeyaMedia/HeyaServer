@@ -47,6 +47,26 @@ fn katakana(c: char) -> char {
     }
 }
 
+/// A text whose Japanese is kana only, in Latin letters. It needs no dictionary,
+/// so words run on as they are written. Other signs stay.
+pub(crate) fn spelled(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut run = Vec::new();
+    for (at, c) in text.char_indices() {
+        if is_kana(c) || c == 'ー' {
+            run.push((at, katakana(c)));
+            continue;
+        }
+        latin(&std::mem::take(&mut run), &mut out);
+        out.push(Piece {
+            at,
+            text: foreign(c.encode_utf8(&mut [0; 4])),
+        });
+    }
+    latin(&run, &mut out);
+    out.into_iter().map(|piece| piece.text).collect()
+}
+
 impl Reader {
     pub(super) fn open(folder: &Path) -> anyhow::Result<Self> {
         let folder = folder

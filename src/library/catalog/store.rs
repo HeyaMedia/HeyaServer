@@ -81,7 +81,9 @@ pub(super) async fn publish(
                         CASE WHEN enriched AND title_override IS NOT NULL AND title_override IS DISTINCT FROM saved_display
                                   THEN title_override||' '||saved_search
                              WHEN enriched THEN saved_search
-                             ELSE concat_ws(' ',title_override,title,nullif(context,''),year::text) END),
+                             ELSE concat_ws(' ',title_override,title,nullif(context,''),year::text,
+                                 (SELECT string_agg(n.name,' ' ORDER BY n.position) FROM entity_names n
+                                  WHERE n.entity_id=projected.id)) END),
                     CASE WHEN enriched OR year_override THEN saved_year ELSE year END,false
              FROM projected
              ON CONFLICT(id) DO UPDATE SET entity_key=excluded.entity_key,parent_id=excluded.parent_id,

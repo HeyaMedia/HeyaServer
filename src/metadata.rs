@@ -21,6 +21,7 @@ mod kept;
 mod keywords;
 mod listed;
 mod music_credits;
+pub(crate) mod other_names;
 mod person_join;
 mod ratings;
 pub(crate) mod sure_album;

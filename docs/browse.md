@@ -238,6 +238,7 @@ Use the song IDs in their order with these [profile operations](profile.md). Bot
 
 Send `view=search` and the search text in `q`. An empty query or punctuation alone returns no matches.
 Each word must match part of the indexed text: titles, other titles, and the names of the artist or series.
+A song or album is also found by its names in another script: `heavy rotation`, `hebi rotation` and `ヘビーローテーション` find the same song. Such a name ranks like the title.
 Case and accents do not affect a match. The characters `- . ' ’ / ‐ : , ! ? *` are ignored,
 so `bjork` finds `Björk`, `spiderman` finds `Spider-Man` and `acdc` finds `AC/DC`.
 A word of one or two Latin letters must start a word. When the whole query is that short,
@@ -260,6 +261,9 @@ A word of four or five letters can have one letter wrong, and a longer word two.
 Swapped neighbouring letters count as one. Shorter words must match as typed.
 Results that hold every word always rank before close spellings in their group.
 Playlists and collections match words as typed.
+
+A song or album whose title is in another script than the language of its library can have `known_as`: the name in that language, or else in Latin letters.
+A source gives the name. Heya never makes one up. Show it on a second line. The field is absent when no source has one. Every list and detail has it, not only search.
 
 When nothing holds the words and every result is a close spelling, `search.close_only` is true.
 The field is absent otherwise.
