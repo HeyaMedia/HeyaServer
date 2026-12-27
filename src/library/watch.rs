@@ -143,14 +143,16 @@ impl Publisher {
         };
         // An error drops the connection, which releases every lock it held.
         sqlx::query("SELECT 1").execute(&mut conn).await?;
-        for name in self.held.difference(&wanted) {
-            sqlx::query("SELECT pg_advisory_unlock_shared(hashtextextended($1,0))")
+        // The new state comes before the old one goes. Without any, the watcher
+        // would look as if it did not run.
+        for name in wanted.difference(&self.held) {
+            sqlx::query("SELECT pg_advisory_lock_shared(hashtextextended($1,0))")
                 .bind(name)
                 .execute(&mut conn)
                 .await?;
         }
-        for name in wanted.difference(&self.held) {
-            sqlx::query("SELECT pg_advisory_lock_shared(hashtextextended($1,0))")
+        for name in self.held.difference(&wanted) {
+            sqlx::query("SELECT pg_advisory_unlock_shared(hashtextextended($1,0))")
                 .bind(name)
                 .execute(&mut conn)
                 .await?;

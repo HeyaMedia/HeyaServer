@@ -24,11 +24,7 @@ async fn the_index_of_media_marks_holds_every_dolby_vision_tag() {
             .fetch_one(&db)
             .await
             .unwrap();
-    let source = include_str!("../../src/library/probe.rs");
-    let from = source
-        .find("macro_rules! dolby_vision_tags")
-        .expect("the macro");
-    let named = quoted(&source[from..], "() => {", '}');
+    let named = quoted(heya_media::dolby_vision_tags!(), "(", ')');
     let held = quoted(&index, "(value = ANY (ARRAY[", ']');
     assert_eq!(held, named, "{index}");
 }
