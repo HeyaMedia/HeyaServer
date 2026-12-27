@@ -1,6 +1,7 @@
 -- The season of a watched episode. An account has tens of thousands of them,
 -- and Home, the lists by watch state and the suggestions looked each of them up
 -- to group them by season.
+SET LOCAL lock_timeout = '15s';
 ALTER TABLE entity_progress ADD COLUMN season_id uuid;
 
 CREATE OR REPLACE FUNCTION progress_of_song() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -22,9 +23,3 @@ CREATE TRIGGER entities_progress_season AFTER UPDATE OF parent_id, kind ON entit
     FOR EACH ROW WHEN ((OLD.kind = 'episode' OR NEW.kind = 'episode')
         AND (OLD.parent_id IS DISTINCT FROM NEW.parent_id OR OLD.kind IS DISTINCT FROM NEW.kind))
     EXECUTE FUNCTION progress_season_moved();
-
--- Filling the column changes nothing of a profile.
-ALTER TABLE entity_progress DISABLE TRIGGER profile_updated;
-UPDATE entity_progress p SET season_id = e.parent_id FROM entities e
-    WHERE e.id = p.entity_id AND e.kind = 'episode';
-ALTER TABLE entity_progress ENABLE TRIGGER profile_updated;

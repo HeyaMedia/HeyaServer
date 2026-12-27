@@ -1,5 +1,6 @@
 -- How many episodes a season has, and when the newest one arrived. The newest
 -- shows, Continue and the lists by watch state read every episode for it.
+SET LOCAL lock_timeout = '15s';
 CREATE TABLE season_counts (
     season_id uuid PRIMARY KEY REFERENCES entities (id) ON DELETE CASCADE,
     episodes integer NOT NULL DEFAULT 0,
