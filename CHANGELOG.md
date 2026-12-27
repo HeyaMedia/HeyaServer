@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.21 (2026-12-27)
+
 ### Added
 
 - Connect AcoustID under **Administration > Metadata**, and Heya finds songs without a match by their sound. The server asks AcoustID itself, with the key that you approve there. It only looks songs up and submits nothing. Without a connection this is off. Songs that waited since the service lost its access are looked up as soon as you connect.
