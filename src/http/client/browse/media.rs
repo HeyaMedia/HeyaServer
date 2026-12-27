@@ -76,6 +76,45 @@ pub(super) struct Heard {
 /// the turning point grows with the library.
 const LONG_HISTORY: i64 = 4_000;
 
+/// Albums with plays on today's day of the month, before today, the most played
+/// first. `$events` and `$progress` can ask for the month too. The conditions are
+/// written as in the indexes `play_events_day` and `entity_progress_day`.
+macro_rules! on_day {
+    ($events:literal, $progress:literal) => {
+        concat!(
+            "WITH plays AS (
+                SELECT entity_id,started_at AS at FROM play_events
+                WHERE account_id=$1 AND extract(day FROM started_at AT TIME ZONE 'UTC')
+                    =extract(day FROM now() AT TIME ZONE 'UTC')",
+            $events,
+            " UNION ALL
+                SELECT entity_id,last_played_at FROM entity_progress
+                WHERE account_id=$1 AND position_unit='ms' AND last_played_at IS NOT NULL
+                  AND extract(day FROM last_played_at AT TIME ZONE 'UTC')
+                    =extract(day FROM now() AT TIME ZONE 'UTC')",
+            $progress,
+            "), songs AS MATERIALIZED (
+                SELECT entity_id,count(*) AS n,max(at) AS last FROM plays
+                WHERE at<date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                GROUP BY entity_id
+             )
+             SELECT album.id FROM songs
+             CROSS JOIN LATERAL (SELECT t.parent_id FROM entities t WHERE t.id=songs.entity_id
+                 AND t.available AND t.kind='track' AND t.library_id=ANY($2) OFFSET 0) track
+             JOIN entities album ON album.id=track.parent_id AND album.available
+             JOIN entities artist ON artist.id=album.parent_id AND artist.available
+             GROUP BY album.id ORDER BY sum(songs.n) DESC,max(songs.last) DESC,album.id"
+        )
+    };
+}
+const THIS_DAY: &str = on_day!(
+    " AND extract(month FROM started_at AT TIME ZONE 'UTC')
+        =extract(month FROM now() AT TIME ZONE 'UTC')",
+    " AND extract(month FROM last_played_at AT TIME ZONE 'UTC')
+        =extract(month FROM now() AT TIME ZONE 'UTC')"
+);
+const THIS_DAY_OF_A_MONTH: &str = on_day!("", "");
+
 /// `Heard` from `albums` and `artists`, which are the tables or a part of them.
 macro_rules! heard {
     ($albums:literal, $artists:literal) => {
@@ -356,34 +395,21 @@ impl MusicAlbumShelf {
             // too few, the same day of earlier months joins them. Dates are UTC.
             // Play events keep every date; progress keeps each track's last one.
             Self::OnThisDay => {
-                sqlx::query_scalar(
-                    "WITH plays AS (
-                    SELECT entity_id,started_at AT TIME ZONE 'UTC' AS at FROM play_events
-                    WHERE account_id=$1
-                    UNION ALL
-                    SELECT entity_id,last_played_at AT TIME ZONE 'UTC' FROM entity_progress
-                    WHERE account_id=$1 AND position_unit='ms' AND last_played_at IS NOT NULL
-                 ), matches AS (
-                    SELECT album.id,count(*) AS n,max(p.at) AS last,
-                        bool_or(extract(month FROM p.at)=extract(month FROM now() AT TIME ZONE 'UTC')) AS yearly
-                    FROM plays p
-                    JOIN entities track ON track.id=p.entity_id AND track.available AND track.kind='track'
-                    JOIN entities album ON album.id=track.parent_id AND album.available
-                    JOIN entities artist ON artist.id=album.parent_id AND artist.available
-                    WHERE track.library_id=ANY($2)
-                      AND p.at<date_trunc('day',now() AT TIME ZONE 'UTC')
-                      AND extract(day FROM p.at)=extract(day FROM now() AT TIME ZONE 'UTC')
-                    GROUP BY album.id
-                 ), albums AS (
-                    SELECT * FROM matches
-                    WHERE yearly OR (SELECT count(*) FROM matches WHERE yearly)<$3
-                 ) SELECT id FROM albums ORDER BY yearly DESC,n DESC,last DESC,id",
-                )
-                .bind(user)
-                .bind(libs)
-                .bind(HISTORY_MIN)
-                .fetch_all(pool)
-                .await?
+                let mut albums: Vec<Uuid> = sqlx::query_scalar(THIS_DAY)
+                    .bind(user)
+                    .bind(libs)
+                    .fetch_all(pool)
+                    .await?;
+                if (albums.len() as i64) < HISTORY_MIN {
+                    let monthly: Vec<Uuid> = sqlx::query_scalar(THIS_DAY_OF_A_MONTH)
+                        .bind(user)
+                        .bind(libs)
+                        .fetch_all(pool)
+                        .await?;
+                    let more = monthly.into_iter().filter(|id| !albums.contains(id));
+                    albums = albums.iter().copied().chain(more).collect();
+                }
+                albums
             }
             // Three or more track plays, none of them in the last 30 days.
             Self::NotLately => {
@@ -986,6 +1012,32 @@ mod album_plays_tests {
         assert_eq!(page("artist", 0).await, Some(ids(&["artist"]).await?));
         let elsewhere = by_plays::page(&pool, me, &[me], "track", &copies, 0, 0).await;
         assert_eq!(elsewhere.ok(), Some(None));
+
+        // Today's date in an earlier year comes before the day in another month.
+        run(
+            &pool,
+            "INSERT INTO play_events(account_id,entity_id,started_at)
+               SELECT md5('me')::uuid,md5(k)::uuid,
+                   make_date(extract(year FROM t)::int-y,coalesce(m,extract(month FROM t)::int),
+                       extract(day FROM t)::int) AT TIME ZONE 'UTC'
+               FROM (SELECT now() AT TIME ZONE 'UTC' AS t) d, (VALUES ('1',4,NULL),
+                   -- Both months have 31 days, and one is not the present one.
+                   ('3',2,1),('3',2,3),('3',3,3)) s(k,y,m)",
+        )
+        .await?;
+        let day = async |sql: &'static str| {
+            sqlx::query_scalar::<_, Uuid>(sql)
+                .bind(me)
+                .bind(&libs)
+                .fetch_all(&pool)
+                .await
+        };
+        assert!(day(THIS_DAY).await?.contains(&ids(&["a"]).await?[0]));
+        assert_eq!(day(THIS_DAY_OF_A_MONTH).await?, ids(&["b", "a"]).await?);
+        let shelf = MusicAlbumShelf::OnThisDay
+            .read(&pool, me, &libs, &copies, 0, 10)
+            .await?;
+        assert_eq!(shelf.1, 2);
 
         // A genre of the artist brings all albums, one of an album only that one.
         run(
