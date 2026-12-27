@@ -503,12 +503,8 @@ async fn steer(
 /// Whether the model can be asked now, and this administrator has not turned AI
 /// off for itself.
 async fn may_ask(pool: &PgPool, actor: &Admin) -> Result<()> {
-    let off: bool = sqlx::query_scalar("SELECT ai_off FROM accounts WHERE id=$1")
-        .bind(actor.0.user)
-        .fetch_one(pool)
-        .await?;
-    if off {
-        return Err(conflict("off_for_account"));
+    if let Some(trouble) = ask::closed(pool, Some(actor.0.user)).await? {
+        return Err(conflict(trouble.code()));
     }
     let settings = ai::Settings::read(pool).await?;
     match settings.trouble(pool, ai::Task::Tidy).await? {
@@ -520,8 +516,9 @@ async fn may_ask(pool: &PgPool, actor: &Admin) -> Result<()> {
 /// Carry on with the runs, a few titles at a time. Never ends.
 pub(super) async fn run(pool: &PgPool) {
     let mut later = Later::default();
+    let mut broken = ask::Broken::default();
     loop {
-        let pause = match pass(pool, &mut later).await {
+        let pause = match pass(pool, &mut later, &mut broken).await {
             Ok(true) => PAUSE,
             Ok(false) => IDLE,
             Err(error) => {
@@ -541,7 +538,7 @@ fn api(error: ApiError) -> anyhow::Error {
 }
 
 /// False when there is nothing to do now.
-async fn pass(pool: &PgPool, later: &mut Later) -> anyhow::Result<bool> {
+async fn pass(pool: &PgPool, later: &mut Later, broken: &mut ask::Broken) -> anyhow::Result<bool> {
     let open: Option<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
         "SELECT f.id,f.state,f.account_id FROM review_fixes f
          JOIN libraries l ON l.id=f.library_id AND l.removed_at IS NULL
@@ -566,7 +563,7 @@ async fn pass(pool: &PgPool, later: &mut Later) -> anyhow::Result<bool> {
         return Ok(false);
     };
     if state == "found" {
-        ask::round(pool, run, later).await?;
+        ask::round(pool, run, account, later, broken).await?;
         return Ok(true);
     }
     let (more, over) = if state == "looking" {

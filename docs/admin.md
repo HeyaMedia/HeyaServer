@@ -966,7 +966,7 @@ For an album or song, title and artist must agree, or no rule but `only` takes i
 This needs the [AI provider](#ai-provider) with its task `tidy` turned on. It suggests matches. It doesn't rename a file, and it makes up no titles.
 
 1. When the run is `found`, send `ask`. `to_ask` says how many titles are still to be looked at, and `asked` how many are done. `asking` is true until it ends.
-2. `stop_asking` ends it. What was suggested stays. When the provider can't go on, `asking` is false and `ai_trouble` has the [code](assistant.md#ask-a-question).
+2. `stop_asking` ends it. What was suggested stays. It also ends when the administrator who asked turns AI off or is no administrator any more, and after three answers in a row that nobody can use. When it ends before it is done, `asking` is false and `ai_trouble` has the [code](assistant.md#ask-a-question).
 3. Suggestions are in `rules` as `model` and `model_likely`, with up to 200 examples. `why` is what the model says about one.
 4. Send the start again with `"dry_run":false`, the `run`, and what to take: `rules` for whole groups, `items` for single titles. Without either, everything is taken except what a model suggested.
 

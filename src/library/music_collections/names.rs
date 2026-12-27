@@ -274,7 +274,7 @@ fn one(
         places.entry(volume.number).or_default().push(album.id);
         taken.insert(album.id);
     }
-    let title = tidy(&most_common(volumes.iter().map(|(volume, _)| volume.stem))?);
+    let title = tidy(most_common(volumes.iter().map(|(volume, _)| volume.stem))?);
     let name = words(&title);
     let (mut first, mut special) = (Vec::new(), Vec::new());
     for album in albums {

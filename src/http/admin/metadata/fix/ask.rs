@@ -13,6 +13,9 @@ const TITLES: i64 = 8;
 const CANDIDATES: usize = 8;
 const SONGS: usize = 30;
 const WHY: usize = 300;
+/// Answers in a row that nobody can use, until the run asks no more. Each one
+/// costs money.
+const BROKEN: u32 = 3;
 
 /// Where a second look at the names can help. Nothing can tell two artists of
 /// one name apart by it, and another length is another recording.
@@ -59,11 +62,50 @@ struct Picked {
     why: String,
 }
 
+/// The last answers of a run that nobody could use, and their titles.
+#[derive(Default)]
+pub(super) struct Broken {
+    run: Uuid,
+    rounds: u32,
+    titles: Vec<Uuid>,
+}
+
+/// Why nothing is sent for this administrator, or nothing.
+pub(super) async fn closed(pool: &PgPool, account: Option<Uuid>) -> sqlx::Result<Option<Trouble>> {
+    let off: Option<bool> =
+        sqlx::query_scalar("SELECT ai_off FROM accounts WHERE id=$1 AND is_admin AND NOT disabled")
+            .bind(account)
+            .fetch_optional(pool)
+            .await?;
+    Ok(match off {
+        None => Some(Trouble::NotAllowed),
+        Some(true) => Some(Trouble::OffForAccount),
+        Some(false) => None,
+    })
+}
+
 /// Ask about the next titles, and stop when there is no answer to be had.
-pub(super) async fn round(pool: &PgPool, run: Uuid, later: &mut Later) -> anyhow::Result<()> {
+/// `account` is the administrator who asked for it.
+pub(super) async fn round(
+    pool: &PgPool,
+    run: Uuid,
+    account: Option<Uuid>,
+    later: &mut Later,
+    broken: &mut Broken,
+) -> anyhow::Result<()> {
+    if broken.run != run {
+        *broken = Broken {
+            run,
+            ..Broken::default()
+        };
+    }
     let settings = Settings::read(pool).await?;
-    if let Some(trouble) = settings.trouble(pool, Task::Tidy).await? {
-        return stop(pool, run, Some(trouble)).await;
+    let trouble = match closed(pool, account).await? {
+        Some(trouble) => Some(trouble),
+        None => settings.trouble(pool, Task::Tidy).await?,
+    };
+    if let Some(trouble) = trouble {
+        return stop(pool, run, Some(trouble), broken).await;
     }
     let waiting: Vec<Uuid> = later
         .iter()
@@ -89,7 +131,8 @@ pub(super) async fn round(pool: &PgPool, run: Uuid, later: &mut Later) -> anyhow
     .await?;
     if left.is_empty() {
         return if waiting.is_empty() {
-            stop(pool, run, None).await
+            let trouble = (broken.rounds > 0).then_some(Trouble::Failed);
+            stop(pool, run, trouble, broken).await
         } else {
             Ok(())
         };
@@ -167,10 +210,20 @@ pub(super) async fn round(pool: &PgPool, run: Uuid, later: &mut Later) -> anyhow
         let language = language.unwrap_or_else(|| "en".into());
         let question = json!({"language_of_why": language, "titles": titles});
         let answer = match question_of(pool, &settings, &question).await {
-            Ok(answer) => answer,
-            // These titles are the trouble, and not the provider.
-            Err(Trouble::Failed | Trouble::TooLong) => Answer { titles: Vec::new() },
-            Err(trouble) => return stop(pool, run, Some(trouble)).await,
+            Ok(answer) if !answer.titles.is_empty() => {
+                *broken = Broken::default();
+                answer
+            }
+            // These titles can be the trouble, and not the provider.
+            Ok(_) | Err(Trouble::Failed | Trouble::TooLong) => {
+                broken.rounds += 1;
+                broken.titles.extend(asked.iter().map(|(id, ..)| *id));
+                if broken.rounds >= BROKEN {
+                    return stop(pool, run, Some(Trouble::Failed), broken).await;
+                }
+                Answer { titles: Vec::new() }
+            }
+            Err(trouble) => return stop(pool, run, Some(trouble), broken).await,
         };
         for picked in answer.titles {
             let Some((id, wanted, hits)) = picked.n.checked_sub(1).and_then(|n| asked.get(n))
@@ -201,8 +254,20 @@ pub(super) async fn round(pool: &PgPool, run: Uuid, later: &mut Later) -> anyhow
     Ok(())
 }
 
-/// The run asks no more, and tells why when it is not done.
-async fn stop(pool: &PgPool, run: Uuid, trouble: Option<Trouble>) -> anyhow::Result<()> {
+/// The run asks no more, and tells why when it is not done. The titles of the
+/// last broken answers can be asked about again.
+async fn stop(
+    pool: &PgPool,
+    run: Uuid,
+    trouble: Option<Trouble>,
+    broken: &mut Broken,
+) -> anyhow::Result<()> {
+    let titles = std::mem::take(broken).titles;
+    sqlx::query("UPDATE review_fix_items SET asked=false WHERE fix_id=$1 AND entity_id=ANY($2)")
+        .bind(run)
+        .bind(titles)
+        .execute(pool)
+        .await?;
     sqlx::query("UPDATE review_fixes SET asking=false,ai_trouble=$2 WHERE id=$1 AND asking")
         .bind(run)
         .bind(trouble.map(Trouble::code))

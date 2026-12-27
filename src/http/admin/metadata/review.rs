@@ -619,10 +619,7 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow], songs: bool)
         .iter()
         .zip(found)
         .map(|((id, wanted), found)| {
-            let list = match found {
-                None => None,
-                Some(hits) => Some(hits.map_or_else(|()| Vec::new(), |h| assess(&h, wanted))),
-            };
+            let list = found.map(|hits| hits.map_or_else(|()| Vec::new(), |h| assess(&h, wanted)));
             (*id, list)
         })
         .collect();

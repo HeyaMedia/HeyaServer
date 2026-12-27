@@ -1258,20 +1258,12 @@ async fn a_run_fixes_what_the_songs_prove_and_is_taken_back_whole() {
     let refused = api.request(Method::PATCH, &path, Some(&ask), 409).await;
     assert_eq!(refused["code"], "off", "{refused}");
     let (told, address, _provider) = crate::ai::stand_in().await;
-    told.lock().unwrap().says = Some(
-        json!({"titles":[
-            {"n":1,"candidate":1,"sure":"sure","why":"The same artist and songs."},
-            {"n":7,"candidate":1,"sure":"sure","why":"No such title."}]})
-        .to_string(),
-    );
     let on = json!({"on":true,"address":address,"cents_per_month":100});
     api.request(Method::PUT, "/v1/admin/ai", Some(&on), 200)
         .await;
     let key = json!({"key": crate::ai::KEY});
     api.request(Method::PUT, "/v1/admin/ai/key", Some(&key), 200)
         .await;
-    let started = api.request(Method::PATCH, &path, Some(&ask), 200).await;
-    assert_eq!(started["fix"]["asking"], true, "{started}");
     let answered = async || {
         eventually("the model has answered", async || {
             let now = api.request(Method::GET, &path, None, 200).await;
@@ -1279,6 +1271,36 @@ async fn a_run_fixes_what_the_songs_prove_and_is_taken_back_whole() {
         })
         .await
     };
+    // An answer that is none: the title can be asked about again.
+    let started = api.request(Method::PATCH, &path, Some(&ask), 200).await;
+    assert_eq!(started["fix"]["asking"], true, "{started}");
+    let failed = answered().await;
+    assert_eq!(
+        (&failed["ai_trouble"], &failed["asked"], &failed["to_ask"]),
+        (&json!("failed"), &json!(0), &json!(1)),
+        "{failed}"
+    );
+    // The administrator turns AI off while the run asks: nothing more is sent.
+    let sent = told.lock().unwrap().asked.len();
+    sqlx::raw_sql(
+        "UPDATE accounts SET ai_off=true; UPDATE review_fixes SET asking=(state='found')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(answered().await["ai_trouble"], "off_for_account");
+    assert_eq!(told.lock().unwrap().asked.len(), sent);
+    sqlx::raw_sql("UPDATE accounts SET ai_off=false")
+        .execute(&db)
+        .await
+        .unwrap();
+    told.lock().unwrap().says = Some(
+        json!({"titles":[
+            {"n":1,"candidate":1,"sure":"sure","why":"The same artist and songs."},
+            {"n":7,"candidate":1,"sure":"sure","why":"No such title."}]})
+        .to_string(),
+    );
+    api.request(Method::PATCH, &path, Some(&ask), 200).await;
     let suggested = answered().await;
     assert_eq!(suggested["asked"], 1, "{suggested}");
     assert_eq!(suggested["ai_trouble"], Value::Null, "{suggested}");
