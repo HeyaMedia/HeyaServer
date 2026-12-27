@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/home.webp" alt="The home page of Heya in dark colors: a large picture of a featured film, and rows of films, series and albums below it" width="100%">
+  <img src="docs/images/home.webp" alt="The home page of Heya in dark colors: a large picture of the film Sintel with a button to resume it, and a row of titles to continue below" width="100%">
 </p>
 
 # Heya Server
@@ -42,12 +42,12 @@ Heya is a media server for your home. It brings your films, series, anime, music
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/images/film.webp" alt="The page of a film, with its poster, description, cast and a Play button"></td>
-    <td width="50%"><img src="docs/images/series.webp" alt="The page of a series, with its seasons and a list of episodes with pictures"></td>
+    <td width="50%"><img src="docs/images/film.webp" alt="The page of the film Sintel, with its poster, description, Play button, and facts about its video and sound"></td>
+    <td width="50%"><img src="docs/images/series.webp" alt="The page of a documentary series about the planets, with a large picture of Saturn, the next episode and two seasons"></td>
   </tr>
   <tr>
-    <td><img src="docs/images/music.webp" alt="The music page, with mixes in bright colors and rows of album covers"></td>
-    <td><img src="docs/images/player.webp" alt="The player with a large album cover, the song's controls and the songs that come next"></td>
+    <td><img src="docs/images/music.webp" alt="The music page, with five mixes on colorful covers, and a row of playlists"></td>
+    <td><img src="docs/images/player.webp" alt="The large music player, with the album cover, the song's waveform and the songs that come next"></td>
   </tr>
 </table>
 

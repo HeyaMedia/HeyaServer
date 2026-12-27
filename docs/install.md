@@ -37,6 +37,8 @@ A new server also asks TheIntroDB and AniSkip for the times of intros and credit
 - `docker compose ps` shows `heya` and `db` as healthy.
 - The library shows its titles, and a film plays.
 
+![The page Libraries in the administration, with four libraries, their sizes and their last scans](images/admin.webp)
+
 ## Choose an image
 
 Set `HEYA_VERSION` in `.env`.
