@@ -1,3 +1,6 @@
+-- The server before this one may run. Give up rather than hold its writers up.
+SET LOCAL lock_timeout = '15s';
+
 -- "On this day" asks for the plays of one day of the month, or of the year.
 -- It read all plays of the account for that.
 CREATE INDEX play_events_day ON play_events (
