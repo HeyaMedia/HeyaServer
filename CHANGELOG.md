@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.14 - 2026-12-27
+
 ### Before you update
 
 - **People outside your home:** nothing changes until you choose it. The domain, the certificate, required HTTPS, the port at the router and the limits are all off. The app shows them under Administration › Network › From outside.
