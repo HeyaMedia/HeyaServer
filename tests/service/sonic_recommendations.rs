@@ -910,6 +910,17 @@ async fn one_song_once(
         }
         added.push((song, file));
     }
+    // An artist's album can hold the song of somebody without any ID.
+    sqlx::query(
+        "INSERT INTO music_person_credits(entity_id,n,album_id,library_id,role,name,folded)
+         VALUES($1,1,$2,$3,'performer','Guest','guest')",
+    )
+    .bind(tracks["old"].item)
+    .bind(tracks["old"].album)
+    .bind(library)
+    .execute(db)
+    .await
+    .unwrap();
     // The own album has only an excerpt of this one.
     let next = tracks["next"].item;
     let length = async |ms: Option<i64>| {
@@ -938,6 +949,9 @@ async fn one_song_once(
     // The seed itself does not come back from another album either.
     let radio = queue(viewer, "radio", Some(mix)).await;
     assert!(!radio.is_empty() && !radio.contains(&nearest) && !radio.contains(&unknown));
+
+    let radio = queue(viewer, "radio", Some(tracks["quiet"].item)).await;
+    assert!(radio.contains(&tracks["old"].item), "a guest on an album");
 
     length(None).await;
     for (song, file) in added {

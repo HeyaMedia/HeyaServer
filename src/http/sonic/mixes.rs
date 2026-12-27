@@ -225,7 +225,8 @@ macro_rules! tracks_with {
      -- An album of somebody who mixed the songs of others is a compilation too.
      CROSS JOIN LATERAL (SELECT named.names, NOT ", nobody!("r", "artist.value"), "
          AND (named.names IS NULL OR lower(btrim(r.title)) = ANY(named.names)
-              OR first.artist_id = r.id OR first.mbid = owner.id) AS own_album) by
+              OR coalesce(first.artist_id = r.id, false)
+              OR coalesce(first.mbid = owner.id, false)) AS own_album) by
      LEFT JOIN entity_progress p ON p.account_id = $1 AND p.entity_id = i.id AND p.position_unit = 'ms'
      CROSS JOIN LATERAL (
          SELECT f.id AS file_id, f.content_stamp AS stamp FROM entity_files s
