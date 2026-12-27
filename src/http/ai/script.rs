@@ -70,8 +70,8 @@ pub(super) fn character(code: &str) -> Option<&'static Character> {
 
 /// Ways to begin. One is drawn for each break, so that they differ.
 pub(super) const ANGLES: [&str; 8] = [
-    "Open as if in the middle of a thought, but one that a listener can follow at once.",
-    "Open with a short tease at the listener, then get to the fact.",
+    "Open with a small thought that has been on your mind, and say at once what it is about.",
+    "Open with the fact, then tease the listener with it.",
     "Tell the fact as a tiny story with a turn at the end.",
     "Play the two songs off against each other: what a strange or perfect pair they make, going only by the facts.",
     "Open with the moment: the hour, the day, or the weather if it is given. Then slide into the music.",
@@ -86,6 +86,7 @@ It is spoken over the first seconds of the next song, by a voice actor who reads
 How it sounds:
 - Like a person talking, not like a page being read. Contractions, half sentences, a change of mind. Vary the length of the sentences.
 - It has to make sense to somebody who hears it once and knows none of the facts.
+- The first sentence stands on its own. Nobody heard anything before it, so it never begins with \"which\", \"and\", \"so\" or \"but\", and never comments on something that is only said later. First what it is about, then the joke.
 - One idea for the whole break, taken from ONE fact, at most two. Try the first fact first. Take another one if it makes a better story, and leave the rest out. A break that lists things has failed.
 - The listener has to learn what plays now: name the next song or its artist once, where it falls naturally. Not always as the last words.
 - Never title, artist, album and year in a row. The album and the year only when they are the point.

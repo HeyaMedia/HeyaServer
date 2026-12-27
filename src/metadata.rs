@@ -53,7 +53,9 @@ pub(crate) use documents::{document, gc_documents};
 pub(crate) use edits::{EDIT_ORDINAL, apply_edits, record, record_date, restore_edits, set_edit};
 pub(crate) use episodes::{ListedEpisode, SeasonList};
 pub(crate) use evidence::load_local as local_evidence;
-pub(crate) use evidence::{name_key, performer, scope_series_ids, tag_mbid, usable_claim};
+pub(crate) use evidence::{
+    everyone, name_key, performer, scope_series_ids, tag_mbid, usable_claim,
+};
 use heya_metadata_client::{
     Read, Uuid,
     api::{LinkQuery, Search},

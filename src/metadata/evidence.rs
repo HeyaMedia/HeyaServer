@@ -332,7 +332,7 @@ const EVERYONE: [&str; 38] = [
 ];
 
 /// Whether a folder or tag means a compilation of several artists.
-fn everyone(name: &str) -> bool {
+pub(crate) fn everyone(name: &str) -> bool {
     let name = name_key(name);
     EVERYONE.iter().any(|one| name_key(one) == name)
 }

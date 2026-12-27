@@ -64,8 +64,10 @@ const VOICES: [&str; 10] = [
 const MOST_SONGS: i32 = 50;
 /// Breaks that the host remembers, so that it does not repeat itself.
 const REMEMBERED: usize = 10;
-/// So many breaks have no weather after one that had it.
-const DRY: usize = 4;
+/// The weather belongs in few breaks: none of the first ones of a session, and
+/// one an hour after that.
+const NO_WEATHER_IN: usize = 2;
+const DRY: Duration = Duration::from_secs(60 * 60);
 /// One for each voice: who wants the same sample waits for the one who pays.
 static MAKING: [tokio::sync::Mutex<()>; VOICES.len()] =
     [const { tokio::sync::Mutex::const_new(()) }; VOICES.len()];
@@ -412,6 +414,8 @@ struct Break {
     ai_voice: bool,
 }
 
+const WEATHER: &str = "weather";
+
 /// Two songs, and how it is said.
 #[derive(Clone, PartialEq)]
 struct Between {
@@ -432,6 +436,8 @@ struct Told {
     text: String,
     /// The fact that it was to begin with.
     lead: Option<String>,
+    /// Whether the weather was among its facts.
+    weather: bool,
 }
 
 struct Made {
@@ -570,6 +576,12 @@ impl Studio {
     }
 }
 
+/// Whether the next break can have the weather, after these.
+fn may_have_weather<'a>(told: impl Iterator<Item = &'a Told>, now: Instant) -> bool {
+    let times: Vec<Option<Instant>> = told.map(|told| told.weather.then_some(told.at)).collect();
+    times.len() >= NO_WEATHER_IN && times.iter().flatten().all(|at| now - *at >= DRY)
+}
+
 /// The account sends nothing any more, so the host remembers nothing of it.
 pub(super) fn forget(account: Uuid) {
     let mut studio = studio();
@@ -638,14 +650,24 @@ async fn speak(
         .told(account, session_id, &leave, now)
         .map(|told| (told.text.clone(), told.lead.clone()))
         .unzip();
+    let dry = !may_have_weather(studio().told(account, session_id, &leave, now), now);
     // On its own, so that a client that went away finds it afterwards, and so
     // that its real cost is counted.
     let work = tokio::spawn(async move {
         let _busy = busy;
-        let (clock, facts) = gather(&pool, account, history, &host, last.as_ref(), &next, &leads)
-            .await
-            .map_err(ApiError::from)?;
+        let (clock, facts) = gather(
+            &pool,
+            account,
+            history,
+            &host,
+            (last.as_ref(), &next),
+            &leads,
+            dry,
+        )
+        .await
+        .map_err(ApiError::from)?;
         let lead = facts.first().map(|fact| fact.key.clone());
+        let weather = facts.iter().any(|fact| fact.key == WEATHER);
         let data = json!({
             "just_played": last.as_ref().map(Song::named),
             "next": next.named(),
@@ -675,6 +697,7 @@ async fn speak(
             at: Instant::now(),
             text: one.text.clone(),
             lead,
+            weather,
         });
         studio.keep(between, made);
         Ok(one)
@@ -691,9 +714,9 @@ async fn gather(
     account: Uuid,
     history: bool,
     host: &View,
-    last: Option<&Song>,
-    next: &Song,
+    (last, next): (Option<&Song>, &Song),
     leads: &[Option<String>],
+    dry: bool,
 ) -> sqlx::Result<(FixedOffset, Vec<facts::Fact>)> {
     let weather = match (&host.place, host.spot) {
         (Some(place), Some(spot)) => weather::weather(&place.name, spot).await,
@@ -704,16 +727,15 @@ async fn gather(
         .map_or_else(|| *Local::now().offset(), |weather| weather.clock);
     let now = Utc::now().with_timezone(&clock);
     let mut known = facts::known(pool, account, history, last, next, now).await?;
-    let is_weather = |lead: &Option<String>| lead.as_deref() == Some("weather");
     if let Some(weather) = weather
-        && !leads.iter().rev().take(DRY).any(is_weather)
+        && !dry
     {
-        known.push(fact("weather", 10, weather.text));
+        known.push(fact(WEATHER, 10, weather.text));
     }
     let told: HashSet<String> = leads
         .iter()
         .flatten()
-        .filter(|lead| *lead != "weather")
+        .filter(|lead| *lead != WEATHER)
         .cloned()
         .collect();
     Ok((clock, facts::choose(known, &told, || OsRng.next_u32())))
@@ -969,6 +991,28 @@ mod tests {
     }
 
     #[test]
+    fn the_weather_comes_once_an_hour_and_not_at_once() {
+        let now = Instant::now();
+        let told = |weather: bool| Told {
+            account: Uuid::nil(),
+            session: Uuid::nil(),
+            leave: String::new(),
+            at: now,
+            text: String::new(),
+            lead: None,
+            weather,
+        };
+        let may = |told: &[Told], later| may_have_weather(told.iter(), now + later);
+        let soon = Duration::from_secs(60);
+        assert!(!may(&[], soon));
+        assert!(!may(&[told(false)], soon));
+        assert!(may(&[told(false), told(false)], soon));
+        let after = [told(false), told(false), told(true), told(false)];
+        assert!(!may(&after, soon));
+        assert!(may(&after, DRY));
+    }
+
+    #[test]
     fn the_host_remembers_one_session_while_nothing_changed() {
         let (account, session, now) = (Uuid::new_v4(), Uuid::new_v4(), Instant::now());
         let mut studio = Studio::default();
@@ -980,6 +1024,7 @@ mod tests {
                 at: now,
                 text: n.to_string(),
                 lead: None,
+                weather: false,
             });
         }
         let said: Vec<String> = studio

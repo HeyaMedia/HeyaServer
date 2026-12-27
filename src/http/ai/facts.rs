@@ -13,7 +13,7 @@ use crate::{
         client::{LineUp, hidden, line_up},
         tools::{self, Caller},
     },
-    metadata::document,
+    metadata::{document, everyone},
 };
 
 /// The beginning of a description, in characters.
@@ -51,8 +51,8 @@ pub(super) struct Song {
     pub(super) duration_ms: Option<i64>,
     album_id: Option<Uuid>,
     released: Option<NaiveDate>,
-    /// Unless the album is by several.
-    artist_id: Option<Uuid>,
+    /// The artist that facts are told about: one of the performers.
+    main: Option<(Uuid, String)>,
     document: Option<String>,
     about: Option<String>,
 }
@@ -62,6 +62,7 @@ type Row = (
     Uuid,
     Option<NaiveDate>,
     Option<Uuid>,
+    Option<String>,
     Option<String>,
     Option<String>,
 );
@@ -77,35 +78,46 @@ impl Song {
             return Err(hidden());
         }
         let text = |name: &str| row[name].as_str().map(line);
-        let artist = row["artist"].as_str();
         let more: Option<Row> = sqlx::query_as(
-            "SELECT t.duration_ms,b.id,b.release_date,a.id,m.document_key,
+            "SELECT t.duration_ms,b.id,b.release_date,a.id,a.display_title,m.document_key,
                  (SELECT left(d.value,4000) FROM entities_details d
                   WHERE d.entity_id=a.id AND d.key='overview' ORDER BY d.ordinal LIMIT 1)
              FROM entities t JOIN entities b ON b.id=t.parent_id
-             LEFT JOIN entities a ON a.id=b.parent_id AND a.kind='artist' AND a.display_title=$2
+             LEFT JOIN LATERAL (
+                 SELECT p.id,p.display_title FROM music_credits c
+                 JOIN entities p ON p.id=c.artist_id AND p.library_id=t.library_id AND p.available
+                 WHERE c.entity_id=t.id AND c.role='performer'
+                 UNION
+                 SELECT p.id,p.display_title FROM entities p
+                 WHERE p.id=b.parent_id AND p.kind='artist' AND NOT EXISTS (
+                     SELECT FROM music_credits c WHERE c.entity_id=t.id AND c.role='performer')
+                 ORDER BY 1 LIMIT 1) a ON true
              LEFT JOIN entity_metadata m ON m.entity_id=a.id AND m.match_state='ready'
              WHERE t.id=$1",
         )
         .bind(id)
-        .bind(artist)
         .fetch_optional(pool)
         .await?;
         let mut song = Self {
             id,
             title: text("title").unwrap_or_default(),
-            artist: text("artist"),
+            // "Various Artists" is nobody whom a host could name.
+            artist: text("artist").filter(|name| !everyone(name)),
             album: text("album"),
             year: row["year"].as_i64(),
             ..Self::default()
         };
-        if let Some((duration, album, released, artist, document, about)) = more {
+        if let Some((duration, album, released, artist, name, document, about)) = more {
             song.duration_ms = duration;
             song.album_id = Some(album);
             song.released = released;
-            song.artist_id = artist;
-            song.document = document;
-            song.about = about.as_deref().map(plain).filter(|text| !text.is_empty());
+            song.main = artist
+                .zip(name.as_deref().map(line))
+                .filter(|(_, name)| !everyone(name));
+            if song.main.is_some() {
+                song.document = document;
+                song.about = about.as_deref().map(plain).filter(|text| !text.is_empty());
+            }
         }
         Ok(song)
     }
@@ -189,7 +201,7 @@ pub(super) async fn known(
 ) -> sqlx::Result<Vec<Fact>> {
     let today = now.date_naive();
     let mut facts = Vec::new();
-    let same_artist = last.is_some_and(|last| last.artist.is_some() && last.artist == next.artist);
+    let same_artist = last.is_some_and(|last| last.main.is_some() && last.main == next.main);
     if same_artist {
         facts.push(fact("same", 2, "Both songs are by the same artist."));
     }
@@ -235,9 +247,10 @@ async fn of_artist(
     song: &Song,
     today: NaiveDate,
 ) -> sqlx::Result<Vec<Fact>> {
-    let (Some(id), Some(name)) = (song.artist_id, song.artist.as_deref()) else {
+    let Some((id, name)) = &song.main else {
         return Ok(Vec::new());
     };
+    let id = *id;
     let record = async {
         match &song.document {
             Some(key) => document(key).await.ok(),

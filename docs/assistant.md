@@ -138,7 +138,7 @@ Heya picks up to six facts for each break, and the model tells one or two of the
 
 - About both artists: where they are from, a birthday, members and groups, the beginning of the description, and releases that are new or coming.
 - About the songs: who wrote and produced them, what they have in common, and a round birthday of the album.
-- The day, the time of day and, in few breaks, the weather.
+- The day, the time of day, and the weather: not in the first two breaks of a session, and then at most once an hour.
 - Only with `may_use_history`: how often and when the person played the next song.
 
 The AI provider gets these facts, the names of both songs, their artists, albums and years, and the last ten breaks. It must not use anything else.
