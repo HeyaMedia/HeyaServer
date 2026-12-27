@@ -37,6 +37,8 @@ While Jellyfin apps may use the server, it also answers their search on UDP port
 
 In a container, the server announces the first `http` address for home that an administrator added, because its own address reaches nobody. Most container networks keep both searches out. They work with the network of the host, such as `network_mode: host`. Otherwise people type the address.
 
+To let devices outside your home in, turn on **Reach this server from outside** under Administration › Network. The server then asks the router for a port with PCP, NAT-PMP or UPnP. It needs a certificate, **Secure connections** set to **Required**, and administrator passwords that are neither `admin` nor the username. The router forwards for one hour at a time and the server renews it, so a server that is gone leaves no open port. In a container, the router mostly does not hear the server. Then open the port by hand in the settings of the router.
+
 The combined V3 commands retain their existing watcher, database and working directory. Do not mix the standalone development database with that environment.
 The server image starts HTTP only and serves the browser client. See [Install with containers](install.md).
 Mount `/var/lib/heya` with write access for user 10001. Publish the port only on an authorized interface.

@@ -213,6 +213,11 @@ async fn run(
                 announcement.await;
                 Ok(())
             });
+            let port = http::follow_router(pool.clone(), stop.clone());
+            tasks.spawn(async move {
+                port.await;
+                Ok(())
+            });
             let (own, end) = (pool.clone(), stop.clone());
             tasks.spawn(async move {
                 scrobble::history::resume(&own, end).await;

@@ -41,6 +41,7 @@ const SERVER_SETTINGS: &[&str] = &[
     "translation_day",
     "subtitle_downloads_day",
     "lan_announcement",
+    "secure_connections",
     "rating_country",
     "workers_default",
     "workers_markers",

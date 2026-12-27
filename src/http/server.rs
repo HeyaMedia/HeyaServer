@@ -44,6 +44,11 @@ pub(crate) fn listening(at: SocketAddr) {
     let _ = LISTEN.set(at);
 }
 
+/// Where the server listens, once it does.
+pub(super) fn listens() -> Option<SocketAddr> {
+    LISTEN.get().copied()
+}
+
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(

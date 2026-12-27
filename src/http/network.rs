@@ -58,11 +58,13 @@ pub(super) async fn load(pool: &PgPool) -> sqlx::Result<()> {
             .collect()
     };
     let networks = Networks::new(named("home"), named("proxy"), &own());
-    let mut now = NETWORKS.write().unwrap_or_else(PoisonError::into_inner);
-    if **now != networks {
-        *now = Arc::new(networks);
+    {
+        let mut now = NETWORKS.write().unwrap_or_else(PoisonError::into_inner);
+        if **now != networks {
+            *now = Arc::new(networks);
+        }
     }
-    Ok(())
+    super::secure::load(pool).await
 }
 
 /// The networks of this computer.

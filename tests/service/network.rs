@@ -438,3 +438,132 @@ async fn an_own_certificate_turns_on_https_at_the_same_port() {
     );
     assert!(secure(server.url("/")).await.is_none());
 }
+
+/// A router that speaks NAT-PMP. It keeps the ports that it was asked for.
+async fn pretend_router() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<(u16, u32)>>>,
+) {
+    let asked = std::sync::Arc::<std::sync::Mutex<Vec<(u16, u32)>>>::default();
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let at = socket.local_addr().unwrap();
+    let list = asked.clone();
+    tokio::spawn(async move {
+        let mut text = [0; 100];
+        while let Ok((_, from)) = socket.recv_from(&mut text).await {
+            let answer = match text[..2] {
+                // It does not know the newer protocol.
+                [2, _] => vec![0, 129, 0, 1, 0, 0, 0, 1],
+                [0, 0] => vec![0, 128, 0, 0, 0, 0, 0, 1, 8, 8, 4, 4],
+                _ => {
+                    let outside = u16::from_be_bytes([text[6], text[7]]);
+                    let seconds = u32::from_be_bytes([text[8], text[9], text[10], text[11]]);
+                    list.lock().unwrap().push((outside, seconds));
+                    [&[0, 130, 0, 0, 0, 0, 0, 1], &text[4..12]].concat()
+                }
+            };
+            let _ = socket.send_to(&answer, from).await;
+        }
+    });
+    (at, asked)
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_port_opens_only_with_https_for_everybody_outside() {
+    const SECURE: &str = "/v1/admin/network/secure";
+    const PORT: &str = "/v1/admin/network/router";
+    let (router, asked) = pretend_router().await;
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.setting("HEYA_TEST_ROUTER", router.to_string());
+    service.cli(&["migrate"]).await;
+    let owner_account = service.create_account("owner", true).await;
+    let viewer = service.create_account("viewer", false).await;
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner_account).await;
+    let viewer = Api::login(&service, &server, &viewer).await;
+    for path in [SECURE, PORT] {
+        viewer.request(Method::GET, path, None, 403).await;
+    }
+    let open = json!({"enabled":true,"outside_port":443,"inside_address":"192.168.1.10","inside_port":3070});
+    let required = json!({"secure":"required"});
+
+    // Nothing opens, and nobody is locked out, without a certificate.
+    let problem = owner
+        .request(Method::PUT, SECURE, Some(&required), 409)
+        .await;
+    assert_eq!(problem["code"], "https_missing");
+    let problem = owner.request(Method::PUT, PORT, Some(&open), 409).await;
+    assert_eq!(problem["code"], "not_ready");
+    assert_eq!(
+        owner.get(PORT).await["missing"],
+        json!(["https", "required"])
+    );
+
+    let made = rcgen::generate_simple_self_signed(["heya.test".to_owned()]).unwrap();
+    let files = json!({"chain":made.cert.pem(),"key":made.signing_key.serialize_pem()});
+    owner
+        .request(
+            Method::PUT,
+            "/v1/admin/network/certificate",
+            Some(&files),
+            200,
+        )
+        .await;
+    let now = owner
+        .request(Method::PUT, SECURE, Some(&required), 200)
+        .await;
+    assert_eq!(now, json!({"secure":"required","possible":true,"you":true}));
+
+    // Somebody whom an unknown proxy passes on over HTTP counts as outside.
+    let outside = async |scheme: &str, path: &str| {
+        let ask = reqwest::Client::new()
+            .get(server.url(path))
+            .header("x-forwarded-for", "8.8.8.8")
+            .header("x-forwarded-proto", scheme);
+        ask.send().await.unwrap().status().as_u16()
+    };
+    assert_eq!(outside("http", "/v1/server/addresses").await, 403);
+    assert_eq!(outside("https", "/v1/server/addresses").await, 401);
+    assert_eq!(outside("http", "/health/live").await, 200);
+    // At home everything goes on.
+    owner.get(SECURE).await;
+
+    let wrong = json!({"enabled":true,"outside_port":22,"inside_address":null,"inside_port":null});
+    let problem = owner.request(Method::PUT, PORT, Some(&wrong), 400).await;
+    assert_eq!(problem["code"], "invalid_port");
+    assert!(asked.lock().unwrap().is_empty());
+    owner.request(Method::PUT, PORT, Some(&open), 200).await;
+    let until = async |done: &dyn Fn(&Value) -> bool| {
+        for _ in 0..100 {
+            let now = owner.get(PORT).await;
+            if done(&now) {
+                return now;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("the port did not change: {}", owner.get(PORT).await);
+    };
+    let now = until(&|now| !now["open"].is_null()).await;
+    assert_eq!(now["open"]["way"], "nat_pmp");
+    assert_eq!(now["open"]["port"], 443);
+    assert_eq!(now["open"]["address"], "8.8.4.4");
+    assert_eq!(now["problem"], Value::Null);
+    assert_eq!(*asked.lock().unwrap(), [(443, 3600)]);
+
+    // Without HTTPS for everybody the port closes by itself.
+    let off = json!({"secure":"off"});
+    owner.request(Method::PUT, SECURE, Some(&off), 200).await;
+    let now = until(&|now| now["open"].is_null()).await;
+    assert_eq!(now["missing"], json!(["required"]));
+    assert_eq!(asked.lock().unwrap().last(), Some(&(0, 0)));
+    let kept: Option<String> = sqlx::query_scalar("SELECT made_way FROM router_port")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(kept, None);
+}

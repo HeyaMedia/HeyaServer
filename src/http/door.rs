@@ -58,6 +58,14 @@ pub(super) fn use_config(config: Option<ServerConfig>) {
     *CONFIG.write().unwrap_or_else(PoisonError::into_inner) = config.map(Arc::new);
 }
 
+/// The server has a certificate that it can use.
+pub(super) fn has_tls() -> bool {
+    CONFIG
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+}
+
 /// Who is at the other end, and whether the connection has TLS.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Visitor {

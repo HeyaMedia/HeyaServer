@@ -1,4 +1,8 @@
-use std::io::{self, BufRead};
+use std::{
+    collections::BTreeMap,
+    io::{self, BufRead},
+    sync::{Mutex, PoisonError},
+};
 
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
@@ -305,6 +309,40 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// Whether an administrator still has the password that everybody would try
+/// first: `admin` or the username.
+pub(crate) async fn guessable_admin(pool: &PgPool) -> Result<bool> {
+    // One look at a password takes much work, so its answer is kept.
+    static KNOWN: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+    let admins: Vec<(String, String)> = sqlx::query_as(
+        "SELECT username,password_hash FROM accounts WHERE is_admin AND NOT disabled",
+    )
+    .fetch_all(pool)
+    .await?;
+    let guessed = tokio::task::spawn_blocking(move || {
+        let known = std::mem::take(&mut *KNOWN.lock().unwrap_or_else(PoisonError::into_inner));
+        let now: BTreeMap<String, bool> = admins
+            .into_iter()
+            .map(|(name, encoded)| {
+                let guessed = known.get(&encoded).copied().unwrap_or_else(|| {
+                    PasswordHash::new(&encoded).is_ok_and(|parsed| {
+                        ["admin", name.as_str()].iter().any(|guess| {
+                            Argon2::default()
+                                .verify_password(guess.as_bytes(), &parsed)
+                                .is_ok()
+                        })
+                    })
+                });
+                (encoded, guessed)
+            })
+            .collect();
+        let guessed = now.values().any(|guessed| *guessed);
+        *KNOWN.lock().unwrap_or_else(PoisonError::into_inner) = now;
+        guessed
+    });
+    Ok(guessed.await?)
 }
 
 /// Change an account's own password and end its other sign-ins, and its API

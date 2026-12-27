@@ -94,14 +94,18 @@ pub(super) async fn enabled(pool: &PgPool) -> sqlx::Result<bool> {
 
 /// What to announce: a port, and an address when it is not all of this computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Target {
-    ip: Option<IpAddr>,
-    port: u16,
+pub(super) struct Target {
+    pub(super) ip: Option<IpAddr>,
+    pub(super) port: u16,
 }
 
 /// A container sees addresses that nobody else reaches. There only one that an
 /// administrator added for home counts.
-fn target(listen: SocketAddr, own: &[Address], contained: bool) -> Result<Target, HomeSearch> {
+pub(super) fn target(
+    listen: SocketAddr,
+    own: &[Address],
+    contained: bool,
+) -> Result<Target, HomeSearch> {
     if listen.ip().is_loopback() {
         return Err(HomeSearch::OnlyHere);
     }

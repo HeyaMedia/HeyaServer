@@ -17,9 +17,11 @@ mod network;
 pub(crate) use metadata::{accept_sure, remember_rule, sort_reviews};
 pub(crate) use system::measure_folders;
 mod operations;
+mod router;
 pub(crate) use libraries::latest_scans;
 pub(crate) use operations::queue_states;
 mod sample;
+mod secure;
 mod short_songs;
 mod subtitles;
 mod support;
@@ -209,6 +211,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
                     "key_mismatch",
                     "certificate_expired",
                 ]
+            } else if id == "adminSetRouterPort" {
+                &["invalid_input", "invalid_port", "invalid_address"]
             } else if id == "adminTryPort" {
                 &["invalid_input", "invalid_port"]
             } else if id == "adminSetServerAddresses" {
@@ -284,6 +288,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
         "adminVacuumDatabase" => &["vacuum_running"],
         "adminTryPort" => &["check_running", "offline"],
         "adminSetNetwork" | "adminSetServerAddresses" => &["changed_meanwhile"],
+        "adminSetSecureConnections" => &["https_missing", "you_use_http"],
+        "adminSetRouterPort" => &["not_ready"],
         "adminJobAction" => &["run_schedule_again", "not_retryable", "job_finalized"],
         _ => &[],
     };
@@ -348,6 +354,8 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(network::routes())
         .merge(addresses::routes())
         .merge(certificate::routes())
+        .merge(secure::routes())
+        .merge(router::routes())
         .merge(system::routes())
         .merge(translation::routes());
     #[cfg(unix)]

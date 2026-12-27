@@ -38,7 +38,10 @@ mod players;
 mod profile;
 mod reach;
 mod rooms;
+mod router;
+pub(crate) use router::follow as follow_router;
 pub(crate) mod say;
+mod secure;
 mod server;
 pub(crate) use playback::recall_all as recall_playbacks;
 pub(crate) use rooms::keep_rooms;
@@ -198,6 +201,7 @@ pub fn router(pool: PgPool, web: Option<Web>) -> Router {
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             events::note_changes(told.clone(), request, next)
         }))
+        .layer(middleware::from_fn(secure::guard))
         .layer(middleware::from_fn(access_log))
         .layer(compression::layer())
 }
