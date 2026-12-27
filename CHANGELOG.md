@@ -8,7 +8,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Added
 
 - The radio host talks like a person. It tells a short story in up to 20 seconds, such as how a band met, a new album that is coming or what two songs have in common. It does not repeat itself within ten breaks. There are five characters: Easy-going, Cheeky, Late night, Big energy and Just the facts.
-- The radio host can mention the weather of a town that the person picks, at most once an hour. It comes from Open-Meteo, which gets only the rough place. No town is chosen at first.
+- The radio host can mention the weather of a town that the person picks, at most once an hour. It comes from Open-Meteo, which gets what is typed in the search for a town, and the rough place. No town is chosen at first.
 - Each voice of the radio host can be heard in each character, also before the host is turned on. The server keeps every sample, so each is paid for once.
 - The server lists the AI models that the key can use, with their prices, and says when the provider shuts one down. Each feature has a test that tells what it cost.
 
