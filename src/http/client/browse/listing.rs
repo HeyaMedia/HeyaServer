@@ -768,6 +768,13 @@ impl Page {
             {
                 return Ok((ids, None, None, None, true));
             }
+            if let (["artist"], "added", Direction::Desc, None, true) =
+                (selected.as_slice(), sort, order, f.after, whole)
+                && let Some(ids) =
+                    home::arrived_artists(pool, libs, &f.copies, f.offset, limit).await?
+            {
+                return Ok((ids, None, None, None, true));
+            }
             let rows: LibraryRows = if f.filters.is_some() {
                 let mut tx = filters::transaction(pool).await?;
                 if totals_only && music == Some("track") {

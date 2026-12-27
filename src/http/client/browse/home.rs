@@ -208,6 +208,39 @@ pub(super) fn arrival_key(sql: &mut QueryBuilder<Postgres>, order: Direction, hi
     .push(" ELSE b.added_at END");
 }
 
+/// The artists from `offset`, one more than `limit`, in the order of
+/// `arrival_key` from the newest, read from the albums at once and not for each
+/// artist. `None` when the artists with albums end before that.
+pub(super) async fn arrived_artists(
+    pool: &PgPool,
+    libs: &[Uuid],
+    copies: &copies::Copies,
+    offset: u32,
+    limit: u32,
+) -> sqlx::Result<Option<Vec<Uuid>>> {
+    let mut sql = QueryBuilder::new(
+        "SELECT n.id FROM (SELECT * FROM (
+            SELECT e.parent_id AS id,max(e.added_at) AS at FROM entities e
+            WHERE e.kind='album' AND e.available AND e.library_id=ANY(",
+    );
+    sql.push_bind(libs.to_vec())
+        .push(") AND e.id NOT IN (SELECT unnest(")
+        .push_bind(copies.hidden())
+        .push("::uuid[])) GROUP BY e.parent_id) a WHERE id NOT IN (SELECT unnest(")
+        .push_bind(copies.hidden())
+        .push(
+            "::uuid[])) ORDER BY at DESC,id DESC OFFSET 0) n
+             CROSS JOIN LATERAL (SELECT FROM entities b",
+        );
+    scope(&mut sql, libs, &["artist"], copies);
+    sql.push(" AND b.id=n.id OFFSET 0) b ORDER BY n.at DESC,n.id DESC LIMIT ")
+        .push_bind(i64::from(limit) + 1)
+        .push(" OFFSET ")
+        .push_bind(i64::from(offset));
+    let ids: Vec<Uuid> = sql.build_query_scalar().fetch_all(pool).await?;
+    Ok((ids.len() > limit as usize).then_some(ids))
+}
+
 /// Unstarted movies and shows that match the account's recent genres, after
 /// their count. Without a match the list is empty: Home has its own rated row.
 async fn for_you(

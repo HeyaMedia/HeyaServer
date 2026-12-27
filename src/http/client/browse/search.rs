@@ -503,6 +503,8 @@ impl Query<'_> {
                 &["artist", "album"],
                 &self.request.copies,
             );
+            // The index `entities_music_words` names the two kinds.
+            sql.push(" AND b.kind IN ('artist','album')");
             self.match_terms(sql);
             sql.push("), ");
         }

@@ -1007,11 +1007,21 @@ mod album_plays_tests {
                 .expect("a page")
         };
         assert_eq!(page("track", 1).await, Some(ids(&["3", "1"]).await?));
-        assert_eq!(page("track", 2).await, None);
+        // Then come the songs without plays, the newest first.
+        assert_eq!(page("track", 2).await, Some(ids(&["3", "1", "2"]).await?));
+        assert_eq!(
+            page("track", 9).await,
+            Some(ids(&["3", "1", "2", "4"]).await?)
+        );
+        let after = by_plays::page(&pool, me, &libs, "track", &copies, 2, 2).await;
+        assert_eq!(after.ok(), Some(None));
+        let arrived = async |limit| home::arrived_artists(&pool, &libs, &copies, 0, limit).await;
+        assert_eq!(arrived(0).await?, Some(ids(&["artist"]).await?));
+        assert_eq!(arrived(1).await?, None);
         assert_eq!(page("album", 1).await, Some(ids(&["b", "a"]).await?));
         assert_eq!(page("artist", 0).await, Some(ids(&["artist"]).await?));
         let elsewhere = by_plays::page(&pool, me, &[me], "track", &copies, 0, 0).await;
-        assert_eq!(elsewhere.ok(), Some(None));
+        assert_eq!(elsewhere.ok(), Some(Some(Vec::new())));
 
         // Today's date in an earlier year comes before the day in another month.
         run(
