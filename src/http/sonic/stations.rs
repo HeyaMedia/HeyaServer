@@ -1,14 +1,20 @@
 mod builder;
 mod seeds;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use rand_core::{OsRng, RngCore};
 use sqlx::PgConnection;
 
 use super::*;
 
+pub(super) use seeds::{MusicLabelKind, genre_tracks, item_tracks, label_key, labels};
+
 const MAX_QUEUE: usize = 100;
+/// More than the longest queue: copies and played songs fall out.
+const DRAWN: usize = 400;
+/// How many decades a time travel tries for a full queue.
+const JOURNEYS: usize = 3;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -115,7 +121,7 @@ async fn station_queue(
     let mut tx = snapshot(&pool).await?;
     let ids = match input.station {
         LibraryStation::Library | LibraryStation::DeepCuts => {
-            let ids = sample(&mut tx, session.user, "track", 16, true).await?;
+            let ids = draw::titles(&mut tx, session.user, "track", DRAWN, draw::chance()).await?;
             let eligible = mixes::tracks(&mut tx, session.user, &ids).await?;
             mixes::sample_queue(eligible, limit, input.station == LibraryStation::DeepCuts)
         }
@@ -128,121 +134,93 @@ async fn station_queue(
     Ok(Json(ids))
 }
 
-/// Seek into each granted library's title index. Include the start of the index
-/// for small catalogs and titles that sort before letters. A second seek inside
-/// each letter varies the pool without sorting or counting a whole library.
-async fn sample(
-    conn: &mut PgConnection,
-    user: Uuid,
-    kind: &str,
-    width: i64,
-    random: bool,
-) -> Result<Vec<Uuid>, ApiError> {
-    let mut pivots: Vec<_> = ["", "0", "α", "а", "א", "ا", "ก", "あ", "中", "가"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    for first in b'a'..=b'z' {
-        pivots.push(char::from(first).to_string());
-        if random {
-            let second = b'a' + (OsRng.next_u32() % 26) as u8;
-            pivots.push(format!("{}{}", char::from(first), char::from(second)));
-        }
-    }
-    Ok(sqlx::query_scalar(
-        "WITH music AS MATERIALIZED (
-             SELECT g.library_id FROM library_access g JOIN libraries l ON l.id = g.library_id
-             WHERE g.account_id = $1 AND l.kind = 'music' AND l.removed_at IS NULL
-         ) SELECT DISTINCT candidate.id FROM music
-         CROSS JOIN unnest($3::text[]) pivot(title)
-         CROSS JOIN LATERAL (
-             SELECT e.id FROM entities e WHERE e.library_id = music.library_id
-               AND e.kind = $2 AND e.available AND e.sort_title >= pivot.title
-             ORDER BY e.sort_title, e.id LIMIT $4
-         ) candidate",
-    )
-    .bind(user)
-    .bind(kind)
-    .bind(pivots)
-    .bind(width)
-    .fetch_all(conn)
-    .await?)
-}
-
+/// Songs of one decade. Without a wish, of any that has enough of them.
 async fn time_travel(
     conn: &mut PgConnection,
     user: Uuid,
     decade: Option<i32>,
     limit: usize,
 ) -> Result<Vec<Uuid>, ApiError> {
-    let ids: Vec<Uuid> = if let Some(decade) = decade {
-        sqlx::query_scalar(
-            "WITH music AS MATERIALIZED (
-                 SELECT g.library_id FROM library_access g JOIN libraries l ON l.id = g.library_id
-                 WHERE g.account_id = $1 AND l.kind = 'music' AND l.removed_at IS NULL
-             ), dated AS MATERIALIZED (
-                 SELECT e.id, kind FROM music
-                 CROSS JOIN generate_series($2::integer, $2 + 9) release(year)
-                 CROSS JOIN (VALUES ('track', 64), ('album', 8)) sample(kind, width)
-                 CROSS JOIN LATERAL (
-                     SELECT e.id FROM entities e WHERE e.library_id = music.library_id AND e.available
-                       AND e.kind = sample.kind AND e.year = release.year
-                     ORDER BY e.id LIMIT sample.width
-                 ) e
-             ) SELECT id FROM dated WHERE kind = 'track'
-             UNION SELECT t.id FROM dated a CROSS JOIN LATERAL (
-                 SELECT id FROM entities WHERE parent_id = a.id AND kind = 'track' AND available
-                 ORDER BY id LIMIT 16
-             ) t WHERE a.kind = 'album'",
-        )
-        .bind(user)
-        .bind(decade)
-        .fetch_all(&mut *conn)
-        .await?
-    } else {
-        let mut ids = sample(conn, user, "track", 16, true).await?;
-        // Include releases with dated tracks even when their titles fall outside the sample.
-        ids.extend(sqlx::query_scalar::<_, Uuid>(
-            "SELECT e.id FROM library_access g JOIN libraries l ON l.id = g.library_id
-             CROSS JOIN (VALUES ('track'), ('album')) k(kind)
-             CROSS JOIN LATERAL (
-                 SELECT id FROM entities WHERE library_id = l.id AND kind = k.kind AND available
-                   AND year BETWEEN 1000 AND 9999 ORDER BY year DESC NULLS LAST, id LIMIT 64
-             ) x CROSS JOIN LATERAL (
-                 SELECT x.id WHERE k.kind = 'track'
-                 UNION ALL (SELECT id FROM entities WHERE parent_id = x.id AND kind = 'track' AND available
-                     AND k.kind = 'album' ORDER BY id LIMIT 4)
-             ) e WHERE g.account_id = $1 AND l.kind = 'music' AND l.removed_at IS NULL",
-        ).bind(user).fetch_all(&mut *conn).await?);
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    };
-    let eligible = mixes::tracks(conn, user, &ids).await?;
-    let playable: Vec<_> = eligible.iter().map(|track| track.id).collect();
-    let years = mixes::years(conn, &playable).await?;
-    let mut by_decade = BTreeMap::<i32, HashSet<Uuid>>::new();
-    for (id, year) in years {
-        by_decade.entry(year / 10 * 10).or_default().insert(id);
+    if let Some(decade) = decade {
+        return of_decade(conn, user, decade, limit).await;
     }
-    let choices = by_decade.len();
-    let chosen = match decade {
-        Some(year) => by_decade.remove(&year),
-        None if choices == 0 => None,
-        None => by_decade
-            .into_values()
-            .nth(OsRng.next_u32() as usize % choices),
-    };
-    Ok(chosen.map_or_else(Vec::new, |ids| {
-        mixes::sample_queue(
-            eligible
-                .into_iter()
-                .filter(|track| ids.contains(&track.id))
-                .collect(),
-            limit,
-            false,
-        )
-    }))
+    // Copies and files that cannot play fall out, so twice as many are enough.
+    let enough = limit as i64 * 2;
+    let mut decades: Vec<(i32, i64)> = sqlx::query_as(
+        "WITH music AS MATERIALIZED (
+             SELECT g.library_id FROM library_access g JOIN libraries l ON l.id=g.library_id
+             WHERE g.account_id=$1 AND l.kind='music' AND l.removed_at IS NULL
+         ), years AS (
+             SELECT min(y.first) AS first,max(y.last) AS last FROM music m CROSS JOIN LATERAL (
+                 SELECT (SELECT year FROM entities WHERE library_id=m.library_id AND kind=k.kind AND available
+                             AND year BETWEEN 1000 AND 9999 ORDER BY year LIMIT 1) AS first,
+                        (SELECT year FROM entities WHERE library_id=m.library_id AND kind=k.kind AND available
+                             AND year BETWEEN 1000 AND 9999 ORDER BY year DESC LIMIT 1) AS last
+                 FROM (VALUES ('track'),('album')) k(kind)
+             ) y
+         ), counted AS (
+             SELECT d.year,(SELECT count(*) FROM (
+                 SELECT FROM music m CROSS JOIN LATERAL (
+                     SELECT FROM entities WHERE library_id=m.library_id AND kind='track' AND available
+                       AND year BETWEEN d.year AND d.year+9 LIMIT $2
+                 ) t LIMIT $2
+             ) x)+(SELECT count(*) FROM (
+                 SELECT FROM music m JOIN entities a ON a.library_id=m.library_id AND a.kind='album'
+                     AND a.available AND a.year BETWEEN d.year AND d.year+9
+                 JOIN entities t ON t.parent_id=a.id AND t.kind='track' AND t.available AND t.year IS NULL
+                 LIMIT $2
+             ) x) AS songs
+             FROM years,generate_series(years.first/10*10,years.last,10) d(year)
+         ) SELECT year,songs FROM counted WHERE songs>0",
+    )
+    .bind(user)
+    .bind(enough)
+    .fetch_all(&mut *conn)
+    .await?;
+    decades.sort_by_cached_key(|(_, songs)| {
+        (std::cmp::Reverse((*songs).min(enough)), OsRng.next_u32())
+    });
+    let mut best = Vec::new();
+    for (decade, _) in decades.into_iter().take(JOURNEYS) {
+        let queue = of_decade(conn, user, decade, limit).await?;
+        if queue.len() > best.len() {
+            best = queue;
+        }
+        if best.len() >= limit {
+            break;
+        }
+    }
+    Ok(best)
+}
+
+async fn of_decade(
+    conn: &mut PgConnection,
+    user: Uuid,
+    decade: i32,
+    limit: usize,
+) -> Result<Vec<Uuid>, ApiError> {
+    // A song has the year of its album when it has none. Its own year wins.
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "WITH music AS MATERIALIZED (
+             SELECT g.library_id FROM library_access g JOIN libraries l ON l.id=g.library_id
+             WHERE g.account_id=$1 AND l.kind='music' AND l.removed_at IS NULL
+         ), songs AS (
+             SELECT e.id FROM music m JOIN entities e ON e.library_id=m.library_id AND e.kind='track'
+               AND e.available AND e.year BETWEEN $2 AND $2+9
+             UNION ALL
+             SELECT t.id FROM music m JOIN entities a ON a.library_id=m.library_id AND a.kind='album'
+               AND a.available AND a.year BETWEEN $2 AND $2+9
+             JOIN entities t ON t.parent_id=a.id AND t.kind='track' AND t.available AND t.year IS NULL
+         ) SELECT id FROM songs ORDER BY uuid_hash_extended(id,$3) LIMIT $4",
+    )
+    .bind(user)
+    .bind(decade)
+    .bind(draw::chance() as i64)
+    .bind(DRAWN as i64)
+    .fetch_all(&mut *conn)
+    .await?;
+    let eligible = mixes::tracks(conn, user, &ids).await?;
+    Ok(mixes::sample_queue(eligible, limit, false))
 }
 
 async fn random_albums(
@@ -250,7 +228,7 @@ async fn random_albums(
     user: Uuid,
     limit: usize,
 ) -> Result<Vec<Uuid>, ApiError> {
-    let albums = sample(conn, user, "album", 8, true).await?;
+    let albums = draw::titles(conn, user, "album", 128, draw::chance()).await?;
     let groups: Vec<Vec<Uuid>> = sqlx::query_scalar(
         "WITH shuffled AS MATERIALIZED (
              SELECT id, random() AS position FROM unnest($1::uuid[]) a(id) ORDER BY position LIMIT 128

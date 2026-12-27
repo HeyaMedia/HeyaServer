@@ -77,7 +77,13 @@ pub(in crate::http) async fn dj_picks(
                 None => None,
             };
             excluded.extend(toward.iter().map(|seed| seed.id));
-            voyage(&mut tx, user, &seed, toward.as_ref(), &excluded, limit).await?
+            let start = draw::around(&mut tx, user, &seed).await?.center;
+            let end = match &toward {
+                Some(seed) => draw::around(&mut tx, user, seed).await?.center,
+                None => None,
+            };
+            let ends = (start, toward.is_some().then_some(end));
+            voyage(&mut tx, user, &seed, ends, &excluded, limit).await?
         }
         dj => {
             let ranked = rank(&mut tx, user, dj, &seed, &excluded).await?;
@@ -133,13 +139,18 @@ async fn rank(
     seed: &search::Seed,
     excluded: &[Uuid],
 ) -> Result<Vec<(Track, f32)>, ApiError> {
-    let center = search::seed_center(conn, seed).await?;
+    let around = draw::around(conn, user, seed).await?;
+    let center = around.center;
     if dj == GuestDj::Echo {
         let artist = mixes::tracks(conn, user, &[seed.id])
             .await?
             .first()
             .map(|track| track.artist);
-        let (scores, _) = mixes::neighbor_scores(conn, user, center.as_deref(), excluded).await?;
+        let (mut scores, _) =
+            mixes::neighbor_scores(conn, user, center.as_deref(), excluded).await?;
+        for (track, score) in around.kin {
+            scores.entry(track.id).or_insert(score);
+        }
         let ids: Vec<_> = scores.keys().copied().collect();
         return Ok(mixes::tracks(conn, user, &ids)
             .await?
@@ -250,7 +261,10 @@ pub(super) async fn journey(
     if ends.len() != 2 || !ends.iter().all(|song| blocked.reserve(song)) {
         return Ok(Vec::new());
     }
-    let mut middle = voyage(conn, user, &first, Some(&last), &[from, to], limit - 2).await?;
+    let start = search::seed_center(conn, &first).await?;
+    let end = search::seed_center(conn, &last).await?;
+    let sounds = (start, Some(end));
+    let mut middle = voyage(conn, user, &first, sounds, &[from, to], limit - 2).await?;
     if !middle.is_empty() {
         middle.insert(0, from);
         middle.push(to);
@@ -259,20 +273,20 @@ pub(super) async fn journey(
 }
 
 /// Walk between two sounds in even steps. Without a destination, end on a calm
-/// song near the seed.
+/// song near the seed. A sound that is not known ends the walk before it begins.
 async fn voyage(
     conn: &mut PgConnection,
     user: Uuid,
     seed: &search::Seed,
-    toward: Option<&search::Seed>,
+    (start, toward): (Option<Vec<f32>>, Option<Option<Vec<f32>>>),
     excluded: &[Uuid],
     limit: usize,
 ) -> Result<Vec<Uuid>, ApiError> {
-    let Some(start) = search::seed_center(conn, seed).await? else {
+    let Some(start) = start else {
         return Ok(Vec::new());
     };
     let (end, calm) = match toward {
-        Some(seed) => (search::seed_center(conn, seed).await?, None),
+        Some(end) => (end, None),
         None => match calm(conn, user, &start, excluded).await? {
             Some((id, sound)) => (Some(sound), Some(id)),
             None => (None, None),

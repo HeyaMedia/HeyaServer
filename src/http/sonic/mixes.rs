@@ -685,8 +685,18 @@ pub(super) async fn rank(
     seed: Option<&search::Seed>,
 ) -> Result<(Vec<(Track, f32)>, bool), ApiError> {
     let mut approximate = seed.is_none_or(|s| s.kind != search::Kind::Track);
+    let mut kin = HashMap::new();
     let (direct, center) = if let Some(seed) = seed {
-        (Vec::new(), search::seed_center(conn, seed).await?)
+        let around = super::draw::around(conn, user, seed).await?;
+        approximate |= !around.own;
+        let mut songs = Vec::new();
+        for (track, score) in around.kin {
+            if track.id != seed.id {
+                kin.insert(track.id, score);
+                songs.push(track);
+            }
+        }
+        (songs, around.center)
     } else {
         let direct = evidence(conn, user, mix).await?;
         let center = if matches!(mix, Mix::Daily | Mix::Discovery) {
@@ -729,7 +739,10 @@ pub(super) async fn rank(
     let ranked = candidates
         .into_values()
         .filter_map(|track| {
-            let nearby = scores.get(&track.id).copied().unwrap_or_default();
+            let nearby = [&scores, &kin]
+                .into_iter()
+                .filter_map(|scores| scores.get(&track.id).copied())
+                .fold(0.0, f32::max);
             let score = match mix {
                 Mix::Daily => track.taste() + nearby,
                 Mix::Favorites if track.positive() => track.taste(),

@@ -23,6 +23,7 @@ pub(super) enum Kind {
     Artist,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Seed {
     pub id: Uuid,
     pub kind: Kind,
@@ -49,6 +50,33 @@ pub(super) async fn seed(conn: &mut PgConnection, user: Uuid, id: Uuid) -> Resul
     Ok(Seed { id, kind, library })
 }
 
+/// The album of a song, or the artist of an album. Compilations have no artist:
+/// what "Various Artists" sounds like says nothing about one of them.
+pub(super) async fn parent(conn: &mut PgConnection, seed: &Seed) -> Result<Option<Seed>, ApiError> {
+    let kind = match seed.kind {
+        Kind::Track => Kind::Album,
+        Kind::Album => Kind::Artist,
+        Kind::Artist => return Ok(None),
+    };
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT p.id FROM entities e JOIN entities p ON p.id = e.parent_id WHERE e.id = $1
+           AND NOT (p.kind = 'artist' AND (
+               lower(p.title) IN ('various artists', '[unknown]') OR EXISTS (
+                   SELECT FROM entities_details d WHERE d.entity_id = p.id AND d.key = 'musicbrainz'
+                     AND lower(d.value) IN ('89ad4ac3-39f7-470e-963a-56509c546377',
+                                            '125ec42a-7229-4250-afc5-e057484327fe'))))",
+    )
+    .bind(seed.id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(id.map(|id| Seed {
+        id,
+        kind,
+        library: seed.library,
+    }))
+}
+
+/// The sound of the seed itself. See `draw::around` for one without analysis.
 pub(super) async fn seed_center(
     conn: &mut PgConnection,
     seed: &Seed,
@@ -318,10 +346,14 @@ pub(super) async fn similar(
     conn: &mut PgConnection,
     seed: &Seed,
     vector: &[f32],
+    own: bool,
     neighbors: Vec<Neighbor>,
 ) -> Result<Vec<SimilarItem>, ApiError> {
-    let approximate = seed.kind != Kind::Track || neighbors.iter().any(|row| row.approximate);
-    let reason = if seed.kind == Kind::Track {
+    let approximate =
+        !own || seed.kind != Kind::Track || neighbors.iter().any(|row| row.approximate);
+    let reason = if !own {
+        "Similar to the music around it"
+    } else if seed.kind == Kind::Track {
         "Similar sound"
     } else {
         "Similar sound across sampled tracks"

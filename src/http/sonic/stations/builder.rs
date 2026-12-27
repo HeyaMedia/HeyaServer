@@ -162,12 +162,7 @@ impl Offer {
 
 /// A stable value from 0 to `SPREAD` for one song and shuffle seed.
 fn jitter(shuffle: u32, id: Uuid) -> f32 {
-    let (high, low) = id.as_u64_pair();
-    let mut x = high ^ low.rotate_left(31) ^ u64::from(shuffle).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^= x >> 31;
-    (x >> 40) as f32 / (1u32 << 24) as f32 * SPREAD
+    draw::part(u64::from(shuffle), id) * SPREAD
 }
 
 fn valid(input: &MixPreviewRequest) -> bool {
@@ -198,6 +193,7 @@ pub(super) async fn preview(
     }
     let _slot = search_slot()?;
     let user = session.user;
+    let order = u64::from(input.shuffle_seed);
     // Every item seed must be visible before any work starts.
     let mut resolved = Vec::with_capacity(input.seeds.len());
     {
@@ -247,9 +243,9 @@ pub(super) async fn preview(
     for ((seed, item), sound) in input.seeds.iter().zip(&resolved).zip(sounds) {
         let offer = match (seed, item) {
             (PreviewSeed::Genre { value }, _) => {
-                genre_offer(&mut tx, user, value.trim(), target).await?
+                genre_offer(&mut tx, user, value.trim(), target, order).await?
             }
-            (_, Some(item)) => item_offer(&mut tx, user, item, sound, target).await?,
+            (_, Some(item)) => item_offer(&mut tx, user, item, sound, target, order).await?,
             _ => Offer::default(),
         };
         offers.push(offer);
@@ -490,6 +486,7 @@ async fn item_offer(
     seed: &search::Seed,
     sound: Option<HashMap<Uuid, f32>>,
     target: usize,
+    order: u64,
 ) -> Result<Offer, ApiError> {
     let own = match seed.kind {
         search::Kind::Track => vec![seed.id],
@@ -536,9 +533,9 @@ async fn item_offer(
     genres.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
     let mut shared = HashMap::<Uuid, u8>::new();
     for (key, (_, name)) in genres.into_iter().take(3) {
-        let mut ids = genre_tracks(conn, user, &key, GENRE_MATCHES).await?;
+        let mut ids = genre_tracks(conn, user, &key, GENRE_MATCHES, order).await?;
         if name != key {
-            ids.extend(genre_tracks(conn, user, &name, GENRE_MATCHES).await?);
+            ids.extend(genre_tracks(conn, user, &name, GENRE_MATCHES, order).await?);
             ids.sort_unstable();
             ids.dedup();
         }
@@ -590,18 +587,18 @@ async fn genre_offer(
     user: Uuid,
     value: &str,
     target: usize,
+    order: u64,
 ) -> Result<Offer, ApiError> {
     let key = label_key(value);
-    let mut ids = genre_tracks(conn, user, &key, GENRE_MATCHES).await?;
+    let mut ids = genre_tracks(conn, user, &key, GENRE_MATCHES, order).await?;
     if value != key {
-        ids.extend(genre_tracks(conn, user, value, GENRE_MATCHES).await?);
+        ids.extend(genre_tracks(conn, user, value, GENRE_MATCHES, order).await?);
     }
     ids.sort_unstable();
     ids.dedup();
     // The genre index holds catalog genres. File tags need a look at each song.
     if ids.len() < FEW_IN_GENRE {
-        let mut sampled = sample(conn, user, "track", 24, false).await?;
-        sampled.sort_unstable();
+        let sampled = draw::titles(conn, user, "track", 800, order).await?;
         let sampled = mixes::tracks(conn, user, &sampled).await?;
         ids.extend(
             labels(conn, &sampled, Some(MusicLabelKind::Genre))

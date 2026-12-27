@@ -2,6 +2,7 @@
 pub(in crate::http) mod taste;
 mod discovery;
 mod dj;
+mod draw;
 mod lists;
 mod made;
 mod mixes;
@@ -321,11 +322,12 @@ async fn nearest(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<SimilarItem>
     let _slot = search_slot()?;
     let mut tx = snapshot(pool).await?;
     let seed = search::seed(&mut tx, user, id).await?;
-    let vector = search::seed_center(&mut tx, &seed)
-        .await?
-        .ok_or_else(hidden)?;
+    let around = draw::around(&mut tx, user, &seed).await?;
+    let Some(vector) = around.center else {
+        return Ok(Vec::new());
+    };
     let rows = search::neighbors(&mut tx, user, &vector).await?;
-    let mut results = search::similar(&mut tx, &seed, &vector, rows).await?;
+    let mut results = search::similar(&mut tx, &seed, &vector, around.own, rows).await?;
     if seed.kind == search::Kind::Track {
         mixes::unique_neighbors(&mut tx, user, id, &mut results).await?;
     }

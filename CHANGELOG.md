@@ -8,6 +8,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Fixed
 
 - The page of a film or an episode, and Play, no longer wait up to 0.3 seconds for PostgreSQL to plan the question for skip marks.
+- Mood and style mixes, Library radio, Deep cuts, Time travel and random albums draw from the whole library. They took the same songs from the start of the alphabet.
+- Radio, similar music and the Echo, Flow and Voyage DJs work for a song without music analysis. The songs of its album, its artist or its genres stand in.
+- Time travel picks a decade that has enough songs.
+- A style mix accepts the name the analysis uses, such as `Electronic---Trance`.
 
 ### Changed
 

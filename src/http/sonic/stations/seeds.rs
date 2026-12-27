@@ -1,19 +1,22 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use super::*;
 
 const MAX_LABEL_BYTES: usize = 200;
+/// Songs of a label that a queue is made from.
+const LABELED: usize = 256;
+const LOOKED_AT: usize = 500;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum MusicLabelKind {
+pub(in super::super) enum MusicLabelKind {
     Genre,
     Mood,
     Style,
 }
 
 impl MusicLabelKind {
-    fn name(self) -> &'static str {
+    pub(in super::super) fn name(self) -> &'static str {
         match self {
             Self::Genre => "genre",
             Self::Mood => "mood",
@@ -94,7 +97,7 @@ pub(super) async fn build_mix(
     Ok(Json(ids))
 }
 
-pub(super) fn label_key(value: &str) -> String {
+pub(in super::super) fn label_key(value: &str) -> String {
     value.trim().to_lowercase()
 }
 
@@ -111,7 +114,7 @@ pub(super) async fn seed_options(
     let q = label_key(q);
     let _slot = search_slot()?;
     let mut tx = snapshot(&pool).await?;
-    let tracks = label_sample(&mut tx, session.user).await?;
+    let tracks = label_sample(&mut tx, session.user, 0).await?;
     let labels = labels(&mut tx, &tracks, Some(input.kind)).await?;
     let mut names = BTreeMap::<String, String>::new();
     for (_, _, name) in labels {
@@ -150,43 +153,27 @@ async fn for_item(
     if seed.kind != kind {
         return Err(hidden());
     }
-    let center = search::seed_center(conn, &seed).await?;
+    let around = draw::around(conn, user, &seed).await?;
+    let complete = !around.kin.is_empty();
+    let center = around.center.as_deref();
     let mut excluded = vec![id];
-    let mut queue =
-        mixes::start_radio(conn, user, center.as_deref(), Vec::new(), &excluded, limit).await?;
+    let mut queue = mixes::start_radio(conn, user, center, around.kin, &excluded, limit).await?;
     if queue.len() == limit {
         return Ok(queue);
     }
     excluded.extend(&queue);
     let source_ids = item_tracks(conn, id, kind).await?;
-    let sources = mixes::tracks(conn, user, &source_ids).await?;
-    let evidence: Vec<_> = if kind == search::Kind::Track {
-        sources.iter().filter(|track| track.id == id).collect()
-    } else {
-        sources.iter().take(32).collect()
-    };
-    let wanted: HashSet<_> = labels(conn, &evidence, None)
+    let mut preferred: Vec<_> = mixes::tracks(conn, user, &source_ids)
         .await?
         .into_iter()
-        .map(|(_, kind, value)| (kind, label_key(&value)))
+        .map(|track| (track, 0.25))
         .collect();
-    let mut preferred: Vec<_> = sources.into_iter().map(|track| (track, 0.25)).collect();
-    if !wanted.is_empty() {
-        let candidates = label_sample(conn, user).await?;
-        let labels = labels(conn, &candidates, None).await?;
-        let mut matches = BTreeMap::<_, BTreeSet<_>>::new();
-        for (track, kind, value) in labels {
-            let item = (kind, label_key(&value));
-            if wanted.contains(&item) {
-                matches.entry(track).or_default().insert(item);
-            }
-        }
-        let source_ids: HashSet<_> = preferred.iter().map(|(track, _)| track.id).collect();
-        preferred.extend(candidates.into_iter().filter_map(|track| {
-            let shared = matches.get(&track.id)?.len();
-            (!source_ids.contains(&track.id))
-                .then_some((track, 1.0 + (shared.min(4) as f32 * 0.25)))
-        }));
+    if !complete {
+        let near = draw::kin(conn, user, &seed, draw::chance()).await?;
+        preferred.extend(
+            near.into_iter()
+                .filter(|(track, _)| !source_ids.contains(&track.id)),
+        );
     }
     let more =
         mixes::start_radio(conn, user, None, preferred, &excluded, limit - queue.len()).await?;
@@ -194,7 +181,7 @@ async fn for_item(
     Ok(queue)
 }
 
-pub(super) async fn item_tracks(
+pub(in super::super) async fn item_tracks(
     conn: &mut PgConnection,
     id: Uuid,
     kind: search::Kind,
@@ -233,53 +220,61 @@ async fn for_label(
     if value.trim().is_empty() || value.len() > MAX_LABEL_BYTES {
         return Err(invalid());
     }
-    let expected = label_key(value);
-    let mut ids = sample(conn, user, "track", 24, false).await?;
-    if kind == MusicLabelKind::Genre {
-        ids.extend(genre_tracks(conn, user, value.trim(), 256).await?);
-        ids.sort_unstable();
-        ids.dedup();
-    }
-    let tracks = mixes::tracks(conn, user, &ids).await?;
-    let matched: HashSet<_> = labels(conn, &tracks, Some(kind))
-        .await?
-        .into_iter()
-        .filter_map(|(id, _, value)| (label_key(&value) == expected).then_some(id))
-        .collect();
-    let preferred: Vec<_> = tracks
-        .into_iter()
-        .filter(|track| matched.contains(&track.id))
-        .map(|track| (track, 1.0))
-        .collect();
-    let files: Vec<_> = preferred.iter().map(|(track, _)| track.file_id).collect();
-    let embeddings: Vec<Vec<f32>> = if files.is_empty() {
-        Vec::new()
+    let order = draw::chance();
+    let expected = draw::style_key(value);
+    let mut scores: HashMap<Uuid, f32> = if kind == MusicLabelKind::Genre {
+        genre_tracks(conn, user, value.trim(), LABELED as i64, order)
+            .await?
+            .into_iter()
+            .map(|id| (id, 0.0))
+            .collect()
     } else {
-        sqlx::query_scalar(
-            "SELECT embedding FROM unnest($1::uuid[]) x(id)
-             JOIN sonic_analysis a ON a.file_id = x.id AND a.model_version = $2
-             WHERE embedding IS NOT NULL ORDER BY a.file_id LIMIT 48",
-        )
-        .bind(files)
-        .bind(VERSION)
-        .fetch_all(&mut *conn)
-        .await?
+        draw::heard(conn, user, Some((kind, value)), LABELED, order)
+            .await?
+            .into_iter()
+            .collect()
     };
-    let center = search::center(embeddings.into_iter().map(|vector| (vector, 1.0)));
+    // Tags of files have no index. A look at random songs finds the common ones.
+    if scores.len() < limit * 2 {
+        let songs = label_sample(conn, user, order).await?;
+        for (id, _, name) in labels(conn, &songs, Some(kind)).await? {
+            if label_key(&name) == expected {
+                scores.entry(id).or_default();
+            }
+        }
+    }
+    let ids: Vec<_> = scores.keys().copied().collect();
+    let preferred: Vec<_> = mixes::tracks(conn, user, &ids)
+        .await?
+        .into_iter()
+        .map(|track| {
+            let score = 1.0 + 0.3 * scores[&track.id] + 0.3 * draw::part(order, track.id);
+            (track, score)
+        })
+        .collect();
+    // Songs that sound alike fill up what the label does not.
+    let center = if preferred.len() < limit * 2 {
+        let files: Vec<_> = preferred.iter().map(|(track, _)| track.file_id).collect();
+        let sounds = mixes::embeddings(conn, &files).await?;
+        search::center(sounds.into_iter().take(48).map(|(_, vector)| (vector, 1.0)))
+    } else {
+        None
+    };
     mixes::start_radio(conn, user, center.as_deref(), preferred, &[], limit).await
 }
 
-/// Exact genre values can also seed a mix outside the title sample.
-pub(super) async fn genre_tracks(
+/// Random songs of the titles that have a genre. One order gives the same ones.
+pub(in super::super) async fn genre_tracks(
     conn: &mut PgConnection,
     user: Uuid,
     genre: &str,
     matches: i64,
+    order: u64,
 ) -> Result<Vec<Uuid>, ApiError> {
     Ok(sqlx::query_scalar(
         "WITH indexed AS MATERIALIZED (
              SELECT entity_id FROM entities_details WHERE key = 'genre' AND value = heya_genre($2)
-               AND octet_length(value) <= 2500 ORDER BY entity_id LIMIT $3
+               AND octet_length(value) <= 2500 ORDER BY uuid_hash_extended(entity_id,$4) LIMIT $3
          ), granted AS MATERIALIZED (
              SELECT e.id, e.kind FROM indexed d JOIN entities e ON e.id = d.entity_id AND e.available
              JOIN library_access g ON g.library_id = e.library_id AND g.account_id = $1
@@ -295,15 +290,24 @@ pub(super) async fn genre_tracks(
              SELECT id FROM entities WHERE parent_id = a.id AND kind = 'track' AND available
              ORDER BY id LIMIT 12
          ) t",
-    ).bind(user).bind(genre).bind(matches).fetch_all(conn).await?)
+    ).bind(user).bind(genre).bind(matches).bind(order as i64).fetch_all(conn).await?)
 }
 
-async fn label_sample(conn: &mut PgConnection, user: Uuid) -> Result<Vec<mixes::Track>, ApiError> {
-    let ids = sample(conn, user, "track", 24, false).await?;
+/// Random songs whose labels are looked at, half of them analyzed.
+async fn label_sample(
+    conn: &mut PgConnection,
+    user: Uuid,
+    order: u64,
+) -> Result<Vec<mixes::Track>, ApiError> {
+    let mut ids = draw::titles(conn, user, "track", LOOKED_AT, order).await?;
+    let heard = draw::heard(conn, user, None, LOOKED_AT, order).await?;
+    ids.extend(heard.into_iter().map(|(id, _)| id));
+    ids.sort_unstable();
+    ids.dedup();
     mixes::tracks(conn, user, &ids).await
 }
 
-pub(super) async fn labels<T: std::borrow::Borrow<mixes::Track>>(
+pub(in super::super) async fn labels<T: std::borrow::Borrow<mixes::Track>>(
     conn: &mut PgConnection,
     items: &[T],
     kind: Option<MusicLabelKind>,

@@ -136,15 +136,15 @@ The optional `limit` defaults to 50 and accepts 1 to 100.
 
 | `station` | Queue content |
 | --- | --- |
-| `library` | Shuffled tracks sampled from the granted music libraries |
-| `deep_cuts` | Sampled tracks played at most twice, with never-played tracks first |
+| `library` | Random tracks from the granted music libraries |
+| `deep_cuts` | Random tracks played at most twice, with never-played tracks first |
 | `time_travel` | Tracks from one decade, using the track's year or the album's year when the track has none |
 | `random_album` | Randomly selected whole albums in disc and track order |
 
-For Time Travel, set `decade` to a decade start such as `1980` or let the server choose among the sampled decades.
+For Time Travel, set `decade` to a decade start such as `1980` or let the server choose a decade with enough songs.
 Random Album skips an album if its tracks cannot all play or fit within the requested limit.
-The server returns fewer tracks or an empty array when the sample lacks eligible music.
-It uses bounded samples from the catalog indexes and checks current grants and file availability when it builds each queue.
+The server returns fewer tracks or an empty array when too little music is eligible.
+It draws from random places in the whole catalog and checks current grants and file availability when it builds each queue.
 
 ### Build a Mix
 
@@ -153,9 +153,13 @@ The item kinds are `artist`, `album`, and `track`. Find their identifiers throug
 For `genre`, `mood`, and `style`, send a `value` in place of `id`, for example `{"seed":{"kind":"genre","value":"Jazz"}}`.
 The response is an ordered array of up to 100 track identifiers, with a default limit of 50.
 
-Item seeds use sonic neighbors when embeddings are available. When those leave space in the queue, the server uses tracks that share metadata tags or belong to the seed's artist or album.
+Item seeds use sonic neighbors. A seed without analysis borrows the sound of its album, then of its artist, then of songs of the same genres.
+The last case also adds random songs of those genres. A seed without genres gets random songs.
+The same order applies to `mix=radio`, similar items and the guest DJs. When neighbors leave space in the queue, the server uses tracks that share metadata tags or belong to the seed's artist or album.
 Track-seeded mixes exclude the seed recording.
-Label seeds use matching catalog tags or analyzed mood and style predictions as anchors, then add sonic neighbors when those anchors have embeddings.
+Mood and style seeds draw from every analyzed song in which the analysis found the label, the surest first. Genre seeds draw from the catalog.
+File tags and sonic neighbors fill up a queue that is still short.
+A style can be written `Electronic / Trance` or `Electronic---Trance`.
 An inaccessible seed item or an item of a different kind returns HTTP 404. A valid seed with no playable matches returns an empty array.
 
 For a Sonic journey, choose two distinct, playable tracks with completed analysis.
@@ -167,7 +171,7 @@ Keep the returned order when resolving the queue.
 Use `GET /v1/music/seeds?kind=genre&q=jaz` to suggest label values.
 The `kind` is required. `q` matches without regard to case and can be omitted to browse labels.
 The response contains strings suitable for `value`. The `limit` defaults to 20 and accepts 1 to 50.
-Suggestions come from a bounded sample of playable tracks in granted libraries, so uncommon labels can be absent.
+Suggestions come from a fixed random sample of playable tracks in granted libraries, so uncommon labels can be absent.
 
 ### Guest DJs
 
@@ -396,8 +400,8 @@ A library scan excludes media with failed probes from the eligible count.
 | Request condition | Response |
 | --- | --- |
 | Unknown or inaccessible media item | HTTP 404 |
-| Similar items seed with no analysis | HTTP 404 |
-| Granted radio seed with no usable analysis | Empty queue |
+| Similar items seed with no analysis of it, its album, its artist or its genres | Empty list |
+| Granted radio seed with no usable analysis | Songs of the same genres, or random songs |
 | Personal mix with insufficient history, feedback, or sonic matches | Empty or shorter queue |
 | Invalid mix, limit, or seed combination | HTTP 400 |
 | All search slots are busy | HTTP 429 |

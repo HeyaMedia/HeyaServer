@@ -522,15 +522,10 @@ async fn run(pg: Postgres, count: i64) {
     ] {
         viewer.request(Method::GET, &shared(ids), None, code).await;
     }
-    assert!(queue(&viewer, "radio", Some(quiet)).await.is_empty());
-    viewer
-        .request(
-            Method::GET,
-            &format!("/v1/items/{quiet}/similar"),
-            None,
-            404,
-        )
-        .await;
+    // The other song of its album stands in for a song without analysis.
+    let old = tracks["old"].item;
+    assert_eq!(queue(&viewer, "radio", Some(quiet)).await[0], old);
+    assert_eq!(similar(&viewer, quiet).await[0], old);
     assert_eq!(
         mixes(&cold).await,
         BTreeMap::from([
@@ -564,6 +559,7 @@ async fn run(pg: Postgres, count: i64) {
         .unwrap();
     smart_lists(&viewer, &cold, &tracks).await;
     membership(&db, &service, &viewer, &tracks).await;
+    unheard(&db, &viewer, visible, &tracks).await;
     distractors(&db, visible, count).await;
     let radio = queue(&viewer, "radio", Some(seed.item)).await;
     assert!(radio.contains(&nearest.item) && radio.contains(&tracks["next"].item));
@@ -661,6 +657,162 @@ async fn smart_lists(viewer: &Api<'_>, cold: &Api<'_>, tracks: &BTreeMap<&'stati
     viewer
         .request(Method::GET, "/v1/browse?view=smart", None, 400)
         .await;
+}
+
+/// Songs whose artist has no analysis at all, and the queues of a label.
+async fn unheard(
+    db: &PgPool,
+    viewer: &Api<'_>,
+    visible: Uuid,
+    tracks: &BTreeMap<&'static str, Track>,
+) {
+    let id = |name: &str| tracks[name].item;
+    let artist = item(db, "F", "artist", visible, None).await;
+    let album = item(db, "F-album", "album", visible, Some(artist)).await;
+    let song = item(db, "unheard", "track", visible, Some(album)).await;
+    // No other query reads these rows, so one statement can write them all.
+    sqlx::query(
+        "WITH artist AS (INSERT INTO music_artists(id) VALUES($1)),
+              album AS (INSERT INTO music_albums(id,primary_artist_id) VALUES($2,$1)),
+              song AS (INSERT INTO music_tracks(id) VALUES($3)),
+              file AS (
+                  INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,
+                      content_stamp,duration_ms,probed_at,inspection_pending,library_id)
+                  SELECT gen_random_uuid(),id,'unheard.flac','primary',1,now(),'unheard',120000,
+                      now(),false,library_id FROM library_paths WHERE library_id=$4 RETURNING id
+              ), stream AS (
+                  INSERT INTO file_streams(file_id,kind,codec) SELECT id,'audio','flac' FROM file
+              )
+         INSERT INTO entity_files(entity_id,file_id,part_number,library_id)
+         SELECT $3,id,1,$4 FROM file",
+    )
+    .bind(artist)
+    .bind(album)
+    .bind(song)
+    .bind(visible)
+    .execute(db)
+    .await
+    .unwrap();
+    let known = [
+        "seed", "sibling", "nearest", "next", "veto", "old", "quiet", "secret",
+    ];
+    let checked = async |what: &str, songs: Vec<Uuid>| {
+        assert!(!songs.is_empty(), "{what} is empty");
+        assert!(
+            songs
+                .iter()
+                .all(|pick| *pick != song && *pick != id("secret")),
+            "{what}"
+        );
+        assert!(
+            songs
+                .iter()
+                .all(|pick| known.iter().any(|name| id(name) == *pick)),
+            "{what}"
+        );
+        songs
+    };
+    let djs = async || {
+        for mode in ["echo", "flow", "voyage"] {
+            dj(viewer, None).await;
+            queue_op(
+                viewer,
+                json!({"op":"replace","items":[song,id("quiet")],"index":0}),
+            )
+            .await;
+            dj(viewer, Some(mode)).await;
+            let state = active_queue(viewer).await;
+            let songs = serde_json::from_value(state["dj_songs"].clone()).unwrap_or_default();
+            checked(mode, songs).await;
+        }
+        dj(viewer, None).await;
+    };
+    // Nothing is known of it: any songs will do, and none sound like it.
+    checked("any song", queue(viewer, "radio", Some(song)).await).await;
+    djs().await;
+    assert!(similar(viewer, song).await.is_empty());
+
+    // With a genre, songs of that genre and what sounds like them.
+    for name in [song, id("next")] {
+        sqlx::query("INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES($1,'genre',0,'trance')")
+            .bind(name)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    let radio = checked("genre radio", queue(viewer, "radio", Some(song)).await).await;
+    // What the listener loves may come before it.
+    assert!(radio.contains(&id("next")));
+    assert!(!similar(viewer, song).await.is_empty());
+    djs().await;
+    // An analyzed song of a compilation says nothing about another compilation.
+    sqlx::query("UPDATE entities SET title='Various Artists' WHERE id=$1")
+        .bind(artist)
+        .execute(db)
+        .await
+        .unwrap();
+    let other = item(db, "F-other", "album", visible, Some(artist)).await;
+    sqlx::query("UPDATE entities SET parent_id=$2 WHERE id=$1")
+        .bind(id("old"))
+        .bind(other)
+        .execute(db)
+        .await
+        .unwrap();
+    assert_ne!(similar(viewer, song).await.first(), Some(&id("old")));
+    sqlx::query("UPDATE entities SET parent_id=$2 WHERE id=$1")
+        .bind(id("old"))
+        .bind(tracks["old"].album)
+        .execute(db)
+        .await
+        .unwrap();
+    let mix = async |seed: Value| -> Vec<Uuid> {
+        let body = json!({"seed":seed,"limit":20});
+        let reply = viewer
+            .request(Method::POST, "/v1/music/mix", Some(&body), 200)
+            .await;
+        serde_json::from_value(reply).unwrap()
+    };
+    let songs = mix(json!({"kind":"track","id":song})).await;
+    assert!(checked("genre mix", songs).await.contains(&id("next")));
+
+    // A mood and a style come from the analysis, under either name of a style.
+    sqlx::query(
+        "UPDATE sonic_analysis SET styles='{Electronic---Trance}',style_scores='{0.4}',
+             tags='{mood_happy,mood_sad}',tag_scores='{0.9,0.1}' WHERE file_id=$1",
+    )
+    .bind(tracks["next"].file)
+    .execute(db)
+    .await
+    .unwrap();
+    for (kind, value) in [
+        ("style", "Electronic---Trance"),
+        ("style", "electronic / trance"),
+        ("mood", "Happy"),
+        ("genre", "Trance"),
+    ] {
+        let songs = mix(json!({"kind":kind,"value":value})).await;
+        assert!(songs.contains(&id("next")), "{kind} {value}");
+    }
+    assert!(mix(json!({"kind":"mood","value":"sad"})).await.is_empty());
+    let named = viewer.get("/v1/music/seeds?kind=style&q=trance").await;
+    assert_eq!(named, json!(["Electronic / Trance"]));
+
+    // Time travel takes the decade that has the songs: the one of three, not of one.
+    for station in ["library", "deep_cuts", "random_album", "time_travel"] {
+        let reply = viewer
+            .get(&format!(
+                "/v1/music/stations/queue?station={station}&limit=20"
+            ))
+            .await;
+        let songs: Vec<Uuid> = serde_json::from_value(reply).unwrap();
+        assert!(
+            !songs.is_empty() && !songs.contains(&id("secret")),
+            "{station}"
+        );
+        if station == "time_travel" {
+            assert!(!songs.contains(&id("next")) && songs.len() > 1, "{songs:?}");
+        }
+    }
 }
 
 async fn guest_djs(
