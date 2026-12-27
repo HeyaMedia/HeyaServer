@@ -9,6 +9,7 @@ use sqlx::PgPool;
 use tokio::process::Command;
 use uuid::Uuid;
 
+use super::clean_up::clean;
 use super::reading_fixtures::{make_audio, observe};
 use super::support::{Api, Postgres, RunningService, Service, command_output, stdout};
 
@@ -898,6 +899,7 @@ async fn chosen(db: &PgPool) -> BTreeMap<Uuid, Uuid> {
 async fn editions_play_their_own_files() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
+    let workers = Service::new(url.clone());
     let service = Service::new(url);
     service.cli(&["migrate"]).await;
     let root = tempfile::tempdir().unwrap();
@@ -1137,20 +1139,17 @@ async fn editions_play_their_own_files() {
     plays(&api, two, old[1], -2.0).await;
 
     // The scan forgot the replaced file and keeps the track queued.
-    let library: Uuid = sqlx::query_scalar("SELECT id FROM libraries WHERE name='music'")
+    let missing = async |library: &str| -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM library_files f JOIN libraries l ON l.id=f.library_id
+             WHERE l.name=$1 AND f.status='missing'",
+        )
+        .bind(library)
         .fetch_one(&db)
         .await
-        .unwrap();
-    let removed = admin
-        .request(
-            Method::DELETE,
-            &format!("/v1/admin/libraries/{library}/missing"),
-            None,
-            200,
-        )
-        .await;
-    assert_eq!(removed["removed_files"], 0, "{removed}");
-    assert_eq!(removed["kept_files"], 0);
+        .unwrap()
+    };
+    assert_eq!(missing("music").await, 0);
     assert_eq!(chosen(&db).await, BTreeMap::from([(two, old[1])]));
     assert_eq!(
         api.get("/v1/profile/queue?format=operations").await["entries"]["active"]["items"],
@@ -1162,19 +1161,10 @@ async fn editions_play_their_own_files() {
     // A queued chapter still keeps its missing file.
     fs::remove_file(root.path().join("spoken/Separately Spoken/Chapter 02.m4a")).unwrap();
     service.cli(&["library", "scan", "spoken"]).await;
-    let library: Uuid = sqlx::query_scalar("SELECT id FROM libraries WHERE name='spoken'")
-        .fetch_one(&db)
-        .await
-        .unwrap();
-    let kept = admin
-        .request(
-            Method::DELETE,
-            &format!("/v1/admin/libraries/{library}/missing"),
-            None,
-            200,
-        )
-        .await;
-    assert_eq!(kept["kept_files"], 1, "{kept}");
+    let worker = workers.start("worker").await;
+    clean(&admin, "missing_files").await;
+    worker.stop().await;
+    assert_eq!(missing("spoken").await, 1);
 
     // Of two files of a song, the one that opens plays. When none opens, the
     // answer is that of a song with one file.
@@ -1185,7 +1175,18 @@ async fn editions_play_their_own_files() {
         200,
     )
     .await;
-    plays(&api, two, old[1], -2.0).await;
+    // A scan and an analysis hold the library while they write. A start does not
+    // wait for that.
+    let mut writing = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM libraries FOR NO KEY UPDATE")
+        .execute(&mut *writing)
+        .await
+        .unwrap();
+    let started = plays(&api, two, old[1], -2.0);
+    tokio::time::timeout(Duration::from_secs(10), started)
+        .await
+        .expect("a start beside a scan");
+    writing.rollback().await.unwrap();
     fs::rename(pressing(2), root.path().join("away.flac")).unwrap();
     plays(&api, two, new[1], -5.0).await;
     fs::rename(remaster(2), root.path().join("gone.flac")).unwrap();

@@ -16,7 +16,7 @@ mod scan;
 mod scan_summary;
 mod standstill;
 pub(crate) use scan::{
-    Confirmation, Held, Refused, Unread, confirm as confirm_held, held as held_files,
+    Confirmation, Refused, Unread, confirm as confirm_held, held as held_files,
     unread as unread_paths,
 };
 pub(crate) use scan_summary::SummaryCounts;

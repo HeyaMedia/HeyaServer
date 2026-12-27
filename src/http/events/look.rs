@@ -72,7 +72,7 @@ fn pace(address: &str) -> Option<Pace> {
         "database" | "database/indexes" | "discovery" => (3, 3),
         "overview" | "hardware" | "video-cache" | "sessions" => (10, 30),
         _ if of_library(path, &["review/fix"]) => (2, 3),
-        _ if of_library(path, &["missing", "missing/held", "unread"]) => (10, 60),
+        _ if of_library(path, &["unread"]) => (10, 60),
         "previews" | "markers" | "library-cards" | "sonic" | "music-analysis" => (30, 120),
         _ => return None,
     };
@@ -407,14 +407,14 @@ mod tests {
         assert!(pace("/v1/admin/jobs?limit=20").is_some());
         assert!(pace("/v1/admin/scans?active=true").is_some());
         assert!(pace("/v1/admin/clean-up/questions").is_some());
-        let missing = format!("/v1/admin/libraries/{}/missing", Uuid::nil());
-        assert!(pace(&missing).is_some() && pace(&format!("{missing}/held?limit=20")).is_some());
+        let unread = format!("/v1/admin/libraries/{}/unread", Uuid::nil());
+        assert!(pace(&unread).is_some() && pace(&format!("{unread}?limit=20")).is_some());
         let fix = format!("/v1/admin/libraries/{}/review/fix", Uuid::nil());
         assert!(pace(&fix).is_some() && pace("/v1/admin/database/indexes").is_some());
         for other in [
             "/v1/admin/users",
             "/v1/admin/jobs/1",
-            "/v1/admin/libraries/1/missing",
+            "/v1/admin/libraries/1/unread",
             "/v1/browse",
             "",
         ] {

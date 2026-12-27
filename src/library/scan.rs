@@ -25,7 +25,7 @@ use super::{
 };
 
 mod folders;
-pub(crate) use folders::{Confirmation, Held, Refused, Unread, confirm, held, unread};
+pub(crate) use folders::{Confirmation, Refused, Unread, confirm, held, unread};
 pub(super) use folders::{gone as absent, mark as mark_missing, root_identity, same_root};
 
 #[derive(Debug, Default, Serialize, schemars::JsonSchema)]

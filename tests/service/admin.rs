@@ -10,6 +10,7 @@ use sqlx::PgPool;
 use tokio::process::Command;
 use uuid::Uuid;
 
+use super::clean_up::{clean, part};
 use super::support::{Api, Postgres, Service, command_output, eventually, stdout};
 
 const PREFIX: &str = "/v1/admin/";
@@ -1312,39 +1313,38 @@ async fn library_upkeep_jobs_database_and_own_password() {
     fs::remove_file(folder.join("Alpha (2001).mkv")).unwrap();
     fs::remove_file(folder.join("Beta (2002).mkv")).unwrap();
     scan().await;
-    let missing = format!("{base}/missing");
+    let missing = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM library_files WHERE status='missing'")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
     // The scan hides what is gone by itself.
     eventually("hidden files", async || {
-        if api.get(&missing).await["files"] != 2 {
+        if missing().await != 2 {
             scan().await;
             return None;
         }
         Some(())
     })
     .await;
-    let found = api.get(&missing).await;
-    assert_eq!(found["files"], 2);
-    assert_eq!(found["titles"], 2);
-    assert_eq!(found["kept_titles"], 1);
-    assert!(found["since"].is_string());
 
     // An unplugged disk leaves no folder, or an empty mount point.
     fs::rename(&folder, &away).unwrap();
-    let refused = api.request(Method::DELETE, &missing, None, 409).await;
-    assert_eq!(refused["code"], "library_folder_unavailable");
+    clean(&api, "missing_files").await;
     fs::create_dir(&folder).unwrap();
-    let refused = api.request(Method::DELETE, &missing, None, 409).await;
-    assert_eq!(refused["code"], "library_folder_unavailable");
+    clean(&api, "missing_files").await;
     fs::remove_dir(&folder).unwrap();
     fs::rename(&away, &folder).unwrap();
-    assert_eq!(api.get(&missing).await["files"], 2);
+    assert_eq!(missing().await, 2);
 
-    let removed = api.request(Method::DELETE, &missing, None, 200).await;
-    assert_eq!(removed["removed_files"], 2);
-    assert_eq!(removed["kept_files"], 0);
-    assert_eq!(removed["removed_titles"], 1);
-    assert_eq!(removed["kept_titles"], 1);
-    assert_eq!(api.get(&missing).await["files"], 0);
+    let shown = clean(&api, "missing_files").await;
+    let removed = &part(&shown, "missing_files")["last_result"];
+    assert_eq!(
+        (&removed["files"], &removed["titles"]),
+        (&json!(2), &json!(1))
+    );
+    assert_eq!(missing().await, 0);
     let progress: i64 =
         sqlx::query_scalar("SELECT position FROM entity_progress WHERE entity_id=$1")
             .bind(watched)

@@ -9,6 +9,15 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - The server can speak HTTPS with your own certificate, at the same port as HTTP. An administrator sends the files under `/v1/admin/network/certificate`, and a new certificate counts without a restart.
 
+### Removed
+
+- The addresses `/v1/admin/libraries/{id}/missing` and `/missing/held`. The clean-up does their work since 0.1.13. The app before 0.1.6 shows these pages empty.
+
+### Fixed
+
+- A song or video starts at once while a scan, the music analysis or the search for skip marks writes. Each start waited for all of them, and for every other start, up to 10 seconds on a busy server. A start that still takes longer than a second is in the log with the time of its steps.
+- An answer to a question of the clean-up may take 55 seconds instead of 10. It looks for every file once more, which a large folder did not finish.
+
 ## 0.1.13 - 2026-12-27
 
 ### Added

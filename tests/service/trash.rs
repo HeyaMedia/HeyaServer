@@ -8,6 +8,7 @@ use sqlx::PgPool;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+use super::clean_up::{clean, part};
 use super::support::{Api, Postgres, Service};
 
 const TRASH: &str = "/v1/admin/trash";
@@ -186,10 +187,12 @@ async fn unwanted_files_go_to_the_trash_and_come_back() {
     scan(&api, &db, &library).await;
     let trashed = "SELECT count(*) FROM library_files WHERE path LIKE '.heya-trash%'";
     assert_eq!(number(&db, trashed).await, 0);
-    let missing = format!("/v1/admin/libraries/{library}/missing");
-    assert_eq!(api.get(&missing).await["files"], 0);
-    let cleared = api.request(Method::DELETE, &missing, None, 200).await;
-    assert_eq!(cleared["removed_files"], 0);
+    let shown = clean(&api, "missing_files").await;
+    let missing = part(&shown, "missing_files");
+    assert_eq!(
+        (&missing["files"], &missing["last_result"]["files"]),
+        (&json!(0), &json!(0))
+    );
     assert_eq!(number(&db, SHOWN).await, 2);
 
     // Somebody put another poster at the old place. Theirs stays.

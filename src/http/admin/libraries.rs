@@ -1,4 +1,4 @@
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 use super::*;
 use crate::library::{
@@ -142,44 +142,11 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
-            "/v1/admin/libraries/{id}/missing/held",
-            get_with(held, |op| {
-                errors::<404>(admin(op, "adminHeldFiles"), &["not_found"])
-                    .summary("List the files that a scan did not find and did not mark")
-                    .response::<200, Json<library::Held>>()
-            })
-            .post_with(confirm_held, |op| {
-                let op = admin(op, "adminConfirmHeldFiles")
-                    .summary("Mark the held files that are still not on disk as missing");
-                let op = errors::<404>(op, &["not_found"]);
-                errors::<409>(op, &["list_changed", "scan_active"])
-                    .response::<200, Json<library::Confirmation>>()
-            }),
-        )
-        .api_route(
             "/v1/admin/libraries/{id}/unread",
             get_with(unread, |op| {
                 errors::<404>(admin(op, "adminUnreadPaths"), &["not_found"])
                     .summary("List the folders and files that the last scan could not read")
                     .response::<200, Json<library::Unread>>()
-            }),
-        )
-        .api_route(
-            "/v1/admin/libraries/{id}/missing",
-            get_with(missing, |op| {
-                admin(op, "adminMissingFiles")
-                    .summary("Count the files and titles that are gone from disk")
-                    .response::<200, Json<Missing>>()
-            })
-            .delete_with(remove_missing, |op| {
-                admin(op, "adminRemoveMissingFiles")
-                    .summary("Remove the records of missing files")
-                    .description(
-                        "Refuses when a library folder is offline, unreadable or empty. \
-                         Titles with watch progress, list entries or local edits are kept and \
-                         stay hidden. Files that hold a bookmark or queued chapter are kept.",
-                    )
-                    .response::<200, Json<MissingRemoved>>()
             }),
         )
 }
@@ -818,33 +785,6 @@ async fn cancel_scans(actor: Admin, State(pool): State<PgPool>) -> Result<Json<S
     }))
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[schemars(rename = "LibraryListPage")]
-struct Page {
-    limit: Option<i64>,
-    offset: Option<i64>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[schemars(rename = "HeldFilesConfirmation")]
-struct Seen {
-    as_of: crate::Timestamp,
-    total: i64,
-}
-
-async fn held(
-    _: Admin,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-    Query(q): Query<Page>,
-) -> Result<Json<library::Held>> {
-    live(&pool, id).await?;
-    library::held_files(&pool, id, limit(q.limit), offset(q.offset, None)?)
-        .await
-        .map(Json)
-        .map_err(ApiError::unavailable)
-}
-
 async fn unread(
     _: Admin,
     State(pool): State<PgPool>,
@@ -855,202 +795,6 @@ async fn unread(
         .await
         .map(Json)
         .map_err(ApiError::unavailable)
-}
-
-async fn confirm_held(
-    actor: Admin,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-    Json(seen): Json<Seen>,
-) -> Result<Json<library::Confirmation>> {
-    live(&pool, id).await?;
-    let by = crate::db::By::Account(actor.0.user);
-    let done = library::actions::confirm_missing(&pool, by, id, seen.as_of, seen.total)
-        .await
-        .map_err(ApiError::unavailable)?
-        .map_err(|refused| match refused {
-            library::Refused::Busy => conflict("scan_active"),
-            library::Refused::Changed => conflict("list_changed"),
-            library::Refused::Unreadable => ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "library_folder_unavailable",
-            ),
-        })?;
-    Ok(Json(done))
-}
-
-#[derive(Serialize, JsonSchema, sqlx::FromRow)]
-#[schemars(rename = "MissingFiles")]
-struct Missing {
-    /// File records with status missing, including sidecars and artwork.
-    files: i64,
-    /// Movies, episodes, tracks and books with no file left on disk.
-    titles: i64,
-    /// The titles that removal keeps for their progress, list entries or local edits.
-    kept_titles: i64,
-    /// The earliest recorded change among the gone titles. A later edit of a title
-    /// moves its time forward. Null when no title is gone.
-    since: Option<crate::Timestamp>,
-}
-
-// A title is gone when it has a missing file and no file that is still on disk.
-const GONE: &str = "SELECT e.id,e.changed_at,
-        EXISTS(SELECT FROM entity_progress p WHERE p.entity_id=e.id)
-        OR EXISTS(SELECT FROM list_items i WHERE i.entity_id=e.id)
-        OR EXISTS(SELECT FROM entity_overrides o WHERE o.entity_id=e.id) AS used
-    FROM entities e WHERE e.library_id=$1
-      AND e.id IN (SELECT m.entity_id FROM library_files f JOIN entity_files m ON m.file_id=f.id
-                   WHERE f.library_id=$1 AND f.status='missing' AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id))
-      AND NOT EXISTS (SELECT FROM entity_files m JOIN library_files f ON f.id=m.file_id
-                      WHERE m.entity_id=e.id AND f.status<>'missing')";
-
-async fn missing(
-    _: Admin,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-) -> Result<Json<Missing>> {
-    live(&pool, id).await?;
-    let row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "WITH gone AS ({GONE})
-         SELECT (SELECT count(*) FROM library_files f WHERE library_id=$1 AND status='missing'
-             AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id)) AS files,
-             count(*) AS titles,count(*) FILTER(WHERE used) AS kept_titles,min(changed_at) AS since
-         FROM gone"
-    )))
-    .bind(id)
-    .fetch_one(&pool)
-    .await?;
-    Ok(Json(row))
-}
-
-/// What a folder answered: its identity, when it is local, and whether it
-/// lists nothing.
-struct FolderAnswer {
-    root: Uuid,
-    identity: Option<String>,
-    empty: bool,
-}
-
-/// Read every folder of the library. It asks the storage, so never call it
-/// inside a transaction that holds a lock.
-async fn look_at_folders(pool: &PgPool, id: Uuid) -> Result<Vec<FolderAnswer>> {
-    let unavailable = || conflict("library_folder_unavailable");
-    let roots = volume::Root::for_library(&mut *pool.acquire().await?, id)
-        .await
-        .map_err(ApiError::unavailable)?;
-    let mut seen = Vec::new();
-    for root in roots {
-        let read = tokio::time::timeout(Duration::from_secs(20), async {
-            let folder = volume::Volume::open(pool, &root, volume::Purpose::Scan).await?;
-            let identity = folder.identity().await?;
-            let entries = folder.list(std::path::Path::new("")).await?;
-            let local = folder.native().is_some();
-            Ok::<_, volume::Error>((local.then_some(identity.stable), entries.is_empty()))
-        })
-        .await;
-        let Ok(Ok((identity, empty))) = read else {
-            return Err(unavailable());
-        };
-        seen.push(FolderAnswer {
-            root: root.id,
-            identity,
-            empty,
-        });
-    }
-    Ok(seen)
-}
-
-/// Refuse unless every folder was read and is the folder that was scanned.
-/// An unplugged disk must never look like deleted files.
-async fn check_folders(conn: &mut PgConnection, id: Uuid, seen: &[FolderAnswer]) -> Result<()> {
-    let unavailable = || conflict("library_folder_unavailable");
-    let roots = volume::Root::for_library(&mut *conn, id)
-        .await
-        .map_err(ApiError::unavailable)?;
-    if roots.is_empty() {
-        return Err(unavailable());
-    }
-    for root in roots {
-        // A folder added since the look was not looked at.
-        let Some(FolderAnswer {
-            identity, empty, ..
-        }) = seen.iter().find(|seen| seen.root == root.id)
-        else {
-            return Err(unavailable());
-        };
-        if let Some(identity) = identity {
-            library::inventory::check_root_identity(conn, root.id, identity)
-                .await
-                .map_err(|_| unavailable())?;
-        }
-        // An empty mount point reads without an error.
-        if *empty {
-            let recorded: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT FROM library_files WHERE library_path_id=$1)",
-            )
-            .bind(root.id)
-            .fetch_one(&mut *conn)
-            .await?;
-            if recorded {
-                return Err(conflict("library_folder_empty"));
-            }
-        }
-    }
-    Ok(())
-}
-
-#[derive(Serialize, JsonSchema)]
-struct MissingRemoved {
-    removed_files: u64,
-    /// Missing files kept because a bookmark or queued chapter points at them.
-    kept_files: i64,
-    removed_titles: u64,
-    /// Titles kept, and hidden, for their progress, list entries, local edits or kept files.
-    kept_titles: u64,
-    /// Seasons, series, albums and artists that had no title left.
-    removed_groups: u64,
-}
-
-async fn remove_missing(
-    actor: Admin,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-) -> Result<Json<MissingRemoved>> {
-    live(&pool, id).await?;
-    // The storage may take long to answer, so before the library is locked.
-    let seen = look_at_folders(&pool, id).await?;
-    let mut tx = pool.begin().await?;
-    // Holds off scans and path changes until the removal commits.
-    paths::lock(&mut tx, id).await.map_err(mutation_error)?;
-    check_folders(&mut tx, id, &seen).await?;
-    let gone: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "WITH gone AS ({GONE}) SELECT id FROM gone"
-    )))
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    let removed = library::missing::expire(&pool, id, library::missing::Rows::All)
-        .await
-        .map_err(ApiError::unavailable)?
-        .ok_or_else(|| conflict("scan_active"))?;
-    let mut tx = pool.begin().await?;
-    let kept_files = sqlx::query_scalar(
-        "SELECT count(*) FROM library_files f WHERE library_id=$1 AND status='missing'
-           AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id)",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    audit(&mut tx, &actor, "library.missing_removed", id).await?;
-    tx.commit().await?;
-    Ok(Json(MissingRemoved {
-        removed_files: removed.files,
-        kept_files,
-        removed_titles: removed.titles,
-        kept_titles: (gone.len() as u64).saturating_sub(removed.titles),
-        removed_groups: removed.groups,
-    }))
 }
 
 #[derive(Default, Deserialize, JsonSchema)]

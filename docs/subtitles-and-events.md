@@ -120,7 +120,7 @@ At most 16 addresses count. A status of 401, 403 or 404 ends that address.
 | `work`, `queues`, `jobs`, `libraries`, `runs` | After a change, at most every 5 seconds. Without a known change every 30 seconds. |
 | `traffic`, `load`, `resources`, `conversions`, `playback`, `logs`, `logs/summary` | Every 5 seconds |
 | `overview`, `hardware`, `video-cache`, `sessions` | After a change, at most every 10 seconds. Without a known change every 30 seconds. |
-| `libraries/{id}/missing`, `libraries/{id}/missing/held`, `libraries/{id}/unread` | After a change, at most every 10 seconds. Without a known change every minute. |
+| `libraries/{id}/unread` | After a change, at most every 10 seconds. Without a known change every minute. |
 | `previews`, `markers`, `library-cards`, `sonic`, `music-analysis` | After a change, at most every 30 seconds. Without a known change every 2 minutes. |
 
 `{"type":"tell","id":7,"calls":[{"path":"/v1/players/current","body":{}}]}` reports up to eight things in one message. The server applies them in this order, as with `PUT`.

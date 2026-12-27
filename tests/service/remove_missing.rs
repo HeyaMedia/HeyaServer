@@ -8,6 +8,7 @@ use sqlx::PgPool;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+use super::clean_up::{clean, part};
 use super::support::{Api, Postgres, Service};
 
 const FILMS: [&str; 5] = [
@@ -59,6 +60,13 @@ async fn rows(db: &PgPool) -> Value {
     .unwrap()
 }
 
+async fn number(db: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM library_files WHERE status='missing'")
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
 async fn title(db: &PgPool, title: &str) -> Uuid {
     sqlx::query_scalar("SELECT id FROM entities WHERE title=$1")
         .bind(title)
@@ -67,9 +75,9 @@ async fn title(db: &PgPool, title: &str) -> Uuid {
         .unwrap()
 }
 
-async fn refused(api: &Api<'_>, db: &PgPool, missing: &str, before: &Value) {
-    let answer = api.request(Method::DELETE, missing, None, 409).await;
-    assert_eq!(answer["code"], "library_folder_unavailable");
+/// The clean-up runs and leaves every row alone.
+async fn refused(api: &Api<'_>, db: &PgPool, before: &Value) {
+    clean(api, "missing_files").await;
     assert_eq!(&rows(db).await, before);
 }
 
@@ -108,8 +116,6 @@ async fn removing_missing_files_deletes_only_what_is_known_to_be_gone() {
         .as_str()
         .unwrap()
         .to_owned();
-    let library_id: Uuid = library.parse().unwrap();
-    let missing = format!("/v1/admin/libraries/{library}/missing");
     let worker = workers.start("worker").await;
     scan(&api, &db, &library).await;
     // Titles are made after the scan job ends.
@@ -156,7 +162,7 @@ async fn removing_missing_files_deletes_only_what_is_known_to_be_gone() {
     // The scan hides what is gone by itself. One that was already on its way
     // may answer for the request.
     timeout(Duration::from_secs(60), async {
-        while api.get(&missing).await["files"] != 4 {
+        while number(&db).await != 4 {
             scan(&api, &db, &library).await;
             sleep(Duration::from_millis(500)).await;
         }
@@ -168,64 +174,19 @@ async fn removing_missing_files_deletes_only_what_is_known_to_be_gone() {
     // The folder is unplugged and an empty one stands in its place.
     let away = base.join("Away");
     fs::rename(&folder, &away).unwrap();
+    refused(&api, &db, &before).await;
     fs::create_dir(&folder).unwrap();
-    refused(&api, &db, &missing, &before).await;
+    refused(&api, &db, &before).await;
     fs::remove_dir(&folder).unwrap();
     fs::rename(&away, &folder).unwrap();
 
-    // A folder is added after the folders were read and before the library is
-    // locked. Holding the row keeps the request between the two.
-    let other = base.join("Other");
-    films(&other);
-    let mut holder = db.begin().await.unwrap();
-    sqlx::query("SELECT id FROM libraries WHERE id=$1 FOR UPDATE")
-        .bind(library_id)
-        .execute(&mut *holder)
-        .await
-        .unwrap();
-    let request = refused(&api, &db, &missing, &before);
-    let add = async {
-        timeout(Duration::from_secs(20), async {
-            while !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT FROM pg_stat_activity
-                     WHERE datname=current_database() AND wait_event_type='Lock'
-                       AND query LIKE 'SELECT kind FROM libraries%')",
-            )
-            .fetch_one(&db)
-            .await
-            .unwrap()
-            {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the request waits for the library");
-        sqlx::query(
-            "WITH path AS (INSERT INTO library_paths(library_id,path) VALUES($1,$2) RETURNING id)
-             INSERT INTO libraries_config(library_id,library_path_id,key,value)
-             SELECT $1,id,'share_type','local' FROM path",
-        )
-        .bind(library_id)
-        .bind(other.to_str().unwrap())
-        .execute(&mut *holder)
-        .await
-        .unwrap();
-        holder.commit().await.unwrap();
-    };
-    tokio::join!(request, add);
-    sqlx::query("DELETE FROM library_paths WHERE library_id=$1 AND path=$2")
-        .bind(library_id)
-        .bind(other.to_str().unwrap())
-        .execute(&db)
-        .await
-        .unwrap();
-
     // With the folder in place, the missing files go and nothing else.
-    let removed = api.request(Method::DELETE, &missing, None, 200).await;
-    assert_eq!(removed["removed_files"], 4);
-    assert_eq!(removed["kept_files"], 0);
-    assert_eq!(removed["removed_titles"], 1);
-    assert_eq!(removed["kept_titles"], 3);
+    let shown = clean(&api, "missing_files").await;
+    let removed = &part(&shown, "missing_files")["last_result"];
+    assert_eq!(
+        (&removed["files"], &removed["titles"]),
+        (&json!(4), &json!(1))
+    );
     // What the probe made of the file that is there is not this test's matter.
     let files: Vec<(String, bool)> =
         sqlx::query_as("SELECT path,status='missing' FROM library_files")

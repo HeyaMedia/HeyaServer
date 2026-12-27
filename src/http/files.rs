@@ -91,7 +91,7 @@ pub(super) async fn ticket(
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<Ticket>, ApiError> {
     let token = account::token();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_unsynced(&pool).await?;
     let expires_in_seconds = issue(
         &mut tx,
         &session,
@@ -146,7 +146,7 @@ pub(super) async fn standing_ticket(
     if let Some(found) = find().fetch_optional(pool).await? {
         return Ok(found);
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_unsynced(pool).await?;
     sqlx::query(
         "SELECT pg_advisory_xact_lock(hashtextextended('heya.standing_ticket:'||$1::text||$2::text,0))",
     )

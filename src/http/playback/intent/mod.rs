@@ -6,6 +6,7 @@ mod versions;
 mod warm;
 pub(super) use warm::{Warm, discard};
 
+use super::steps::Steps;
 use super::*;
 use crate::http::client::{Item, play_item, protected};
 use sequence::Context;
@@ -414,9 +415,10 @@ async fn start_video(
     State(pool): State<PgPool>,
     Json(request): Json<Request>,
 ) -> Result<(StatusCode, Json<Play>)> {
+    let mut steps = Steps::new("video");
     let pending = build(&pool, &session, request, None, 0, None).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(pending.start(&pool, &session, None).await?),
-    ))
+    steps.done("prepare");
+    let play = pending.start(&pool, &session, None).await?;
+    steps.done("start");
+    Ok((StatusCode::CREATED, Json(play)))
 }

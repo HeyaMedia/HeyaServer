@@ -4,6 +4,7 @@ mod analyze;
 mod offline;
 
 use super::encoded;
+use super::steps::Steps;
 use super::*;
 use crate::http::{
     client::{
@@ -663,10 +664,13 @@ async fn start_audio(
     State(pool): State<PgPool>,
     Json(mut req): Json<AudioRequest>,
 ) -> Result<(StatusCode, Json<AudioPlay>)> {
+    let mut steps = Steps::new("song");
     let quality = req.profile.take_music_quality();
     let mut selection = select(&pool, session.user, &req.order).await?;
     selection.only = req.file_id;
+    steps.done("select");
     let candidate = choose(&pool, &session, &selection, &req.profile).await?;
+    steps.done("choose");
     if candidate.pending {
         // A first probe may split a whole-file placeholder into embedded chapters.
         // Never return the placeholder ID after it has ceased to be a valid target.
@@ -687,7 +691,10 @@ async fn start_audio(
             return Err(ApiError::new(StatusCode::CONFLICT, "rescan_required"));
         }
     }
-    issue(&pool, &session, req, selection, candidate, quality).await
+    issue(
+        &pool, &session, req, selection, candidate, quality, &mut steps,
+    )
+    .await
 }
 
 /// A lossy stream at or below the chosen bitrate is sent as it is: encoding it
@@ -895,6 +902,7 @@ async fn issue(
     selection: Selection,
     candidate: Candidate,
     quality: Option<u32>,
+    steps: &mut Steps,
 ) -> Result<(StatusCode, Json<AudioPlay>)> {
     let converted = candidate.converted.is_some();
     let wished = quality;
@@ -981,6 +989,7 @@ async fn issue(
             )
             .await?;
     }
+    steps.done("loudness");
     let file_id = candidate.file_id;
     let owner = candidate.owner;
     let stamp = candidate.source.file.stamp.clone();
@@ -996,6 +1005,7 @@ async fn issue(
     }
     let profile = candidate.converted.as_ref().unwrap_or(&req.profile);
     let mut prepared = prepare(pool, file_id, source, profile).await?;
+    steps.done("prepare");
     // Known before the ticket exists: it opens the copy only.
     prepared.copy_only = forced;
     let audible = if chapter.is_none() && one_mix {
@@ -1040,7 +1050,9 @@ async fn issue(
         song: chapter.is_none().then_some(song),
         ahead: req.preload,
     };
+    steps.done("place");
     let mut playback = prepared.issue(pool, session, scope, None).await?;
+    steps.done("ticket");
     // Past the wait, this song plays from the original and the copy is kept for later.
     if made.is_none()
         && let Some(task) = copy

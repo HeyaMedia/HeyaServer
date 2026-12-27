@@ -46,7 +46,7 @@ async fn songs(db: &PgPool) -> Vec<(String, bool, i64)> {
 }
 
 /// Start a part and wait until it ran.
-async fn clean(api: &Api<'_>, part: &str) -> Value {
+pub async fn clean(api: &Api<'_>, part: &str) -> Value {
     let page = "/v1/admin/clean-up";
     api.request(Method::POST, page, Some(&json!({"part":part})), 202)
         .await;
@@ -66,7 +66,7 @@ async fn clean(api: &Api<'_>, part: &str) -> Value {
     panic!("{part} did not end");
 }
 
-fn part<'a>(shown: &'a Value, id: &str) -> &'a Value {
+pub fn part<'a>(shown: &'a Value, id: &str) -> &'a Value {
     let parts = shown["parts"].as_array().unwrap();
     parts.iter().find(|part| part["id"] == id).unwrap()
 }

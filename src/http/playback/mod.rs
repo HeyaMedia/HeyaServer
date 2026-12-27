@@ -15,6 +15,7 @@ mod progressive;
 mod render;
 mod saved;
 pub(in crate::http) use saved::recall;
+mod steps;
 pub(crate) use saved::recall_all;
 mod tracks;
 pub(in crate::http) use tracks::opensubtitles;
@@ -45,7 +46,7 @@ use plan::{Action, Plan, Profile};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Acquire, PgPool};
+use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -351,10 +352,12 @@ async fn inspect_pending(
         .await
         .map_err(ApiError::unavailable)?;
     files::open(pool, file).await?;
-    let mut tx = (&mut *conn).begin().await?;
+    // The file can be read again, so nobody waits for the disk.
+    let mut tx = crate::db::begin_found(&mut conn).await?;
+    // Beside a scan too. The lock of the file below orders the two.
     sqlx::query(source_access!(
         "SELECT l.id",
-        "AND f.content_stamp=$4 FOR UPDATE OF l"
+        "AND f.content_stamp=$4 FOR KEY SHARE OF l"
     ))
     .bind(id)
     .bind(session.id)
@@ -747,16 +750,20 @@ impl Prepared {
         } else {
             None
         };
-        let mut tx = pool.begin().await?;
+        // A crash of PostgreSQL ends the playback anyway.
+        let mut tx = crate::db::begin_unsynced(pool).await?;
         if !crate::rights::stream_free(&mut tx, &session.rights, session.id, id).await? {
             return Err(ApiError::new(StatusCode::CONFLICT, "stream_limit"));
         }
         if !crate::rights::unchanged(&mut tx, &session.rights).await? {
             return Err(playback_changed());
         }
+        // Only the removal of the library has to wait for this. A stronger lock
+        // would wait for each write of a scan and an analysis, and for other
+        // starts. Who takes rights away locks the account, as `unchanged` does.
         sqlx::query(source_access!(
             "SELECT l.id",
-            "AND f.content_stamp=$4 FOR UPDATE OF l"
+            "AND f.content_stamp=$4 FOR KEY SHARE OF l"
         ))
         .bind(id)
         .bind(session.id)
