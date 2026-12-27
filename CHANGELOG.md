@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- Each voice of the radio host can be heard before the host is turned on. The server keeps every sample, so each is paid for once.
+
 ## 0.1.15 - 2026-12-27
 
 ### Added

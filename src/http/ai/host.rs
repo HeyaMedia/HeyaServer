@@ -22,11 +22,17 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Datelike, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{Settings, Task, Trouble, account, provider::ask_whole, recap::language, refused};
+use super::{
+    Settings, Task, Trouble,
+    account::{self, Chosen},
+    provider::ask_whole,
+    recap::language,
+    refused,
+};
 use crate::{
     account::{digest, token},
     http::{
@@ -44,6 +50,8 @@ const KEPT: Duration = Duration::from_secs(60 * 60);
 const MOST_KEPT: usize = 60;
 /// More than any radio needs. A client that asks without end stops here.
 const MOST_AN_HOUR: usize = 20;
+/// New samples of voices for one account: each voice in three languages.
+const MOST_SAMPLES: usize = 30;
 /// After this time without a break the host says again what it is.
 const AWAY: Duration = Duration::from_secs(2 * 60 * 60);
 /// About 40 seconds of speech at the most.
@@ -56,6 +64,9 @@ const VOICES: [&str; 10] = [
     "marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse",
 ];
 const MOST_SONGS: i32 = 50;
+/// One for each voice: who wants the same sample waits for the one who pays.
+static MAKING: [tokio::sync::Mutex<()>; VOICES.len()] =
+    [const { tokio::sync::Mutex::const_new(()) }; VOICES.len()];
 
 const INSTRUCTIONS: &str = "You are the host of a private radio station with one listener. \
 Speak between two songs, warm and relaxed, in one to three short sentences of at most 45 words together. \
@@ -98,6 +109,21 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 errors::<409>(op, &["host_off", "host_busy", "host_resting", "off", "no_key",
                     "limit_reached", "key_refused", "no_credit", "model_unknown", "declined", "waiting",
                     "unreachable", "failed"])
+            }),
+        )
+        .api_route(
+            "/v1/assistant/voices",
+            post_with(sample, |op| {
+                let op = signed_in(op)
+                    .id("sampleVoice")
+                    .tag("Assistant")
+                    .summary("Hear how a voice of the radio host sounds")
+                    .description("The host speaks between two invented songs. It need not be turned on. The server keeps each sample, so that it is paid for once. A new one takes about five seconds. Ending the request does not stop it.")
+                    .response::<200, Json<Break>>();
+                let op = errors::<400>(op, &["invalid_input"]);
+                let op = errors::<403>(op, account::REFUSED);
+                errors::<409>(op, &["host_resting", "off", "no_key", "limit_reached", "key_refused",
+                    "no_credit", "model_unknown", "declined", "waiting", "unreachable", "failed"])
             }),
         )
         .api_route(
@@ -251,7 +277,6 @@ type Between = (Option<Uuid>, Uuid, String, String);
 
 struct Made {
     account: Uuid,
-    between: Between,
     at: Instant,
     /// Of the ticket.
     digest: Vec<u8>,
@@ -259,9 +284,28 @@ struct Made {
     sound: Bytes,
 }
 
+impl Made {
+    /// Give it an address with a ticket, for this account.
+    fn new(account: Uuid, mut one: Break, sound: Bytes) -> Self {
+        let ticket = token();
+        one.url = format!("/v1/assistant/breaks/{}/sound?ticket={ticket}", one.id);
+        Self {
+            account,
+            at: Instant::now(),
+            digest: digest(&ticket),
+            one,
+            sound,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Studio {
-    made: Vec<Made>,
+    made: Vec<(Between, Made)>,
+    /// Samples of voices that somebody listens to.
+    samples: Vec<Made>,
+    /// When a new sample was asked for, in the last hour.
+    sampled: Vec<(Uuid, Instant)>,
     /// The accounts for which one is made now.
     busy: Vec<Uuid>,
     /// When a request was sent, for the last hours.
@@ -290,12 +334,12 @@ impl Studio {
         between: &Between,
         now: Instant,
     ) -> Result<Turn, &'static str> {
-        self.made.retain(|made| now - made.at < KEPT);
+        self.made.retain(|(_, made)| now - made.at < KEPT);
         self.asked.retain(|(_, at)| now - *at < AWAY);
-        if let Some(made) = self
+        if let Some((_, made)) = self
             .made
             .iter()
-            .find(|made| made.account == account && made.between == *between)
+            .find(|(of, made)| made.account == account && of == between)
         {
             return Ok(Turn::Have(made.one.clone()));
         }
@@ -312,11 +356,34 @@ impl Studio {
         Ok(Turn::Make { introduce })
     }
 
-    fn keep(&mut self, made: Made) {
+    fn keep(&mut self, between: Between, made: Made) {
         if self.made.len() >= MOST_KEPT {
             self.made.remove(0);
         }
-        self.made.push(made);
+        self.made.push((between, made));
+    }
+
+    /// Whether the account may have another new sample now.
+    fn sample(&mut self, account: Uuid, now: Instant) -> Result<(), &'static str> {
+        self.sampled.retain(|(_, at)| now - *at < KEPT);
+        let own = self.sampled.iter().filter(|(of, _)| *of == account);
+        if own.count() >= MOST_SAMPLES {
+            return Err("host_resting");
+        }
+        self.sampled.push((account, now));
+        Ok(())
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Made> {
+        self.made.iter().map(|(_, made)| made).chain(&self.samples)
+    }
+
+    fn play(&mut self, sample: Made) {
+        self.samples.retain(|made| made.at.elapsed() < KEPT);
+        if self.samples.len() >= MOST_KEPT {
+            self.samples.remove(0);
+        }
+        self.samples.push(sample);
     }
 }
 
@@ -329,6 +396,10 @@ impl Drop for Busy {
     }
 }
 
+fn conflict(code: &'static str) -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, code)
+}
+
 async fn speak(
     session: Session,
     State(pool): State<PgPool>,
@@ -338,7 +409,6 @@ async fn speak(
         return Err(invalid());
     }
     let (settings, chosen) = account::may_ask(&pool, &session, Task::Host).await?;
-    let conflict = |code| ApiError::new(StatusCode::CONFLICT, code);
     let host = View::of(&pool, session.user).await?;
     if !host.on {
         return Err(conflict("host_off"));
@@ -373,17 +443,12 @@ async fn speak(
     let work = tokio::spawn(async move {
         let _busy = busy;
         let text = described(last.as_ref(), &next, Utc::now());
-        let ticket = token();
-        let (mut one, sound) = make(&pool, &settings, &between, introduce, &text).await?;
-        one.url = format!("/v1/assistant/breaks/{}/sound?ticket={ticket}", one.id);
-        studio().keep(Made {
-            account,
-            between,
-            at: Instant::now(),
-            digest: digest(&ticket),
-            one: one.clone(),
-            sound,
-        });
+        let (_, _, voice, language) = &between;
+        let body = request(voice, language, introduce, &text);
+        let (one, sound) = make(&pool, &settings, body).await?;
+        let made = Made::new(account, one, sound);
+        let one = made.one.clone();
+        studio().keep(between, made);
         Ok(one)
     });
     let one = work
@@ -393,13 +458,155 @@ async fn speak(
     Ok(Json(one))
 }
 
-async fn make(
-    pool: &PgPool,
-    settings: &Settings,
-    (_, _, voice, language): &Between,
-    introduce: bool,
-    text: &str,
-) -> Result<(Break, Bytes), Trouble> {
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "VoiceWish")]
+struct SampleWish {
+    /// One of `voices` of the radio host.
+    voice: String,
+    /// A code such as `da`.
+    language: String,
+}
+
+// Speaking costs money, and the host need not be on. So not for a personal token.
+async fn sample(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+    Json(wish): Json<SampleWish>,
+) -> Result<Json<Break>, ApiError> {
+    let voice = VOICES
+        .iter()
+        .position(|voice| *voice == wish.voice)
+        .filter(|_| language(&wish.language))
+        .ok_or_else(invalid)?;
+    let chosen = Chosen::read(&pool, &session).await?;
+    let settings = Settings::read(&pool).await?;
+    let trouble = chosen
+        .trouble(&pool, &session, &settings, Task::Host)
+        .await?;
+    // With any other trouble, a sample that was paid for still plays.
+    if let Some(trouble @ (Trouble::NotAllowed | Trouble::OffForAccount | Trouble::Off)) = trouble {
+        return Err(refused(trouble));
+    }
+    let account = session.user;
+    let work = tokio::spawn(async move {
+        let (last, next) = invented();
+        let body = request(
+            &wish.voice,
+            &wish.language,
+            true,
+            &described(Some(&last), &next, Utc::now()),
+        );
+        let key = SampleKey {
+            voice: wish.voice,
+            language: wish.language,
+            model: settings.model(Task::Host).id,
+            request: digest(&body.to_string()),
+        };
+        let mut kept = key.read(&pool).await?;
+        let _turn;
+        if kept.is_none() {
+            if let Some(trouble) = trouble {
+                return Err(refused(trouble));
+            }
+            _turn = MAKING[voice].lock().await;
+            kept = key.read(&pool).await?;
+        }
+        let (one, sound) = match kept {
+            Some(kept) => kept,
+            None => {
+                studio().sample(account, Instant::now()).map_err(conflict)?;
+                let made = make(&pool, &settings, body).await.map_err(refused)?;
+                key.keep(&pool, &made).await?;
+                made
+            }
+        };
+        let made = Made::new(account, one, sound);
+        let one = made.one.clone();
+        studio().play(made);
+        Ok(one)
+    });
+    let one = work
+        .await
+        .unwrap_or_else(|_| Err(refused(Trouble::Failed)))?;
+    Ok(Json(one))
+}
+
+/// Two songs that do not exist, so that a sample tells nothing about anybody.
+fn invented() -> (Song, Song) {
+    let song = |title: &str, artist: &str, album: &str, year| Song {
+        title: title.into(),
+        artist: Some(artist.into()),
+        album: Some(album.into()),
+        year: Some(year),
+        about: None,
+        heard: None,
+    };
+    (
+        song(
+            "Lamps on Harbour Road",
+            "The Velvet Ferries",
+            "Night Timetable",
+            2009,
+        ),
+        song("Slow Tram Home", "Mira Holt", "Tides of Tin", 2016),
+    )
+}
+
+/// What a sample is kept by.
+struct SampleKey {
+    voice: String,
+    language: String,
+    model: String,
+    /// Of all that is sent. Other words make a new sample.
+    request: Vec<u8>,
+}
+
+impl SampleKey {
+    async fn read(&self, pool: &PgPool) -> sqlx::Result<Option<(Break, Bytes)>> {
+        let row: Option<(String, Option<i64>, Vec<u8>)> = sqlx::query_as(
+            "SELECT said,duration_ms,sound FROM host_samples
+             WHERE voice=$1 AND language=$2 AND model=$3 AND request=$4",
+        )
+        .bind(&self.voice)
+        .bind(&self.language)
+        .bind(&self.model)
+        .bind(&self.request)
+        .fetch_optional(pool)
+        .await?;
+        Ok(row.map(|(text, duration_ms, sound)| {
+            let one = Break {
+                id: Uuid::new_v4(),
+                text,
+                url: String::new(),
+                duration_ms,
+                ai_voice: true,
+            };
+            (one, sound.into())
+        }))
+    }
+
+    async fn keep(&self, pool: &PgPool, (one, sound): &(Break, Bytes)) -> sqlx::Result<()> {
+        sqlx::query(
+            "INSERT INTO host_samples(voice,language,model,request,said,duration_ms,sound)
+             VALUES($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT(voice,language,model) DO UPDATE SET request=excluded.request,
+                 said=excluded.said,duration_ms=excluded.duration_ms,sound=excluded.sound,made_at=now()",
+        )
+        .bind(&self.voice)
+        .bind(&self.language)
+        .bind(&self.model)
+        .bind(&self.request)
+        .bind(&one.text)
+        .bind(one.duration_ms)
+        .bind(&sound[..])
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+}
+
+fn request(voice: &str, language: &str, introduce: bool, text: &str) -> Value {
     let own = if introduce {
         "Say in passing that you are an AI voice."
     } else {
@@ -407,7 +614,7 @@ async fn make(
     };
     let instructions =
         format!("{INSTRUCTIONS}\n{own}\nSpeak the language with the code {language}.");
-    let body = json!({
+    json!({
         "modalities": ["text", "audio"],
         "audio": {"voice": voice, "format": "mp3"},
         "max_completion_tokens": MOST_TOKENS,
@@ -416,7 +623,10 @@ async fn make(
             {"role": "system", "content": instructions},
             {"role": "user", "content": text},
         ],
-    });
+    })
+}
+
+async fn make(pool: &PgPool, settings: &Settings, body: Value) -> Result<(Break, Bytes), Trouble> {
     let answer = ask_whole(
         pool,
         settings,
@@ -463,8 +673,7 @@ async fn sound(
 ) -> Result<Response, ApiError> {
     let digest = digest(&ticket);
     let (account, sound) = studio()
-        .made
-        .iter()
+        .all()
         .find(|made| made.one.id == of.id && made.digest == digest && made.at.elapsed() < KEPT)
         .map(|made| (made.account, made.sound.clone()))
         .ok_or_else(hidden)?;
@@ -657,20 +866,14 @@ mod tests {
         );
         assert!(introduce(studio.turn(Uuid::new_v4(), &between(0), now)));
         studio.busy.clear();
-        studio.keep(Made {
-            account,
-            between: between(0),
-            at: now,
-            digest: Vec::new(),
-            one: Break {
-                id: Uuid::new_v4(),
-                url: String::new(),
-                text: "Hi".into(),
-                duration_ms: None,
-                ai_voice: true,
-            },
-            sound: Bytes::new(),
-        });
+        let one = Break {
+            id: Uuid::new_v4(),
+            url: String::new(),
+            text: "Hi".into(),
+            duration_ms: None,
+            ai_voice: true,
+        };
+        studio.keep(between(0), Made::new(account, one, Bytes::new()));
         assert!(matches!(
             studio.turn(account, &between(0), now),
             Ok(Turn::Have(_))
@@ -683,5 +886,12 @@ mod tests {
         let last = studio.turn(account, &between(99), now);
         assert_eq!(last.err(), Some("host_resting"));
         assert!(introduce(studio.turn(account, &between(99), now + AWAY)));
+        // Samples have a number of their own.
+        for _ in 0..MOST_SAMPLES {
+            assert!(studio.sample(account, now).is_ok());
+        }
+        assert_eq!(studio.sample(account, now), Err("host_resting"));
+        assert!(studio.sample(Uuid::new_v4(), now).is_ok());
+        assert!(studio.sample(account, now + KEPT).is_ok());
     }
 }

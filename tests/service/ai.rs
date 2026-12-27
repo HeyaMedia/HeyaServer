@@ -842,3 +842,93 @@ async fn the_radio_host_speaks_from_what_heya_knows() {
     assert!(sent.contains("Do not introduce yourself"));
     provider.abort();
 }
+
+#[tokio::test]
+async fn a_voice_is_heard_before_the_host_is_on_and_paid_once() {
+    let (told, base, provider) = stand_in().await;
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let other = service.create_account("other", false).await;
+    let running = service.start("serve").await;
+    let owner = Api::login(&service, &running, &owner).await;
+    let other = Api::login(&service, &running, &other).await;
+    let (admin, voices) = ("/v1/admin/ai", "/v1/assistant/voices");
+    let settings =
+        |on: bool, cents: i32| json!({"on": on, "address": base, "cents_per_month": cents});
+    let wish = |voice: &str, language: &str| json!({"voice": voice, "language": language});
+    let asked = || told.lock().unwrap().asked.len();
+    let cedar = wish("cedar", "da");
+
+    let refused = owner.request(Method::POST, voices, Some(&cedar), 409).await;
+    assert_eq!(refused["code"], "off");
+    owner
+        .request(Method::PUT, admin, Some(&settings(true, 100)), 200)
+        .await;
+    let refused = other.request(Method::POST, voices, Some(&cedar), 403).await;
+    assert_eq!(refused["code"], "not_allowed");
+    sqlx::query("UPDATE accounts SET may_use_ai=true")
+        .execute(&db)
+        .await
+        .unwrap();
+    for odd in [wish("nobody", "da"), wish("cedar", "da. Swear")] {
+        owner.request(Method::POST, voices, Some(&odd), 400).await;
+    }
+    assert_eq!(asked(), 0);
+
+    // Two people at the same time pay once, and each gets an address.
+    let (first, second) = tokio::join!(
+        owner.request(Method::POST, voices, Some(&cedar), 200),
+        other.request(Method::POST, voices, Some(&cedar), 200)
+    );
+    assert_eq!(asked(), 1);
+    assert_eq!(
+        (&first["text"], &first["duration_ms"], &first["ai_voice"]),
+        (&json!("Next is Two."), &json!(12000), &json!(true))
+    );
+    assert_ne!(first["url"], second["url"]);
+    let anyone = Api::public(&service, &running);
+    for made in [&first, &second] {
+        let sound = made["url"].as_str().unwrap();
+        let loaded = anyone.exchange(Method::GET, sound, None, None, 200).await;
+        assert_eq!(loaded.bytes().await.unwrap(), "mp3");
+    }
+    {
+        let told = told.lock().unwrap();
+        let sent = &told.asked[0].1;
+        assert_eq!(sent["audio"]["voice"], "cedar");
+        let sent = sent["messages"].to_string();
+        assert!(sent.contains("code da") && sent.contains("you are an AI voice"));
+        assert!(sent.contains("Slow Tram Home"));
+    }
+    // Another voice, language or wording is another sample.
+    for other in [wish("marin", "da"), wish("cedar", "en")] {
+        owner.request(Method::POST, voices, Some(&other), 200).await;
+    }
+    assert_eq!(asked(), 3);
+    sqlx::query("UPDATE host_samples SET request=sha256('old') WHERE voice='marin'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let marin = wish("marin", "da");
+    owner.request(Method::POST, voices, Some(&marin), 200).await;
+    assert_eq!(asked(), 4);
+
+    // Without money, the kept ones still play.
+    owner
+        .request(Method::PUT, admin, Some(&settings(true, 0)), 200)
+        .await;
+    owner.request(Method::POST, voices, Some(&cedar), 200).await;
+    let new = wish("ash", "da");
+    let refused = owner.request(Method::POST, voices, Some(&new), 409).await;
+    assert_eq!(refused["code"], "limit_reached");
+    owner
+        .request(Method::PUT, admin, Some(&settings(false, 100)), 200)
+        .await;
+    let refused = owner.request(Method::POST, voices, Some(&cedar), 409).await;
+    assert_eq!(refused["code"], "off");
+    assert_eq!(asked(), 4);
+    provider.abort();
+}

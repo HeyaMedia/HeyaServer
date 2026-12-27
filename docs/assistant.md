@@ -118,6 +118,11 @@ The answer has `id`, `text`, `url`, `duration_ms` and `ai_voice`. `url` loads th
 - The client has to show that the voice is made by AI. The host says so itself in its first break, and again after two hours without one.
 - An account gets one break at a time, and at most 20 an hour. The codes are `host_busy` and `host_resting`. `host_off` means that the person has not turned the host on.
 
+`POST /v1/assistant/voices` lets a voice speak between two invented songs, so that a person can choose one before the host is on. It takes `voice` and `language`, answers like a break, and needs a real sign-in.
+
+- The server keeps each sample by voice, language and model, so that it is paid for once. A new one takes about five seconds. A kept one also plays when the limit of the month is reached.
+- An account can ask for 30 new samples an hour. After that the code is `host_resting`. They do not count as breaks.
+
 The provider gets the names of both songs, their artists, albums and years, and the beginning of the description of the next artist. It must not use anything else.
 How often and when the person played the next song is sent only with `may_use_history`.
 
