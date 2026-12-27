@@ -72,7 +72,7 @@ pub(super) async fn sized(identity: &str, role: Role, width: u32) -> Option<Orig
     if !allowed(&url) {
         return None;
     }
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + patience().0;
     for candidate in variant(&url, width).into_iter().chain([url.clone()]) {
         let Some(bytes) = timeout_at(deadline, fetch(candidate)).await.ok().flatten() else {
             continue;
@@ -255,8 +255,19 @@ static FIXTURE: LazyLock<Option<(Client, Url)>> = LazyLock::new(|| {
     Some((client, origin))
 });
 
+/// The time for one picture, and how much of it stays for the last try. The
+/// Cover Art Archive often takes longer than somebody who waits would.
+fn patience() -> (Duration, Duration) {
+    if crate::background::is_low() {
+        (Duration::from_secs(45), Duration::from_secs(15))
+    } else {
+        (TIMEOUT, RESERVE)
+    }
+}
+
 async fn download(client: &Client, url: Url) -> Option<Vec<u8>> {
-    let mut response = client.get(url).send().await.ok()?;
+    let request = client.get(url).timeout(patience().0);
+    let mut response = request.send().await.ok()?;
     if !response.status().is_success()
         || response
             .content_length()
@@ -292,14 +303,15 @@ pub(super) async fn original(identity: &str, role: Role, width: u32) -> Option<O
     if !allowed(&url) {
         return None;
     }
-    let deadline = Instant::now() + TIMEOUT;
+    let (time, reserve) = patience();
+    let deadline = Instant::now() + time;
     let candidates = candidates(&url);
     let last = candidates.len() - 1;
     for (n, candidate) in candidates.into_iter().enumerate() {
         let until = if n == last {
             deadline
         } else {
-            deadline - RESERVE
+            deadline - reserve
         };
         let Some(bytes) = timeout_at(until, fetch(candidate)).await.ok().flatten() else {
             continue;
@@ -314,6 +326,13 @@ pub(super) async fn original(identity: &str, role: Role, width: u32) -> Option<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_background_work_waits_for_a_slow_archive() {
+        assert_eq!(patience(), (TIMEOUT, RESERVE));
+        let (time, reserve) = crate::background::job(async { patience() }).await;
+        assert!(time > 5 * TIMEOUT && reserve > 2 * TIMEOUT && reserve < time);
+    }
 
     #[test]
     fn archive_allowlist_accepts_only_https_image_delivery() {

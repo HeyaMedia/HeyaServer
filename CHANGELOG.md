@@ -23,6 +23,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 - Ask Heya and AI apps see the tempo and the key of most songs. The tempo comes from the tags of the file, or from the music analysis where the tags have none.
 - A playlist that they make keeps its course, such as calmer towards the end. Songs of about the same energy change places so that a player can mix them.
 
+### Fixed
+
+- Covers load even when the Cover Art Archive is slow. The background work that fetches pictures ahead gave up after four seconds. Now it waits up to 45.
+
 ## 0.1.21 (2026-12-27)
 
 ### Added
