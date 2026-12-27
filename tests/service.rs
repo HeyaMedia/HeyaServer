@@ -46,6 +46,8 @@ mod clean_up;
 mod device_code;
 #[path = "service/edition_queue.rs"]
 mod edition_queue;
+#[path = "service/file_import.rs"]
+mod file_import;
 #[path = "service/folder_albums.rs"]
 mod folder_albums;
 #[path = "service/genre_rule.rs"]

@@ -16,6 +16,8 @@ use super::{Stop, plex};
 use crate::{db, smb};
 
 pub(crate) const PLEX: &str = "plex";
+/// Playlists from files that a person uploaded.
+pub(crate) const FILE: &str = "file";
 /// The server-wide `config` key that names this server to plex.tv. It is random.
 const CLIENT_ID: &str = "plex_client_identifier";
 /// How long a person has to allow Heya.
@@ -226,6 +228,18 @@ pub(crate) async fn connection(pool: &PgPool, account: Uuid) -> sqlx::Result<Opt
     )
     .bind(account)
     .fetch_optional(pool)
+    .await
+}
+
+/// The row that the playlists from files of an account hang on.
+pub(crate) async fn file_connection(pool: &PgPool, account: Uuid) -> sqlx::Result<Uuid> {
+    sqlx::query_scalar(
+        "INSERT INTO service_connections(account_id,service) VALUES($1,'file')
+         ON CONFLICT(account_id,service) DO UPDATE SET checked_at=clock_timestamp()
+         RETURNING id",
+    )
+    .bind(account)
+    .fetch_one(pool)
     .await
 }
 

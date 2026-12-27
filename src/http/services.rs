@@ -9,7 +9,8 @@ use aide::{
 };
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
@@ -26,7 +27,7 @@ use super::{
 use crate::{
     scrobble::playlists,
     services::{
-        self, connect,
+        self, connect, files,
         links::{self, Choice, Filter},
         plays, plex, runs, write,
     },
@@ -34,6 +35,8 @@ use crate::{
 
 /// The rows of one page at most.
 const MAX_PAGE: usize = 500;
+/// A Google Takeout with playlists, music library and history fits easily.
+const MAX_FILE: usize = 64 << 20;
 /// What stops a write.
 const WRITE_ERRORS: &[&str] = &[
     "not_linked",
@@ -58,7 +61,8 @@ fn failed(error: anyhow::Error) -> ApiError {
     };
     let status = match code {
         "not_found" | "remote_missing" => StatusCode::NOT_FOUND,
-        "invalid_input" | "not_plex" => StatusCode::BAD_REQUEST,
+        "invalid_input" | "not_plex" | "unreadable_file" | "file_too_large" | "no_playlists"
+        | "too_many_lists" => StatusCode::BAD_REQUEST,
         "server_unreachable" | "service_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         "too_soon" => StatusCode::TOO_MANY_REQUESTS,
         "write_failed" => StatusCode::INTERNAL_SERVER_ERROR,
@@ -332,6 +336,47 @@ async fn start_run(
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "ImportFileQuery")]
+struct FileQuery {
+    /// The name of the file. A playlist without a name takes it.
+    name: String,
+}
+
+async fn preview_file(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+    Query(query): Query<FileQuery>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<runs::View>), ApiError> {
+    let lists = tokio::task::spawn_blocking(move || files::read(&query.name, &body))
+        .await
+        .map_err(ApiError::unavailable)?
+        .map_err(|stop| failed(stop.into()))?;
+    let view =
+        runs::preview_file(&pool, session.user, lists).map_err(|stop| failed(stop.into()))?;
+    Ok((StatusCode::ACCEPTED, Json(view)))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "ImportFileLists")]
+struct FileLists {
+    lists: Vec<runs::Wanted>,
+}
+
+async fn import_file(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+    Path(path): Path<RunPath>,
+    Json(input): Json<FileLists>,
+) -> Result<(StatusCode, Json<runs::View>), ApiError> {
+    let view = runs::import_file(&pool, session.user, path.run, input.lists)
+        .map_err(|stop| failed(stop.into()))?;
+    Ok((StatusCode::ACCEPTED, Json(view)))
+}
+
+#[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "ImportRunPath")]
 struct RunPath {
     run: Uuid,
@@ -565,7 +610,11 @@ async fn run_link(
     State(pool): State<PgPool>,
     Path(path): Path<IdPath>,
 ) -> Result<Json<ListLinkState>, ApiError> {
-    if service_of(&pool, session.user, path.id).await? == connect::PLEX {
+    let service = service_of(&pool, session.user, path.id).await?;
+    if service == connect::FILE {
+        return Err(ApiError::new(StatusCode::CONFLICT, "unsupported"));
+    }
+    if service == connect::PLEX {
         links::run(&pool, session.user, path.id, links::Consent::Ask)
             .await
             .map_err(failed)?;
@@ -708,7 +757,8 @@ async fn choose_in_link(
     Path(path): Path<LinkRowPath>,
     Json(choice): Json<Choice>,
 ) -> Result<Json<links::Row>, ApiError> {
-    if service_of(&pool, session.user, path.id).await? != connect::PLEX {
+    let service = service_of(&pool, session.user, path.id).await?;
+    if service != connect::PLEX && service != connect::FILE {
         return Err(ApiError::new(StatusCode::CONFLICT, "unsupported"));
     }
     links::choose_stored(&pool, session.user, path.id, path.position, choice)
@@ -956,8 +1006,80 @@ async fn admin_set_folders(
     folders(&pool, path.id).await
 }
 
+/// The runs of an uploaded file. They work like those of Plex.
+fn file_routes() -> ApiRouter<PgPool> {
+    ApiRouter::new()
+        .api_route(
+            "/v1/services/file/runs",
+            post_with(preview_file, |op| {
+                errors::<409>(
+                    errors::<400>(
+                        signed_in(op),
+                        &[
+                            "unreadable_file",
+                            "file_too_large",
+                            "no_playlists",
+                            "too_many_lists",
+                        ],
+                    ),
+                    &["busy"],
+                )
+                .id("previewImportFile")
+                .summary("Preview the playlists in a file from Spotify, Google Takeout, CSV or M3U")
+                .response::<202, Json<runs::View>>()
+            }),
+        )
+        .api_route(
+            "/v1/services/file/runs/{run}",
+            get_with(read_run, |op| {
+                errors::<404>(signed_in(op), &["not_found"])
+                    .id("readFileRun")
+                    .summary("Read the progress of a run of a file")
+                    .response::<200, Json<runs::View>>()
+            }),
+        )
+        .api_route(
+            "/v1/services/file/runs/{run}/stop",
+            post_with(stop_run, |op| {
+                errors::<404>(signed_in(op), &["not_found"])
+                    .id("stopFileRun")
+                    .summary("Stop a run of a file. Finished lists stay")
+                    .response::<200, Json<runs::View>>()
+            }),
+        )
+        .api_route(
+            "/v1/services/file/runs/{run}/import",
+            post_with(import_file, |op| {
+                errors::<404>(errors::<409>(signed_in(op), &["busy"]), &["not_found"])
+                    .id("importFileLists")
+                    .summary("Make playlists from a preview, with the choices made in it")
+                    .response::<202, Json<runs::View>>()
+            }),
+        )
+        .api_route(
+            "/v1/services/file/runs/{run}/lists/{remote}/items",
+            get_with(run_rows, |op| {
+                errors::<404>(signed_in(op), &["not_found"])
+                    .id("listFilePreviewItems")
+                    .summary("Read a page of a previewed playlist of a file")
+                    .response::<200, Json<links::Rows>>()
+            }),
+        )
+        .api_route(
+            "/v1/services/file/runs/{run}/lists/{remote}/items/{position}",
+            put_with(choose_in_run, |op| {
+                errors::<404>(signed_in(op), &["not_found"])
+                    .id("chooseFilePreviewItem")
+                    .summary("Choose a title for a previewed entry, leave it out or undo that")
+                    .response::<200, Json<links::Row>>()
+            }),
+        )
+        .layer(DefaultBodyLimit::max(MAX_FILE))
+}
+
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
+        .merge(file_routes())
         .api_route(
             "/v1/services",
             get_with(cards, |op| {
@@ -1147,10 +1269,13 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/lists/{id}/link/run",
             post_with(run_link, |op| {
-                errors::<409>(signed_in(op), &["not_linked", "not_connected", "busy"])
-                    .id("runListLink")
-                    .summary("Read a linked list again now")
-                    .response::<200, Json<ListLinkState>>()
+                errors::<409>(
+                    signed_in(op),
+                    &["not_linked", "not_connected", "busy", "unsupported"],
+                )
+                .id("runListLink")
+                .summary("Read a linked list again now")
+                .response::<200, Json<ListLinkState>>()
             }),
         )
         .api_route(

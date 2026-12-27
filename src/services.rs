@@ -8,6 +8,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 pub(crate) mod connect;
+pub(crate) mod files;
 pub(crate) mod links;
 pub(crate) mod matching;
 mod merge;

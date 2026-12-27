@@ -564,7 +564,7 @@ async fn free_name(
         .take(112)
         .collect();
     let base = if wanted.is_empty() || wanted.eq_ignore_ascii_case("loved songs") {
-        "Plex playlist".to_owned()
+        "Imported playlist".to_owned()
     } else {
         wanted
     };
@@ -615,8 +615,16 @@ async fn target_list(
             if owned(conn, account, *list).await? {
                 return Err(Stop("smart_playlist").into());
             }
-            if link_of(conn, account, *list).await?.is_some() {
-                return Err(Stop("linked_elsewhere").into());
+            match link_of(conn, account, *list).await? {
+                // What an earlier file said gives way to the new source.
+                Some(link) if link.service == connect::FILE => {
+                    sqlx::query("DELETE FROM list_links WHERE id=$1")
+                        .bind(link.id)
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                Some(_) => return Err(Stop("linked_elsewhere").into()),
+                None => {}
             }
             Ok((*list, None))
         }
@@ -906,7 +914,7 @@ struct Waiting {
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "ListLink")]
 pub(crate) struct Status {
-    /// `plex` or `listenbrainz`.
+    /// `plex`, `listenbrainz`, or `file` for a list that came from a file.
     pub(crate) service: String,
     /// `in` or `both`.
     direction: String,
@@ -1171,7 +1179,7 @@ pub(crate) async fn unlink(pool: &PgPool, account: Uuid, list: Uuid) -> anyhow::
 pub(crate) async fn fill_missing(pool: &PgPool) -> anyhow::Result<()> {
     let links: Vec<Link> = sqlx::query_as(link!(
         "JOIN accounts a ON a.id=owned.account_id AND NOT a.disabled
-         WHERE c.service='plex' AND k.waiting IS NULL
+         WHERE c.service IN ('plex','file') AND k.waiting IS NULL
            AND NOT EXISTS (SELECT FROM service_writes w WHERE w.link_id=k.id)
            AND EXISTS (SELECT FROM list_link_items i WHERE i.link_id=k.id
              AND (i.state='missing' OR (i.state='found' AND i.entity_id IS NULL)))"

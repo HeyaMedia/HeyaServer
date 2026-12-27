@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::scrobble::history::runs as rows;
 
 use super::{
-    Stop, connect,
+    Stop, connect, files,
     links::{self, Choice, Consent, Filter, Row, Rows, Target},
     matching::{self, Match},
     merge::{Item, State},
@@ -29,7 +29,7 @@ use super::{
 };
 
 /// The rows of all previews of one account.
-const MAX_ROWS: usize = 20_000;
+const MAX_ROWS: usize = 50_000;
 const KEPT: Duration = Duration::from_secs(60 * 60);
 pub(crate) const MAX_LISTS: usize = 200;
 /// The name of the rows.
@@ -69,6 +69,9 @@ pub(crate) struct Progress {
     unsure: usize,
     missing: usize,
     left_out: usize,
+    /// Entries that a file names by a number only. They cannot be imported.
+    #[serde(default)]
+    unnamed: usize,
     list_id: Option<Uuid>,
     #[serde(deserialize_with = "known")]
     error: Option<Code>,
@@ -148,6 +151,8 @@ struct Kept {
 
 struct Run {
     account: Uuid,
+    /// `plex`, or `file` for an uploaded file. That one has no row.
+    service: &'static str,
     view: View,
     made: Instant,
     stop: Arc<AtomicBool>,
@@ -166,7 +171,7 @@ fn runs() -> MutexGuard<'static, HashMap<Uuid, Run>> {
 pub(crate) fn latest(account: Uuid) -> Option<View> {
     runs()
         .values()
-        .filter(|run| run.account == account)
+        .filter(|run| run.account == account && run.service == connect::PLEX)
         .max_by_key(|run| run.made)
         .map(|run| run.view.clone())
 }
@@ -212,7 +217,7 @@ pub(crate) async fn forget(pool: &PgPool, account: Uuid) -> sqlx::Result<()> {
     .execute(pool)
     .await?;
     runs().retain(|_, run| {
-        let other = run.account != account;
+        let other = run.account != account || run.service != connect::PLEX;
         if !other {
             run.stop.store(true, Ordering::Relaxed);
         }
@@ -226,14 +231,14 @@ fn change(id: Uuid, list: usize, apply: impl FnOnce(&mut Progress)) {
     let Some(run) = runs.get_mut(&id) else {
         return;
     };
-    let account = run.account;
+    let (account, service) = (run.account, run.service);
     let Some(progress) = run.view.lists.get_mut(list) else {
         return;
     };
     apply(progress);
     let _ = EVENTS.send(Event {
         account,
-        service: connect::PLEX,
+        service,
         run: id,
         list: progress.remote_id.clone(),
         state: progress.state,
@@ -372,6 +377,7 @@ pub(crate) async fn start(
             id,
             Run {
                 account,
+                service: connect::PLEX,
                 view: view.clone(),
                 made: Instant::now(),
                 stop: stop.clone(),
@@ -409,6 +415,7 @@ fn waiting(remote_id: &str) -> Progress {
         unsure: 0,
         missing: 0,
         left_out: 0,
+        unnamed: 0,
         list_id: None,
         error: None,
     }
@@ -515,6 +522,7 @@ pub(crate) async fn take_up(pool: &PgPool) -> anyhow::Result<()> {
             id,
             Run {
                 account,
+                service: connect::PLEX,
                 view,
                 made: Instant::now(),
                 stop: stop.clone(),
@@ -806,6 +814,202 @@ async fn work(
     }
     connect::note(pool, opened.id, None).await?;
     Ok(())
+}
+
+/// Put a run of an uploaded file into memory, unless another run is under way.
+fn enter_file(
+    account: Uuid,
+    preview: bool,
+    lists: Vec<Progress>,
+) -> Result<(View, Arc<AtomicBool>), Stop> {
+    let mut runs = runs();
+    if runs
+        .values()
+        .any(|run| run.account == account && run.view.state == RunState::Running)
+    {
+        return Err(Stop("busy"));
+    }
+    let view = View {
+        id: Uuid::new_v4(),
+        preview,
+        state: RunState::Running,
+        started_at: Utc::now(),
+        lists,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    runs.insert(
+        view.id,
+        Run {
+            account,
+            service: connect::FILE,
+            view: view.clone(),
+            made: Instant::now(),
+            stop: stop.clone(),
+            kept: HashMap::new(),
+        },
+    );
+    Ok((view, stop))
+}
+
+/// Run the lists of a file one after the other. A restart of the server ends
+/// it: finished lists stay, and the file is chosen again.
+fn run_file<F>(id: Uuid, stop: Arc<AtomicBool>, work: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        // A task of its own, so that a panic still ends the run.
+        let state = match tokio::spawn(work).await {
+            Err(_) => RunState::Failed,
+            Ok(()) if stop.load(Ordering::Relaxed) => RunState::Stopped,
+            Ok(()) => RunState::Done,
+        };
+        finish(id, state);
+    });
+}
+
+fn settle(id: Uuid, at: usize, result: &anyhow::Result<()>) {
+    let error = result.as_ref().err().map(code);
+    change(id, at, |list| {
+        list.state = if error.is_some() {
+            ListState::Failed
+        } else {
+            ListState::Done
+        };
+        list.error = error;
+    });
+}
+
+/// Match the lists of an uploaded file. Nothing is written.
+pub(crate) fn preview_file(
+    pool: &PgPool,
+    account: Uuid,
+    lists: Vec<files::List>,
+) -> Result<View, Stop> {
+    if lists.len() > MAX_LISTS {
+        return Err(Stop("too_many_lists"));
+    }
+    let progress = lists
+        .iter()
+        .map(|list| Progress {
+            name: list.name.clone(),
+            read: list.entries.len(),
+            of: Some(list.entries.len()),
+            unnamed: list.unnamed,
+            ..waiting(&Uuid::new_v4().to_string())
+        })
+        .collect();
+    let (view, stop) = enter_file(account, true, progress)?;
+    let (id, pool, flag) = (view.id, pool.clone(), stop.clone());
+    let ids: Vec<String> = view.lists.iter().map(|l| l.remote_id.clone()).collect();
+    run_file(id, stop, async move {
+        // One reading of the songs serves every list.
+        let mut catalog = None;
+        for (at, (list, remote_id)) in lists.into_iter().zip(ids).enumerate() {
+            if flag.load(Ordering::Relaxed) {
+                break;
+            }
+            change(id, at, |list| list.state = ListState::Matching);
+            let result: anyhow::Result<()> = async {
+                if list.entries.is_empty() {
+                    let code = if list.unnamed > 0 { "unnamed" } else { "empty" };
+                    return Err(Stop(code).into());
+                }
+                if list.entries.len() > super::plex::MAX_ENTRIES {
+                    return Err(Stop("too_long").into());
+                }
+                let (matches, _) =
+                    matching::find_with(&pool, account, &list.entries, &[], &mut catalog).await?;
+                let items: Vec<Item> = list
+                    .entries
+                    .into_iter()
+                    .zip(&matches)
+                    .map(|(entry, found)| Item::new(entry, found))
+                    .collect();
+                change(id, at, |list| count(list, &items));
+                keep(id, &remote_id, Kept { items, matches })?;
+                Ok(())
+            }
+            .await;
+            settle(id, at, &result);
+        }
+    });
+    Ok(view)
+}
+
+/// Make the playlists of a preview, with the choices made in it. A list that
+/// was imported from this preview before is written again, not twice.
+pub(crate) fn import_file(
+    pool: &PgPool,
+    account: Uuid,
+    from: Uuid,
+    wanted: Vec<Wanted>,
+) -> Result<View, Stop> {
+    let mut lists = Vec::new();
+    let mut progress = Vec::new();
+    {
+        let mut runs = runs();
+        let run = own(&mut runs, account, from)?;
+        for (at, one) in wanted.iter().enumerate() {
+            let again = |other: &Wanted| other.remote_id == one.remote_id;
+            let target = one.target.clone().ok_or(Stop("invalid_input"))?;
+            if run.service != connect::FILE || wanted[..at].iter().any(again) {
+                return Err(Stop("invalid_input"));
+            }
+            let kept = run.kept.get(&one.remote_id).ok_or(Stop("not_found"))?;
+            let shown = run
+                .view
+                .lists
+                .iter()
+                .find(|list| list.remote_id == one.remote_id)
+                .ok_or(Stop("not_found"))?;
+            progress.push(Progress {
+                state: ListState::Waiting,
+                ..shown.clone()
+            });
+            let remote = Playlist {
+                id: one.remote_id.clone(),
+                name: shown.name.clone(),
+                kind: "audio",
+                smart: false,
+                count: kept.items.len(),
+                read_only: true,
+                changed_at: None,
+            };
+            lists.push((remote, kept.items.clone(), target));
+        }
+    }
+    if lists.is_empty() {
+        return Err(Stop("invalid_input"));
+    }
+    let (view, stop) = enter_file(account, false, progress)?;
+    let (id, pool, flag) = (view.id, pool.clone(), stop.clone());
+    run_file(id, stop, async move {
+        for (at, (remote, items, target)) in lists.into_iter().enumerate() {
+            if flag.load(Ordering::Relaxed) {
+                break;
+            }
+            change(id, at, |list| list.state = ListState::Matching);
+            let result: anyhow::Result<()> = async {
+                let connection = connect::file_connection(&pool, account).await?;
+                let list_id = links::apply(
+                    &pool,
+                    account,
+                    connection,
+                    &remote,
+                    items,
+                    Some(&target),
+                    Consent::Given,
+                )
+                .await?;
+                change(id, at, |list| list.list_id = Some(list_id));
+                Ok(())
+            }
+            .await;
+            settle(id, at, &result);
+        }
+    });
+    Ok(view)
 }
 
 pub(crate) async fn read_rows(

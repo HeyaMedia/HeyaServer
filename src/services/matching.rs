@@ -262,7 +262,10 @@ async fn by_path(
         }
         rows.sort_by_key(|(row, _)| row.entity);
         rows.dedup_by_key(|(row, _)| row.entity);
-        if !same_size {
+        // A playlist file tells no size. Its folder and file name are enough.
+        let told_enough =
+            entry.size_bytes.is_none() && rows.len() == 1 && wanted[rows[0].1].text.contains('/');
+        if !same_size && !told_enough {
             matches[index] = Match::Unsure(
                 rows.iter()
                     .take(MAX_CANDIDATES)
@@ -403,6 +406,61 @@ fn judge(entry: &Entry, mut ids: Vec<Uuid>, known: &HashMap<Uuid, Title>) -> Mat
     }
 }
 
+/// What a shop or a video adds to the title of the same recording.
+const SAME_RECORDING: &[&str] = &[
+    "remaster",
+    "album version",
+    "original mix",
+    "official",
+    "lyric",
+    "visuali",
+];
+/// Another recording, whatever else is said of it.
+const OTHER_RECORDING: &[&str] = &[
+    "live",
+    "remix",
+    "acoustic",
+    "demo",
+    "karaoke",
+    "cover",
+    "instrumental",
+];
+
+/// The title without its last addition, if that names the same recording.
+fn without_addition(title: &str) -> Option<&str> {
+    let title = title.trim_end();
+    let at = match title.chars().last()? {
+        ')' => title.rfind('('),
+        ']' => title.rfind('['),
+        _ => title.rfind(" - "),
+    }
+    .filter(|&at| at > 0)?;
+    let added = title[at..].to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|word| added.contains(word));
+    (says(SAME_RECORDING) && !says(OTHER_RECORDING)).then(|| title[..at].trim_end())
+}
+
+/// The other ways to name a song: without additions to its title, and by the
+/// first of its artists.
+fn other_names<'a>(artist: &'a str, title: &'a str) -> Vec<(&'a str, &'a str)> {
+    let mut titles = vec![title];
+    while let Some(shorter) = titles.last().and_then(|title| without_addition(title)) {
+        titles.push(shorter);
+    }
+    let first = [", ", ";", " & ", " x "]
+        .iter()
+        .filter_map(|mark| artist.find(mark))
+        .min()
+        .map(|at| artist[..at].trim());
+    [Some(artist), first]
+        .into_iter()
+        .flatten()
+        .filter(|artist| !artist.is_empty())
+        .flat_map(|artist| titles.iter().map(move |title| (artist, *title)))
+        .skip(1)
+        .collect()
+}
+
 async fn by_text(
     pool: &PgPool,
     account: Uuid,
@@ -428,14 +486,26 @@ async fn by_text(
             .into_iter()
             .map(|at| {
                 let entry = &entries[at];
-                let found = catalog.find(&Heard {
-                    at: DateTime::default(),
-                    artist: entry.artist.clone(),
-                    title: entry.title.clone(),
-                    album: None,
-                    recording: None,
-                    duration_ms: entry.duration_ms,
-                });
+                let find = |artist: &str, title: &str| {
+                    catalog.find(&Heard {
+                        at: DateTime::default(),
+                        artist: artist.to_owned(),
+                        title: title.to_owned(),
+                        album: None,
+                        recording: None,
+                        duration_ms: entry.duration_ms,
+                    })
+                };
+                let mut found = find(&entry.artist, &entry.title);
+                // A shop names a song in its own way. A file has the names of
+                // its tags.
+                if found.is_empty() && entry.path.is_none() {
+                    found = other_names(&entry.artist, &entry.title)
+                        .iter()
+                        .map(|(artist, title)| find(artist, title))
+                        .find(|found| !found.is_empty())
+                        .unwrap_or_default();
+                }
                 (at, found.into_iter().map(|(id, _)| id).take(50).collect())
             })
             .collect();
@@ -563,6 +633,27 @@ mod tests {
             endings(r"D:\Films\One.mkv")[0],
             ("Films/One.mkv".to_owned(), "D:")
         );
+    }
+
+    #[test]
+    fn looks_for_the_other_names_of_a_recording() {
+        assert_eq!(
+            other_names("First, Second", "Song (Official Video) - 2011 Remaster"),
+            [
+                ("First, Second", "Song (Official Video)"),
+                ("First, Second", "Song"),
+                ("First", "Song (Official Video) - 2011 Remaster"),
+                ("First", "Song (Official Video)"),
+                ("First", "Song"),
+            ]
+        );
+        for other in [
+            "Song - Live",
+            "Song (Live) [Official Live Video]",
+            "Song (Remix)",
+        ] {
+            assert!(other_names("First", other).is_empty(), "{other}");
+        }
     }
 
     #[test]

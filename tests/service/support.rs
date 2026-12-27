@@ -417,6 +417,21 @@ impl<'a> Api<'a> {
         response
     }
 
+    /// Send the bytes of a file.
+    pub async fn upload(&self, path: &str, file: &[u8], status: u16) -> Value {
+        let response = self
+            .service
+            .client
+            .post(self.running.url(path))
+            .bearer_auth(&self.token)
+            .body(file.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "{path}");
+        response.json().await.unwrap()
+    }
+
     pub async fn send_status(
         &self,
         method: reqwest::Method,

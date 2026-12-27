@@ -900,7 +900,14 @@ async fn save_link(
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
     let connection = connected(&mut tx, account).await?;
-    // A list follows one service.
+    // A list follows one service. A file is not followed, so it gives way.
+    sqlx::query(
+        "DELETE FROM list_links k USING service_connections c
+         WHERE k.list_id=$1 AND c.id=k.connection_id AND c.service='file'",
+    )
+    .bind(list)
+    .execute(&mut *tx)
+    .await?;
     let link: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO list_links(list_id,connection_id,remote_id,direction,generated,series,
             remote_name,agreed_name,agreed_description)
@@ -958,7 +965,7 @@ pub(crate) async fn link(
     let elsewhere: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM list_links k
          JOIN service_connections c ON c.id=k.connection_id
-         WHERE c.account_id=$1 AND (k.list_id=$2 AND c.service<>'listenbrainz'
+         WHERE c.account_id=$1 AND (k.list_id=$2 AND c.service NOT IN ('listenbrainz','file')
             OR k.list_id<>$2 AND c.service='listenbrainz' AND k.remote_id=$3))",
     )
     .bind(account)

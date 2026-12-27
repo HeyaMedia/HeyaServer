@@ -556,7 +556,7 @@ fn file(folder: &FilePath, number: u8) -> (String, u64) {
     (format!("/plex/media/{below}"), size)
 }
 
-async fn song(folder: &FilePath, number: u8) {
+pub(super) async fn song(folder: &FilePath, number: u8) {
     let album = folder.join("Artist/Record");
     fs::create_dir_all(&album).unwrap();
     let tags = [
@@ -578,7 +578,7 @@ async fn song(folder: &FilePath, number: u8) {
 }
 
 /// Titles of the list here, in order.
-async fn here(db: &PgPool, list: Uuid) -> Vec<String> {
+pub(super) async fn here(db: &PgPool, list: Uuid) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT e.display_title FROM list_items i JOIN entities e ON e.id=i.entity_id
          WHERE i.list_id=$1 ORDER BY i.position",
@@ -589,7 +589,7 @@ async fn here(db: &PgPool, list: Uuid) -> Vec<String> {
     .unwrap()
 }
 
-async fn visible_tracks(db: &PgPool, count: i64) {
+pub(super) async fn visible_tracks(db: &PgPool, count: i64) {
     eventually("tracks visible", async || {
         let ready: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM entities e JOIN entity_files m ON m.entity_id=e.id
@@ -636,7 +636,7 @@ async fn fault(api: &Api<'_>, shared: &Shared, fault: Fault, remote: u32) -> Str
         .to_owned()
 }
 
-fn states(rows: &Value) -> Vec<&str> {
+pub(super) fn states(rows: &Value) -> Vec<&str> {
     rows["items"]
         .as_array()
         .unwrap()

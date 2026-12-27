@@ -1,4 +1,4 @@
-# Import from Plex
+# Import from Plex and from files
 
 A person brings their Plex playlists into Heya and can keep them up to date.
 Heya writes to a playlist in Plex only when its owner turns that on.
@@ -72,8 +72,39 @@ rules, or one that the account may not change in Plex, is never written.
   meanwhile, nothing more is written: the link waits with `remote_changed`, and
   the owner turns writing off.
 
+## Playlists from a file
+
+A person can bring playlists from a file, without an account at the other
+service. `POST /v1/services/file/runs?name=<file>` takes the bytes, up to 64 MB,
+and answers with a preview. `POST …/runs/{run}/import` makes the playlists that
+the person wants. Nothing is made before that.
+
+| File | What is read |
+| --- | --- |
+| The account data of Spotify, as a ZIP or one of its files | `Playlist1.json` and its siblings, and the liked songs of `YourLibrary.json` |
+| Google Takeout with YouTube and YouTube Music, as a ZIP | The playlists. They name each video by a number only |
+| CSV with a heading and one song in each row | Title, artist, album and length in milliseconds, and the playlist if there is a column for it |
+| M3U and M3U8 | The path, and the names of `#EXTINF` |
+
+- Google writes no titles into a playlist. Heya takes them from the music
+  library and the watch history (as JSON) in the same ZIP. A song that neither
+  names is counted as `unnamed` and is left out.
+- Heya knows a file by what it holds, since Google translates its names.
+- Shops add words to a title, such as `- 2011 Remaster`, and list all artists.
+  When the full names find nothing, Heya tries without such words and with the
+  first artist. A live version or a remix never stands in for the song.
+- A path in an M3U file is compared with the paths in the libraries, never
+  opened. The whole path below the library folder must agree.
+- A missing song keeps its place, as with Plex, until a scan adds it. The file
+  is not kept, so there is nothing to follow.
+- A run is in memory only. After a restart of the server the person chooses the
+  file again; finished playlists stay.
+- An account keeps at most 50,000 rows of previews. A playlist holds 10,000.
+
 ## Tests
 
+`cargo test -p heya --test service -- --ignored playlists_from_files` covers the
+way from a file to a playlist.
 `cargo test -p heya --test service -- --ignored plex_` runs the import against
 an imitation of Plex. `HEYA_PLEX_TV_URL` points the sign-in at an imitation of
 plex.tv and accepts an address on this computer only.
