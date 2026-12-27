@@ -59,7 +59,7 @@ const ABOUT: &str = "Heya is the person's own media server with their music, fil
     Look things up before you name them: only titles from the answers of these tools are in the \
     library. IDs are for the other tools, so show the person titles and artists instead. \
     Lengths are in seconds. For a playlist, collect songs with find_songs or similar_music, add \
-    up their lengths, then call create_playlist once with all songs in their order.";
+    up their lengths, then call create_playlist once with all songs in the order of its course.";
 
 /// `/mcp` itself. It speaks JSON-RPC, so it is not in the description of the API.
 pub(super) fn door(pool: PgPool) -> Router {

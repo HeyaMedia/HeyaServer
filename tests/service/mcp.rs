@@ -159,6 +159,28 @@ async fn an_ai_app_uses_the_library_with_a_token() {
     .execute(&db)
     .await
     .unwrap();
+    // The tag of a file goes before the measured tempo, which can be half of it.
+    sqlx::query("UPDATE sonic_analysis SET tempo_bpm=70.2,musical_key='A minor'")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO file_tempo(file_id,bpm) SELECT s.file_id,140 FROM entity_files s
+         JOIN music_tracks t ON t.id=s.entity_id WHERE t.track_number=1
+         ON CONFLICT (file_id) DO UPDATE SET bpm=excluded.bpm",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let fast = done(&reader, "find_songs", json!({"tempo_from":100})).await;
+    assert_eq!(fast["total"], 1, "{fast}");
+    assert_eq!(fast["songs"][0]["tempo"], 140);
+    assert_eq!(fast["songs"][0]["key"], "A minor");
+    let slow = done(&reader, "find_songs", json!({"tempo_to":100})).await;
+    assert_eq!(
+        (&slow["total"], &slow["songs"][0]["tempo"]),
+        (&json!(2), &json!(70))
+    );
     let calm = json!({"order":"calm_last","limit":2});
     let songs = done(&reader, "find_songs", calm.clone()).await;
     assert_eq!((&songs["total"], &songs["shown"]), (&json!(3), &json!(2)));

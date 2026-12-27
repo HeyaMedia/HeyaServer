@@ -43,7 +43,7 @@ Each token belongs to one account. The app sees only the libraries of that accou
 | Tool | Needs changes | What it does |
 | --- | --- | --- |
 | `search` | No | Finds songs, albums, artists, films, shows and episodes by name |
-| `find_songs` | No | Finds songs by genre, year, mood, tempo, energy, length or sound |
+| `find_songs` | No | Finds songs by genre, year, mood, tempo, energy, length or sound. Gives the energy, tempo and key of each |
 | `similar_music` | No | Finds what sounds like a song, an album or an artist |
 | `list_genres` | No | Lists the genres of songs, films or shows |
 | `find_films_and_shows` | No | Finds films and shows by genre, year, rating, length, theme and watched state |
@@ -51,7 +51,7 @@ Each token belongs to one account. The app sees only the libraries of that accou
 | `get_title` | No | Reads one title and what it holds |
 | `list_playlists`, `get_playlist` | No | Read your own playlists |
 | `my_statistics` | No | Reads what you played |
-| `create_playlist` | Yes | Saves a new playlist |
+| `create_playlist` | Yes | Saves a new playlist. Songs of about the same energy change places so that a player can mix them, unless `keep_order` is true |
 | `change_playlist` | Yes | Renames or describes a playlist, adds songs or takes them out |
 | `order_playlist` | Yes | Puts the songs of a playlist in a new order |
 | `set_loved` | Yes | Loves a song, an album or an artist, or stops |

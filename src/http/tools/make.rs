@@ -13,7 +13,7 @@ use super::{
 };
 use crate::http::{
     apps::playlists::{self as lists, MOST},
-    client, profile,
+    client, profile, sonic,
 };
 
 /// The length of these songs together. A song that is not there refuses the
@@ -52,8 +52,10 @@ fn each_once(songs: Vec<Uuid>) -> Vec<Uuid> {
 pub(super) const CREATE: Entry = Entry {
     name: "create_playlist",
     title: "Create a playlist",
-    description: "Make a playlist of these songs in this order. Take the song IDs from the \
-        answers of other tools. The answer says whether it was saved, or is a proposal that the \
+    description: "Make a playlist of these songs. Give them in the order of its course, such as \
+        calmer towards the end. Neighbours of about the same energy then change places so that a \
+        player can mix them, by tempo and key; you do not have to do that. Take the song IDs from \
+        the answers of other tools. The answer says whether it was saved, or is a proposal that the \
         person can save, and how long it is, so that you can check a wish for a length.",
     input: schema::<Create>,
     needs: Change::Propose,
@@ -70,6 +72,45 @@ pub(super) struct Create {
     songs: Vec<Uuid>,
     /// One sentence on what the playlist is, kept as its description.
     description: Option<String>,
+    /// True if each song has its fixed place, such as in a countdown or in an album.
+    keep_order: Option<bool>,
+}
+
+/// How much energy may differ in one part of a playlist. Neighbouring genres,
+/// such as trance and hardcore, are about this far from each other.
+const PART: i32 = 10;
+
+/// The songs in parts of about equal energy, in their order. A song without a
+/// known energy stays where it is.
+fn parts(songs: &[Uuid], energy: impl Fn(&Uuid) -> Option<i32>) -> Vec<Vec<Uuid>> {
+    let mut parts: Vec<Vec<Uuid>> = Vec::new();
+    let mut span: Option<(i32, i32)> = None;
+    for song in songs {
+        let own = energy(song);
+        let wider = span
+            .zip(own)
+            .map(|((low, high), own)| (low.min(own), high.max(own)))
+            .filter(|(low, high)| high - low <= PART);
+        match parts.last_mut() {
+            Some(part) if wider.is_some() => {
+                part.push(*song);
+                span = wider;
+            }
+            _ => {
+                parts.push(vec![*song]);
+                span = own.map(|own| (own, own));
+            }
+        }
+    }
+    parts
+}
+
+/// The songs with their course as it is, and in each part so that a player can
+/// mix them.
+async fn mixable(pool: &PgPool, caller: &Caller, songs: Vec<Uuid>) -> Result<Vec<Uuid>, Refusal> {
+    let sounds = rows::sounds(pool, &songs).await?;
+    let parts = parts(&songs, |id| sounds.get(id).and_then(|sound| sound.energy));
+    Ok(sonic::in_parts(pool, caller.session.user, parts).await?)
 }
 
 pub(super) async fn create(pool: &PgPool, caller: &Caller, asked: Create) -> Outcome {
@@ -81,8 +122,11 @@ pub(super) async fn create(pool: &PgPool, caller: &Caller, asked: Create) -> Out
         .description
         .map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty());
-    let songs = each_once(asked.songs);
+    let mut songs = each_once(asked.songs);
     let (seconds, mut found) = checked(pool, caller, &songs).await?;
+    if asked.keep_order != Some(true) {
+        songs = mixable(pool, caller, songs).await?;
+    }
     let mut value = json!({"name": name, "songs": songs.len(), "seconds": seconds});
     if caller.change != Change::Save {
         value["saved"] = false.into();
@@ -264,4 +308,23 @@ pub(super) async fn love(pool: &PgPool, caller: &Caller, asked: Love) -> Outcome
         found,
         proposal: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_ends_where_the_energy_changes() {
+        let songs: Vec<Uuid> = (1..=8).map(Uuid::from_u128).collect();
+        let energy = [70, 62, 68, 58, 55, 0, 50, 49];
+        let known = |id: &Uuid| {
+            let energy = energy[id.as_u128() as usize - 1];
+            (energy > 0).then_some(energy)
+        };
+        let sizes: Vec<_> = parts(&songs, known).iter().map(Vec::len).collect();
+        assert_eq!(sizes, [3, 2, 1, 2]);
+        assert_eq!(parts(&songs, known).concat(), songs);
+        assert!(parts(&[], known).is_empty());
+    }
 }

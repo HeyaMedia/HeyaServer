@@ -98,11 +98,12 @@ pub(super) const SONGS: Entry = Entry {
     title: "Find songs",
     description: "Find songs by genre, year, mood, tempo, energy, length or a description of the \
         sound. All given values must fit. Each song comes with its length in seconds, its energy \
-        from 0 (very calm) to 100 (very hard), and its tempo in BPM if the file names one. \
-        Energy is known for most songs, tempo for few, so prefer energy. For a playlist that \
-        changes over time, call it once for each part with another range of energy. If a genre \
-        gives nothing, look at list_genres. At most 500 songs are drawn before energy is looked \
-        at, by chance for the order `random`.",
+        from 0 (very calm) to 100 (very hard), its tempo in BPM and its musical key, each where \
+        the music analysis has run. A measured tempo can be half or two thirds of what people \
+        count, so prefer energy for how calm or hard a song is. For a playlist that changes over \
+        time, call it once for each part with another range of energy. If a genre gives nothing, \
+        look at list_genres. At most 500 songs are drawn before energy and tempo are looked at, \
+        by chance for the order `random`.",
     input: schema::<Songs>,
     needs: Change::None,
     history: false,
@@ -157,9 +158,9 @@ pub(super) struct Songs {
     /// The last release year.
     year_to: Option<i32>,
     mood: Option<Mood>,
-    /// The slowest tempo in BPM. Leaves out the many songs without a known tempo.
+    /// The slowest tempo in BPM. Leaves out songs without a known tempo.
     tempo_from: Option<i32>,
-    /// The fastest tempo in BPM. Leaves out the many songs without a known tempo.
+    /// The fastest tempo in BPM. Leaves out songs without a known tempo.
     tempo_to: Option<i32>,
     /// The least energy, 0 to 100.
     energy_from: Option<i32>,
@@ -197,7 +198,6 @@ impl Songs {
             }
         };
         range("year", self.year_from, self.year_to);
-        range("tempo", self.tempo_from, self.tempo_to);
         range("length", self.minutes_from, self.minutes_to);
         let mut text = |field: &str, text: Option<&str>| {
             if let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) {
@@ -264,13 +264,19 @@ pub(super) async fn songs(pool: &PgPool, caller: &Caller, asked: Songs) -> Outco
         Some(SongOrder::CalmFirst | SongOrder::CalmLast)
     ) && asked.most_played != Some(true);
     let ranged = asked.energy_from.is_some() || asked.energy_to.is_some();
+    let timed = asked.tempo_from.is_some() || asked.tempo_to.is_some();
     let mut sounds = HashMap::new();
-    if ordered || ranged {
+    if ordered || ranged || timed {
         sounds = rows::sounds(pool, &ids).await?;
         let energy = |id: &Uuid| sounds.get(id).and_then(|sound: &Sound| sound.energy);
         if ranged {
             let range = asked.energy_from.unwrap_or(0)..=asked.energy_to.unwrap_or(100);
             ids.retain(|id| energy(id).is_some_and(|energy| range.contains(&energy)));
+        }
+        if timed {
+            let range = asked.tempo_from.unwrap_or(0)..=asked.tempo_to.unwrap_or(1000);
+            let tempo = |id: &Uuid| sounds.get(id).and_then(|sound| sound.tempo);
+            ids.retain(|id| tempo(id).is_some_and(|tempo| range.contains(&tempo)));
         }
         if ordered {
             ids.retain(|id| energy(id).is_some());

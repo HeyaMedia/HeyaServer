@@ -5,6 +5,11 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Changed
+
+- Ask Heya and AI apps see the tempo and the key of most songs. The tempo comes from the tags of the file, or from the music analysis where the tags have none.
+- A playlist that they make keeps its course, such as calmer towards the end. Songs of about the same energy change places so that a player can mix them.
+
 ## 0.1.21 (2026-12-27)
 
 ### Added

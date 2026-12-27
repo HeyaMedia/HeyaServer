@@ -368,6 +368,21 @@ pub(super) async fn similar_to(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Ve
     Ok(found.into_iter().map(|item| item.id).collect())
 }
 
+/// The songs of these parts, one part after the other. Inside a part they stand
+/// in an order that a player can mix.
+pub(super) async fn in_parts(
+    pool: &PgPool,
+    user: Uuid,
+    parts: Vec<Vec<Uuid>>,
+) -> Result<Vec<Uuid>, ApiError> {
+    let mut conn = pool.acquire().await?;
+    let mut songs: Vec<Uuid> = Vec::new();
+    for part in parts {
+        songs.extend(flow::ordered(&mut conn, user, songs.last().copied(), part).await?);
+    }
+    Ok(songs)
+}
+
 /// The radio of a song, an album or an artist, for another API.
 pub(super) async fn radio(
     pool: &PgPool,

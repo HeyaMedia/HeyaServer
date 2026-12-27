@@ -147,20 +147,33 @@ pub(super) async fn songs(
 }
 
 /// How a song sounds, as far as it is known.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(super) struct Sound {
-    /// The tempo in the tags of the file.
+    /// The tempo in the tags of the file, or the measured one. The tags go
+    /// first: of the files that have both, the measured tempo is the same for
+    /// four of ten only, and often half or two thirds of the real one.
     pub(super) tempo: Option<i32>,
+    /// The measured key, such as `A minor`.
+    pub(super) key: Option<String>,
     /// From 0, very calm, to 100.
     pub(super) energy: Option<i32>,
 }
+
+type Measured = (
+    Uuid,
+    Option<i32>,
+    Option<String>,
+    Option<Vec<String>>,
+    Option<Vec<f32>>,
+);
 
 /// The sound of these songs. Energy is no measure of its own: it comes from the
 /// scores for a relaxed, an aggressive and a party mood. Over a large library
 /// classical music has about 10, ambient 30, trance 60 and hardcore 70.
 pub(super) async fn sounds(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uuid, Sound>> {
-    let rows: Vec<(Uuid, Option<i32>, Option<Vec<String>>, Option<Vec<f32>>)> = sqlx::query_as(
-        "SELECT DISTINCT ON (s.entity_id) s.entity_id,t.bpm::int,p.tags,p.tag_scores
+    let rows: Vec<Measured> = sqlx::query_as(
+        "SELECT DISTINCT ON (s.entity_id) s.entity_id,
+             coalesce(t.bpm::int,round(p.tempo_bpm)::int),p.musical_key,p.tags,p.tag_scores
          FROM entity_files s JOIN library_files f ON f.id=s.file_id AND f.status='ok'
          LEFT JOIN file_tempo t ON t.file_id=s.file_id
          LEFT JOIN sonic_analysis p ON p.file_id=s.file_id AND p.model_version=$2
@@ -173,9 +186,9 @@ pub(super) async fn sounds(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, tempo, tags, scores)| {
+        .map(|(id, tempo, key, tags, scores)| {
             let energy = energy(&tags.unwrap_or_default(), &scores.unwrap_or_default());
-            (id, Sound { tempo, energy })
+            (id, Sound { tempo, key, energy })
         })
         .collect())
 }
@@ -198,6 +211,9 @@ pub(super) fn with_sounds(rows: &mut [Value], sounds: &HashMap<Uuid, Sound>) {
         };
         if let Some(tempo) = sound.tempo {
             row["tempo"] = tempo.into();
+        }
+        if let Some(key) = &sound.key {
+            row["key"] = key.as_str().into();
         }
         if let Some(energy) = sound.energy {
             row["energy"] = energy.into();
