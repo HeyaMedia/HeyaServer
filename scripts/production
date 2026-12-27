@@ -11,7 +11,19 @@ set -eu
 cd "$(dirname "$0")/../.."
 root=$PWD
 port=5471
-on_nas() { kubectl --context k0s-knas -n heya "$@"; }
+
+# Where the servers are. This belongs to the person who runs them, not here.
+home=$HOME/.config/heya-dev/production.env
+if [ ! -r "$home" ]; then
+    echo "$home is missing. It needs two lines:" >&2
+    echo '  KUBE_CONTEXT=the Kubernetes context of the server' >&2
+    echo '  METADATA_URL=the address of its metadata service' >&2
+    exit 1
+fi
+# shellcheck source=/dev/null
+. "$home"
+: "${KUBE_CONTEXT:?is missing in $home}" "${METADATA_URL:?is missing in $home}"
+on_nas() { kubectl --context "$KUBE_CONTEXT" -n heya "$@"; }
 
 # A run that was killed can leave its way to the database behind. It is ours when
 # the port is held by exactly that command and no run is alive.
@@ -102,7 +114,7 @@ forward() {
         # Not through on_nas: a function in the background has a shell around
         # it, and ending that shell would leave kubectl running.
         # shellcheck disable=SC2086
-        kubectl --context k0s-knas -n heya $way >/dev/null 2>&1 &
+        kubectl --context "$KUBE_CONTEXT" -n heya $way >/dev/null 2>&1 &
         child=$!
         wait "$child" || true
         sleep 2
@@ -159,7 +171,7 @@ trap 'kill "$forward" "$records" "$follow" 2>/dev/null || true' EXIT
 HEYA_METADATA_TOKEN=$(on_nas get secret heya-server-secrets \
     -o 'go-template={{index .data "HEYA_METADATA_TOKEN" | base64decode}}')
 export HEYA_METADATA_TOKEN
-export HEYA_METADATA_URL=http://kmininas-heya-metadata.drum-ray.ts.net:3071
+export HEYA_METADATA_URL="$METADATA_URL"
 export HEYA_DATABASE_URL="postgres://heya@127.0.0.1:$port/heya"
 export HEYA_DATA_DIR="$data"
 export HEYA_DEVELOPMENT=true HEYA_WORKER=false HEYA_CRON=false
