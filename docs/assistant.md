@@ -109,22 +109,41 @@ The host speaks a few sentences between two songs. It is off until the person tu
 | `songs_from`, `songs_to` | 5, 8 | After how many songs, 1 to 50. The client picks a new number in this range after each break |
 | `voice` | `marin` | One of `voices` |
 | `language` | null | A code such as `da`. Null is the language of the app |
+| `character` | `easy_going` | One of `characters`: also `cheeky`, `late_night`, `big_energy` and `just_the_facts`. It shapes the words and the voice |
+| `place` | null | The town whose weather the host can mention, with `id`, `name`, `region` and `country` |
+
+`PUT` takes the `id` of a town as `place`, and null removes it. `character` and `place` stay as they are when they are left out.
+`GET /v1/assistant/places?q=&language=` finds towns. An `id` from there can be chosen for an hour. When the weather service does not answer, the code is `places_unreachable`.
 
 `POST /v1/assistant/breaks` makes a break. It takes `after`, the song before it or null, `before`, the next song, and `language`, the language of the app.
 The answer has `id`, `text`, `url`, `duration_ms` and `ai_voice`. `url` loads the sound as MP3. It holds a ticket, needs no other sign-in, works for an hour and takes `Range`.
 
-- A break takes about five seconds. Ask while the song before still plays. When the break is not there in time, play on without it.
+- A break takes about eight seconds to make. Ask while the song before still plays. When the break is not there in time, play on without it.
+- It lasts up to 20 seconds, for the beginning of the next song. It is shorter for a short song. A song under 19 seconds gets none, with the code `song_short`.
 - The same two songs give the same break again for an hour. It is kept in memory only.
-- The client has to show that the voice is made by AI. The host says so itself in its first break, and again after two hours without one.
+- The client has to show that the voice is made by AI. The host says so itself in the first break of a session.
+- The host remembers its last ten breaks of a session for two hours, so that it does not repeat itself. It forgets them when the account turns AI or its history off, or can open other libraries.
 - An account gets one break at a time, and at most 20 an hour. The codes are `host_busy` and `host_resting`. `host_off` means that the person has not turned the host on.
 
-`POST /v1/assistant/voices` lets a voice speak between two invented songs, so that a person can choose one before the host is on. It takes `voice` and `language`, answers like a break, and needs a real sign-in.
+Two models work together. The task `host_words` writes the text, and the task `host` speaks it. Both must be on. Heya does not let a text be spoken that holds an address or a number to call.
 
-- The server keeps each sample by voice, language and model, so that it is paid for once. A new one takes about five seconds. A kept one also plays when the limit of the month is reached.
+`POST /v1/assistant/voices` lets a voice speak between two invented songs, so that a person can choose one before the host is on. It takes `voice`, `language` and `character`, answers like a break, and needs a real sign-in.
+
+- The server keeps each sample by voice, language, character and model, so that it is paid for once. A kept one also plays when the limit of the month is reached.
 - An account can ask for 30 new samples an hour. After that the code is `host_resting`. They do not count as breaks.
 
-The provider gets the names of both songs, their artists, albums and years, and the beginning of the description of the next artist. It must not use anything else.
-How often and when the person played the next song is sent only with `may_use_history`.
+### What the host knows
+
+Heya picks up to six facts for each break, and the model tells one or two of them:
+
+- About both artists: where they are from, a birthday, members and groups, the beginning of the description, and releases that are new or coming.
+- About the songs: who wrote and produced them, what they have in common, and a round birthday of the album.
+- The day, the time of day and, in few breaks, the weather.
+- Only with `may_use_history`: how often and when the person played the next song.
+
+The AI provider gets these facts, the names of both songs, their artists, albums and years, and the last ten breaks. It must not use anything else.
+
+The weather comes from [Open-Meteo](https://open-meteo.com/), under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). A client has to name it with a link. It is free for private use. It gets the place rounded to a tenth of a degree and nothing about the account. Heya keeps the answer for an hour. The AI provider gets the name of the town, never its position.
 
 ## Source
 

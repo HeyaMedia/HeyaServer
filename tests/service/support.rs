@@ -64,6 +64,7 @@ impl Service {
             // No test asks the real services: libraries may look up from the start.
             .env("HEYA_UNISON_URL", "http://127.0.0.1:1")
             .env("HEYA_LRCLIB_URL", "http://127.0.0.1:1")
+            .env("HEYA_WEATHER_URL", "http://127.0.0.1:1")
             .envs(self.settings.iter().map(|(key, value)| (*key, value)))
             .env(self.database_variable, &self.database_url)
             .current_dir(data)

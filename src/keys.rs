@@ -116,13 +116,21 @@ impl<'name> Key<'name> {
                 Server,
                 "online_markers" | "lan_announcement" | "lyrics_words_first" | "ai_enabled"
                 | "ai_off_assistant" | "ai_off_titles" | "ai_off_tonight" | "ai_off_recap"
-                | "ai_off_covers" | "ai_off_host" | "ai_off_tidy",
+                | "ai_off_covers" | "ai_off_host" | "ai_off_host_words" | "ai_off_tidy",
             ) => Bool,
             (
                 Server,
-                "lyrics_sources" | "translators" | "ai_address" | "ai_model_assistant"
-                | "ai_model_titles" | "ai_model_tonight" | "ai_model_recap" | "ai_model_covers"
-                | "ai_model_host" | "ai_model_tidy",
+                "lyrics_sources"
+                | "translators"
+                | "ai_address"
+                | "ai_model_assistant"
+                | "ai_model_titles"
+                | "ai_model_tonight"
+                | "ai_model_recap"
+                | "ai_model_covers"
+                | "ai_model_host"
+                | "ai_model_host_words"
+                | "ai_model_tidy",
             ) => Text,
             (
                 Server,
@@ -258,7 +266,8 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         | "eq_on"
         | "host_on" => Bool,
         "host_from" | "host_to" => NonnegativeInteger,
-        "host_voice" => PreferenceText(20),
+        "host_voice" | "host_character" | "host_place" | "host_place_spot" => PreferenceText(20),
+        "host_place_name" | "host_place_region" | "host_place_country" => PreferenceText(80),
         "language" | "host_language" | "audio_language" | "subtitles" | "eq_preset" => {
             PreferenceText(40)
         }

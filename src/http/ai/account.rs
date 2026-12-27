@@ -135,8 +135,9 @@ async fn read(session: Session, State(pool): State<PgPool>) -> Result<Json<View>
     Ok(Json(View {
         tasks: Task::ALL
             .into_iter()
-            // Only administrators have that one.
-            .filter(|task| *task != Task::Tidy && settings.has(*task))
+            // Only administrators have the one, and the other is a part of the host.
+            .filter(|task| !matches!(task, Task::Tidy | Task::HostWords) && settings.has(*task))
+            .filter(|task| *task != Task::Host || settings.has(Task::HostWords))
             .map(Task::name)
             .collect(),
         on: chosen.on,
@@ -157,5 +158,8 @@ async fn set(
         .bind(data.may_use_history)
         .execute(&pool)
         .await?;
+    if !data.on || !data.may_use_history {
+        super::host::forget(session.user);
+    }
     read(session, State(pool)).await
 }

@@ -241,6 +241,32 @@ pub(super) async fn members(
     }))
 }
 
+/// The names on the band part of an artist page.
+#[derive(Default)]
+pub(in crate::http) struct LineUp {
+    /// Those of today, with what they play.
+    pub(in crate::http) members: Vec<(String, Vec<String>)>,
+    pub(in crate::http) groups: Vec<String>,
+}
+
+/// Nothing when it cannot be had soon.
+pub(in crate::http) async fn line_up(pool: &PgPool, user: Uuid, id: Uuid) -> Option<LineUp> {
+    let (artist, lookups) = known(pool, user, id).await.ok()?;
+    let artist = artist?;
+    let ask = move |client: Client| async move { client.memberships(artist).await };
+    let found = MEMBERS.get(artist, lookups, ask).await.ok()??;
+    let today = |row: &&Membership| row.current != Some(false) && row.ended.is_none();
+    Some(LineUp {
+        members: found
+            .members
+            .iter()
+            .filter(today)
+            .map(|row| (row.name.clone(), row.instruments.clone()))
+            .collect(),
+        groups: found.groups.iter().map(|row| row.name.clone()).collect(),
+    })
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct MusicVideos {
     /// `ready`, or `pending` when the same request should be sent again.

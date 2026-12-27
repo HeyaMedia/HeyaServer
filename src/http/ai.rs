@@ -2,12 +2,15 @@
 //! administrator turns it on. Nothing is sent before that.
 mod account;
 mod assistant;
+mod facts;
 mod host;
 mod pictures;
 mod provider;
 mod recap;
+mod script;
 mod titles;
 mod tonight;
+mod weather;
 
 use std::{
     net::IpAddr,
@@ -63,8 +66,10 @@ pub(in crate::http) enum Task {
     Recap,
     /// A cover for a playlist.
     Covers,
-    /// What the host of the radio says between two songs.
+    /// The voice of the host of the radio.
     Host,
+    /// What that host says between two songs.
+    HostWords,
     /// Suggestions for the matches that wait for a person.
     Tidy,
 }
@@ -88,13 +93,14 @@ impl Makes {
 }
 
 impl Task {
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::Assistant,
         Self::Titles,
         Self::Tonight,
         Self::Recap,
         Self::Covers,
         Self::Host,
+        Self::HostWords,
         Self::Tidy,
     ];
 
@@ -106,6 +112,7 @@ impl Task {
             Self::Recap => "recap",
             Self::Covers => "covers",
             Self::Host => "host",
+            Self::HostWords => "host_words",
             Self::Tidy => "tidy",
         }
     }
@@ -119,6 +126,7 @@ impl Task {
             Self::Recap => "What happened in a show so far",
             Self::Covers => "Covers for playlists",
             Self::Host => "Radio host",
+            Self::HostWords => "Words of the radio host",
             Self::Tidy => "Suggest matches for titles that wait",
         }
     }
@@ -135,6 +143,7 @@ impl Task {
             Self::Recap => "ai_model_recap",
             Self::Covers => "ai_model_covers",
             Self::Host => "ai_model_host",
+            Self::HostWords => "ai_model_host_words",
             Self::Tidy => "ai_model_tidy",
         }
     }
@@ -148,6 +157,7 @@ impl Task {
             Self::Recap => "ai_off_recap",
             Self::Covers => "ai_off_covers",
             Self::Host => "ai_off_host",
+            Self::HostWords => "ai_off_host_words",
             Self::Tidy => "ai_off_tidy",
         }
     }
@@ -170,9 +180,12 @@ impl Task {
 
     fn default_model(self) -> Model {
         match self {
-            Self::Assistant | Self::Titles | Self::Tonight | Self::Recap | Self::Tidy => {
-                MODELS[1].model()
-            }
+            Self::Assistant
+            | Self::Titles
+            | Self::Tonight
+            | Self::Recap
+            | Self::HostWords
+            | Self::Tidy => MODELS[1].model(),
             Self::Covers => MODELS[4].model(),
             Self::Host => MODELS[7].model(),
         }

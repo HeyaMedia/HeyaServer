@@ -618,7 +618,7 @@ An administrator allows it for each account with `may_use_ai`. The account has a
 
 `may_use_history` is off at first. Without it nothing that the account played or watched is sent.
 
-The tasks are `assistant`, `titles`, `tonight`, `recap`, `covers`, `host` and `tidy`. [Assistant](assistant.md) describes them, but `tidy`, which [suggests matches](#let-a-model-look-at-what-is-left) to administrators. Each one can be turned off by itself.
+The tasks are `assistant`, `titles`, `tonight`, `recap`, `covers`, `host`, `host_words` and `tidy`. The radio host needs both of its tasks: `host` is its voice and `host_words` writes what it says. [Assistant](assistant.md) describes them, but `tidy`, which [suggests matches](#let-a-model-look-at-what-is-left) to administrators. Each one can be turned off by itself.
 `needs` of a task and `makes` of a listed model are `text`, `pictures` or `speech`. They have to be the same, or the server answers HTTP 400.
 
 ### Item editing

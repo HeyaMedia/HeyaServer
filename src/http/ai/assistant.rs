@@ -347,7 +347,7 @@ fn offered(caller: &Caller) -> Vec<Value> {
 }
 
 /// Another text as soon as the account may open or send something else.
-async fn leave(pool: &PgPool, account: Uuid, history: bool) -> sqlx::Result<String> {
+pub(super) async fn leave(pool: &PgPool, account: Uuid, history: bool) -> sqlx::Result<String> {
     sqlx::query_scalar(
         "SELECT concat_ws('/',$2::boolean,coalesce(a.max_age::text,'-'),a.show_unrated,
              (SELECT string_agg(g.library_id::text,',' ORDER BY g.library_id)
