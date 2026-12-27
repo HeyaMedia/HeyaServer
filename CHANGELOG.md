@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Fixed
+
+- The page of a film or an episode, and Play, no longer wait up to 0.3 seconds for PostgreSQL to plan the question for skip marks.
+
 ## 0.1.14 - 2026-12-27
 
 ### Before you update
