@@ -1,24 +1,84 @@
-name: heya-standalone
+# Heya at home: the server with its web client, and its database.
+#
+#   1. Copy .env.example to .env, and set POSTGRES_PASSWORD and MEDIA.
+#   2. docker compose up -d
+#   3. docker compose logs heya     shows the setup code for the first sign-in
+#   4. Open http://localhost:3070
+#
+# The guide is docs/install.md. compose.dev.yaml is for work on Heya itself.
+name: heya
+
+x-heya: &heya
+  image: ghcr.io/heyamedia/heya-server:${HEYA_VERSION:-latest}
+  environment:
+    HEYA_DATABASE_URL: postgres://heya@db:5432/heya
+    PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the file .env}
+    # Titles, texts and pictures come from here. The token is in .env. Without
+    # one, Heya uses the names, pictures and NFO files beside your media.
+    HEYA_METADATA_URL: ${HEYA_METADATA_URL:-https://heya.media}
+    HEYA_METADATA_TOKEN:
+    # One container serves, works through the queue and runs the schedule.
+    HEYA_WORKER: "true"
+    HEYA_CRON: "true"
+  volumes:
+    - data:/var/lib/heya
+    # Heya only reads your media. Remove ":ro" if you want it to save pictures
+    # and NFO files beside your films. It never changes a media file by itself.
+    - ${MEDIA:?Set MEDIA in the file .env}:/media:ro
+
 services:
+  heya:
+    <<: *heya
+    restart: unless-stopped
+    ports:
+      - "${HEYA_PORT:-3070}:3070"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+    # Intel or AMD graphics: remove the "#" from these lines, and set RENDER_GID
+    # in .env to the number that "stat -c %g /dev/dri/renderD128" prints.
+    # For music analysis on Intel graphics, also set HEYA_VERSION=latest-openvino.
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "${RENDER_GID}"
+
+    # NVIDIA graphics: set HEYA_VERSION=latest-cuda, and remove the "#" here.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  # Prepares the database before the server starts, and after each upgrade.
+  migrate:
+    <<: *heya
+    command: migrate
+    healthcheck:
+      disable: true
+    depends_on:
+      db:
+        condition: service_healthy
+
   db:
-    image: postgres:19-alpine
+    image: pgvector/pgvector:0.8.7-pg19-trixie
+    restart: unless-stopped
     environment:
       POSTGRES_DB: heya
       POSTGRES_USER: heya
-      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
-    secrets:
-      - db_password
-    ports:
-      - "127.0.0.1:15470:5432"
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the file .env}
     volumes:
-      - standalone-db:/var/lib/postgresql
+      - db:/var/lib/postgresql
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "heya", "-d", "heya"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "heya", "-d", "heya"]
       interval: 5s
-      timeout: 3s
-      retries: 12
-secrets:
-  db_password:
-    file: ${HEYA_DB_PASSWORD_FILE:?Supply a private password file outside the repository}
+      retries: 20
+
 volumes:
-  standalone-db:
+  # Pictures, previews and models. Heya can make these again.
+  data:
+  # Accounts, history, playlists and the catalog. Back this one up.
+  db:

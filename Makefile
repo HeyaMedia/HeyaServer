@@ -9,7 +9,7 @@ setup:
 ready:
 	@cargo run --locked -p heya -- ready --worker --cron
 db:
-	@docker compose -f compose.yaml up -d --wait db
+	@docker compose -f compose.dev.yaml up -d --wait db
 image:
 	@docker buildx build --platform linux/amd64 --load -t heya-server:local .
 
