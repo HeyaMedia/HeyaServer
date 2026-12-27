@@ -367,6 +367,8 @@ const GOES: &[&str] = &[
     "entities_unlisted.entity_id",
     "entity_copies.entity_id",
     "entity_metadata.entity_id",
+    // The song that stays has names of its own, by its own record.
+    "entity_names.entity_id",
     // A song with an edit by hand is never joined away.
     "entity_overrides.entity_id",
     "entity_progress.undo_root_id",
@@ -396,6 +398,8 @@ const GOES: &[&str] = &[
     "saved_files.entity_id",
     // Holds films, series and artists only.
     "saved_titles.entity_id",
+    // Holds seasons only.
+    "season_counts.season_id",
     "music_works.entity_id",
     "tv_episodes.id,kind",
     "tv_seasons.id,kind",
