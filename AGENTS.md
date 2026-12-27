@@ -1,15 +1,47 @@
-# Heya server contributions
+# Contribute to Heya Server
 
-Use these rules when you change the media server.
+These rules are for everyone who changes this repository, people and coding agents alike.
+[Develop](docs/develop.md) says how to build, run and test a checkout, and where the code is.
 
-- Follow the [documentation style](docs/STYLE.md) for README files, agent instructions, guides, and command help.
-- Keep upstream provider credentials in Heya Metadata.
-- Use the metadata client for shared lookups. Keep library files and user edits local.
-- Check documented commands against `src/cli.rs` and the generated help.
-- If the user requests a cleanup, use `REFACTOR-CLEANUP.md` when available.
+## Code
 
-## Database schema
+- Follow the existing structure. Keep a rule in the module that owns it, and reuse its functions.
+- Leave zero compiler and Clippy warnings.
+- Format with `make fmt`.
+- Read every media file through `src/library/volume.rs`. It handles local folders and network shares alike.
+- Make every client for another machine in `src/outbound.rs`, so that `HEYA_OFFLINE` holds.
+- Ask `src/rights.rs` what an account may do.
+- Never change or delete a media file, unless a person asked for that action in Heya.
+- Leave the credentials of metadata providers in Heya Metadata. This server holds only its own token.
 
-- Implement the schema in the user-owned [TABLES.md](../TABLES.md). Ask the owner before changing any table, key, or column outside that design.
-- Prepare schema migrations for review. Apply them only after the owner has reviewed and authorized the application.
-- From the workspace root, run `make schema-check` against the migrated local media server database when authorized. To select a different local media server database, export `HEYA_DATABASE_URL` before invoking the target.
+## API
+
+- Define routes and types in Rust. The OpenAPI document comes from them.
+- Return a stable error code, such as `scan_active`. Clients translate codes, not sentences.
+- Keep existing fields. Clients are updated separately from the server.
+- Add a new route to the page in `docs/` that covers its area.
+
+## Database
+
+- Add a numbered file to `migrations/` for each schema change.
+- Never change a migration that was released.
+- Leave the version before a migration working. See [Migrations](docs/develop.md#migrations).
+
+## Tests
+
+- Test the behavior that you change. Run only the tests of that area while you work.
+- Use invented names for people, titles, albums and hosts, in tests, examples and commit messages.
+- Never point a test at a database or a library that somebody uses.
+
+## Documentation
+
+- Follow the [documentation style](docs/STYLE.md) for guides, help texts and this file.
+- Check commands against `src/cli.rs` and fields against the OpenAPI document.
+- Update the [index](docs/README.md) when you add or remove a page.
+- Add what a person notices to the Unreleased section of `CHANGELOG.md`.
+
+## Commits
+
+- Keep each commit to one change. Say what is different for the reader.
+- Leave the uncommitted work of other people alone.
+- Never commit tokens, passwords, private addresses or private file names.
