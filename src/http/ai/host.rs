@@ -335,6 +335,7 @@ fn place_values(town: Option<Town>) -> [(&'static str, Option<String>); 5] {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "HostPlaceSearch")]
 struct Search {
     /// The beginning of its name, 2 to 60 characters.
     q: String,

@@ -35,7 +35,7 @@ static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
 });
 
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
-#[schemars(rename = "Place")]
+#[schemars(rename = "HostPlace")]
 pub(super) struct Place {
     pub(super) id: String,
     pub(super) name: String,

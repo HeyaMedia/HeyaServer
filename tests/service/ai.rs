@@ -1101,8 +1101,10 @@ async fn the_radio_host_speaks_from_what_heya_knows() {
         (&Value::Null, &json!("Band"))
     );
     let sent = sent.to_string();
+    // One of the two may have been told in the break before, and then it rests.
     assert!(
-        sent.contains("from Aarhus") && !sent.contains("Various"),
+        (sent.contains("from Aarhus") || sent.contains("a new album coming on"))
+            && !sent.contains("Various"),
         "{sent}"
     );
 
