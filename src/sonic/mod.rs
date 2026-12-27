@@ -187,11 +187,14 @@ async fn decoded(file: &File, input: &MediaInput) -> Result<(Vec<u8>, Option<f64
                 .await?
                 .filter(|data| complete_audio(duration, data.len()))
                 .context("audio decode failed")?;
-            damaged(&format!(
-                "analyzed {} of {} seconds",
-                bytes.len() / 32_000,
-                duration.min(600.0) as u64
-            ));
+            let (found, whole) = (bytes.len() as f64 / 32_000.0, duration.min(600.0));
+            if reached(found, whole) {
+                // Nearly always an old name tag behind the music, which FFmpeg
+                // takes for a packet.
+                tracing::debug!("skipped damaged packets, the whole song was analyzed");
+            } else {
+                damaged(&format!("analyzed {found:.0} of {whole:.0} seconds"));
+            }
             (bytes, Some(duration))
         }
     };
@@ -242,14 +245,14 @@ tokio::task_local! {
     static FILE: Option<Uuid>;
 }
 
-/// Says once for each file that it is damaged, whichever job or pass finds it.
+/// Says once for each file that a part of it is lost, whichever job or pass finds it.
 fn damaged(found: &str) {
     static SAID: std::sync::Mutex<std::collections::BTreeSet<Uuid>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     let file = FILE.try_with(|file| *file).ok().flatten();
     let new = file.is_none_or(|file| SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(file));
     if new {
-        tracing::warn!(file_id = ?file, "damaged audio file, {found}");
+        tracing::warn!(file_id = ?file, "damaged audio file, a part of the song is lost: {found}");
     }
 }
 

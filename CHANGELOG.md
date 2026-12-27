@@ -16,6 +16,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- The log names a damaged audio file only when a part of the song is lost. An old name tag behind the music no longer counts.
 - Background work also gives way while somebody looks through the libraries, not only during playback. On a NAS with six cores, Home took 201 ms instead of 313 while the music analysis gave way. The analysis runs slower during that time.
 - The server measures the peak of a song at low priority, away from the threads that answer the apps.
 - The upcoming episodes find the shows that the account began from its watched seasons, not from every episode.
