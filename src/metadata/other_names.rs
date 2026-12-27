@@ -205,11 +205,14 @@ async fn write(
 /// or else how the title sounds. Those that lost their record lose its names.
 async fn unmatched(pool: &PgPool) -> Result<()> {
     let items: Vec<(Uuid, String)> = sqlx::query_as(concat!(
-        "SELECT e.id,e.display_title FROM entities e
-         LEFT JOIN entity_metadata m ON m.entity_id=e.id
-         WHERE ",
+        // A title can be in Latin letters by now, and its old names go.
+        "SELECT o.id,o.display_title FROM (
+             SELECT e.id,e.display_title FROM entities e WHERE ",
         foreign!(),
-        " AND m.provider_entity_key IS NULL ORDER BY e.id"
+        " UNION SELECT e.id,e.display_title FROM entities e
+             WHERE e.id IN (SELECT entity_id FROM entity_names)
+         ) o LEFT JOIN entity_metadata m ON m.entity_id=o.id
+         WHERE m.provider_entity_key IS NULL ORDER BY o.id"
     ))
     .fetch_all(pool)
     .await?;

@@ -145,7 +145,8 @@ async fn a_japanese_song_is_found_by_its_english_and_romaji_names() {
     // A song that loses its record loses the names that came with it.
     sqlx::raw_sql(
         "UPDATE entity_metadata SET provider_entity_key=NULL,match_state='no_match'
-         WHERE entity_id=md5('matched')::uuid",
+         WHERE entity_id=md5('matched')::uuid;
+         UPDATE entities SET display_title='Cherry' WHERE id=md5('kana')::uuid",
     )
     .execute(&db)
     .await
@@ -163,6 +164,12 @@ async fn a_japanese_song_is_found_by_its_english_and_romaji_names() {
     })
     .await;
     worker.stop().await;
-    assert!(titles("sakura").await.len() == 1);
+    // A title that is in Latin letters now has no other names either.
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM entity_names WHERE entity_id=md5('kana')::uuid")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
     upstream.abort();
 }
