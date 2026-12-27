@@ -19,6 +19,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 - Pausing Music analysis also pauses the search for beats in older songs.
 - The tempo of a song comes from its beats where they are steady, then from its tags, and last from the music analysis. This holds for the song information, the filters and lists by tempo, the statistics and Ask Heya.
 
+### Fixed
+
+- On a Chromecast, a film that you pause stays paused when you choose other tracks right after it.
+
 ## 0.1.25 (2026-12-27)
 
 Versions 0.1.22 to 0.1.24 were not published. Their changes are here.

@@ -557,8 +557,8 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
             "{read}"
         );
     });
+    // Both at once: the device has not said yet that it paused.
     command(&api, &id, json!({"command": "pause"})).await;
-    player(&api, |p| p["paused"] == true).await;
     command(
         &api,
         &id,

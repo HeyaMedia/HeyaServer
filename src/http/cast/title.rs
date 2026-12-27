@@ -61,6 +61,8 @@ pub(super) struct Title {
     pub(super) at: Instant,
     pub(super) sounds: bool,
     pub(super) paused: bool,
+    /// What a person asked for, until the device says that it did it.
+    pub(super) pause: Option<bool>,
     /// Time really played.
     pub(super) listened: Duration,
     pub(super) next: Option<Uuid>,
@@ -152,6 +154,7 @@ impl Title {
             at: Instant::now(),
             sounds: false,
             paused: false,
+            pause: None,
             listened: Duration::ZERO,
             next: None,
             previous: None,

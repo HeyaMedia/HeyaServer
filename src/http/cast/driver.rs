@@ -498,8 +498,8 @@ impl Driver {
 
     async fn obey(&mut self, command: Command) -> Step {
         match command {
-            Command::Play {} => self.media(json!({"type": "PLAY"})).await,
-            Command::Pause {} => self.media(json!({"type": "PAUSE"})).await,
+            Command::Play {} => self.pause(false).await,
+            Command::Pause {} => self.pause(true).await,
             Command::Seek { position_ms } => {
                 let start = self.title.as_ref().map_or(0, |title| title.start_ms);
                 let to = position_ms.saturating_sub(start) as f64 / 1000.0;
@@ -560,13 +560,23 @@ impl Driver {
         }
     }
 
+    async fn pause(&mut self, pause: bool) -> Step {
+        if let Some(title) = &mut self.title {
+            title.pause = Some(pause);
+        }
+        let kind = if pause { "PAUSE" } else { "PLAY" };
+        self.media(json!({ "type": kind })).await
+    }
+
     /// Other tracks of this film. The page cannot change them itself, so it
     /// loads the film again at its place.
     async fn switch(&mut self, audio: Option<i32>, subtitle: Option<i32>) -> Step {
         let Some(title) = self.title.as_ref().filter(|title| title.film) else {
             return Ok(());
         };
-        let (paused, file) = (title.paused, title.file);
+        // The device may not have answered yet that it stopped or went on.
+        let paused = title.pause.unwrap_or(title.paused);
+        let file = title.file;
         let path = format!("/v1/play/{}/tracks", title.playback);
         let body = json!({"audio_track": audio, "subtitle_track": subtitle,
             "part_position_ms": title.now_ms()});
@@ -657,6 +667,9 @@ impl Driver {
         let place = place.map_or(title.now_ms(), |s| (s.max(0.0) * 1000.0) as u64);
         let before = (title.sounds, title.paused, title.now_ms());
         title.heard(place, state == "PLAYING", state == "PAUSED");
+        if title.pause == Some(title.paused) {
+            title.pause = None;
+        }
         if state == "IDLE" {
             return match on["idleReason"].as_str() {
                 Some("FINISHED") => self.go_on().await,
@@ -915,7 +928,6 @@ impl Driver {
             self.media(quiet).await?;
         }
         self.remember().await;
-        self.say(State::Ready, None);
         if let Some(title) = &mut self.title {
             title.heard(title.position_ms, !paused, paused);
         }
@@ -923,7 +935,10 @@ impl Driver {
         if let Some(page) = &mut self.page {
             page.link.put_back(status);
         }
-        Ok(self.report().await?)
+        // Ready only with the true state: until here the list says paused.
+        self.report().await?;
+        self.say(State::Ready, None);
+        Ok(())
     }
 
     /// Keep what plays, to find it again after a restart.
