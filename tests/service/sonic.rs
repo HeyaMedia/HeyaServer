@@ -477,7 +477,8 @@ async fn analysis_controls(check: &Check<'_>) {
     );
     let models = format!("{path}/models");
     let first = check.admin.request(Method::POST, &models, None, 202).await;
-    assert_eq!(first["missing"], 13);
+    let all: Value = serde_json::from_str(include_str!("../../src/sonic/manifest.json")).unwrap();
+    assert_eq!(first["missing"], all.as_object().unwrap().len());
     let second = check.admin.request(Method::POST, &models, None, 202).await;
     assert_eq!(first["job_id"], second["job_id"]);
     // The download must not count as analysis work, and it leaves the queue here.
