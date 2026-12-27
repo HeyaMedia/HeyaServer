@@ -8,7 +8,7 @@ use super::{
 };
 use crate::library::{Artists, Performed, Performer, perform};
 use anyhow::Result;
-use futures_util::future::try_join_all;
+use futures_util::future::join_all;
 use heya_metadata_client::{Client, Error, Uuid, api::LinkQuery};
 use sqlx::{PgPool, postgres::PgAdvisoryLock};
 use std::{
@@ -17,9 +17,13 @@ use std::{
 };
 
 const REST: Duration = Duration::from_secs(600);
+/// The rest after a round that got on, but not for every song.
+const RETRY: Duration = Duration::from_secs(60);
 /// Songs written at once. The client gathers their reads into one request.
 const BATCH: usize = 32;
 const PATIENCE: Duration = Duration::from_secs(20);
+/// Batches in a row without any answer that end a round.
+const SILENT: usize = 3;
 /// When a song that got no performer is looked at again, as the service may not
 /// have had its record yet. A new match or tag brings it back at once.
 const AGAIN: Duration = Duration::from_secs(24 * 60 * 60);
@@ -60,20 +64,32 @@ fn somebody(name: &str) -> bool {
 
 pub(super) async fn run(pool: &PgPool, client: &Client) {
     loop {
-        match round(pool, client).await {
-            Ok(0) => {}
-            Ok(songs) => tracing::info!(songs, "named the performers of songs"),
-            Err(error) => tracing::warn!(%error, "could not name the performers of songs"),
-        }
-        tokio::time::sleep(REST).await;
+        let rest = match round(pool, client).await {
+            Ok((named, unanswered)) => {
+                if named + unanswered > 0 {
+                    tracing::info!(named, unanswered, "named the performers of songs");
+                }
+                if named > 0 && unanswered > 0 {
+                    RETRY
+                } else {
+                    REST
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not name the performers of songs");
+                REST
+            }
+        };
+        tokio::time::sleep(rest).await;
     }
 }
 
-async fn round(pool: &PgPool, client: &Client) -> Result<usize> {
+/// Gives how many songs were named, and for how many the service did not answer.
+async fn round(pool: &PgPool, client: &Client) -> Result<(usize, usize)> {
     // Only one server process does this at a time.
     let lock = PgAdvisoryLock::new("heya:metadata:performers");
     let Some(_guard) = lock.try_acquire(pool.acquire().await?).await?.left() else {
-        return Ok(0);
+        return Ok((0, 0));
     };
     let names: Vec<String> = evidence::EVERYONE
         .iter()
@@ -113,12 +129,21 @@ async fn round(pool: &PgPool, client: &Client) -> Result<usize> {
             due.entry(song.library_id).or_default().push(song);
         }
     }
-    let mut named = 0;
+    let (mut named, mut unanswered, mut silent) = (0, 0, 0);
     for (library, songs) in due {
         let mut artists = Artists::load(pool, library).await?;
         for batch in songs.chunks(BATCH) {
-            let found = batch.iter().map(|song| performed(client, song));
-            let found = tokio::time::timeout(PATIENCE, try_join_all(found)).await??;
+            // A slow or failed answer leaves out its own song only.
+            let asked = batch
+                .iter()
+                .map(|song| tokio::time::timeout(PATIENCE, performed(client, song)));
+            let answers = join_all(asked).await;
+            let found: Vec<Performed> = answers.into_iter().flatten().flatten().collect();
+            unanswered += batch.len() - found.len();
+            silent = if found.is_empty() { silent + 1 } else { 0 };
+            if silent == SILENT {
+                return Ok((named, unanswered));
+            }
             let states: HashMap<Uuid, String> =
                 batch.iter().map(|song| (song.id, song.state())).collect();
             let mut tx = pool.begin().await?;
@@ -141,7 +166,7 @@ async fn round(pool: &PgPool, client: &Client) -> Result<usize> {
             named += found.len() - without.len();
         }
     }
-    Ok(named)
+    Ok((named, unanswered))
 }
 
 /// Whom the tags name, else whom the record credits.
