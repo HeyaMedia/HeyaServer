@@ -97,7 +97,8 @@ async fn a_japanese_song_is_found_by_its_english_and_romaji_names() {
             "sound:hebiroteshon"
         ]
     );
-    assert_eq!(asked.lock().unwrap().len(), 1);
+    // Nobody asks for the album: its title is in Latin letters.
+    assert_eq!(*asked.lock().unwrap(), [json!([Uuid::from_u128(1)])]);
 
     let running = service.start("serve").await;
     let api = Api::login(&service, &running, &viewer).await;

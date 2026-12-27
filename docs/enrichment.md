@@ -135,7 +135,7 @@ A match adds the original title and up to 100 catalog aliases to the local searc
 An item gets new terms when a metadata refresh next applies its record.
 
 A song or album also gets its names in another script than its title, such as the English and romaji names of a Japanese song.
-Heya asks `POST /v1/catalog/names` once for each matched item, 500 at a time, and again after its record changes. `entity_names` holds the names with their source.
+Heya asks `POST /v1/catalog/names` once for each matched item whose title is not in Latin letters, 500 at a time, and again after its record changes. `entity_names` holds the names with their source.
 An unmatched song or album takes the names of a matched one with the same title and artist.
 A title in kana or Hangul alone is also spelled out in Latin letters by fixed rules. This is for search only and is never shown.
 

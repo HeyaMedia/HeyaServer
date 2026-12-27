@@ -1,10 +1,11 @@
 //! Names of songs and albums in another script than their title, so that a
 //! Japanese song is found by its English and romaji names.
 //!
-//! A record does not hold them. They are asked for once per matched item, and
-//! again when its record changes. An item without a record takes those of a
-//! matched one with the same title and artist. Kana and Hangul are also spelled
-//! out for search. Such a spelling is a guess and is never shown.
+//! A record does not hold them. They are asked for once per matched item whose
+//! title is not in Latin letters, and again when its record changes. An item
+//! without a record takes those of a matched one with the same title and artist.
+//! Kana and Hangul are also spelled out for search. Such a spelling is a guess
+//! and is never shown.
 use anyhow::Result;
 use heya_metadata_client::{
     Client,
@@ -19,7 +20,16 @@ use uuid::Uuid;
 
 const BATCH: i64 = 500;
 /// How many rounds without work pass between two looks at unmatched items.
-const UNMATCHED_EVERY: u32 = 30;
+const UNMATCHED_EVERY: u32 = 6;
+
+/// A song or album whose title is not in Latin letters. The index
+/// `entities_foreign_titles` has the same condition.
+macro_rules! foreign {
+    () => {
+        "e.kind IN ('track','album') AND e.available
+           AND e.display_title ~ '[^\\u0001-\\u024f\\u2000-\\u206f]'"
+    };
+}
 
 /// A stored name: the name, its language and its source.
 type Name = (String, Option<String>, String);
@@ -42,7 +52,7 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
                     tracing::warn!(%error, "could not name unmatched songs");
                 }
                 idle += 1;
-                60
+                300
             }
             Err(error) => {
                 tracing::warn!(%error, "could not read names in other scripts");
@@ -58,13 +68,15 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
 
 /// Ask for the names of the next items. False when none are due.
 async fn step(pool: &PgPool, client: &Client) -> Result<bool> {
-    let items: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
-        "SELECT m.entity_id,m.provider_entity_key,e.display_title
-         FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
-         WHERE m.kind IN ('track','album') AND m.provider_entity_key IS NOT NULL
+    let items: Vec<(Uuid, Uuid, String)> = sqlx::query_as(concat!(
+        "SELECT e.id,m.provider_entity_key,e.display_title
+         FROM entities e JOIN entity_metadata m ON m.entity_id=e.id
+         WHERE ",
+        foreign!(),
+        " AND m.provider_entity_key IS NOT NULL
            AND m.names_for IS DISTINCT FROM m.provider_entity_key
-         ORDER BY m.entity_id LIMIT $1",
-    )
+         ORDER BY e.id LIMIT $1"
+    ))
     .bind(BATCH)
     .fetch_all(pool)
     .await?;
@@ -192,14 +204,13 @@ async fn write(
 /// Songs and albums without a record: names of the same one in another folder,
 /// or else how the title sounds. Those that lost their record lose its names.
 async fn unmatched(pool: &PgPool) -> Result<()> {
-    let items: Vec<(Uuid, String)> = sqlx::query_as(
+    let items: Vec<(Uuid, String)> = sqlx::query_as(concat!(
         "SELECT e.id,e.display_title FROM entities e
          LEFT JOIN entity_metadata m ON m.entity_id=e.id
-         WHERE e.kind IN ('track','album') AND e.available AND m.provider_entity_key IS NULL
-           AND (e.display_title ~ '[^\\u0001-\\u024f\\u2000-\\u206f]'
-             OR EXISTS (SELECT FROM entity_names n WHERE n.entity_id=e.id))
-         ORDER BY e.id",
-    )
+         WHERE ",
+        foreign!(),
+        " AND m.provider_entity_key IS NULL ORDER BY e.id"
+    ))
     .fetch_all(pool)
     .await?;
     for items in items.chunks(BATCH as usize) {

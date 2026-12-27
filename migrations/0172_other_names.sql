@@ -19,6 +19,3 @@ CREATE INDEX entity_names_start ON entity_names
 
 -- The record that the names were read for. Null asks for them again.
 ALTER TABLE entity_metadata ADD COLUMN names_for uuid;
-CREATE INDEX entity_metadata_names_due ON entity_metadata (entity_id)
-    WHERE kind IN ('track', 'album') AND provider_entity_key IS NOT NULL
-      AND names_for IS DISTINCT FROM provider_entity_key;
