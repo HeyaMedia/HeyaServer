@@ -14,8 +14,18 @@ impl Page {
         self.put("featured", Vec::new());
         let kind = part.and_then(|part| home::NEWEST.iter().find(|row| row.0 == part));
         if wants("outline") || wants("shell") || kind.is_some() {
-            self.totals
-                .extend(catalog_totals(pool, libs, copies).await?);
+            let mut totals = catalog_totals(pool, libs, copies).await?;
+            // A row of films or shows has not read the copies in music, so it
+            // cannot say how much music there is. The outline does.
+            if matches!(part, Some("movies" | "series" | "anime")) {
+                totals.retain(|(kind, _)| {
+                    matches!(
+                        kind.as_str(),
+                        "movie" | "tv" | "anime" | "season" | "episode"
+                    )
+                });
+            }
+            self.totals.extend(totals);
         }
         if part == Some("outline") {
             return Ok(());

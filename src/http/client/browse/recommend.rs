@@ -90,22 +90,30 @@ impl<'a> Recommend<'a> {
         let history = sqlx::query_as::<_, (Uuid, bool)>(
             "WITH places AS MATERIALIZED (
                 -- By season first, so that each season is looked up once.
-                SELECT CASE WHEN b.kind='episode' THEN b.parent_id END AS season,
-                       CASE WHEN b.kind='movie' THEN b.id END AS movie,
+                SELECT p.season_id AS season,NULL::uuid AS movie,
                        max(p.updated_at) FILTER(WHERE p.finished OR p.play_count>0) AS finished_at
                 FROM entity_progress p
-                CROSS JOIN LATERAL (SELECT id,parent_id,kind FROM entities
+                WHERE p.account_id=$1 AND NOT p.of_song AND p.season_id IS NOT NULL
+                  AND (p.finished OR p.position>0 OR p.play_count>0)
+                  AND p.entity_id NOT IN (SELECT id FROM entities WHERE kind='episode' AND NOT available)
+                GROUP BY p.season_id
+                UNION ALL
+                SELECT NULL,b.id,
+                       max(p.updated_at) FILTER(WHERE p.finished OR p.play_count>0)
+                FROM entity_progress p
+                CROSS JOIN LATERAL (SELECT id FROM entities
                     WHERE id=p.entity_id AND available AND library_id=ANY($2)
-                      AND kind IN ('movie','episode') OFFSET 0) b
+                      AND kind='movie' OFFSET 0) b
                 WHERE p.account_id=$1
                   -- A long history is nearly all songs.
-                  AND NOT p.of_song
+                  AND NOT p.of_song AND p.season_id IS NULL
                   AND (p.finished OR p.position>0 OR p.play_count>0)
-                GROUP BY 1,2
+                GROUP BY b.id
              ), activity AS (
                 SELECT coalesce(p.movie,s.parent_id) AS id,max(p.finished_at) AS finished_at
                 FROM places p
-                LEFT JOIN LATERAL (SELECT parent_id FROM entities WHERE id=p.season OFFSET 0) s
+                LEFT JOIN LATERAL (SELECT parent_id FROM entities
+                    WHERE id=p.season AND library_id=ANY($2) OFFSET 0) s
                     ON true
                 GROUP BY 1
              )

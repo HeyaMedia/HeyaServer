@@ -116,16 +116,16 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
         ",
         include_str!("episode_progress.sql"),
         ", seasons AS MATERIALIZED (
-          SELECT r.id AS root,s.id,s.library_id,ts.season_number AS number,r.kind,n.total,
+          SELECT r.id AS root,s.id,s.library_id,ts.season_number AS number,r.kind,
+                 n.episodes::bigint AS total,
                  bool_or(ts.season_number<>0) OVER (PARTITION BY r.id) AS regular
           FROM asked r
           JOIN entities s ON s.library_id=r.library_id AND s.kind='season' AND s.available
             AND ((r.kind='season' AND s.id=r.id)
               OR (r.kind IN ('series','tv','anime') AND s.parent_id=r.id))
           JOIN tv_seasons ts ON ts.id=s.id
-          CROSS JOIN LATERAL (SELECT count(*) AS total FROM entities e WHERE e.parent_id=s.id
-            AND e.library_id=s.library_id AND e.kind='episode' AND e.available) n
-          WHERE n.total>0 AND (r.id IN (SELECT id FROM begun)) IS NOT TRUE),
+          JOIN season_counts n ON n.season_id=s.id
+          WHERE n.episodes>0 AND (r.id IN (SELECT id FROM begun)) IS NOT TRUE),
         fresh AS (
           SELECT s.root,sum(s.total)::bigint,0::bigint,0::bigint,0.0::float8,
                  NULL::timestamptz,NULL::timestamptz,NULL::boolean,
@@ -208,10 +208,9 @@ pub(super) async fn continuing(
     // a few of them where there can be tens of thousands, so seasons and shows
     // are looked up once each and not joined. An episode has the library and
     // the age of its season (`entities_parent_id_library_id_parent_kind_fkey`,
-    // `entity_age_on_write`), so rights are asked for each season; the index
-    // `entities_episode_arrival` then answers for the episodes alone. A show
-    // that is watched to its end is not on the shelf, and its episodes need
-    // not be read to see that.
+    // `entity_age_on_write`), so rights are asked for each season.
+    // The places of a season say whether its show is on the shelf and where.
+    // Only the shows of this page then read their episodes for the next one.
     let sql = concat!("WITH viewer AS (SELECT $1::uuid account_id),
         mine AS MATERIALIZED (
           SELECT * FROM entity_progress WHERE account_id=$1 AND NOT of_song
@@ -228,36 +227,54 @@ pub(super) async fn continuing(
             AND (p.position>=CASE WHEN i.kind='movie' THEN ",resume_floor!("i.duration_ms")," ELSE 1 END
               OR p.reading_progression>0)
         ), places AS MATERIALIZED (
-          SELECT e.parent_id,
-                 count(*) FILTER (WHERE p.finished AND p.position_unit='ms') AS done
-          FROM mine p JOIN entities e ON e.id=p.entity_id AND e.kind='episode' AND e.available
-          WHERE 'episode'=ANY($3) GROUP BY e.parent_id
+          SELECT m.season_id,count(*) FILTER (WHERE m.finished) AS done,
+                 max(m.updated_at) FILTER (WHERE m.kept) AS at,
+                 (array_agg(m.entity_id ORDER BY m.updated_at DESC,m.entity_id)
+                    FILTER (WHERE m.kept))[1] AS last,
+                 (array_agg(m.continue_hidden ORDER BY m.updated_at DESC,m.entity_id)
+                    FILTER (WHERE m.kept))[1] AS hidden
+          FROM (SELECT p.*,p.finished OR p.position>=(SELECT ",resume_floor!("e.duration_ms"),"
+                    FROM entities e WHERE e.id=p.entity_id) AS kept
+                FROM mine p
+                WHERE 'episode'=ANY($3) AND p.season_id IS NOT NULL AND p.position_unit='ms'
+                  AND p.entity_id NOT IN (SELECT id FROM entities WHERE kind='episode' AND NOT available)) m
+          GROUP BY m.season_id
         ), begun AS MATERIALIZED (
-          SELECT s.parent_id AS id,s.library_id,
-                 sum(p.done) FILTER (WHERE s.season_number<>0) AS done
+          SELECT s.parent_id AS id,s.library_id,s.season_number<>0 AS regular,
+                 sum(p.done) AS done,max(p.at) AS at,
+                 (array_agg(p.hidden ORDER BY p.at DESC,p.last)
+                    FILTER (WHERE p.at IS NOT NULL))[1] AS hidden
           FROM places p CROSS JOIN LATERAL (
             SELECT s.parent_id,s.library_id,ts.season_number
             FROM entities s JOIN tv_seasons ts ON ts.id=s.id
-            WHERE s.id=p.parent_id AND s.kind='season' AND s.available
+            WHERE s.id=p.season_id AND s.kind='season' AND s.available
               AND s.library_id IN (SELECT id FROM granted)", crate::rights::age_open!("s", "$1"), "
             OFFSET 0) s
-          GROUP BY s.parent_id,s.library_id
-        ), roots AS MATERIALIZED (
-          SELECT r.id,r.library_id,r.kind FROM begun b
-          CROSS JOIN LATERAL (SELECT id,library_id,kind FROM entities WHERE id=b.id
+          GROUP BY s.parent_id,s.library_id,s.season_number<>0
+        ), shows AS MATERIALIZED (
+          -- Specials count only for a show that has nothing else.
+          SELECT b.id,b.library_id,b.at FROM begun b
+          CROSS JOIN LATERAL (SELECT FROM entities WHERE id=b.id
               AND library_id=b.library_id AND kind='series' AND available OFFSET 0) r
-          CROSS JOIN LATERAL (SELECT coalesce(sum((SELECT count(*) FROM entities e
-                WHERE e.parent_id=s.id AND e.kind='episode' AND e.available)),0) AS total
-              FROM entities s JOIN tv_seasons ts ON ts.id=s.id AND ts.season_number<>0
+          CROSS JOIN LATERAL (
+              SELECT coalesce(sum(c.episodes) FILTER (WHERE ts.season_number<>0),0) AS regular,
+                     coalesce(sum(c.episodes) FILTER (WHERE ts.season_number=0),0) AS special
+              FROM entities s JOIN tv_seasons ts ON ts.id=s.id
+              JOIN season_counts c ON c.season_id=s.id
               WHERE s.parent_id=b.id AND s.library_id=b.library_id AND s.kind='season'
                 AND s.available OFFSET 0) n
-          WHERE n.total=0 OR n.total>coalesce(b.done,0)
-        ), ",include_str!("episode_progress.sql"),", shelf AS (
-          SELECT id,kind,updated_at FROM begun_titles
-          UNION ALL SELECT next_id,'tv',shelf_time FROM episode_summary
-            WHERE watched<total AND shelf_time IS NOT NULL AND NOT hidden
-        ), results AS (SELECT id,updated_at,row_number() OVER (ORDER BY updated_at DESC,id) AS n FROM shelf)
-        SELECT 'in_progress_'||kind AS key,count(*) AS total,NULL::uuid AS id,0 AS n FROM shelf GROUP BY kind
+          WHERE b.at IS NOT NULL AND NOT b.hidden AND b.regular=(n.regular>0)
+            AND b.done<CASE WHEN b.regular THEN n.regular ELSE n.special END
+        ), roots AS MATERIALIZED (
+          SELECT id,library_id,'series'::text AS kind FROM shows WHERE at>=coalesce((
+            SELECT at FROM (SELECT at FROM shows UNION ALL SELECT updated_at FROM begun_titles) x
+            ORDER BY at DESC OFFSET $4+$5-1 LIMIT 1),'-infinity')
+        ), ",include_str!("episode_progress.sql"),", results AS (
+          SELECT id,updated_at,row_number() OVER (ORDER BY updated_at DESC,id) AS n FROM (
+            SELECT id,updated_at FROM begun_titles
+            UNION ALL SELECT next_id,shelf_time FROM episode_summary) shelf)
+        SELECT 'in_progress_'||kind AS key,count(*) AS total,NULL::uuid AS id,0 AS n FROM (
+            SELECT kind FROM begun_titles UNION ALL SELECT 'tv' FROM shows) shelf GROUP BY kind
         UNION ALL SELECT NULL,0,id,n FROM results WHERE n>$4 AND n<=$4+$5 ORDER BY n");
     let rows = sqlx::query_as::<_, (Option<String>, i64, Option<Uuid>, i64)>(sql)
         .bind(user)
@@ -447,6 +464,124 @@ mod of_song_tests {
             .fetch_one(&pool)
             .await?;
         assert!(song);
+        // The season comes from the episode and follows it.
+        sqlx::raw_sql(
+            "INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+               SELECT md5(k)::uuid,md5('l')::uuid,k,k,k,k,kind,md5(parent)::uuid FROM (VALUES
+                 ('show','series',NULL),('one','season','show'),('two','season','show'),
+                 ('episode','episode','one')) AS s(k,kind,parent);
+             UPDATE entity_progress SET entity_id=md5('episode')::uuid;",
+        )
+        .execute(&pool)
+        .await?;
+        let season = "SELECT of_song,season_id=md5($1)::uuid FROM entity_progress";
+        let of = async |name: &str| {
+            sqlx::query_as::<_, (bool, Option<bool>)>(season)
+                .bind(name)
+                .fetch_one(&pool)
+                .await
+        };
+        assert_eq!(of("one").await?, (false, Some(true)));
+        sqlx::raw_sql(
+            "UPDATE entities SET parent_id=md5('two')::uuid WHERE id=md5('episode')::uuid",
+        )
+        .execute(&pool)
+        .await?;
+        assert_eq!(of("two").await?, (false, Some(true)));
+        sqlx::raw_sql("UPDATE entity_progress SET entity_id=md5('film')::uuid")
+            .execute(&pool)
+            .await?;
+        assert_eq!(of("two").await?, (false, None));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_season_knows_its_episodes_and_the_newest() -> anyhow::Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("season_counts_test").await;
+        crate::db::migrate(&pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO libraries(id,name,kind) VALUES (md5('l')::uuid,'l','tv');
+             INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+               SELECT md5(k)::uuid,md5('l')::uuid,k,k,k,k,kind,md5(parent)::uuid FROM (VALUES
+                 ('show','series',NULL),('one','season','show'),('two','season','show')) AS s(k,kind,parent);",
+        )
+        .execute(&pool)
+        .await?;
+        let counts = async || {
+            sqlx::query_as::<_, (i32, i32)>(
+                "SELECT max(episodes) FILTER (WHERE season_id=md5('one')::uuid),
+                        max(episodes) FILTER (WHERE season_id=md5('two')::uuid) FROM season_counts",
+            )
+            .fetch_one(&pool)
+            .await
+        };
+        // The kept rows are what counting says, after every kind of change.
+        let wrong = "SELECT count(*) FROM entities s LEFT JOIN season_counts c ON c.season_id=s.id
+             CROSS JOIN LATERAL (SELECT count(*) AS episodes,max(added_at) AS newest_at FROM entities e
+                 WHERE e.parent_id=s.id AND e.kind='episode' AND e.available) n
+             WHERE s.kind='season'
+               AND (c.episodes,c.newest_at) IS DISTINCT FROM (n.episodes::int,n.newest_at)";
+        assert_eq!(counts().await?, (0, 0));
+        for (change, expected) in [
+            (
+                "INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id,added_at)
+                   SELECT md5('e'||n)::uuid,md5('l')::uuid,'e'||n,'e','e','e','episode',
+                          md5(CASE WHEN n>6 THEN 'two' ELSE 'one' END)::uuid,'2026-01-01'::date+n
+                   FROM generate_series(1,8) n",
+                (6, 2),
+            ),
+            (
+                "UPDATE entities SET added_at='2026-03-01' WHERE id=md5('e2')::uuid",
+                (6, 2),
+            ),
+            (
+                "UPDATE entities SET available=false WHERE id IN (md5('e2')::uuid,md5('e8')::uuid)",
+                (5, 1),
+            ),
+            (
+                "UPDATE entities SET parent_id=md5('two')::uuid WHERE id=md5('e1')::uuid",
+                (4, 2),
+            ),
+            (
+                "DELETE FROM entities WHERE id IN (md5('e6')::uuid,md5('e7')::uuid)",
+                (3, 1),
+            ),
+            ("UPDATE entities SET available=true", (4, 2)),
+        ] {
+            sqlx::raw_sql(change).execute(&pool).await?;
+            assert_eq!(counts().await?, expected, "{change}");
+            let wrong: i64 = sqlx::query_scalar(wrong).fetch_one(&pool).await?;
+            assert_eq!(wrong, 0, "{change}");
+        }
+        // Two scans that add to one season at the same time count both.
+        let (mut a, mut b) = (pool.begin().await?, pool.begin().await?);
+        let add = |key: &'static str| {
+            sqlx::query(
+                "INSERT INTO entities(library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+                 VALUES (md5('l')::uuid,$1,'e','e','e','episode',md5('one')::uuid)",
+            )
+            .bind(key)
+        };
+        add("a").execute(&mut *a).await?;
+        let second = tokio::spawn(async move {
+            add("b").execute(&mut *b).await?;
+            b.commit().await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        a.commit().await?;
+        second.await??;
+        assert_eq!(counts().await?, (6, 2));
+        sqlx::raw_sql("DELETE FROM entities WHERE kind='series'")
+            .execute(&pool)
+            .await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM season_counts")
+                .fetch_one(&pool)
+                .await?,
+            0
+        );
         Ok(())
     }
 }

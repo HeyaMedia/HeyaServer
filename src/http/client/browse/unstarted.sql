@@ -3,18 +3,24 @@
 -- activity from every season, including specials, before selecting titles.
 -- A null account ($1) counts every account's activity.
 WITH places AS MATERIALIZED (
-    SELECT CASE WHEN b.kind='episode' THEN b.parent_id END AS season,
-           CASE WHEN b.kind<>'episode' THEN b.id END AS title,max(p.updated_at) AS touched
-    FROM entity_progress p CROSS JOIN LATERAL (SELECT id,parent_id,kind FROM entities
-        WHERE id=p.entity_id AND available AND library_id=ANY($2)
-          AND kind IN ('movie','episode','book') OFFSET 0) b
-    WHERE ($1::uuid IS NULL OR p.account_id=$1) AND NOT p.of_song
+    SELECT p.season_id AS season,NULL::uuid AS title,max(p.updated_at) AS touched
+    FROM entity_progress p
+    WHERE ($1::uuid IS NULL OR p.account_id=$1) AND NOT p.of_song AND p.season_id IS NOT NULL
       AND (p.finished OR p.position>0 OR p.reading_progression>0)
-    GROUP BY 1,2
+      AND p.entity_id NOT IN (SELECT id FROM entities WHERE kind='episode' AND NOT available)
+    GROUP BY p.season_id
+    UNION ALL
+    SELECT NULL,b.id,max(p.updated_at)
+    FROM entity_progress p CROSS JOIN LATERAL (SELECT id FROM entities
+        WHERE id=p.entity_id AND available AND library_id=ANY($2)
+          AND kind IN ('movie','book') OFFSET 0) b
+    WHERE ($1::uuid IS NULL OR p.account_id=$1) AND NOT p.of_song AND p.season_id IS NULL
+      AND (p.finished OR p.position>0 OR p.reading_progression>0)
+    GROUP BY b.id
 ), activity AS (
     SELECT coalesce(p.title,s.parent_id) AS id,max(p.touched) AS touched
     FROM places p LEFT JOIN LATERAL (SELECT parent_id FROM entities
-        WHERE id=p.season AND available AND kind='season' OFFSET 0) s ON true
+        WHERE id=p.season AND available AND kind='season' AND library_id=ANY($2) OFFSET 0) s ON true
     GROUP BY 1
 ), candidates AS (
     SELECT b.id,b.rating,b.added_at

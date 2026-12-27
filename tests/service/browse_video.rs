@@ -592,8 +592,15 @@ async fn details(
         ("watching", "continuing"),
         ("banner", "continuing"),
         ("top-rated", "top"),
+        ("movies", "movie"),
+        ("series", "tv"),
+        ("anime", "anime"),
     ] {
         let alone = page(api, &format!("?view=home&part={part}")).await;
+        // What a part counts is what the whole page counts.
+        for (kind, total) in alone["totals"].as_object().unwrap() {
+            assert_eq!(Some(total), home["totals"].get(kind), "{part} {kind}");
+        }
         assert_eq!(alone["shelves"][shelf], home["shelves"][shelf], "{part}");
         for item in rows(&alone["items"]) {
             let whole = rows(&home["items"])

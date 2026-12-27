@@ -17,7 +17,7 @@ pub(super) async fn only_video(
     part: Option<&str>,
 ) -> sqlx::Result<bool> {
     Ok(match part {
-        Some("watching" | "for-you" | "top-rated") => true,
+        Some("watching" | "for-you" | "top-rated" | "movies" | "series" | "anime") => true,
         Some("banner") => banner_choice(pool, user).await?.as_deref() != Some("music"),
         _ => false,
     })
@@ -70,9 +70,8 @@ macro_rules! ranked_shows {
     () => {
         concat!(
             "WITH arrived AS MATERIALIZED (
-                SELECT s.parent_id AS id,max(n.added_at) AS at FROM entities s
-                CROSS JOIN LATERAL (SELECT max(e.added_at) AS added_at FROM entities e
-                    WHERE e.parent_id=s.id AND e.kind='episode' AND e.available OFFSET 0) n
+                SELECT s.parent_id AS id,max(c.newest_at) AS at FROM entities s
+                JOIN season_counts c ON c.season_id=s.id
                 WHERE s.kind='season' AND s.available AND s.library_id=ANY($1)
                 GROUP BY s.parent_id
              ), ranked AS MATERIALIZED (
@@ -195,9 +194,8 @@ pub(super) fn by_arrival(kinds: &[&str]) -> bool {
 /// artist without an album of their own comes last in either direction.
 pub(super) fn arrival_key(sql: &mut QueryBuilder<Postgres>, order: Direction, hidden: &[Uuid]) {
     sql.push(
-        "CASE b.kind WHEN 'series' THEN coalesce((SELECT max(n.added_at) FROM entities s
-            CROSS JOIN LATERAL (SELECT max(e.added_at) AS added_at FROM entities e
-                WHERE e.parent_id=s.id AND e.kind='episode' AND e.available OFFSET 0) n
+        "CASE b.kind WHEN 'series' THEN coalesce((SELECT max(c.newest_at) FROM entities s
+            JOIN season_counts c ON c.season_id=s.id
             WHERE s.parent_id=b.id AND s.kind='season' AND s.available),b.added_at)
          WHEN 'artist' THEN coalesce((SELECT max(r.added_at) FROM entities r
             WHERE r.parent_id=b.id AND r.kind='album' AND r.available AND r.id NOT IN (SELECT unnest(",
