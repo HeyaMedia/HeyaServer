@@ -865,6 +865,7 @@ async fn one_song_once(
         ("no performer", "Nearest - Radio Edit", None, 0.012),
         // Somebody else's song of the same name.
         ("cover", "Next (Live)", Some("somebody else"), 0.21),
+        ("by its record", "Nearest", None, 0.013),
     ] {
         let song = item(db, key, "track", library, Some(album)).await;
         sqlx::query("UPDATE entities SET title=$2,duration_ms=240000 WHERE id=$1")
@@ -910,6 +911,23 @@ async fn one_song_once(
         }
         added.push((song, file));
     }
+    // A performer whom only the record of the song names.
+    let singer = item(db, "Third", "artist", library, None).await;
+    sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+        .bind(singer)
+        .execute(db)
+        .await
+        .unwrap();
+    let by_record = added[4].0;
+    sqlx::query(
+        "INSERT INTO music_credits(entity_id,artist_id,role,record,position)
+         VALUES($1,$2,'performer',gen_random_uuid(),0)",
+    )
+    .bind(by_record)
+    .bind(singer)
+    .execute(db)
+    .await
+    .unwrap();
     // An artist's album can hold the song of somebody without any ID.
     sqlx::query(
         "INSERT INTO music_person_credits(entity_id,n,album_id,library_id,role,name,folded)
@@ -946,6 +964,11 @@ async fn one_song_once(
         "the whole song"
     );
     assert!(radio.contains(&cover), "a cover is another song");
+    assert_eq!(
+        count(&[by_record]),
+        count(&[nearest, mix]),
+        "another performer"
+    );
     // The seed itself does not come back from another album either.
     let radio = queue(viewer, "radio", Some(mix)).await;
     assert!(!radio.is_empty() && !radio.contains(&nearest) && !radio.contains(&unknown));
@@ -962,7 +985,7 @@ async fn one_song_once(
             sqlx::query(sql).bind(id).execute(db).await.unwrap();
         }
     }
-    for id in [album, nobody] {
+    for id in [album, nobody, singer] {
         sqlx::query("DELETE FROM entities WHERE id=$1")
             .bind(id)
             .execute(db)

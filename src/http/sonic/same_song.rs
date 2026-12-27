@@ -285,15 +285,21 @@ macro_rules! nobody {
 pub(in crate::http) use nobody;
 
 /// SQL: the names of who performs song `$song`, the first one first. NULL when
-/// its credits name nobody.
+/// its credits name nobody. The record of a song names some whom its tags do
+/// not; those are in `music_credits` only.
 macro_rules! performers {
     ($song:literal) => {
         concat!(
-            "(SELECT array_agg(c.folded ORDER BY c.n) FROM music_person_credits c
+            "coalesce((SELECT array_agg(c.folded ORDER BY c.n) FROM music_person_credits c
               WHERE c.entity_id=",
             $song,
             " AND c.role='performer'
-                AND c.folded NOT IN ('various artists','various','[unknown]'))"
+                AND c.folded NOT IN ('various artists','various','[unknown]')),
+             (SELECT array_agg(lower(btrim(p.title)) ORDER BY c.position,p.title)
+              FROM music_credits c JOIN entities p ON p.id=c.artist_id WHERE c.entity_id=",
+            $song,
+            " AND c.role='performer'
+                AND lower(btrim(p.title)) NOT IN ('various artists','various','[unknown]')))"
         )
     };
 }

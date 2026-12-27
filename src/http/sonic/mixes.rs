@@ -220,9 +220,15 @@ macro_rules! tracks_with {
              WHERE d.entity_id = c.artist_id AND d.key = 'musicbrainz'
                AND d.value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
              ORDER BY d.ordinal DESC LIMIT 1)) AS mbid
-         FROM music_person_credits c WHERE c.entity_id = i.id AND c.role = 'performer'
-           AND c.folded NOT IN ('various artists', 'various', '[unknown]')
-         ORDER BY c.n LIMIT 1
+         FROM (
+             SELECT 1 AS source, n, folded, artist_id, mbid FROM music_person_credits
+             WHERE entity_id = i.id AND role = 'performer'
+             UNION ALL
+             SELECT 2, m.position, lower(btrim(e.title)), m.artist_id, NULL
+             FROM music_credits m JOIN entities e ON e.id = m.artist_id
+             WHERE m.entity_id = i.id AND m.role = 'performer'
+         ) c WHERE c.folded NOT IN ('various artists', 'various', '[unknown]')
+         ORDER BY c.source, c.n, c.folded LIMIT 1
      ) first ON true
      CROSS JOIN LATERAL (SELECT ", performers!("i.id"), " AS names) named
      -- An album of somebody who mixed the songs of others is a compilation too.

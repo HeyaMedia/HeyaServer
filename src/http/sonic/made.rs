@@ -681,11 +681,16 @@ async fn load(
          JOIN entities r ON r.id = a.parent_id AND r.available AND r.kind = 'artist'
          LEFT JOIN nobody va ON va.id = r.id
          LEFT JOIN LATERAL (
-             SELECT e.id, e.display_title AS name FROM music_person_credits c
+             SELECT e.id, e.display_title AS name FROM (
+                 SELECT 1 AS source, n, artist_id FROM music_person_credits
+                 WHERE entity_id = i.id AND role = 'performer'
+                 UNION ALL
+                 SELECT 2, position, artist_id FROM music_credits
+                 WHERE entity_id = i.id AND role = 'performer'
+             ) c
              JOIN entities e ON e.id = c.artist_id AND e.kind = 'artist'
-             WHERE va.id IS NOT NULL AND c.entity_id = i.id AND c.role = 'performer'
-               AND c.folded NOT IN ('various artists', 'various', '[unknown]')
-             ORDER BY c.n LIMIT 1
+             WHERE va.id IS NOT NULL AND e.id NOT IN (SELECT id FROM nobody)
+             ORDER BY c.source, c.n, e.id LIMIT 1
          ) own ON true
          LEFT JOIN entity_progress p ON p.account_id = $1 AND p.entity_id = i.id
              AND p.position_unit = 'ms'
