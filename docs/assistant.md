@@ -48,7 +48,7 @@ An account has one answer at a time.
 | `declined` | The provider does not want to paint this. Only covers have it |
 | `too_long` | The conversation is too long. Begin a new one |
 | `assistant_busy` | The answer before is not finished |
-| `conversation_gone` | The server has forgotten the conversation. Begin a new one |
+| `conversation_gone` | The server has forgotten the conversation, or the account may now open or send something else than when it began. Begin a new one |
 
 ## Find a film or show from a description
 

@@ -175,6 +175,8 @@ pub(in crate::http) fn events() -> broadcast::Receiver<Event> {
 struct Conversation {
     account: Uuid,
     session: Uuid,
+    /// What the account could open and send when it began.
+    leave: String,
     /// What was said and looked up, as the provider wants it again.
     items: Vec<Value>,
     /// What the tools returned. Nothing else can be shown.
@@ -229,6 +231,7 @@ async fn start(
     }
     let (settings, chosen) = account::may_ask(&pool, &session, Task::Assistant).await?;
     let conflict = |code| ApiError::new(StatusCode::CONFLICT, code);
+    let leave = leave(&pool, session.user, chosen.history).await?;
     let answer_id = Uuid::new_v4();
     let stop = CancellationToken::new();
     let conversation_id = {
@@ -246,6 +249,11 @@ async fn start(
                     .get_mut(&id)
                     .filter(|one| one.account == session.user)
                     .ok_or_else(|| conflict("conversation_gone"))?;
+                // What it looked up before may not be sent any more.
+                if one.leave != leave {
+                    all.remove(&id);
+                    return Err(conflict("conversation_gone"));
+                }
                 one.session = session.id;
                 one.answer = answer_id;
                 one.parts.clear();
@@ -269,6 +277,7 @@ async fn start(
                     Conversation {
                         account: session.user,
                         session: session.id,
+                        leave,
                         items: Vec::new(),
                         seen: HashSet::new(),
                         used: Instant::now(),
@@ -335,6 +344,21 @@ fn offered(caller: &Caller) -> Vec<Value> {
                     "properties": {"kind": {"type": "string", "enum": kinds}, "id": {"type": "string"}}}}}}),
         )])
         .collect()
+}
+
+/// Another text as soon as the account may open or send something else.
+async fn leave(pool: &PgPool, account: Uuid, history: bool) -> sqlx::Result<String> {
+    sqlx::query_scalar(
+        "SELECT concat_ws('/',$2::boolean,coalesce(a.max_age::text,'-'),a.show_unrated,
+             (SELECT string_agg(g.library_id::text,',' ORDER BY g.library_id)
+              FROM library_access g JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
+              WHERE g.account_id=a.id))
+         FROM accounts a WHERE a.id=$1",
+    )
+    .bind(account)
+    .bind(history)
+    .fetch_one(pool)
+    .await
 }
 
 async fn answer(
