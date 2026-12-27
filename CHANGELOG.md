@@ -5,48 +5,54 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Before you update
+
+- **People outside your home:** nothing changes until you choose it. The domain, the certificate, required HTTPS, the port at the router and the limits are all off. The app shows them under Administration › Network › From outside.
+- **Your own domain:** port 443 of the name must lead to the server. With a token from Cloudflare, no port has to be open for the certificate.
+- **Log:** a database statement counts as slow from 5 seconds on, not from 1. Fewer warnings do not mean that anything got faster.
+- **After a crash of PostgreSQL**, the last second of background work can be missing. The next run makes it again. What people save is safe.
+- **Names of songs in other scripts** come in the background after the update. They need metadata service 0.1.29, and so does the check of your domain from outside.
+- **Containers:** the search of Jellyfin apps and the port at the router mostly need the network of the host. See [Start a new installation](docs/operations.md#start-a-new-installation).
+
 ### Added
 
-- The server can look after your domain at Cloudflare: it follows your public address and proves the domain for the certificate, so no port has to be open for that. It changes only its own records. `home.<domain>` can lead to the server inside your home. See `/v1/admin/network/domain/cloudflare`.
-- The check from outside can try your domain too: whether it leads to you, and whether the certificate is valid. It needs metadata service 0.1.29.
-- The server gets a certificate from Let's Encrypt for your own domain, and renews it. Set it under `/v1/admin/network/domain`; port 443 of the name must lead to the server.
-- A song or album whose title is Japanese, Korean or in another script is found by its other names, such as `heavy rotation` for ヘビーローテーション, and how kana and Hangul sound. `known_as` holds the name to show below the title, where a source gives one. After the update, the names of the whole library come in the background.
-- A film or episode that is paused for longer than an administrator allows can end by itself, and the app says why. Off unless you set it. Music never ends this way.
-- An administrator can limit players outside the home networks: how many of an account play at once, and the best quality of video and music. The limits are for the server, and an account can have its own. At home nothing changes. `/v1/admin/stream-limits`
-- The server can speak HTTPS with your own certificate, at the same port as HTTP. An administrator sends the files under `/v1/admin/network/certificate`, and a new certificate counts without a restart.
-- An administrator can require HTTPS from everybody outside the home. At home, HTTP always works.
-- The server can ask the router to open a port (PCP, NAT-PMP or UPnP). It does so only when HTTPS is required outside and no administrator has a password that anybody would guess. The router closes the port within an hour when the server is gone.
-- Jellyfin apps find the server on the home network by themselves while they may use it. In a container, the server announces the address for home that you added.
+- The server speaks HTTPS with your own certificate, at the same port as HTTP. A new certificate counts without a restart. See [HTTPS](docs/admin.md#https).
+- The server gets a certificate from Let's Encrypt for your own domain, and renews it.
+- The server can look after your domain at Cloudflare. It follows your public address and changes only its own records, unless you let it replace others. `home.<domain>` can lead to the server inside your home.
+- You can require HTTPS from everybody outside. At home, HTTP always works.
+- The server can ask the router to open a port, with PCP, NAT-PMP or UPnP. It does so only when HTTPS is required outside and no administrator has a password that anybody would guess. When the server is gone, the router closes the port within an hour.
+- The check from outside can try your domain too: whether it leads to you, and whether the certificate is valid.
+- You can limit players outside the home networks: how many of an account play at once, and the quality of video and music. An account can have its own limits. See [Limits outside the home networks](docs/admin.md#limits-outside-the-home-networks).
+- A film or episode that stays paused can end after a time that you set, and the app says why. Music never ends this way.
+- Jellyfin apps find the server on the home network by themselves, while they may use it. In a container, the server gives the home address that you added.
+- A song or album with a title in another script is found by its other names and by its sound: `heavy rotation` finds ヘビーローテーション. `known_as` holds the name to show below the title.
 
 ### Changed
 
-- Each title knows whether it has Dolby Vision, HDR10+ or Dolby Atmos, as it does for 4K and HDR. Every list asked all files for it when it opened.
-- The question for skip marks on the internet no longer comes before the other steps of a start. It runs beside them, and a start waits for it at most 0.3 seconds from the moment when it was asked.
-- The search for seasons that still need skip marks asks the database about an eighth as often. It waits until half of the 16 places are free, not one.
-- Lists of songs, albums and artists by plays start from what was played, not from the whole library. With 374,000 songs, a page takes about 20 ms, not 540. The albums of a decade are found by an index in 10 ms, not 170.
-- **More in** a genre, the start page of the search, the review of matches and the admin overview read less. The genre row draws at most three albums of an artist before it takes more of them.
-- The log names a statement as slow from 5 seconds on, not from 1.
-- The database does less work in the background and in lists. The search for songs without a fingerprint, the sums of genres and letters, and the checks of matches run only when they are needed. A scan that loses a file looks at the files beside it, not at the whole share. Plays of artists and albums are added up from their albums, not from every song.
-- Home, the TV page and the lists of shows by watch state read much less. Each watched episode knows its season, and each season knows how many episodes it has and when the newest came. Triggers keep both up to date.
-- The music analysis reads each song from a share once, two songs at a time, and measures its loudness in the same decode as its sound. On a NAS this took 19 % less processor time for the decoding of six songs. The results are the same. A song counts toward the memory limit with its whole file, and a file larger than a quarter of the limit is read in place.
-- All background work runs at a lower priority than playback: skip marks, loudness, fingerprints, the reading of new files and previews. Before, only the FFmpeg programs of the music analysis did. It also gives way: two programs at most while somebody plays, and fewer while the disks or the processor are busy, also with the work of other programs.
+- All background work runs at a lower priority than playback. At most two of its programs run while somebody plays, and fewer than usual while the disks or the processor are busy.
+- The music analysis reads each song from a share once and decodes it once. In a test on a NAS, decoding took 19 % less processor time, with the same results.
+- Background work no longer waits for the disk after everything that it saves. Those waits held up what people save and play.
+- Home, the TV page and the lists of shows by watch state read much less.
+- Lists of songs, albums and artists by plays open faster: about 20 ms for a page with 374,000 songs, not 540. The albums of a decade take 10 ms, not 170.
+- Lists know which titles have Dolby Vision, HDR10+ or Dolby Atmos without reading their files.
+- **More in** a genre, the start page of the search, the review of matches and the admin overview read less.
+- The database does less work while nobody uses the server.
 - `/v1/admin/playback` lists only what plays or is paused, and says `paused` for every app.
-- Background work no longer waits for the disk after everything that it saves. Thousands of such waits held up what people save and play. A crash of PostgreSQL can lose its last second, which the next run makes again. What people save, and the notes about files beside the media, still wait.
 
 ### Removed
 
-- The addresses `/v1/admin/libraries/{id}/missing` and `/missing/held`. The clean-up does their work since 0.1.13. The app before 0.1.6 shows these pages empty.
+- The addresses `/v1/admin/libraries/{id}/missing` and `/missing/held`. The clean-up does their work since 0.1.13. Apps before 0.1.6 show these pages empty.
 
 ### Fixed
 
-- **Play** on a show with many episodes answers at once. The Simpsons, with 812 episodes, took more than 20 seconds and now takes 44 ms. The cards of the current, next and previous episode are read side by side.
-- A video starts after 0.3 seconds when the online skip marks do not answer, not after 1.5. A later answer is kept for the next time.
-- The Dashboard shows only what really plays. A song or video whose app has said nothing for 30 seconds goes away by itself, and comes back when the app does. Before, it stayed for up to 4 hours. A device shows one title at a time, and songs that are loaded ahead do not show. The number of streams, the stream limit and the nightly clean-up go by the same rule. A paused app of ours stays while it is connected, and a paused Jellyfin app for 5 minutes.
-- An NFO file has the description that a person wrote in Heya. It had the provider's.
-- An undo of a match puts back the year that the folder named. A year that a person wrote stays. Matches accepted before this version keep the new year.
-- An empty database reads back what a person changed in Heya from the NFO files that Heya wrote: title, year, date, overview, original title, tagline, age rating, genres and keywords. The mark was in the files, but nothing read it.
-- A song or video starts at once while a scan, the music analysis or the search for skip marks writes. Each start waited for all of them, and for every other start, up to 10 seconds on a busy server. A start that still takes longer than a second is in the log with the time of its steps.
-- An answer to a question of the clean-up may take 55 seconds instead of 10. It looks for every file once more, which a large folder did not finish.
+- A song or video starts at once while a scan, the music analysis or the search for skip marks writes. On a busy server, a start waited up to 10 seconds.
+- **Play** on a show with many episodes answers at once. With 812 episodes it took more than 20 seconds, and now 44 ms.
+- A video waits at most 0.3 seconds for the online skip marks, not 1.5. A later answer is kept for the next time.
+- The Dashboard shows only what plays. A title goes away when its app has said nothing for 30 seconds. Before, it stayed for up to 4 hours. The stream limit and the nightly clean-up follow the same rule.
+- An empty database takes back what a person changed in Heya, from the NFO files that Heya wrote. A sort title, a language and a release type are not in these files.
+- An NFO file has the description that a person wrote in Heya, not the one of the provider.
+- An undo of a match puts back the year that the folder named. Matches accepted before this version keep the new year.
+- An answer to a question of the clean-up may take 55 seconds, not 10. A large folder did not finish in that time.
 
 ## 0.1.13 - 2026-12-27
 

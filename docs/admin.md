@@ -118,6 +118,29 @@ Trust only addresses that a client cannot use itself. Whoever sends from one can
 - `home_address` makes `home.<domain>` lead to the server inside your home. Some routers drop such answers.
 - Leave `proxied` off for films and series: the terms of Cloudflare do not allow video through its free proxy.
 
+#### Require HTTPS
+
+`PUT /network/secure` takes `secure`, the rule for everybody outside the home networks. At home, HTTP always works.
+
+| Value | Effect |
+| --- | --- |
+| `off` | HTTP works from everywhere. This is the default. |
+| `preferred` | A browser moves to the `https` address of the same name, when an administrator added one. |
+| `required` | A browser moves in the same way. Every other request over HTTP gets `403` with `https_required`. |
+
+- `required` needs a certificate or a trusted proxy (`https_missing`).
+- Your own request must get through with the new rule (`you_use_http`).
+- In the answer of `GET`, `possible` says whether the server has a certificate or a trusted proxy. `you` says whether your request would get through.
+
+#### Port at the router
+
+`PUT /network/router` takes `enabled` and `outside_port`, which is 443 or from 1024 to 65535. The server then asks the router with PCP, NAT-PMP or UPnP.
+
+- It needs a certificate, `required` as the rule above, and administrator passwords that nobody would guess. `missing` names what is not right, and the answer to a change is then `not_ready`.
+- `inside_address` and `inside_port` say where the router sends the connections. Null means the address and port that the server finds.
+- The work runs in the background. Read again until `open` or `problem` is set.
+- When something in `missing` stops being right later, the server closes the port.
+
 ### Restart
 
 `POST /v1/admin/restart` stops running work and starts the serving process again with the same arguments. It returns HTTP `202` before the process stops.
@@ -144,6 +167,7 @@ Use the overview for live activity.
 ### Log level
 
 An administrator can change how much Heya logs while the server runs. Nothing is stored.
+The log names a database statement as slow, at the level `warn`, when it takes 5 seconds or longer.
 
 | Request | Result |
 | --- | --- |
