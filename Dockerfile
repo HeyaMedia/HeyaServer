@@ -160,7 +160,7 @@ WORKDIR /home/heya
 # threads for pictures and sound that came to several gigabytes.
 ENV MALLOC_ARENA_MAX=4
 ENV HEYA_LISTEN=0.0.0.0:3070 HEYA_DATA_DIR=/var/lib/heya HEYA_MIN_FREE_MIB=1024 HEYA_WEB_DIR=${WEB_DIR}
-EXPOSE 3070
+EXPOSE 3070 7359/udp
 HEALTHCHECK --interval=30s --timeout=6s --start-period=20s CMD curl --fail --silent --max-time 4 http://127.0.0.1:3070/health/ready || exit 1
 ENTRYPOINT ["/usr/local/bin/heya"]
 CMD ["serve"]

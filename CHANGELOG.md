@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- Jellyfin apps find the server on the home network by themselves while they may use it. In a container, the server announces the address for home that you added.
 - The server can speak HTTPS with your own certificate, at the same port as HTTP. An administrator sends the files under `/v1/admin/network/certificate`, and a new certificate counts without a restart.
 
 ### Changed

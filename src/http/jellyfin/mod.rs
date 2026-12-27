@@ -46,6 +46,11 @@ pub(super) const SWITCH: Switch = Switch {
     app: "jellyfin",
 };
 
+/// The ID that the apps know this server by.
+pub(super) fn server_id() -> Option<String> {
+    server::id().ok()
+}
+
 /// First parts of the addresses that Jellyfin's apps ask for.
 const FAMILIES: [&str; 51] = [
     "albums",

@@ -33,6 +33,10 @@ The request needs that code. After five wrong codes in a minute, wrong codes are
 `PUT /v1/admin/discovery` announces the server on the local network as `_heya._tcp`. It is off by default.
 The announcement holds the computer's name, its addresses and the port. A server that listens on `127.0.0.1` is never announced.
 
+While Jellyfin apps may use the server, it also answers their search on UDP port 7359. Only an app on a home network gets an answer.
+
+In a container, the server announces the first `http` address for home that an administrator added, because its own address reaches nobody. Most container networks keep both searches out. They work with the network of the host, such as `network_mode: host`. Otherwise people type the address.
+
 The combined V3 commands retain their existing watcher, database and working directory. Do not mix the standalone development database with that environment.
 The server image starts HTTP only and serves the browser client. See [Install with containers](install.md).
 Mount `/var/lib/heya` with write access for user 10001. Publish the port only on an authorized interface.

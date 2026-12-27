@@ -3,7 +3,7 @@
 //! others within a few seconds.
 use super::*;
 use crate::http::prepared::{self, LimitSource, Removed};
-use crate::http::{client, discovery};
+use crate::http::{client, discovery, server};
 use crate::{
     accelerator::{self, Device, Engine},
     jobs::{media, settings},
@@ -58,7 +58,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             "/v1/admin/discovery",
             get_with(announcement, |op| {
                 admin(op, "adminDiscovery")
-                    .summary("Read whether the server is announced on the local network")
+                    .summary("Read whether apps find the server on the local network")
                     .response::<200, Json<NetworkAnnouncement>>()
             })
             .put_with(set_announcement, |op| {
@@ -343,6 +343,14 @@ struct NetworkAnnouncement {
     enabled: bool,
     /// False while off, and on a server that only its own computer reaches.
     announcing: bool,
+    /// Why it is not announced, when it is on.
+    state: discovery::HomeSearch,
+    /// Whether the search of Jellyfin apps gets an answer. That is on while the
+    /// apps may use the server.
+    jellyfin: discovery::HomeSearch,
+    /// The server runs in a container, whose network may keep the search of the
+    /// home network out.
+    contained: bool,
     /// The name that clients see.
     name: String,
 }
@@ -354,9 +362,13 @@ struct NetworkAnnouncementChange {
 }
 
 async fn announcement(_: Admin, State(pool): State<PgPool>) -> Result<Json<NetworkAnnouncement>> {
+    let now = discovery::state();
     Ok(Json(NetworkAnnouncement {
         enabled: discovery::enabled(&pool).await?,
-        announcing: discovery::announcing(),
+        announcing: now.heya == discovery::HomeSearch::On,
+        state: now.heya,
+        jellyfin: now.jellyfin,
+        contained: server::contained(),
         name: discovery::name(),
     }))
 }
