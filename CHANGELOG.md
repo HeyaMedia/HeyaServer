@@ -5,18 +5,6 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
-### Changed
-
-- Two searches that run in the background all the time read much less of the database: the next titles for the picture queue (0.2 seconds to 3 ms) and the next seasons for skip marks (10 seconds to 1).
-- The music analysis takes the songs of a folder together, after those that somebody played or loves. A disk reads them much faster than songs from all over the library.
-- A scan no longer waits for the disk after each folder. On a busy server it spent most of its time with that. The next scan finds again what a crash loses of the last second.
-
-### Fixed
-
-- A nightly task that a stop of the server interrupts goes on after the start. Before, it waited for the next night.
-- The rebuild of an index first removes the half-made ones that earlier rebuilds left when they were cut off.
-- A file that was deleted before the server had read it no longer keeps other missing files of its folder visible for up to a day.
-
 ## 0.1.13 - 2026-12-27
 
 ### Added
@@ -30,11 +18,17 @@ A release moves them under its version, and its GitHub release shows that sectio
 - The music analysis takes the songs that somebody played or loves first, the latest before the others, so that mixes and similar songs are useful long before a large library is through.
 - Heya finds the true peak of a song itself, without the resampling to 192 kHz that FFmpeg does for it. The peak can differ by 0.1 or 0.2 dB from an earlier one.
 - Files that are gone no longer wait for a confirmation. A file that was replaced leaves no entry behind, and a title without a file is hidden at once. Heya asks only when much is gone at once or a folder shows nothing, because a disk may be away. Plays, marks and playlists stay and are there again when the file returns.
+- Two searches that run in the background all the time read much less of the database: the next titles for the picture queue (0.2 seconds to 3 ms) and the next seasons for skip marks (10 seconds to 1).
+- The music analysis takes the songs of a folder together, after those that somebody played or loves. A disk reads them much faster than songs from all over the library.
+- A scan no longer waits for the disk after each folder. On a busy server it spent most of its time with that. The next scan finds again what a crash loses of the last second.
 
 ### Fixed
 
 - The analysis of a library that somebody asked for runs with low processor priority again and does not pause between its groups of songs.
 - An update or restart of the server no longer ends the analysis of a music library or the rebuild of an index. It goes on afterwards. Only an administrator's cancel ends it.
+- A nightly task that a stop of the server interrupts goes on after the start. Before, it waited for the next night.
+- The rebuild of an index first removes the half-made ones that earlier rebuilds left when they were cut off.
+- A file that was deleted before the server had read it no longer keeps other missing files of its folder visible for up to a day.
 
 ## 0.1.12 - 2026-12-27
 
