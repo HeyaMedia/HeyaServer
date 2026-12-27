@@ -1086,12 +1086,26 @@ async fn apply(
         catalog::apply_entries(tx, library.id, batch).await?;
     }
     if !retired.is_empty() || !plan.detach.is_empty() {
+        // Only what this write takes away or gives another class can leave its
+        // companions alone. Asked for by these, not by all files of the share.
+        let gone: Vec<Uuid> = retired
+            .iter()
+            .copied()
+            .chain(plan.detach.iter().map(|(id, _)| *id))
+            .chain(
+                plan.changes
+                    .iter()
+                    .filter(|c| c.file.class != "primary")
+                    .map(|c| c.id),
+            )
+            .collect();
         sqlx::query(
             "UPDATE library_files a SET primary_file_id=NULL FROM library_files p
-             WHERE a.library_path_id=$1 AND a.primary_file_id=p.id
-               AND (p.status='missing' OR p.class<>'primary')",
+             WHERE p.id=ANY($2) AND (p.status='missing' OR p.class<>'primary')
+               AND a.primary_file_id=p.id AND a.library_path_id=$1",
         )
         .bind(path_id)
+        .bind(gone)
         .execute(&mut **tx)
         .await?;
     }

@@ -1386,6 +1386,7 @@ pub(super) async fn decorate_selection(
         if parents.is_empty() {
             return Ok(Vec::new());
         }
+        super::browse::fold_plays(pool, user).await?;
         sqlx::query_as::<_, (Uuid, i64, Option<chrono::DateTime<chrono::Utc>>)>(include_str!(
             "music_counts_asked.sql"
         ))

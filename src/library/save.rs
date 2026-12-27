@@ -587,6 +587,11 @@ async fn sheets(pool: &PgPool, file: &Held) -> Result<Vec<(String, PathBuf)>> {
         .rsplit_once('.')
         .map_or(&file.path[..], |(stem, _)| stem);
     let folder = format!("{stem}.trickplay");
+    // Most videos have no sheets here, and then nothing else matters.
+    let kept = crate::http::prepared::kept_sheets(pool, file.file_id, &file.stamp).await?;
+    if kept.is_empty() {
+        return Ok(Vec::new());
+    }
     let theirs: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM unnest($2::text[]) AS folder
              -- One index range per folder. As a join it reads the whole table.
@@ -604,7 +609,6 @@ async fn sheets(pool: &PgPool, file: &Held) -> Result<Vec<(String, PathBuf)>> {
     if theirs {
         return Ok(Vec::new());
     }
-    let kept = crate::http::prepared::kept_sheets(pool, file.file_id, &file.stamp).await?;
     Ok(kept
         .into_iter()
         .map(|(place, at)| (join(&folder, &place), at))

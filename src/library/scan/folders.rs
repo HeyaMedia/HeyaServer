@@ -659,10 +659,10 @@ pub(in crate::library) async fn mark(
     let items = catalog::items_of(tx, library_id, ids).await?;
     retire(tx, ids).await?;
     sqlx::query(
-        "UPDATE library_files a SET primary_file_id=NULL FROM library_files p
-         WHERE a.library_path_id=$1 AND a.primary_file_id=p.id
-           AND (p.status='missing' OR p.class<>'primary')",
+        "UPDATE library_files SET primary_file_id=NULL
+         WHERE primary_file_id=ANY($1) AND library_path_id=$2",
     )
+    .bind(ids)
     .bind(path_id)
     .execute(&mut **tx)
     .await?;

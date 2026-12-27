@@ -17,8 +17,9 @@ pub(crate) struct Due<T> {
     read: Option<Instant>,
 }
 
-/// How long after reading them the items are read again.
-const REREAD: Duration = Duration::from_secs(600);
+/// How long after reading them the items are read again. That reads every
+/// song's match, and these checks only tidy up behind the matching.
+const REREAD: Duration = Duration::from_secs(3600);
 
 impl<T> Default for Due<T> {
     fn default() -> Self {

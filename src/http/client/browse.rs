@@ -1,8 +1,6 @@
 //! Server-owned shelves. Only hydrate the selected IDs and their ancestors.
 //! The client can navigate the entire library without downloading the index.
 
-// Few items have an edited year. Asking for the edit of each item would cost
-// more than the rest of a list of every song.
 mod by_plays;
 mod copies;
 pub(in crate::http) use copies::{left_out, left_out_titles};
@@ -13,6 +11,7 @@ mod filters;
 mod home;
 mod listing;
 mod media;
+pub(in crate::http::client) use media::fold_plays;
 mod page;
 mod playlist_files;
 pub(super) use playlist_files::smart_songs;
@@ -44,6 +43,7 @@ use std::collections::{BTreeMap, HashSet};
 use titles::*;
 
 const YEAR: &str = "b.year";
+
 /// The years of these decades, each named by its first year. An index has the
 /// years, and not a decade reckoned from them.
 fn decade_years(decades: &[i32]) -> Vec<i32> {

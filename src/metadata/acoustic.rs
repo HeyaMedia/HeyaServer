@@ -14,7 +14,11 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 /// Errors that concern every lookup. None of them is a miss.
@@ -27,12 +31,17 @@ const GATES: [&str; 5] = [
 ];
 const HOUR: f64 = 3_600.0;
 const DAY: f64 = 86_400.0;
+/// The search for songs without a fingerprint rests so long after it found none.
+const REST: Duration = Duration::from_secs(300);
 /// New lookups that can wait for the metadata service at the same time.
 const IN_FLIGHT: i64 = 4;
 
 /// Tracks that did not match and whose album matching has finished. An
 /// administrator has not chosen or dismissed anything for them.
-const WANTED: &str = "WITH unmatched AS MATERIALIZED (
+macro_rules! wanted {
+    ($more:literal, $from:literal) => {
+        concat!(
+            "WITH unmatched AS MATERIALIZED (
     SELECT entity_id AS id FROM entity_metadata
     WHERE kind='track' AND match_state IN ('no_match','needs_review')
     UNION ALL
@@ -41,9 +50,13 @@ const WANTED: &str = "WITH unmatched AS MATERIALIZED (
     CROSS JOIN LATERAL (SELECT id,kind,available FROM entities WHERE id=u.entity_id OFFSET 0) t
     WHERE t.kind='track' AND t.available
       AND NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id=t.id)
-), wanted AS (
+)",
+            $more,
+            ", wanted AS (
     -- A few thousand of all tracks: each is looked up by its key, not joined to all.
-    SELECT e.id FROM unmatched
+    SELECT e.id FROM ",
+            $from,
+            " unmatched
     CROSS JOIN LATERAL (SELECT * FROM entities x WHERE x.id=unmatched.id OFFSET 0) e
     JOIN entities p ON p.id=e.parent_id
     LEFT JOIN entity_metadata m ON m.entity_id=e.id
@@ -62,7 +75,20 @@ const WANTED: &str = "WITH unmatched AS MATERIALIZED (
       AND (pm.entity_id IS NOT NULL OR gm.entity_id IS NOT NULL)
       AND (pm.entity_id IS NULL OR (pm.match_state NOT IN ('queued','pending') AND pm.next_retry_at IS NULL))
       AND (gm.entity_id IS NULL OR (gm.match_state NOT IN ('queued','pending') AND gm.next_retry_at IS NULL))
-)";
+)"
+        )
+    };
+}
+const WANTED: &str = wanted!("", "unmatched");
+/// Those of them without any fingerprint. Nearly all have one, so this is asked
+/// before anything else about them.
+const SILENT: &str = wanted!(
+    ", silent AS MATERIALIZED (
+    SELECT u.id FROM unmatched u WHERE NOT EXISTS (SELECT FROM entity_files y
+        JOIN sonic_analysis s ON s.file_id=y.file_id
+        WHERE y.entity_id=u.id AND octet_length(s.fingerprint)>0))",
+    "silent"
+);
 
 /// A file whose sound can be sent. `f` is the file and `a` its analysis.
 const USABLE: &str = "f.status='ok' AND f.class='primary' AND NOT f.rescan_needed
@@ -126,18 +152,21 @@ pub(crate) struct FingerprintSummary {
 
 pub(crate) async fn summary(pool: &PgPool) -> sqlx::Result<FingerprintSummary> {
     let sql = format!(
-        "{WANTED} SELECT
+        "{WANTED}, asked AS MATERIALIZED (
+            -- Few songs have an answer, so they are read once and not looked for
+            -- behind each unmatched song. The same condition as TRIED.
+            SELECT DISTINCT x.entity_id FROM sonic_analysis s
+            JOIN library_files g ON g.id=s.file_id AND g.content_stamp=s.acoustid_stamp
+            JOIN entity_files x ON x.file_id=g.id
+            WHERE s.acoustid_outcome IS NOT NULL
+         ) SELECT
          coalesce((SELECT CASE acoustid_error WHEN 'provider_disabled' THEN 'not_configured'
                 WHEN 'credentials_rejected' THEN 'refused' WHEN 'provider_paused' THEN 'paused'
                 WHEN 'outdated_server' THEN 'outdated_server' ELSE 'working' END
             FROM sonic_analysis WHERE acoustid_checked_at IS NOT NULL
             ORDER BY acoustid_checked_at DESC LIMIT 1),'unknown') AS status,
-         (SELECT count(*) FROM wanted w WHERE NOT {TRIED}) AS waiting,
-         (SELECT count(DISTINCT x.entity_id) FROM sonic_analysis s
-            JOIN library_files g ON g.id=s.file_id AND g.content_stamp=s.acoustid_stamp
-            JOIN entity_files x ON x.file_id=g.id
-            JOIN entities e ON e.id=x.entity_id AND e.available
-            WHERE s.acoustid_outcome IS NOT NULL) AS tried,
+         (SELECT count(*) FROM wanted w WHERE w.id NOT IN (SELECT entity_id FROM asked)) AS waiting,
+         (SELECT count(*) FROM asked a JOIN entities e ON e.id=a.entity_id AND e.available) AS tried,
          (SELECT count(*) FROM entity_metadata m JOIN entities e ON e.id=m.entity_id AND e.available
             WHERE m.acoustid_entity IS NOT NULL AND m.acoustid_entity=m.provider_entity_key
               AND m.review_choice_key IS NULL) AS matched"
@@ -318,8 +347,21 @@ async fn prepare(pool: &PgPool) -> Result<bool> {
     if free < 16 {
         return Ok(false);
     }
+    // When the last search found nothing, and among how many unmatched tracks.
+    // Another number of them asks again at once, and so does a new start.
+    static NOTHING: Mutex<Option<(Instant, i64)>> = Mutex::new(None);
+    let nothing = || NOTHING.lock().unwrap_or_else(PoisonError::into_inner);
+    let unmatched: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM entity_metadata
+         WHERE kind='track' AND match_state IN ('no_match','needs_review')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if nothing().is_some_and(|(at, of)| of == unmatched && at.elapsed() < REST) {
+        return Ok(false);
+    }
     let sql = format!(
-        "{WANTED} SELECT DISTINCT ON (w.id) f.library_id,f.id,f.content_stamp
+        "{SILENT} SELECT DISTINCT ON (w.id) f.library_id,f.id,f.content_stamp
          FROM wanted w JOIN entities e ON e.id=w.id
          JOIN entity_files ef ON ef.entity_id=w.id
          JOIN library_files f ON f.id=ef.file_id
@@ -330,8 +372,6 @@ async fn prepare(pool: &PgPool) -> Result<bool> {
            AND NOT f.verification_needed AND coalesce(octet_length(a.fingerprint),0)=0
            AND EXISTS (SELECT FROM file_streams t WHERE t.file_id=f.id AND t.kind='audio'
                AND t.source='embedded')
-           AND NOT EXISTS (SELECT FROM entity_files y JOIN sonic_analysis s ON s.file_id=y.file_id
-               WHERE y.entity_id=w.id AND octet_length(s.fingerprint)>0)
            AND NOT EXISTS (SELECT FROM river_job j WHERE j.kind='track_fingerprint'
                AND j.args @> jsonb_build_object('item_id',f.id,'stamp',f.content_stamp))
          ORDER BY w.id,f.id LIMIT $1"
@@ -341,6 +381,7 @@ async fn prepare(pool: &PgPool) -> Result<bool> {
         .fetch_all(pool)
         .await?;
     if files.is_empty() {
+        *nothing() = Some((Instant::now(), unmatched));
         return Ok(false);
     }
     crate::jobs::media::queue_fingerprints(pool, files).await?;

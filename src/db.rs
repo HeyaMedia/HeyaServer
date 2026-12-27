@@ -3,7 +3,7 @@ use std::{collections::HashMap, env, sync::LazyLock, time::Duration};
 use anyhow::{Context, Result, ensure};
 use riverqueue::migrate::PostgresMigrator;
 use sqlx::{
-    Connection, PgConnection, PgPool, Transaction,
+    ConnectOptions, Connection, PgConnection, PgPool, Transaction,
     migrate::Migrator,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
@@ -74,7 +74,10 @@ async fn connect_up_to(most: u32, open: u32, statements: usize, commit: Commit) 
         // default, and a dropped one is planned anew: a third of a second for
         // Home. A plan takes about 120 KB in PostgreSQL, so only the
         // connections for pages keep more.
-        .statement_cache_capacity(statements);
+        .statement_cache_capacity(statements)
+        // The log names a statement from here on. What costs most in sum is in
+        // `pg_stat_statements`.
+        .log_slow_statements("warn".parse().expect("a log level"), Duration::from_secs(5));
     let options = match commit {
         Commit::OnDisk => options,
         Commit::Soon => options.options([("synchronous_commit", "off")]),

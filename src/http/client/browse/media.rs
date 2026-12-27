@@ -163,7 +163,7 @@ async fn sidebar_artists(
 
 /// Sums the albums whose plays changed since the last read of an account. Every
 /// query of `account_album_plays` calls it first.
-pub(super) async fn fold_plays(pool: &PgPool, user: Uuid) -> sqlx::Result<()> {
+pub(in crate::http::client) async fn fold_plays(pool: &PgPool, user: Uuid) -> sqlx::Result<()> {
     sqlx::query("SELECT album_plays_fold($1)")
         .bind(user)
         .execute(pool)
