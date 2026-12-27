@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail};
 use riverqueue::{Job, JobArgs, WorkContext, WorkOutcome, Worker, WorkerTimeout};
 use serde::{Deserialize, Serialize};
-use sqlx::{Connection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 
 use super::tasks::CancelOnDrop;
 
@@ -47,6 +47,29 @@ impl Worker<Reindex> for Reindexer {
     }
 }
 
+/// A rebuild that was cut off leaves its half-made index behind, which costs
+/// room and time at each write. Nothing reads it.
+async fn drop_leftovers(conn: &mut PgConnection) -> Result<()> {
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT format('DROP INDEX CONCURRENTLY IF EXISTS %I.%I',n.nspname,i.relname)
+         FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid
+         JOIN pg_namespace n ON n.oid=i.relnamespace
+         WHERE n.nspname=current_schema() AND NOT x.indisvalid
+           AND i.relname ~ '_cc(new|old)[0-9]*$' AND pg_has_role(i.relowner,'USAGE')
+           AND NOT EXISTS (SELECT FROM pg_stat_progress_create_index p
+               WHERE p.datname=current_database())",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for statement in left {
+        tracing::info!(statement, "removing what a rebuild left behind");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn rebuild(pool: &PgPool, index: &str) -> Result<()> {
     // REINDEX CONCURRENTLY cannot run in a transaction. Keep it off the pool:
     // the settings and the lock end when this connection closes.
@@ -75,6 +98,7 @@ async fn rebuild(pool: &PgPool, index: &str) -> Result<()> {
         .fetch_one(&mut conn)
         .await?;
     let mut guard = CancelOnDrop(Some((pool.clone(), backend)));
+    drop_leftovers(&mut conn).await?;
     let result = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
         .execute(&mut conn)
         .await;
@@ -82,4 +106,37 @@ async fn rebuild(pool: &PgPool, index: &str) -> Result<()> {
     result?;
     conn.close().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_rebuild_removes_what_one_that_was_cut_off_left() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("reindex_test").await;
+        // One was cut off. One of the same kind of name works, and one is
+        // broken but has another name.
+        sqlx::raw_sql(
+            "CREATE TABLE films (id int, name text);
+             CREATE INDEX films_name ON films(name);
+             CREATE INDEX films_name_ccnew ON films(name);
+             CREATE INDEX films_id_ccnew ON films(id);
+             CREATE INDEX films_both ON films(id,name);
+             UPDATE pg_index SET indisvalid=false
+             WHERE indexrelid IN ('films_name_ccnew'::regclass,'films_both'::regclass)",
+        )
+        .execute(&pool)
+        .await?;
+        rebuild(&pool, "films_name").await?;
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT indexname::text FROM pg_indexes WHERE tablename='films' ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(left, ["films_both", "films_id_ccnew", "films_name"]);
+        Ok(())
+    }
 }
