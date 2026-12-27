@@ -4,6 +4,7 @@ mod account;
 mod assistant;
 mod facts;
 mod host;
+mod models;
 mod pictures;
 mod provider;
 mod recap;
@@ -30,6 +31,7 @@ use crate::{
 };
 
 pub(super) use assistant::{Event, events};
+pub(super) use models::{Fit, Offered, attempt};
 use provider::ask_whole;
 pub(in crate::http) use provider::{Question, Shaped, ask, ask_shaped};
 
@@ -172,10 +174,7 @@ impl Task {
 
     /// Whether the model can do this. Nobody knows it of one that is not listed.
     pub(super) fn takes(self, model: &Model) -> bool {
-        MODELS
-            .iter()
-            .find(|known| known.id == model.id)
-            .is_none_or(|known| known.makes == self.needs())
+        models::listed(&model.id).is_none_or(|known| known.makes == self.needs())
     }
 
     fn default_model(self) -> Model {
@@ -235,6 +234,14 @@ const fn paints(id: &'static str) -> Known {
     }
 }
 
+/// The price of speech. The few tokens of its text would cost less.
+const fn speaks(id: &'static str, input: i64, output: i64) -> Known {
+    Known {
+        makes: Makes::Speech,
+        ..known(id, input, input, output)
+    }
+}
+
 /// The models of OpenAI for this, with the standard prices of 27 December 2026:
 /// <https://developers.openai.com/api/docs/pricing>.
 pub(super) const MODELS: [Known; 8] = [
@@ -245,12 +252,16 @@ pub(super) const MODELS: [Known; 8] = [
     paints("gpt-image-2.5-flare"),
     paints("gpt-image-2.6-flare"),
     paints("gpt-image-2.6-sunburst"),
-    // The price of speech. The few tokens of its text would cost less.
-    Known {
-        makes: Makes::Speech,
-        ..known("gpt-audio-1.5", 2_500_000, 2_500_000, 64_000_000)
-    },
+    speaks("gpt-audio-1.5", 2_500_000, 64_000_000),
 ];
+
+/// Whether this can be the name of a model.
+fn named(id: &str) -> bool {
+    (1..=100).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':' | b'/'))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Model {
@@ -261,14 +272,10 @@ pub(super) struct Model {
 impl Model {
     /// A listed model, or one of another provider with its prices.
     pub(super) fn new(id: &str, prices: Option<Prices>) -> Option<Self> {
-        let sound = (1..=100).contains(&id.len())
-            && id.bytes().all(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':' | b'/')
-            });
-        if let Some(known) = MODELS.iter().find(|known| known.id == id) {
+        if let Some(known) = models::listed(id) {
             return Some(known.model());
         }
-        let prices = prices.filter(|_| sound)?;
+        let prices = prices.filter(|_| named(id))?;
         // 1,000 dollars for a million tokens is more than any model costs.
         [prices.input, prices.cached, prices.output]
             .iter()
@@ -281,7 +288,7 @@ impl Model {
 
     /// As it is stored: the name, and the prices of one that is not listed.
     pub(super) fn stored(&self) -> String {
-        if MODELS.iter().any(|known| known.id == self.id) {
+        if models::listed(&self.id).is_some() {
             return self.id.clone();
         }
         let Prices {
@@ -490,6 +497,13 @@ impl Settings {
             .iter()
             .find(|(known, _)| *known == task)
             .map_or_else(|| task.default_model(), |(_, model)| model.clone())
+    }
+
+    /// The same with another model for this task.
+    pub(super) fn with(mut self, task: Task, model: Model) -> Self {
+        self.models.retain(|(of, _)| *of != task);
+        self.models.push((task, model));
+        self
     }
 
     pub(super) fn has_key(&self) -> bool {

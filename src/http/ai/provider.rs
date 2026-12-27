@@ -1,14 +1,18 @@
 //! One request to the Responses interface of OpenAI, or of a provider that has
 //! the same one. The answer is read while it is written.
-use std::{sync::LazyLock, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{LazyLock, Mutex, PoisonError},
+    time::Duration,
+};
 
-use reqwest::{Client, StatusCode, header};
+use reqwest::{Client, RequestBuilder, StatusCode, header};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use zeroize::Zeroizing;
 
-use super::{Settings, Task, Tokens, Trouble, count, rest, settle};
+use super::{Model, Settings, Task, Tokens, Trouble, count, rest, settle};
 
 /// A model that thinks can say nothing for a while.
 const SILENCE: Duration = Duration::from_secs(90);
@@ -77,6 +81,8 @@ pub(in crate::http) struct Reply {
     pub(in crate::http) items: Vec<Value>,
     /// It was cut off at the most tokens.
     pub(in crate::http) cut: bool,
+    /// What it cost in millionths of a dollar, when that is known.
+    pub(in crate::http) micros: Option<i64>,
 }
 
 /// Ask, and hand on each piece of text as it comes. When the future is dropped,
@@ -94,10 +100,16 @@ pub(in crate::http) async fn ask(
         "instructions": question.instructions,
         "input": question.input,
         "max_output_tokens": question.most,
-        "reasoning": {"effort": "low"},
         "store": false,
         "stream": true,
     });
+    if !PLAIN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&model.id)
+    {
+        body["reasoning"] = json!({"effort": "low"});
+    }
     if !question.tools.is_empty() {
         body["tools"] = question.tools.into();
         body["parallel_tool_calls"] = false.into();
@@ -106,15 +118,15 @@ pub(in crate::http) async fn ask(
         body["text"] = json!({"format": {
             "type": "json_schema", "name": "answer", "strict": true, "schema": shape}});
     }
-    let body = serde_json::to_vec(&body).map_err(|_| Trouble::Failed)?;
-    if body.len() > MAX_REQUEST {
+    let size = body.to_string().len();
+    if size > MAX_REQUEST {
         return Err(Trouble::TooLong);
     }
     let failed = |error: sqlx::Error| {
         tracing::error!(%error, "could not count what an AI request costs");
         Trouble::Failed
     };
-    let size = body.len() as i64;
+    let size = size as i64;
     let most = Tokens {
         input: size,
         kept: size,
@@ -129,11 +141,14 @@ pub(in crate::http) async fn ask(
     let (pool, settings) = (pool.clone(), settings.clone());
     let work = tokio::spawn(async move {
         let mut hand_on = |piece: &str| _ = pieces.send(piece.to_owned());
-        let (reply, tokens) = send(&settings, body, &mut hand_on).await;
+        let (mut reply, tokens) = send(&settings, body, &mut hand_on).await;
         if let Some(tokens) = tokens {
             settle(&pool, &counted, &model, tokens)
                 .await
                 .map_err(failed)?;
+        }
+        if let Ok(reply) = &mut reply {
+            reply.micros = tokens.map(|tokens| model.cost(tokens));
         }
         reply
     });
@@ -146,12 +161,25 @@ pub(in crate::http) async fn ask(
 /// The answer, and what it used. None when nobody knows.
 async fn send(
     settings: &Settings,
-    body: Vec<u8>,
+    mut body: Value,
     text: &mut (impl FnMut(&str) + Send),
 ) -> (Result<Reply, Trouble>, Option<Tokens>) {
-    let mut response = match post(settings, "responses", body).await {
+    let mut sent = post(settings, "responses", &body).await;
+    if matches!(&sent, Err(refused) if refused.reasoning)
+        && let Some(object) = body.as_object_mut()
+        && object.remove("reasoning").is_some()
+    {
+        if let Some(model) = object["model"].as_str() {
+            PLAIN
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(model.to_owned());
+        }
+        sent = post(settings, "responses", &body).await;
+    }
+    let mut response = match sent {
         Ok(response) => response,
-        Err(end) => return (Err(end.0), end.1),
+        Err(refused) => return (Err(refused.trouble), refused.tokens),
     };
     let mut events = Events::default();
     let mut said = Said::default();
@@ -174,32 +202,80 @@ async fn send(
     }
 }
 
-/// Send a request with the key, and turn a refusal into what it means. With it
-/// comes what it used: None when nobody knows.
-async fn post(
-    settings: &Settings,
-    path: &str,
-    body: Vec<u8>,
-) -> Result<reqwest::Response, (Trouble, Option<Tokens>)> {
-    let nothing = Some(Tokens::default());
-    let client = CLIENT.as_ref().ok_or((Trouble::Failed, nothing))?;
-    let mut request = client
-        .post(format!("{}/{path}", settings.address))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body);
-    if let Some(key) = &settings.key {
-        let bearer = Zeroizing::new(format!("Bearer {}", key.expose()));
-        let mut value =
-            header::HeaderValue::from_str(&bearer).map_err(|_| (Trouble::KeyRefused, nothing))?;
-        value.set_sensitive(true);
-        request = request.header(header::AUTHORIZATION, value);
+/// Models that do not take a wish for how long they think.
+static PLAIN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// What a refusal means.
+struct Refused {
+    trouble: Trouble,
+    /// What the request used: None when nobody knows.
+    tokens: Option<Tokens>,
+    /// The model does not take what was said about its thinking.
+    reasoning: bool,
+}
+
+impl Refused {
+    /// Nothing was used.
+    fn free(trouble: Trouble) -> Self {
+        Self {
+            trouble,
+            tokens: Some(Tokens::default()),
+            reasoning: false,
+        }
     }
+}
+
+fn signed(settings: &Settings, request: RequestBuilder) -> Result<RequestBuilder, Trouble> {
+    let Some(key) = &settings.key else {
+        return Ok(request);
+    };
+    let bearer = Zeroizing::new(format!("Bearer {}", key.expose()));
+    let mut value = header::HeaderValue::from_str(&bearer).map_err(|_| Trouble::KeyRefused)?;
+    value.set_sensitive(true);
+    Ok(request.header(header::AUTHORIZATION, value))
+}
+
+/// The names of the models that the key can use. It costs nothing. A provider
+/// without such a list has an empty one.
+pub(super) async fn models(settings: &Settings) -> Result<Value, Trouble> {
+    let client = CLIENT.as_ref().ok_or(Trouble::Failed)?;
+    let request = client
+        .get(format!("{}/models", settings.address))
+        .timeout(Duration::from_secs(15));
+    let mut response = signed(settings, request)?
+        .send()
+        .await
+        .map_err(|_| Trouble::Unreachable)?;
+    let status = response.status();
+    match status.as_u16() {
+        200..=299 => whole(response).await.ok_or(Trouble::Failed),
+        404 | 405 | 501 => Ok(Value::Null),
+        // A key can be good for questions and not for this.
+        403 => Err(Trouble::Failed),
+        _ => {
+            let answer = error_body(&mut response).await;
+            Err(refusal(status, &answer["error"], 0).0)
+        }
+    }
+}
+
+/// What an answer in one piece cost, in millionths of a dollar.
+pub(super) fn cost(model: &Model, answer: &Value) -> Option<i64> {
+    Some(model.cost(tokens(&answer["usage"])?))
+}
+
+/// Send a request with the key.
+async fn post(settings: &Settings, path: &str, body: &Value) -> Result<reqwest::Response, Refused> {
+    let client = CLIENT.as_ref().ok_or(Refused::free(Trouble::Failed))?;
+    let request = client
+        .post(format!("{}/{path}", settings.address))
+        .json(body);
+    let request = signed(settings, request).map_err(Refused::free)?;
     // Without a connection it got nothing.
-    let mut response = request.send().await.map_err(|error| {
-        (
-            Trouble::Unreachable,
-            error.is_connect().then(Tokens::default),
-        )
+    let mut response = request.send().await.map_err(|error| Refused {
+        trouble: Trouble::Unreachable,
+        tokens: error.is_connect().then(Tokens::default),
+        reasoning: false,
     })?;
     let status = response.status();
     if status.is_success() {
@@ -217,7 +293,14 @@ async fn post(
         rest(settings, trouble, pause);
     }
     // One that broke down may have done some of the work.
-    Err((trouble, (!status.is_server_error()).then(Tokens::default)))
+    Err(Refused {
+        trouble,
+        tokens: (!status.is_server_error()).then(Tokens::default),
+        reasoning: status == StatusCode::BAD_REQUEST
+            && answer["error"]["param"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("reasoning")),
+    })
 }
 
 /// Ask with a request that is answered in one piece, such as a picture. The
@@ -233,15 +316,15 @@ pub(super) async fn ask_whole(
     settings.ready()?;
     let model = settings.model(task);
     body["model"] = model.id.as_str().into();
-    let body = serde_json::to_vec(&body).map_err(|_| Trouble::Failed)?;
-    if body.len() > MAX_REQUEST {
+    let size = body.to_string().len();
+    if size > MAX_REQUEST {
         return Err(Trouble::TooLong);
     }
     let failed = |error: sqlx::Error| {
         tracing::error!(%error, "could not count what an AI request costs");
         Trouble::Failed
     };
-    let size = body.len() as i64;
+    let size = size as i64;
     let most = Tokens {
         input: size,
         kept: 0,
@@ -252,7 +335,7 @@ pub(super) async fn ask_whole(
         .await
         .map_err(failed)?
         .ok_or(Trouble::LimitReached)?;
-    let (answer, tokens) = match post(settings, path, body).await {
+    let (answer, tokens) = match post(settings, path, &body).await {
         Ok(response) => match whole(response).await {
             Some(answer) => {
                 let tokens = tokens(&answer["usage"]);
@@ -260,7 +343,7 @@ pub(super) async fn ask_whole(
             }
             None => (Err(Trouble::Unreachable), None),
         },
-        Err((trouble, tokens)) => (Err(trouble), tokens),
+        Err(refused) => (Err(refused.trouble), refused.tokens),
     };
     if let Some(tokens) = tokens {
         settle(pool, &counted, &model, tokens)

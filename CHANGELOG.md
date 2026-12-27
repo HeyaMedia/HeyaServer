@@ -11,6 +11,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - The radio host talks like a person. It tells one or two short stories in up to 20 seconds, such as how a band met, a new album that is coming or what two songs have in common, and does not repeat itself. Five characters to choose from, from late night to big energy.
 - The radio host can mention the weather of a town that the person picks. It comes from Open-Meteo, which gets only the rough place. No town is chosen at first.
 - **AI providers:** the radio host uses two models now, one that writes and one that speaks. A break costs about 3 cents.
+- Administration > AI lists the models that the key can use, with their prices, and says when the provider shuts one down. Each feature has a test that tells what it cost.
 
 ## 0.1.15 - 2026-12-27
 

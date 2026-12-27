@@ -598,7 +598,8 @@ Some features ask OpenAI, or another provider with the same Responses interface.
 | `PUT /v1/admin/ai` | Sets `on`, `address`, `cents_per_month` and `tasks`. A task has `name`, `model` and `on` |
 | `PUT /v1/admin/ai/key` | Stores `key` |
 | `DELETE /v1/admin/ai/key` | Forgets the key. Returns HTTP 204 |
-| `POST /v1/admin/ai/test` | Asks one short question. It costs a fraction of a cent |
+| `GET /v1/admin/ai/models` | Returns the models that can be chosen for each task. `?again=true` asks the provider again, at most every ten seconds |
+| `POST /v1/admin/ai/test` | Asks one short question. With `task`, the model of that task makes something small. `model` and `prices` try another one before it is saved |
 
 The server seals the key and never returns it. The key belongs to its address: another address forgets it.
 The address needs HTTPS. A machine of the home network can use HTTP, and needs no key.
@@ -607,7 +608,14 @@ The address needs HTTPS. A machine of the home network can use HTTP, and needs n
 The server counts the most that a request can cost before it sends it, and takes off afterwards what it did not cost.
 A request that broke off stays counted in full, because the provider does not say what it charges.
 When a person stops an answer, the server reads it to its end without showing it, so that the real cost is counted.
-A model that is not listed needs its prices, in cents for a million tokens. Without them no limit holds.
+A model whose prices Heya doesn't know needs them, in cents for a million tokens. Without them no limit holds, and the server answers HTTP 400.
+
+The list of models comes from the provider and is kept for a day, or until the address or the key changes. It costs nothing.
+Each task gets the models that can do it. `group` is `fits` for those that Heya knows to do it well, and `other` for the rest. `mark` is `recommended`, `best` or `cheapest`.
+`gone` says that the provider doesn't list the chosen model. The server keeps asking for it. `ends_on` is the day on which the provider shuts a model down.
+`listed` is false when the provider names no models. `problem` says why it didn't answer, and the last list stays.
+
+A test returns `result` and what it cost in `cents`. It counts for the limit. `no_tools` means that the model answers, but doesn't use the tools that the assistant needs.
 
 An administrator allows it for each account with `may_use_ai`. The account has a switch of its own:
 

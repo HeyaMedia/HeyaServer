@@ -1,7 +1,7 @@
 //! Whether Heya may ask an AI provider, with which key, and for how much.
 use super::*;
 use crate::{
-    http::ai::{self, Model, Prices, Question, Settings, Task, Trouble},
+    http::ai::{self, Fit, Model, Offered, Prices, Question, Settings, Task, Trouble},
     jobs::settings,
     smb::Password,
 };
@@ -43,10 +43,20 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/admin/ai/test",
             post_with(test, |op| {
-                admin(op, "adminTestAi")
+                let op = admin(op, "adminTestAi")
                     .summary("Ask the AI provider one short question")
-                    .description("It costs a fraction of a cent, which counts for the limit. It works while AI is off.")
-                    .response::<200, Json<Tested>>()
+                    .description("With a task, its model makes something small of the kind that the task needs: a sentence, a picture or a spoken word. What it costs counts for the limit. It works while AI is off.")
+                    .response::<200, Json<Tested>>();
+                errors::<400>(op, &["invalid_input"])
+            }),
+        )
+        .api_route(
+            "/v1/admin/ai/models",
+            get_with(models, |op| {
+                admin(op, "adminAiModels")
+                    .summary("List the models that can be chosen for each task")
+                    .description("The names come from the provider. They are kept for a day, or until the address or the key changes.")
+                    .response::<200, Json<Choosable>>()
             }),
         )
 }
@@ -179,8 +189,122 @@ struct Key {
 #[schemars(rename = "AiTest")]
 struct Tested {
     /// `ready`, `no_key`, `key_refused`, `no_credit`, `limit_reached`,
-    /// `model_unknown`, `waiting`, `unreachable` or `failed`.
+    /// `model_unknown`, `no_tools`, `waiting`, `unreachable` or `failed`.
+    /// `no_tools`: the model answers, but does not use what Heya offers it.
     result: &'static str,
+    /// What it cost. Missing when nobody knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cents: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "AiTry")]
+struct Try {
+    task: String,
+    /// Try this one before it is saved. Without it, the chosen one.
+    model: Option<String>,
+    /// Needed for a model whose prices are not known.
+    prices: Option<Cents>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "AiModelsWish")]
+struct Wish {
+    /// Ask the provider again, at most every ten seconds.
+    #[serde(default)]
+    again: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "AiModels")]
+struct Choosable {
+    /// When the provider was asked.
+    asked_at: Option<crate::Timestamp>,
+    /// False when the provider names no models. `tasks` then has those that
+    /// Heya knows, or none.
+    listed: bool,
+    /// Why the provider did not answer now: `no_key`, `key_refused`,
+    /// `no_credit`, `waiting`, `unreachable` or `failed`. The last list stays.
+    problem: Option<&'static str>,
+    tasks: Vec<TaskModels>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "AiTaskModels")]
+struct TaskModels {
+    name: &'static str,
+    /// The provider does not list the chosen model. Heya keeps asking for it.
+    gone: bool,
+    /// The provider shuts the chosen model down on this day.
+    ends_on: Option<chrono::NaiveDate>,
+    /// The best known first. Another name can be chosen as well.
+    models: Vec<FitView>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "AiFit")]
+struct FitView {
+    model: String,
+    /// `fits` when Heya knows that it can do the task well, or `other`.
+    group: &'static str,
+    /// `recommended`, `best` or `cheapest`.
+    mark: Option<&'static str>,
+    /// Missing when Heya does not know them. They are then needed to choose it.
+    prices: Option<Cents>,
+    ends_on: Option<chrono::NaiveDate>,
+    /// About what a test of it costs.
+    test_cents: Option<f64>,
+}
+
+impl From<Fit> for FitView {
+    fn from(fit: Fit) -> Self {
+        Self {
+            model: fit.model,
+            group: if fit.fits { "fits" } else { "other" },
+            mark: fit.mark,
+            prices: fit.prices.map(Cents::from),
+            ends_on: fit.ends_on,
+            test_cents: fit.try_cents,
+        }
+    }
+}
+
+async fn models(
+    _: Admin,
+    State(pool): State<PgPool>,
+    Query(wish): Query<Wish>,
+) -> Result<Json<Choosable>> {
+    let settings = Settings::read(&pool).await?;
+    let offered = Offered::read(&settings, wish.again).await;
+    Ok(Json(Choosable {
+        asked_at: offered.asked_at,
+        listed: offered.listed(),
+        problem: offered.trouble.map(Trouble::code),
+        tasks: Task::ALL
+            .into_iter()
+            .map(|task| {
+                let chosen = settings.model(task).id;
+                TaskModels {
+                    name: task.name(),
+                    gone: offered.gone(&chosen),
+                    ends_on: offered.ends_on(&chosen),
+                    models: offered.fits(task).into_iter().map(FitView::from).collect(),
+                }
+            })
+            .collect(),
+    }))
+}
+
+/// A model that the task can use, with prices that hold the limit.
+fn chosen(task: Task, model: &str, prices: Option<Cents>) -> Result<Model> {
+    let prices = match prices {
+        Some(cents) => Some(cents.prices().ok_or_else(invalid)?),
+        None => None,
+    };
+    Model::new(model, prices)
+        .filter(|model| task.takes(model))
+        .ok_or_else(invalid)
 }
 
 async fn read(_: Admin, State(pool): State<PgPool>) -> Result<Json<View>> {
@@ -243,13 +367,7 @@ async fn set(
     ];
     for choice in &data.tasks {
         let task = Task::named(&choice.name).ok_or_else(invalid)?;
-        let prices = match choice.prices {
-            Some(cents) => Some(cents.prices().ok_or_else(invalid)?),
-            None => None,
-        };
-        let model = Model::new(&choice.model, prices)
-            .filter(|model| task.takes(model))
-            .ok_or_else(invalid)?;
+        let model = chosen(task, &choice.model, choice.prices)?;
         if values.iter().any(|(name, _)| *name == task.setting()) {
             return Err(invalid());
         }
@@ -313,10 +431,43 @@ async fn remove_key(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn test(_: Admin, State(pool): State<PgPool>) -> Result<Json<Tested>> {
+// The caller can say what a model costs, so a personal token cannot do this.
+async fn test(
+    AccountAdmin(_): AccountAdmin,
+    State(pool): State<PgPool>,
+    wish: Option<Json<Try>>,
+) -> Result<Json<Tested>> {
     ai::wake();
     let mut settings = Settings::read(&pool).await?;
     settings.on = true;
+    // The app waits for a minute.
+    let wait = std::time::Duration::from_secs(55);
+    let Some(Json(wish)) = wish else {
+        return first(&pool, &settings, wait).await;
+    };
+    let task = Task::named(&wish.task).ok_or_else(invalid)?;
+    if let Some(model) = &wish.model {
+        settings = settings.with(task, chosen(task, model, wish.prices)?);
+    }
+    let tried = tokio::time::timeout(wait, ai::attempt(&pool, &settings, task)).await;
+    Ok(Json(match tried {
+        Ok(tried) => Tested {
+            result: tried.result,
+            cents: tried.cents,
+        },
+        Err(_) => Tested {
+            result: Trouble::Unreachable.code(),
+            cents: None,
+        },
+    }))
+}
+
+/// Whether there is an answer at all.
+async fn first(
+    pool: &PgPool,
+    settings: &Settings,
+    wait: std::time::Duration,
+) -> Result<Json<Tested>> {
     let question = Question {
         task: Task::Assistant,
         instructions: "Answer with the word yes.",
@@ -325,13 +476,18 @@ async fn test(_: Admin, State(pool): State<PgPool>) -> Result<Json<Tested>> {
         shape: None,
         most: 200,
     };
-    // Shorter than the time that a change may take.
-    let wait = std::time::Duration::from_secs(8);
-    let asked = ai::ask(&pool, &settings, question, |_: &str| {});
+    let asked = ai::ask(pool, settings, question, |_: &str| {});
     let answer = tokio::time::timeout(wait, asked)
         .await
         .unwrap_or(Err(Trouble::Unreachable));
-    Ok(Json(Tested {
-        result: answer.err().map_or("ready", Trouble::code),
+    Ok(Json(match answer {
+        Ok(reply) => Tested {
+            result: "ready",
+            cents: reply.micros.map(|micros| micros as f64 / CENT),
+        },
+        Err(trouble) => Tested {
+            result: trouble.code(),
+            cents: None,
+        },
     }))
 }

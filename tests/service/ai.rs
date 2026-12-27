@@ -5,7 +5,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -28,6 +28,11 @@ pub(super) struct Told {
     looks_up: bool,
     /// It takes its time.
     slow: bool,
+    /// The names of its models, and how often it was asked for them.
+    models: Vec<&'static str>,
+    listed: usize,
+    /// It takes no wish for how long the model thinks.
+    plain: bool,
 }
 pub(super) type Provider = Arc<Mutex<Told>>;
 
@@ -51,6 +56,11 @@ async fn responses(
         let status = StatusCode::from_u16(status).unwrap();
         return (status, Json(json!({"error": {"code": code}}))).into_response();
     }
+    if told.plain && !told.asked.last().unwrap().1["reasoning"].is_null() {
+        let error = json!({"code": "unsupported_parameter", "param": "reasoning.effort",
+            "type": "invalid_request_error"});
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
+    }
     let text = told.says.as_deref().unwrap_or("yes");
     let mut events = match call {
         Some(call) => vec![json!({"type": "response.output_item.done", "item": call})],
@@ -70,6 +80,22 @@ async fn responses(
         .map(|event| format!("event: x\ndata: {event}\n\n"))
         .collect();
     ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+}
+
+async fn models(State(told): State<Provider>, headers: HeaderMap) -> Response {
+    let mut told = told.lock().unwrap();
+    told.listed += 1;
+    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {KEY}"));
+    if let Some((status, code)) = told.refuse {
+        let status = StatusCode::from_u16(status).unwrap();
+        return (status, Json(json!({"error": {"code": code}}))).into_response();
+    }
+    let data: Vec<Value> = told
+        .models
+        .iter()
+        .map(|id| json!({"id": id, "object": "model", "shutdown_date": null}))
+        .collect();
+    Json(json!({"object": "list", "data": data})).into_response()
 }
 
 /// It finds two songs, shows one of them and one that it made up, and makes a
@@ -112,6 +138,7 @@ pub(super) async fn stand_in() -> (Provider, String, tokio::task::JoinHandle<()>
     let told = Provider::default();
     let app = Router::new()
         .route("/v1/responses", post(responses))
+        .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(spoken))
         .route(
             "/v1/images/generations",
@@ -280,6 +307,124 @@ async fn an_ai_provider_gets_a_key_and_a_limit() {
         .request(Method::PUT, settings, Some(&moved), 200)
         .await;
     assert_eq!(moved["has_key"], false);
+    provider.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn ai_models_are_chosen_from_a_list() {
+    let (told, base, provider) = stand_in().await;
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let other = service.create_account("other", false).await;
+    let running = service.start("serve").await;
+    let owner = Api::login(&service, &running, &owner).await;
+    let other = Api::login(&service, &running, &other).await;
+    let list = "/v1/admin/ai/models";
+    let of = |answer: &Value, task: &str| -> Value {
+        let tasks = answer["tasks"].as_array().unwrap();
+        tasks
+            .iter()
+            .find(|one| one["name"] == task)
+            .unwrap()
+            .clone()
+    };
+
+    // Without a key nobody is asked, and the known ones can be chosen.
+    other.request(Method::GET, list, None, 403).await;
+    let known = owner.get(list).await;
+    assert_eq!(
+        (&known["listed"], &known["problem"]),
+        (&json!(false), &json!("no_key"))
+    );
+    let assistant = of(&known, "assistant");
+    assert_eq!(assistant["models"][1]["model"], "gpt-6.2-sol");
+    assert_eq!(assistant["models"][1]["mark"], "recommended");
+    assert_eq!(told.lock().unwrap().listed, 0);
+
+    told.lock().unwrap().models = vec!["gpt-6-luna", "home-model:7b", "home-embed"];
+    let settings = json!({"on": false, "address": base, "cents_per_month": 100});
+    owner
+        .request(Method::PUT, "/v1/admin/ai", Some(&settings), 200)
+        .await;
+    owner
+        .request(
+            Method::PUT,
+            "/v1/admin/ai/key",
+            Some(&json!({ "key": KEY })),
+            200,
+        )
+        .await;
+    let found = owner.get(list).await;
+    assert_eq!(found["listed"], true);
+    assert!(found["asked_at"].is_string() && found["problem"].is_null());
+    assert!(!found.to_string().contains(KEY));
+    let assistant = of(&found, "assistant");
+    assert_eq!(assistant["gone"], true);
+    let models = assistant["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(
+        (&models[0]["model"], &models[0]["group"]),
+        (&json!("gpt-6-luna"), &json!("fits"))
+    );
+    assert_eq!(
+        (
+            &models[1]["model"],
+            &models[1]["group"],
+            &models[1]["prices"]
+        ),
+        (&json!("home-model:7b"), &json!("other"), &Value::Null)
+    );
+    assert_eq!(of(&found, "covers")["models"], json!([]));
+
+    // It is kept, and a wish for a new one is not heard at once.
+    owner.get(list).await;
+    owner.get(&format!("{list}?again=true")).await;
+    assert_eq!(told.lock().unwrap().listed, 1);
+    // A try says what it cost, before the model is chosen.
+    let test = async |body: Value, status: u16| {
+        owner
+            .request(Method::POST, "/v1/admin/ai/test", Some(&body), status)
+            .await
+    };
+    test(json!({"task": "nothing"}), 400).await;
+    // Without a price no limit holds.
+    test(json!({"task": "recap", "model": "home-model:7b"}), 400).await;
+    // The stand-in answers with a word and never uses a tool.
+    let no_tools = test(json!({"task": "assistant", "model": "gpt-6-luna"}), 200).await;
+    assert_eq!(no_tools, json!({"result": "no_tools", "cents": 0.015}));
+    let shapeless = test(json!({"task": "recap"}), 200).await;
+    assert_eq!(shapeless, json!({"result": "failed"}));
+    {
+        let mut told = told.lock().unwrap();
+        told.says = Some("{\"heard\":true}".into());
+        told.plain = true;
+    }
+    let free = json!({"input_cents": 0, "cached_cents": 0, "output_cents": 0});
+    let home = json!({"task": "recap", "model": "home-model:7b", "prices": free});
+    let sent = told.lock().unwrap().asked.len();
+    assert_eq!(
+        test(home.clone(), 200).await,
+        json!({"result": "ready", "cents": 0.0})
+    );
+    test(home, 200).await;
+    // Refused once, asked again without the wish, and remembered.
+    assert_eq!(told.lock().unwrap().asked.len() - sent, 3);
+    let speech = test(json!({"task": "host"}), 200).await;
+    assert_eq!(speech, json!({"result": "ready", "cents": 2.17}));
+    let picture = test(json!({"task": "covers"}), 200).await;
+    assert_eq!(picture["result"], "ready");
+    // Nothing of it was saved, and all of it was counted.
+    let now = owner.get("/v1/admin/ai").await;
+    assert_eq!(now["tasks"][0]["model"], "gpt-6.2-sol");
+    let tasks: Vec<String> = sqlx::query_scalar("SELECT DISTINCT task FROM ai_use ORDER BY task")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(tasks, ["assistant", "covers", "host", "recap"]);
     provider.abort();
 }
 
