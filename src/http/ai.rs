@@ -2,6 +2,7 @@
 //! administrator turns it on. Nothing is sent before that.
 mod account;
 mod assistant;
+mod pictures;
 mod provider;
 mod recap;
 mod titles;
@@ -26,11 +27,12 @@ use crate::{
 
 pub(super) use assistant::{Event, events};
 pub(in crate::http) use provider::{Question, ask};
-use provider::{Shaped, ask_shaped};
+use provider::{Shaped, ask_shaped, ask_whole};
 
 pub(super) fn routes() -> aide::axum::ApiRouter<PgPool> {
     account::routes()
         .merge(assistant::routes())
+        .merge(pictures::routes())
         .merge(recap::routes())
         .merge(titles::routes())
         .merge(tonight::routes())
@@ -57,10 +59,34 @@ pub(in crate::http) enum Task {
     Tonight,
     /// What happened in a show so far.
     Recap,
+    /// A cover for a playlist.
+    Covers,
+}
+
+/// What a model makes. One kind cannot take the place of another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Makes {
+    Text,
+    Pictures,
+}
+
+impl Makes {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Pictures => "pictures",
+        }
+    }
 }
 
 impl Task {
-    pub(super) const ALL: [Self; 4] = [Self::Assistant, Self::Titles, Self::Tonight, Self::Recap];
+    pub(super) const ALL: [Self; 5] = [
+        Self::Assistant,
+        Self::Titles,
+        Self::Tonight,
+        Self::Recap,
+        Self::Covers,
+    ];
 
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -68,6 +94,7 @@ impl Task {
             Self::Titles => "titles",
             Self::Tonight => "tonight",
             Self::Recap => "recap",
+            Self::Covers => "covers",
         }
     }
 
@@ -78,6 +105,7 @@ impl Task {
             Self::Titles => "Find a film or show from a description",
             Self::Tonight => "What to watch tonight",
             Self::Recap => "What happened in a show so far",
+            Self::Covers => "Covers for playlists",
         }
     }
 
@@ -91,6 +119,7 @@ impl Task {
             Self::Titles => "ai_model_titles",
             Self::Tonight => "ai_model_tonight",
             Self::Recap => "ai_model_recap",
+            Self::Covers => "ai_model_covers",
         }
     }
 
@@ -101,12 +130,29 @@ impl Task {
             Self::Titles => "ai_off_titles",
             Self::Tonight => "ai_off_tonight",
             Self::Recap => "ai_off_recap",
+            Self::Covers => "ai_off_covers",
         }
+    }
+
+    pub(super) fn needs(self) -> Makes {
+        match self {
+            Self::Covers => Makes::Pictures,
+            _ => Makes::Text,
+        }
+    }
+
+    /// Whether the model can do this. Nobody knows it of one that is not listed.
+    pub(super) fn takes(self, model: &Model) -> bool {
+        MODELS
+            .iter()
+            .find(|known| known.id == model.id)
+            .is_none_or(|known| known.makes == self.needs())
     }
 
     fn default_model(self) -> Model {
         match self {
             Self::Assistant | Self::Titles | Self::Tonight | Self::Recap => MODELS[1].model(),
+            Self::Covers => MODELS[4].model(),
         }
     }
 }
@@ -121,6 +167,7 @@ pub(super) struct Prices {
 
 pub(super) struct Known {
     pub(super) id: &'static str,
+    pub(super) makes: Makes,
     pub(super) prices: Prices,
 }
 
@@ -136,6 +183,7 @@ impl Known {
 const fn known(id: &'static str, input: i64, cached: i64, output: i64) -> Known {
     Known {
         id,
+        makes: Makes::Text,
         prices: Prices {
             input,
             cached,
@@ -144,13 +192,24 @@ const fn known(id: &'static str, input: i64, cached: i64, output: i64) -> Known 
     }
 }
 
+/// A picture has one price for what is sent, the text.
+const fn paints(id: &'static str) -> Known {
+    Known {
+        makes: Makes::Pictures,
+        ..known(id, 5_000_000, 1_250_000, 30_000_000)
+    }
+}
+
 /// The models of OpenAI for this, with the standard prices of 27 December 2026:
 /// <https://developers.openai.com/api/docs/pricing>.
-pub(super) const MODELS: [Known; 4] = [
+pub(super) const MODELS: [Known; 7] = [
     known("gpt-6.3-astra", 8_000_000, 400_000, 40_000_000),
     known("gpt-6.2-sol", 2_000_000, 100_000, 10_000_000),
     known("gpt-6.1-terra", 1_000_000, 50_000, 5_000_000),
     known("gpt-6-luna", 100_000, 10_000, 500_000),
+    paints("gpt-image-2.5-flare"),
+    paints("gpt-image-2.6-flare"),
+    paints("gpt-image-2.6-sunburst"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -259,6 +318,8 @@ pub(in crate::http) enum Trouble {
     Unreachable,
     /// The question is longer than one request can hold.
     TooLong,
+    /// It is against the rules of the provider.
+    Declined,
     Failed,
 }
 
@@ -276,6 +337,7 @@ impl Trouble {
             Self::Waiting => "waiting",
             Self::Unreachable => "unreachable",
             Self::TooLong => "too_long",
+            Self::Declined => "declined",
             Self::Failed => "failed",
         }
     }

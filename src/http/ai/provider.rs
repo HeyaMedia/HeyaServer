@@ -149,51 +149,10 @@ async fn send(
     body: Vec<u8>,
     text: &mut (impl FnMut(&str) + Send),
 ) -> (Result<Reply, Trouble>, Option<Tokens>) {
-    let nothing = Some(Tokens::default());
-    let Some(client) = CLIENT.as_ref() else {
-        return (Err(Trouble::Failed), nothing);
-    };
-    let mut request = client
-        .post(format!("{}/responses", settings.address))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body);
-    if let Some(key) = &settings.key {
-        let bearer = Zeroizing::new(format!("Bearer {}", key.expose()));
-        let Ok(mut value) = header::HeaderValue::from_str(&bearer) else {
-            return (Err(Trouble::KeyRefused), nothing);
-        };
-        value.set_sensitive(true);
-        request = request.header(header::AUTHORIZATION, value);
-    }
-    let mut response = match request.send().await {
+    let mut response = match post(settings, "responses", body).await {
         Ok(response) => response,
-        // Without a connection it got nothing.
-        Err(error) => {
-            return (
-                Err(Trouble::Unreachable),
-                error.is_connect().then(Tokens::default),
-            );
-        }
+        Err(end) => return (Err(end.0), end.1),
     };
-    let status = response.status();
-    if !status.is_success() {
-        let wait = response
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok()?.trim().parse().ok())
-            .unwrap_or(20)
-            .clamp(1, 3_600);
-        let answer = error_body(&mut response).await;
-        let (trouble, pause) = refusal(status, &answer["error"], wait);
-        if let Some(pause) = pause {
-            rest(settings, trouble, pause);
-        }
-        // One that broke down may have done some of the work.
-        return (
-            Err(trouble),
-            (!status.is_server_error()).then(Tokens::default),
-        );
-    }
     let mut events = Events::default();
     let mut said = Said::default();
     let mut size = 0;
@@ -213,6 +172,113 @@ async fn send(
             }
         }
     }
+}
+
+/// Send a request with the key, and turn a refusal into what it means. With it
+/// comes what it used: None when nobody knows.
+async fn post(
+    settings: &Settings,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<reqwest::Response, (Trouble, Option<Tokens>)> {
+    let nothing = Some(Tokens::default());
+    let client = CLIENT.as_ref().ok_or((Trouble::Failed, nothing))?;
+    let mut request = client
+        .post(format!("{}/{path}", settings.address))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body);
+    if let Some(key) = &settings.key {
+        let bearer = Zeroizing::new(format!("Bearer {}", key.expose()));
+        let mut value =
+            header::HeaderValue::from_str(&bearer).map_err(|_| (Trouble::KeyRefused, nothing))?;
+        value.set_sensitive(true);
+        request = request.header(header::AUTHORIZATION, value);
+    }
+    // Without a connection it got nothing.
+    let mut response = request.send().await.map_err(|error| {
+        (
+            Trouble::Unreachable,
+            error.is_connect().then(Tokens::default),
+        )
+    })?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let wait = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+        .unwrap_or(20)
+        .clamp(1, 3_600);
+    let answer = error_body(&mut response).await;
+    let (trouble, pause) = refusal(status, &answer["error"], wait);
+    if let Some(pause) = pause {
+        rest(settings, trouble, pause);
+    }
+    // One that broke down may have done some of the work.
+    Err((trouble, (!status.is_server_error()).then(Tokens::default)))
+}
+
+/// Ask with a request that is answered in one piece, such as a picture. The
+/// caller leaves out the model. Dropping the future works as with `ask`.
+pub(super) async fn ask_whole(
+    pool: &PgPool,
+    settings: &Settings,
+    task: Task,
+    path: &str,
+    mut body: Value,
+    most: i64,
+) -> Result<Value, Trouble> {
+    settings.ready()?;
+    let model = settings.model(task);
+    body["model"] = model.id.as_str().into();
+    let body = serde_json::to_vec(&body).map_err(|_| Trouble::Failed)?;
+    if body.len() > MAX_REQUEST {
+        return Err(Trouble::TooLong);
+    }
+    let failed = |error: sqlx::Error| {
+        tracing::error!(%error, "could not count what an AI request costs");
+        Trouble::Failed
+    };
+    let size = body.len() as i64;
+    let most = Tokens {
+        input: size,
+        kept: 0,
+        cached: 0,
+        output: most,
+    };
+    let counted = count(pool, settings, task, &model, most)
+        .await
+        .map_err(failed)?
+        .ok_or(Trouble::LimitReached)?;
+    let (answer, tokens) = match post(settings, path, body).await {
+        Ok(response) => match whole(response).await {
+            Some(answer) => {
+                let tokens = tokens(&answer["usage"]);
+                (Ok(answer), tokens)
+            }
+            None => (Err(Trouble::Unreachable), None),
+        },
+        Err((trouble, tokens)) => (Err(trouble), tokens),
+    };
+    if let Some(tokens) = tokens {
+        settle(pool, &counted, &model, tokens)
+            .await
+            .map_err(failed)?;
+    }
+    answer
+}
+
+async fn whole(mut response: reqwest::Response) -> Option<Value> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_ANSWER {
+            return None;
+        }
+    }
+    serde_json::from_slice(&body).ok()
 }
 
 async fn error_body(response: &mut reqwest::Response) -> Value {
@@ -237,6 +303,9 @@ fn refusal(status: StatusCode, error: &Value, wait: u64) -> (Trouble, Option<Opt
     let after = |seconds| Some(Some(Duration::from_secs(seconds)));
     match status.as_u16() {
         401 => (Trouble::KeyRefused, Some(None)),
+        400 | 403 if is(&["moderation_blocked", "content_policy_violation"]) => {
+            (Trouble::Declined, None)
+        }
         404 => (Trouble::ModelUnknown, None),
         400 | 403 if is(&["model_not_found"]) => (Trouble::ModelUnknown, None),
         403 => (Trouble::KeyRefused, None),

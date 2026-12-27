@@ -618,7 +618,8 @@ An administrator allows it for each account with `may_use_ai`. The account has a
 
 `may_use_history` is off at first. Without it nothing that the account played or watched is sent.
 
-The tasks are `assistant`, `titles`, `tonight` and `recap`. [Assistant](assistant.md) describes them. Each one can be turned off by itself.
+The tasks are `assistant`, `titles`, `tonight`, `recap` and `covers`. [Assistant](assistant.md) describes them. Each one can be turned off by itself.
+`needs` of a task and `makes` of a listed model are `text` or `pictures`. They have to be the same, or the server answers HTTP 400.
 
 ### Item editing
 

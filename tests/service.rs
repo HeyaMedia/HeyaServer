@@ -12,6 +12,8 @@ mod admin;
 mod ages;
 #[path = "service/ai.rs"]
 mod ai;
+#[path = "service/ai_pictures.rs"]
+mod ai_pictures;
 #[path = "service/album_owner.rs"]
 mod album_owner;
 #[path = "service/analyze.rs"]

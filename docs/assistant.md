@@ -45,6 +45,7 @@ An account has one answer at a time.
 | `no_credit` | The provider wants to be paid first |
 | `waiting` | The provider asked to wait |
 | `unreachable`, `failed` | The provider did not answer, or not in a way that Heya understands |
+| `declined` | The provider does not want to paint this. Only covers have it |
 | `too_long` | The conversation is too long. Begin a new one |
 | `assistant_busy` | The answer before is not finished |
 | `conversation_gone` | The server has forgotten the conversation. Begin a new one |
@@ -86,6 +87,15 @@ The provider gets the summaries of the last 30 watched episodes, and nothing abo
 `text` is null when Heya does not know enough about these episodes. The client then says so.
 
 The account needs `may_use_history`, because watched episodes are sent. Without it the answer is HTTP 403 with `history_off`.
+
+## Paint a cover for a playlist
+
+`POST /v1/playlists/{id}/cover/suggestion` paints a picture for a playlist of the account. It takes `wish`, at most 300 characters, or nothing. It can take some minutes.
+
+The answer is the picture itself, and nothing is stored. A client shows it, and sends it to `POST /v1/playlists/{id}/cover` when the person wants to keep it.
+
+The provider gets the name of the playlist, up to four genres, the decade of most of its songs, and the wish. It gets no songs or artists.
+With the first model of the list, a picture costs a little more than one cent.
 
 ## Source
 

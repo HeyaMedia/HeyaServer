@@ -68,6 +68,7 @@ pub(super) const TROUBLES: &[&str] = &[
     "waiting",
     "unreachable",
     "too_long",
+    "declined",
     "failed",
 ];
 

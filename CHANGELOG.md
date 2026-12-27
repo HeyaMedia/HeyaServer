@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- The AI provider can paint a cover for a playlist from its name, its genres and a wish. The picture is seen first, and kept only when the person wants it.
 - "Previously on …" tells what happened in a show up to the last watched episode, and nothing of what comes later.
 - "What are we watching tonight?" suggests films and shows for one or two accounts, for the time that is left and a wish in own words. Only titles that both can open.
 - "What was that film with …?" finds films and shows from a vague description, first those in the library.

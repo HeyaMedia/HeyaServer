@@ -68,7 +68,7 @@ struct View {
     month_ends_at: crate::Timestamp,
     tasks: Vec<TaskView>,
     /// The models that need no prices.
-    models: Vec<ModelView>,
+    models: Vec<KnownView>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -78,6 +78,17 @@ struct TaskView {
     /// In English, for a client that does not know the name.
     title: &'static str,
     on: bool,
+    /// `text` or `pictures`: what its model has to make.
+    needs: &'static str,
+    #[serde(flatten)]
+    model: ModelView,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "AiKnownModel")]
+struct KnownView {
+    /// `text` or `pictures`. It fits the tasks that need the same.
+    makes: &'static str,
     #[serde(flatten)]
     model: ModelView,
 }
@@ -197,14 +208,18 @@ async fn read(_: Admin, State(pool): State<PgPool>) -> Result<Json<View>> {
                 name: task.name(),
                 title: task.title(),
                 on: settings.has(task),
+                needs: task.needs().name(),
                 model: model(settings.model(task)),
             })
             .collect(),
         models: ai::MODELS
             .iter()
-            .map(|known| ModelView {
-                model: known.id.into(),
-                prices: known.prices.into(),
+            .map(|known| KnownView {
+                makes: known.makes.name(),
+                model: ModelView {
+                    model: known.id.into(),
+                    prices: known.prices.into(),
+                },
             })
             .collect(),
         address: settings.address,
@@ -232,7 +247,9 @@ async fn set(
             Some(cents) => Some(cents.prices().ok_or_else(invalid)?),
             None => None,
         };
-        let model = Model::new(&choice.model, prices).ok_or_else(invalid)?;
+        let model = Model::new(&choice.model, prices)
+            .filter(|model| task.takes(model))
+            .ok_or_else(invalid)?;
         if values.iter().any(|(name, _)| *name == task.setting()) {
             return Err(invalid());
         }

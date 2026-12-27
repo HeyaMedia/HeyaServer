@@ -417,6 +417,21 @@ impl<'a> Api<'a> {
         response
     }
 
+    /// Ask for a picture: its type and its bytes.
+    pub async fn painted(&self, path: &str, body: &Value) -> (String, Vec<u8>) {
+        let request = self.service.client.post(self.running.url(path));
+        let response = request
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200, "{path}");
+        let kind = response.headers()[reqwest::header::CONTENT_TYPE].to_str();
+        let kind = kind.unwrap().to_owned();
+        (kind, response.bytes().await.unwrap().to_vec())
+    }
+
     /// Send the bytes of a file.
     pub async fn upload(&self, path: &str, file: &[u8], status: u16) -> Value {
         let response = self

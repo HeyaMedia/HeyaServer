@@ -13,13 +13,13 @@ use serde_json::{Value, json};
 use super::profile::ops::{event, socket};
 use crate::support::{Api, Postgres, Service, eventually};
 
-const KEY: &str = "sk-test-0123456789abcdef";
+pub(super) const KEY: &str = "sk-test-0123456789abcdef";
 
 /// A stand-in for the provider: what it was asked, and what it says next.
 #[derive(Default)]
-struct Told {
-    asked: Vec<(String, Value)>,
-    refuse: Option<(u16, &'static str)>,
+pub(super) struct Told {
+    pub(super) asked: Vec<(String, Value)>,
+    pub(super) refuse: Option<(u16, &'static str)>,
     /// It ends without saying what it used.
     breaks: bool,
     /// The text of the answer in place of "yes".
@@ -29,7 +29,7 @@ struct Told {
     /// It takes its time.
     slow: bool,
 }
-type Provider = Arc<Mutex<Told>>;
+pub(super) type Provider = Arc<Mutex<Told>>;
 
 async fn responses(
     State(told): State<Provider>,
@@ -108,10 +108,14 @@ fn next_call(body: &Value) -> Option<Value> {
 }
 
 /// Start a stand-in, and return its address.
-async fn stand_in() -> (Provider, String, tokio::task::JoinHandle<()>) {
+pub(super) async fn stand_in() -> (Provider, String, tokio::task::JoinHandle<()>) {
     let told = Provider::default();
     let app = Router::new()
         .route("/v1/responses", post(responses))
+        .route(
+            "/v1/images/generations",
+            post(super::ai_pictures::generations),
+        )
         .with_state(told.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -497,7 +501,10 @@ async fn the_assistant_answers_from_the_own_library() {
     let own = young.get("/v1/account/ai").await;
     assert_eq!(
         (&own["state"], &own["tasks"]),
-        (&json!("ready"), &json!(["assistant", "tonight", "recap"]))
+        (
+            &json!("ready"),
+            &json!(["assistant", "tonight", "recap", "covers"])
+        )
     );
     provider.abort();
 }
