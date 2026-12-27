@@ -61,6 +61,16 @@ pub(super) fn plain(text: &str) -> String {
         .collect()
 }
 
+/// Whether one word names a mix together with its kind: "Clubmix", "Remixx",
+/// "Extendedmix", "Akustikversion". An "inversion" or "conversion" is shorter
+/// than any of the last.
+fn joined_mix(word: &str) -> bool {
+    word.ends_with("mix")
+        || word.starts_with("remix")
+        || word.starts_with("extended")
+        || (word.ends_with("version") && word.chars().count() > 10)
+}
+
 /// Whether this part of a title says which mix it is, or who is a guest.
 fn names_mix(part: &str) -> bool {
     let mut words = part
@@ -76,7 +86,7 @@ fn names_mix(part: &str) -> bool {
         if PIECE.contains(&word) {
             return false;
         }
-        found |= MIX.contains(&word);
+        found |= MIX.contains(&word) || joined_mix(word);
     }
     found
 }
@@ -373,6 +383,16 @@ mod tests {
         queue.insert(&own);
         assert!(queue.has(&remix) && !queue.has(&cover) && queue.has(&unknown));
         assert!(queue.has_copy(&compiled) && !queue.has_copy(&remix));
+    }
+
+    #[test]
+    fn a_mix_may_be_one_word() {
+        let plain = title_key("How Much Is the Fish?");
+        for mix in ["Extendedfish", "Clubmix", "DJ Remixx", "Akustikversion"] {
+            assert_eq!(title_key(&format!("How Much Is the Fish? ({mix})")), plain);
+        }
+        assert_ne!(title_key("Study (Inversion)"), title_key("Study"));
+        assert_ne!(title_key("Study (Mixture)"), title_key("Study"));
     }
 
     #[test]
