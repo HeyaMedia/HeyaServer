@@ -77,6 +77,12 @@ Use a placeholder when no cover is listed or the artwork request fails.
 
 `GET /v1/music/mixes?utc_offset=60` begins with a mix for this time of the day, with the ID `moment`. `utc_offset` is the number of minutes that the listener's clock is ahead of UTC. The mix takes the genre that the account finished on at least four days of the last 90 in the same part of the day: night from 0, morning from 5, afternoon from 12 or evening from 17 o'clock. Without such a habit there is no mix. It stays until that part of the day ends. `POST /v1/music/mixes/refresh` takes `utc_offset` too.
 
+### Order of a radio
+
+The songs of a radio, a [station](#library-stations) and a [guest DJ](#guest-djs) come in an order that a player can mix. First the tempos are at most 7 % apart, also as half or double tempo. Then the keys are the same or neighbors on the circle of fifths. A song without a measured tempo or key counts as one that does not fit.
+The order changes nothing about which songs are chosen, and the same artist does not play twice in a row for it.
+Listed mixes, albums, deep cuts, `journey`, the DJs `voyage` and `encore`, and the `trip` through a collection keep an order of their own.
+
 ### Mixes of two accounts
 
 Two accounts can share a mix of what they both play. It shows each of them what the other plays, so there is none until both have agreed.

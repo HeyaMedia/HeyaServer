@@ -788,7 +788,12 @@ pub(super) async fn queue(
     let (ranked, _) = rank(conn, user, mix, seed.as_ref()).await?;
     let excluded: Vec<_> = seed.iter().map(|seed| seed.id).collect();
     let blocked = blocked_recordings(conn, user, &excluded, false).await?;
-    Ok(select(ranked, limit, blocked, None))
+    let ids = select(ranked, limit, blocked, None);
+    if mix != Mix::Radio {
+        return Ok(ids);
+    }
+    let first = seed.filter(|seed| seed.kind == search::Kind::Track);
+    super::flow::ordered(conn, user, first.map(|seed| seed.id), ids).await
 }
 
 /// One radio from several seeds. The seeds take turns, so each part of a
@@ -816,7 +821,8 @@ pub(super) async fn shared_radio(
         .collect();
     let excluded: Vec<_> = seeds.iter().map(|seed| seed.id).collect();
     let blocked = blocked_recordings(conn, user, &excluded, false).await?;
-    Ok(select(ranked, limit, blocked, None))
+    let ids = select(ranked, limit, blocked, None);
+    super::flow::ordered(conn, user, None, ids).await
 }
 
 pub(super) async fn rank(
@@ -1019,6 +1025,8 @@ pub(in crate::http) async fn extend_music(
     let blocked = blocked_recordings(conn, user, excluded, true).await?;
     let tail = tracks(conn, user, &visible[visible.len().saturating_sub(1)..]).await?;
     let ids = select(ranked, limit, blocked, tail.first());
+    let last = tail.first().map(|track| track.id);
+    let ids = super::flow::ordered(conn, user, last, ids).await?;
     Ok((ids, approximate))
 }
 

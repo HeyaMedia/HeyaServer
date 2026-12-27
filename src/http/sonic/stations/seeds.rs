@@ -90,7 +90,14 @@ pub(super) async fn build_mix(
     let _slot = search_slot()?;
     let mut tx = snapshot(&pool).await?;
     let user = session.user;
-    let ids = match input.seed {
+    // A journey, whole volumes and a trip through the years have an order.
+    let (flows, after) = match &input.seed {
+        Journey { .. } => (false, None),
+        Collection { order, .. } => (*order == collection::CollectionOrder::Radio, None),
+        Track { id } => (true, Some(*id)),
+        _ => (true, None),
+    };
+    let mut ids = match input.seed {
         Artist { id } => for_item(&mut tx, user, id, search::Kind::Artist, limit).await?,
         Album { id } => for_item(&mut tx, user, id, search::Kind::Album, limit).await?,
         Track { id } => for_item(&mut tx, user, id, search::Kind::Track, limit).await?,
@@ -110,6 +117,9 @@ pub(super) async fn build_mix(
             order,
         } => collection::queue(&mut tx, user, id, order, (from_year, to_year), limit).await?,
     };
+    if flows {
+        ids = super::super::flow::ordered(&mut tx, user, after, ids).await?;
+    }
     tx.commit().await?;
     Ok(Json(ids))
 }

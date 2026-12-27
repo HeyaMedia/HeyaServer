@@ -1064,7 +1064,7 @@ impl Maker<'_> {
             .into_iter()
             .take(2)
             .map(|(decade, affinity)| {
-                let short = if decade < 2000 {
+                let short = if (1910..2000).contains(&decade) {
                     format!("{}s", decade % 100)
                 } else {
                     format!("{decade}s")

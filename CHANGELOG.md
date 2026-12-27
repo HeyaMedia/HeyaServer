@@ -5,6 +5,14 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Changed
+
+- Radios and guest DJs put songs that a player can mix behind each other: first by tempo, then by key. The choice of songs stays the same. Albums, playlists, journeys and trips through the years keep their order.
+
+### Fixed
+
+- The mix for the first decade of the last century is called "1900s mix", not "0s mix".
+
 ## 0.1.18 (2026-12-27)
 
 ### Added

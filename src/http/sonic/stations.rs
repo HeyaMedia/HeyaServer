@@ -124,10 +124,18 @@ async fn station_queue(
         LibraryStation::Library | LibraryStation::DeepCuts => {
             let ids = draw::titles(&mut tx, session.user, "track", DRAWN, draw::chance()).await?;
             let eligible = mixes::tracks(&mut tx, session.user, &ids).await?;
-            mixes::sample_queue(eligible, limit, input.station == LibraryStation::DeepCuts)
+            // Deep cuts begin with the songs that nobody played.
+            let deep = input.station == LibraryStation::DeepCuts;
+            let ids = mixes::sample_queue(eligible, limit, deep);
+            if deep {
+                ids
+            } else {
+                flow::ordered(&mut tx, session.user, None, ids).await?
+            }
         }
         LibraryStation::TimeTravel => {
-            time_travel(&mut tx, session.user, input.decade, limit).await?
+            let ids = time_travel(&mut tx, session.user, input.decade, limit).await?;
+            flow::ordered(&mut tx, session.user, None, ids).await?
         }
         LibraryStation::RandomAlbum => random_albums(&mut tx, session.user, limit).await?,
     };

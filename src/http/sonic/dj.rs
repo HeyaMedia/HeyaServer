@@ -69,6 +69,11 @@ pub(in crate::http) async fn dj_picks(
     let mut tx = snapshot(pool).await?;
     let seed = track(&mut tx, user, seed).await?;
     excluded.push(seed.id);
+    let need = limit;
+    // Voyage walks step by step, and Encore begins with the favorites. The
+    // others take the songs that a player can mix from a few that they chose.
+    let flows = !matches!(dj, GuestDj::Voyage | GuestDj::Encore);
+    let limit = if flows { need.max(flow::BATCH) } else { need };
     let mut ids = match dj {
         GuestDj::Flow => Vec::new(),
         GuestDj::Voyage => {
@@ -98,6 +103,10 @@ pub(in crate::http) async fn dj_picks(
         let (ranked, _) = mixes::rank(&mut tx, user, Mix::Radio, Some(&seed)).await?;
         let rest = finish(&mut tx, user, ranked, &excluded, false, limit - ids.len()).await?;
         ids.extend(rest);
+    }
+    if flows {
+        ids = flow::ordered(&mut tx, user, Some(seed.id), ids).await?;
+        ids.truncate(need);
     }
     tx.commit().await?;
     Ok(ids)
