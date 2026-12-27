@@ -18,6 +18,7 @@ pub(super) use playlist_files::smart_songs;
 mod plays;
 mod queue;
 mod recommend;
+mod refreshing;
 mod request;
 mod saved;
 mod search;

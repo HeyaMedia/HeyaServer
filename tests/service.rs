@@ -152,6 +152,8 @@ mod search_start;
 #[cfg(target_os = "macos")]
 #[path = "service/share.rs"]
 mod share;
+#[path = "service/shared_mixes.rs"]
+mod shared_mixes;
 #[path = "service/skip_times.rs"]
 mod skip_times;
 #[path = "service/song_join.rs"]

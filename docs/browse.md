@@ -101,6 +101,28 @@ Add `"not": true` to a rule to pick the other songs. Disliked songs never appear
 Without a `sort`, a list with a sound rule puts the closest songs first. Other lists start with the newest.
 A smart playlist stores its rules. Change them with a [profile operation](profile.md#operations).
 
+#### Playlists that change on chosen days
+
+Add `mix` to song rules to draw the songs from several sources and keep them until a chosen day:
+
+```json
+{"limit": 50, "rules": [{"field": "genre", "text": "Jazz"}],
+ "mix": {"shares": {"favorites": 40, "never_played": 60}, "days": [1]}}
+```
+
+| `shares` | Songs |
+| --- | --- |
+| `favorites` | Loved, with a thumbs up, or played at least five times |
+| `not_heard_lately` | Played at least twice, but not in the last 60 days |
+| `never_played` | Not played yet |
+| `near_taste` | Not played yet, and similar in sound to what the account plays |
+| `new_in_library` | Added in the last 60 days |
+
+Shares go from 0 to 100 and count as parts of their sum. A source with too few songs leaves its places to the others.
+`days` lists the days on which the songs change, from 1 for Monday to 7 for Sunday, at midnight UTC.
+The `rules` say which songs may take part. A `sort` is not allowed.
+A saved playlist keeps its songs until the day comes or its rules change. The songs of the last round rest and return only when there are too few others. An artist has at most three songs while there are enough others.
+
 ### Smart lists of movies and series
 
 Add `media` to the rules to pick movies and series. A smart list is a named list that stores such rules.

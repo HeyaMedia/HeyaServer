@@ -177,6 +177,27 @@ pub(in crate::http) struct SmartRules {
     /// titles have no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     limit: Option<u32>,
+    /// Songs only: draw from several sources in shares, and keep the songs
+    /// until a chosen day. The rules say which songs may take part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mix: Option<refreshing::Refreshing>,
+}
+
+/// One draw for a refreshing mix.
+pub(super) struct Pick<'a> {
+    pub source: &'a refreshing::Source,
+    /// Says the order by chance.
+    pub seed: &'a str,
+    pub without: &'a [Uuid],
+    pub most: usize,
+}
+
+/// What an unsaved mix or a fixed set of songs asks of the songs.
+enum Only<'a> {
+    Rules,
+    Pick(Pick<'a>),
+    /// These songs in this order, without the rules.
+    These(&'a [Uuid]),
 }
 
 impl SmartRule {
@@ -312,6 +333,7 @@ impl SmartRules {
             rules,
             sort: Some(sort),
             limit: Some(DEFAULT_SONGS),
+            mix: None,
         };
         Some(match name {
             "recently_added" => list(Vec::new(), SmartSort::Added),
@@ -349,6 +371,10 @@ impl SmartRules {
             _ => true,
         };
         sorted
+            && self
+                .mix
+                .as_ref()
+                .is_none_or(|mix| !titles && self.sort.is_none() && mix.valid())
             && self.rules.len() <= MAX_RULES
             && self
                 .limit
@@ -400,7 +426,7 @@ impl SmartRules {
             return Ok(None);
         };
         let rules: SqlJson<Self> = sqlx::query_scalar(
-            "SELECT rules FROM lists
+            "SELECT coalesce(rules||jsonb_build_object('mix',mix),rules) FROM lists
              WHERE id=$1 AND account_id=$2 AND type=$3 AND rules IS NOT NULL",
         )
         .bind(id)
@@ -693,6 +719,14 @@ fn in_list(sql: &mut QueryBuilder<Postgres>, user: Uuid, kind: &'static str) {
     .push(")");
 }
 
+/// Loved, thumbs up, or played often.
+pub(super) fn favorite(sql: &mut QueryBuilder<Postgres>, user: Uuid) {
+    in_list(sql, user, "loved");
+    sql.push(" OR ");
+    in_list(sql, user, "liked");
+    sql.push(" OR h.play_count >= ").push_bind(FAVORITE_PLAYS);
+}
+
 fn condition(sql: &mut QueryBuilder<Postgres>, user: Uuid, rule: &SmartRule, found: Found) {
     // A missing value never matches, so `not` picks the songs without one.
     sql.push(if rule.not {
@@ -712,12 +746,7 @@ fn condition(sql: &mut QueryBuilder<Postgres>, user: Uuid, rule: &SmartRule, fou
         SmartField::Plays => between(sql, "coalesce(h.play_count,0)", rule),
         SmartField::Loved => in_list(sql, user, "loved"),
         SmartField::Liked => in_list(sql, user, "liked"),
-        SmartField::Favorite => {
-            in_list(sql, user, "loved");
-            sql.push(" OR ");
-            in_list(sql, user, "liked");
-            sql.push(" OR h.play_count >= ").push_bind(FAVORITE_PLAYS);
-        }
+        SmartField::Favorite => favorite(sql, user),
         SmartField::Year => between(sql, song_sort("year").unwrap_or("b.year"), rule),
         SmartField::Length => between(sql, "(b.duration_ms/60000.0)", rule),
         SmartField::Genre => {
@@ -814,11 +843,59 @@ impl SmartRules {
         libs: &[Uuid],
         f: &Browse,
     ) -> Result<Vec<(Uuid, Option<i64>)>, ApiError> {
-        let rules = self;
+        match &self.mix {
+            Some(mix) => refreshing::songs(mix, self, pool, user, libs, f).await,
+            None => self.find(pool, user, libs, f, Only::Rules).await,
+        }
+    }
+
+    /// The most songs to pick.
+    pub(super) fn most(&self) -> usize {
+        self.limit.unwrap_or(DEFAULT_SONGS) as usize
+    }
+
+    /// Songs of one source by chance, among those that the rules let through.
+    pub(super) async fn pick(
+        &self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        f: &Browse,
+        pick: Pick<'_>,
+    ) -> Result<Vec<(Uuid, Option<i64>)>, ApiError> {
+        self.find(pool, user, libs, f, Only::Pick(pick)).await
+    }
+
+    /// Those of these songs that the account can play now, in their order.
+    pub(super) async fn playable(
+        &self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        f: &Browse,
+        songs: &[Uuid],
+    ) -> Result<Vec<(Uuid, Option<i64>)>, ApiError> {
+        self.find(pool, user, libs, f, Only::These(songs)).await
+    }
+
+    async fn find(
+        &self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        f: &Browse,
+        only: Only<'_>,
+    ) -> Result<Vec<(Uuid, Option<i64>)>, ApiError> {
+        // A round that was drawn keeps its songs when a rule no longer fits.
+        let none = Vec::new();
+        let rules = match only {
+            Only::These(_) => &none,
+            _ => &self.rules,
+        };
         let kept = f.list.is_some();
         let mut scores = HashMap::<Uuid, f32>::new();
-        let mut found = Vec::with_capacity(rules.rules.len());
-        for rule in &rules.rules {
+        let mut found = Vec::with_capacity(rules.len());
+        for rule in rules {
             let text = rule.text.as_deref().unwrap_or_default();
             let songs = match (rule.field, rule.id) {
                 (SmartField::Text, _) => {
@@ -851,12 +928,15 @@ impl SmartRules {
             }
             found.push(Found::Songs(songs.into_iter().map(|(id, _)| id).collect()));
         }
-        let sort = rules.sort.unwrap_or(if scores.is_empty() {
+        let sort = self.sort.unwrap_or(if scores.is_empty() {
             SmartSort::Added
         } else {
             SmartSort::Closest
         });
-        let (_, words) = search_words(pool, &f.q).await?;
+        let words = match only {
+            Only::Pick(_) => Vec::new(),
+            _ => search_words(pool, &f.q).await?.1,
+        };
 
         // The songs are sorted once and numbered only as they are taken.
         let mut sql = QueryBuilder::new(
@@ -877,7 +957,10 @@ impl SmartRules {
                 .push("::real[]) AS sound(id,score) ON sound.id=b.id");
         }
         let shunned = sonic::taste::shunned(pool, user).await?;
-        let most = i64::from(rules.limit.unwrap_or(DEFAULT_SONGS));
+        let most = match &only {
+            Only::Pick(pick) => pick.most,
+            _ => self.most(),
+        } as i64;
         let scope = |sql: &mut QueryBuilder<Postgres>| {
             sql.push(" WHERE b.available AND b.kind='track' AND b.library_id=ANY(")
                 .push_bind(libs.to_vec())
@@ -899,7 +982,7 @@ impl SmartRules {
             sql.push(") IS TRUE");
         };
         scope(&mut sql);
-        if sort == SmartSort::Added && rules.rules.is_empty() {
+        if sort == SmartSort::Added && rules.is_empty() && matches!(only, Only::Rules) {
             // Sort only the songs of the hours that can reach the list.
             sql.push(
                 " AND b.added_at>=coalesce((SELECT date_trunc('hour',min(q.added_at)) FROM (
@@ -912,11 +995,26 @@ impl SmartRules {
                 .push_bind(most)
                 .push(") q),'-infinity')");
         }
-        if !rules.rules.is_empty() {
+        match &only {
+            Only::Rules => {}
+            Only::Pick(pick) => {
+                sql.push(" AND ");
+                pick.source.condition(&mut sql, user);
+                sql.push(" AND b.id NOT IN (SELECT unnest(")
+                    .push_bind(pick.without.to_vec())
+                    .push("::uuid[]))");
+            }
+            Only::These(songs) => {
+                sql.push(" AND b.id=ANY(")
+                    .push_bind(songs.to_vec())
+                    .push(")");
+            }
+        }
+        if !rules.is_empty() {
             sql.push(" AND (");
-            for (i, (rule, found)) in rules.rules.iter().zip(found).enumerate() {
+            for (i, (rule, found)) in rules.iter().zip(found).enumerate() {
                 if i > 0 {
-                    sql.push(if rules.matching == SmartMatch::Any {
+                    sql.push(if self.matching == SmartMatch::Any {
                         " OR "
                     } else {
                         " AND "
@@ -928,34 +1026,44 @@ impl SmartRules {
         }
         // OFFSET 0 sorts first. Then each song is checked until the list is full.
         sql.push(" ORDER BY ");
-        match sort {
+        match (&only, sort) {
+            (Only::Pick(pick), _) => {
+                sql.push("hashtextextended(b.id::text||")
+                    .push_bind(pick.seed.to_owned())
+                    .push(",0)");
+            }
+            (Only::These(songs), _) => {
+                sql.push("array_position(")
+                    .push_bind(songs.to_vec())
+                    .push(",b.id)");
+            }
             // A scan adds an album's songs moments apart.
-            SmartSort::Added => {
+            (_, SmartSort::Added) => {
                 sql.push(
                     "date_trunc('hour',b.added_at) DESC,b.parent_id,t.disc_number,t.track_number",
                 );
             }
-            SmartSort::Played => {
+            (_, SmartSort::Played) => {
                 sql.push("h.last_played_at DESC NULLS LAST");
             }
-            SmartSort::Plays => {
+            (_, SmartSort::Plays) => {
                 sql.push("h.play_count DESC NULLS LAST");
             }
-            SmartSort::Title => {
+            (_, SmartSort::Title) => {
                 sql.push("b.sort_title");
             }
-            SmartSort::Year => {
+            (_, SmartSort::Year) => {
                 sql.push(song_sort("year").unwrap_or("b.year"))
                     .push(" DESC NULLS LAST");
             }
-            SmartSort::Random => {
+            (_, SmartSort::Random) => {
                 sql.push("hashtextextended(b.id::text||current_date::text,0)");
             }
-            SmartSort::Closest => {
+            (_, SmartSort::Closest) => {
                 sql.push("sound.score DESC NULLS LAST");
             }
             // Title sorts, which `valid` keeps out of song rules.
-            SmartSort::Rating | SmartSort::Length => {
+            (_, SmartSort::Rating | SmartSort::Length) => {
                 sql.push("b.title");
             }
         }
@@ -1065,6 +1173,7 @@ mod order_tests {
         for offset in [0, 2500, 4900] {
             let mut page = Page {
                 smart: Some(SmartRules {
+                    mix: None,
                     media: None,
                     matching: SmartMatch::All,
                     rules: Vec::new(),

@@ -232,7 +232,8 @@ async fn named_entry(
         bool,
     );
     let (rules, pinned, cover, description, tags, unlearned): Fields = sqlx::query_as(
-        "SELECT rules,pin_position,cover,description,tags,unlearned FROM lists WHERE id=$1",
+        "SELECT coalesce(rules||jsonb_build_object('mix',mix),rules),pin_position,cover,description,tags,unlearned
+         FROM lists WHERE id=$1",
     )
     .bind(list)
     .fetch_one(conn)
@@ -304,13 +305,15 @@ async fn save_named(
         Entry::Playlist(list) => (list.name, list.tracks, list.rules, Role::Song),
         _ => return Err(invalid()),
     };
-    let old: Option<(String, Option<Json<SmartRules>>)> =
-        sqlx::query_as("SELECT name,rules FROM lists WHERE account_id=$1 AND id=$2 AND type=$3")
-            .bind(user)
-            .bind(id)
-            .bind(kind)
-            .fetch_optional(&mut *conn)
-            .await?;
+    let old: Option<(String, Option<Json<SmartRules>>)> = sqlx::query_as(
+        "SELECT name,coalesce(rules||jsonb_build_object('mix',mix),rules) FROM lists
+             WHERE account_id=$1 AND id=$2 AND type=$3",
+    )
+    .bind(user)
+    .bind(id)
+    .bind(kind)
+    .fetch_optional(&mut *conn)
+    .await?;
     let (old_name, old_rules) = old.unzip();
     let old_rules = old_rules.flatten().map(|rules| rules.0);
     // Rules pick the titles of a smart list, so it takes no items.
@@ -343,13 +346,13 @@ async fn save_named(
         return Ok(false);
     }
     if old_name.is_none() {
-        let count = sqlx::query("INSERT INTO lists (id,account_id,type,name,rules) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING")
+        let count = sqlx::query("INSERT INTO lists (id,account_id,type,name,rules,mix) VALUES ($1,$2,$3,$4,$5::jsonb-'mix',$5::jsonb->'mix') ON CONFLICT (id) DO NOTHING")
             .bind(id).bind(user).bind(kind).bind(&name).bind(&rules).execute(&mut *conn).await?.rows_affected();
         if count == 0 {
             return Err(hidden());
         }
     } else {
-        sqlx::query("UPDATE lists SET name=$4,rules=$5,updated_at=clock_timestamp() WHERE account_id=$1 AND id=$2 AND type=$3")
+        sqlx::query("UPDATE lists SET name=$4,rules=$5::jsonb-'mix',mix=$5::jsonb->'mix',updated_at=clock_timestamp() WHERE account_id=$1 AND id=$2 AND type=$3")
             .bind(user).bind(id).bind(kind).bind(&name).bind(&rules).execute(&mut *conn).await?;
     }
     if !same_members {

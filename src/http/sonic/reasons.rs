@@ -24,7 +24,7 @@ pub(super) struct Reason {
 }
 
 /// Every reason with the names of its values. A year is sent as a number.
-const CODES: [(&str, &[&str]); 17] = [
+const CODES: [(&str, &[&str]); 20] = [
     ("song_loved", &[]),
     ("song_liked", &[]),
     ("song_backed", &[]),
@@ -42,6 +42,9 @@ const CODES: [(&str, &[&str]); 17] = [
     ("song_mood", &["mood"]),
     ("song_style", &["style"]),
     ("song_decade", &["decade"]),
+    ("song_both_play", &["person"]),
+    ("song_you_play", &[]),
+    ("song_from_person", &["person"]),
 ];
 
 impl Reason {

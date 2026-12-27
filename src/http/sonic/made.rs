@@ -58,6 +58,8 @@ pub(super) enum MixKind {
     Surprise,
     /// For this time of the day. Listed only when the client sends its clock.
     Moment,
+    /// What this account and another one play. Both have agreed to it.
+    Blend,
 }
 
 impl MixKind {
@@ -159,6 +161,10 @@ pub(super) fn said(
                 genre.as_str(),
             )),
             Some(Say::one("genre_at_this_time", "genre", genre.as_str())),
+        ),
+        (MixKind::Blend, [name]) => (
+            Some(Say::one("you_and_person", "person", name.as_str())),
+            Some(Say::one("songs_you_both_play", "person", name.as_str())),
         ),
         // The title of a mood is fixed.
         (MixKind::Mood, [mood]) => (
@@ -502,7 +508,7 @@ async fn make(
     let mut tx = pool.begin().await?;
     sqlx::query(
         "DELETE FROM music_mix_lists WHERE account_id=$1
-         AND mix NOT IN (SELECT unnest($2::text[]))",
+         AND kind<>'blend' AND mix NOT IN (SELECT unnest($2::text[]))",
     )
     .bind(user)
     .bind([ids, lists::ranked_ids()].concat())

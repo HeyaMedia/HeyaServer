@@ -1,5 +1,6 @@
 #[macro_use]
 pub(in crate::http) mod taste;
+mod blend;
 mod discovery;
 mod dj;
 mod draw;
@@ -38,6 +39,27 @@ pub(super) use mixes::extend_music;
 use search::SimilarItem;
 pub(super) use search::sounds_like;
 
+/// Songs that the account never played and that sound like what it plays, the
+/// closest first.
+pub(super) async fn near_taste(
+    pool: &PgPool,
+    user: Uuid,
+    limit: usize,
+) -> Result<Vec<Uuid>, ApiError> {
+    let mut tx = snapshot(pool).await?;
+    let songs = mixes::queue(&mut tx, user, Mix::Discovery, None, limit).await?;
+    tx.commit().await?;
+    Ok(songs)
+}
+
+/// A place by chance that stays the same for one text and one song.
+pub(super) fn drawn_place(text: &str, id: Uuid) -> u64 {
+    let order = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |sum, byte| {
+        (sum ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    draw::place(order, id)
+}
+
 /// Draw the listeners' mixes after each midnight.
 pub(crate) async fn keep_mixes(pool: PgPool, stop: tokio_util::sync::CancellationToken) {
     made::keep(pool, stop).await;
@@ -46,6 +68,7 @@ pub(crate) async fn keep_mixes(pool: PgPool, stop: tokio_util::sync::Cancellatio
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .merge(stations::routes())
+        .merge(blend::routes())
         .api_route(
             "/v1/admin/sonic",
             get_with(status, |op| {
@@ -405,9 +428,11 @@ async fn listed(
     moment: Option<made::Made>,
     made: Vec<made::Made>,
 ) -> Result<Json<Vec<mixes::MixOption>>, ApiError> {
+    let blends = blend::current(pool, user).await?;
     let mut tx = snapshot(pool).await?;
-    let moment = moment.into_iter().collect();
-    let mut options = mixes::made_options(&mut tx, user, moment).await?;
+    let mut first: Vec<_> = moment.into_iter().collect();
+    first.extend(blends);
+    let mut options = mixes::made_options(&mut tx, user, first).await?;
     options.extend(mixes::options(&mut tx, user).await?);
     options.extend(mixes::made_options(&mut tx, user, made).await?);
     mixes::pictured(&mut tx, user, &mut options).await?;

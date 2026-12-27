@@ -16,7 +16,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{
-    ApiError,
+    ApiError, blend,
     made::{self, MixKind},
     mixes::{self, Mix, MixArtist},
     moment,
@@ -80,7 +80,7 @@ macro_rules! read {
 /// The account's made mixes, in the order of the list.
 pub(super) async fn made(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<List>> {
     sqlx::query_as(read!(
-        "AND l.mix NOT IN (SELECT unnest($2::text[])) ORDER BY l.place"
+        "AND l.kind<>'blend' AND l.mix NOT IN (SELECT unnest($2::text[])) ORDER BY l.place"
     ))
     .bind(user)
     .bind(ranked_ids())
@@ -227,6 +227,9 @@ async fn ranked(pool: &PgPool, user: Uuid, mix: Mix) -> Result<Option<List>, Api
 async fn open(pool: &PgPool, user: Uuid, id: &str) -> Result<Option<List>, ApiError> {
     if let Some(mix) = ranked_mix(id) {
         return ranked(pool, user, mix).await;
+    }
+    if let Some(list) = blend::open(pool, user, id).await? {
+        return Ok(Some(list));
     }
     made::current(pool, user).await?;
     let mut conn = pool.acquire().await?;

@@ -84,8 +84,24 @@ Use a placeholder when no cover is listed or the artwork request fails.
 | `song_just_added` | | New in the library |
 | `song_genre`, `song_mood`, `song_style` | `genre`, `mood` or `style` | What the mix is about |
 | `song_decade` | `decade` | The first year of the decade, as a number |
+| `song_both_play` | `person` | In a [shared mix](#mixes-of-two-accounts): both play it |
+| `song_you_play` | | In a shared mix: this account plays it |
+| `song_from_person` | `person` | In a shared mix: the other account plays it |
 
 `GET /v1/music/mixes?utc_offset=60` begins with a mix for this time of the day, with the ID `moment`. `utc_offset` is the number of minutes that the listener's clock is ahead of UTC. The mix takes the genre that the account finished on at least four days of the last 90 in the same part of the day: night from 0, morning from 5, afternoon from 12 or evening from 17 o'clock. Without such a habit there is no mix. It stays until that part of the day ends. `POST /v1/music/mixes/refresh` takes `utc_offset` too.
+
+#### Mixes of two accounts
+
+Two accounts can share a mix of what they both play. It shows each of them what the other plays, so there is none until both have agreed.
+
+- `GET /v1/music/blends` lists the shared mixes in `blends`, each with `id`, `with`, `mix_id` and `state`: `asked`, `waiting` for this account's answer, or `agreed`. `people` lists the accounts that can be asked. An account that takes no invitations to parties is not among them.
+- `POST /v1/music/blends` with `account_id` asks. If the other account has asked before, it agrees.
+- `POST /v1/music/blends/{id}/agree` says yes. Only the account that was asked can do so.
+- `DELETE /v1/music/blends/{id}` declines, takes the question back or ends the mix. It is gone for both at once.
+
+All four answer with the same list, and both accounts hear of a change over the websocket.
+The mix is in the list of mixes with the kind `blend` and changes daily. Songs that both play come first, then songs of each side in turn, with at most three songs of one artist. Recent plays count more, and songs marked "Do not learn from this" do not count.
+The library access and the age limit of the listener decide which songs appear. There is no mix while one side has fewer than five such songs.
 
 Plays of songs and playlists marked with ["Do not learn from this"](profile.md#operations) do not shape these mixes. The mark counts when a mix is next drawn.
 
