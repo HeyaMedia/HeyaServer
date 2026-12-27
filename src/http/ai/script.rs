@@ -142,8 +142,6 @@ pub(super) struct Wish<'a> {
     pub(super) voices: &'a [String],
     pub(super) language: &'a str,
     pub(super) angle: &'static str,
-    /// Whether the host says what it is.
-    pub(super) introduce: bool,
     /// Of the song that plays under it.
     pub(super) duration_ms: Option<i64>,
 }
@@ -170,13 +168,8 @@ impl Wish<'_> {
         let seconds = room(self.duration_ms).unwrap_or(SHORTEST);
         let most = seconds * self.character.pace / 60;
         let least = most * 2 / 3;
-        let own = if self.introduce {
-            "Say in passing, with a wink, that you are an AI voice. Once, not as an announcement."
-        } else {
-            "Do not say what you are or who you are."
-        };
         format!(
-            "{RULES}\n\nWho the host is. {}\n\nThis time: {}\n{own}\n\
+            "{RULES}\n\nWho the host is. {}\n\nThis time: {}\nDo not say what you are or who you are.\n\
              Length: {least} to {most} words, or what takes at most {seconds} seconds to say in the language. That is a hard limit.\n\
              Write in the language with the code {}, the way people there really talk on the radio, not as a translation.",
             self.character.who, self.angle, self.language,
@@ -580,14 +573,13 @@ mod tests {
                 voices: &[],
                 language: "da",
                 angle: ANGLES[0],
-                introduce: true,
                 duration_ms,
             }
             .instructions()
         };
         let long = words(None, "easy_going");
         assert!(
-            long.contains("37 to 56 words") && long.contains("AI voice"),
+            long.contains("37 to 56 words") && long.contains("Do not say what you are"),
             "{long}"
         );
         assert!(long.contains("code da"));

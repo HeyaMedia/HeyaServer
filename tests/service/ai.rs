@@ -1101,7 +1101,7 @@ async fn the_radio_host_speaks_from_what_heya_knows() {
         let told = told.lock().unwrap();
         let written = &told.asked[0].1;
         let rules = written["instructions"].as_str().unwrap();
-        assert!(rules.contains("code da") && rules.contains("you are an AI voice"));
+        assert!(rules.contains("code da") && rules.contains("Do not say what you are"));
         assert!(rules.contains("Cheeky") && !rules.contains("Aarhus"));
         // Facts are data of the request, never a part of its rules.
         let data = written["input"][0]["content"].as_str().unwrap();
@@ -1299,7 +1299,7 @@ async fn a_voice_is_heard_before_the_host_is_on_and_paid_once() {
     {
         let told = told.lock().unwrap();
         let sent = told.asked[0].1.to_string();
-        assert!(sent.contains("code da") && sent.contains("you are an AI voice"));
+        assert!(sent.contains("code da") && sent.contains("Do not say what you are"));
         assert!(sent.contains("Slow Tram Home"));
         let session = &told.asked[2].1["session"];
         assert_eq!(session["audio"]["output"]["voice"], "cedar");
@@ -1444,11 +1444,11 @@ async fn any_voice_can_be_chosen_and_the_radio_never_waits_for_one() {
     let listed = owner.get("/v1/admin/ai/models").await["voice_list"].clone();
     assert_eq!(
         listed[0],
-        json!({"name": "voice_7", "title": "Uncle Bo", "language": null})
+        json!({"name": "voice_7", "title": "Uncle Bo", "language": null, "gender": null, "accent": null})
     );
     assert_eq!(
         listed[1],
-        json!({"name": "meridian", "title": null, "language": "en"})
+        json!({"name": "meridian", "title": null, "language": "en", "gender": "masculine", "accent": "north_american"})
     );
 
     // The provider does not have it: the tester says so, and nothing is kept.

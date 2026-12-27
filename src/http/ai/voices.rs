@@ -22,64 +22,105 @@ const MOST: usize = 200;
 /// Letters of what the provider says about a refusal.
 const MOST_WORDS: usize = 300;
 
-/// The name, and the language that it was made for. None speaks any.
-type Known = (&'static str, Option<&'static str>);
+/// How a voice sounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "HostVoiceGender")]
+pub(in crate::http) enum Gender {
+    Feminine,
+    Masculine,
+}
+
+/// Where the way it speaks is at home.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "HostVoiceAccent")]
+pub(in crate::http) enum Accent {
+    Argentine,
+    Australian,
+    Brazilian,
+    British,
+    Egyptian,
+    Filipino,
+    Indian,
+    Irish,
+    Mexican,
+    NorthAmerican,
+    SouthernUs,
+    Spain,
+}
+
+use Accent::{
+    Argentine, Australian, Brazilian, British, Egyptian, Filipino, Indian, Irish, Mexican,
+    NorthAmerican, SouthernUs, Spain,
+};
+use Gender::{Feminine, Masculine};
+
+/// The name, the language that it was made for (None speaks any), and how it
+/// sounds.
+type Known = (
+    &'static str,
+    Option<&'static str>,
+    Option<Gender>,
+    Option<Accent>,
+);
 
 /// The voices of the older speech models. The live ones have them as well.
+/// OpenAI does not say how these sound, so this is by ear.
 const OLDER: [Known; 10] = [
-    ("marin", None),
-    ("cedar", None),
-    ("alloy", None),
-    ("ash", None),
-    ("ballad", None),
-    ("coral", None),
-    ("echo", None),
-    ("sage", None),
-    ("shimmer", None),
-    ("verse", None),
+    ("marin", None, Some(Feminine), None),
+    ("cedar", None, Some(Masculine), None),
+    ("alloy", None, None, None),
+    ("ash", None, Some(Masculine), None),
+    ("ballad", None, Some(Masculine), None),
+    ("coral", None, Some(Feminine), None),
+    ("echo", None, Some(Masculine), None),
+    ("sage", None, Some(Feminine), None),
+    ("shimmer", None, Some(Feminine), None),
+    ("verse", None, Some(Masculine), None),
 ];
 
 /// The voices that only the live models have, on 27 December 2026:
 /// <https://developers.openai.com/api/docs/guides/live-conversations>.
 const LIVE: [Known; 38] = [
-    ("meridian", Some("en")),
-    ("halo", Some("en")),
-    ("stone", Some("en")),
-    ("delta", Some("en")),
-    ("vesper", Some("en")),
-    ("gleam", Some("en")),
-    ("willow", Some("en")),
-    ("cinder", Some("en")),
-    ("beacon", Some("en")),
-    ("pearl", Some("en")),
-    ("quartz", Some("en")),
-    ("ripple", Some("en")),
-    ("aabha", Some("en")),
-    ("nuri", Some("de")),
-    ("juni", Some("de")),
-    ("flitz", Some("de")),
-    ("brise", Some("fr")),
-    ("sillage", Some("fr")),
-    ("senda", Some("es")),
-    ("lino", Some("es")),
-    ("luciernaga", Some("es")),
-    ("destello", Some("es")),
-    ("calandria", Some("es")),
-    ("compas", Some("es")),
-    ("hornero", Some("es")),
-    ("bossa", Some("pt")),
-    ("tempo", Some("pt")),
-    ("yaz", Some("tr")),
-    ("orkun", Some("tr")),
-    ("yomna", Some("ar")),
-    ("nader", Some("ar")),
-    ("nira", Some("hi")),
-    ("harema", Some("ja")),
-    ("shida", Some("ja")),
-    ("noeul", Some("ko")),
-    ("sandeul", Some("ko")),
-    ("bailin", Some("zh")),
-    ("tanyang", Some("zh")),
+    ("meridian", Some("en"), Some(Masculine), Some(NorthAmerican)),
+    ("halo", Some("en"), Some(Feminine), Some(British)),
+    ("stone", Some("en"), Some(Masculine), Some(Irish)),
+    ("delta", Some("en"), Some(Feminine), Some(SouthernUs)),
+    ("vesper", Some("en"), Some(Masculine), Some(British)),
+    ("gleam", Some("en"), Some(Feminine), Some(NorthAmerican)),
+    ("willow", Some("en"), Some(Feminine), Some(Irish)),
+    ("cinder", Some("en"), Some(Masculine), Some(SouthernUs)),
+    ("beacon", Some("en"), Some(Masculine), Some(Filipino)),
+    ("pearl", Some("en"), Some(Feminine), Some(Australian)),
+    ("quartz", Some("en"), Some(Feminine), Some(Australian)),
+    ("ripple", Some("en"), Some(Masculine), Some(Australian)),
+    ("aabha", Some("en"), Some(Feminine), Some(Indian)),
+    ("nuri", Some("de"), Some(Feminine), None),
+    ("juni", Some("de"), Some(Feminine), None),
+    ("flitz", Some("de"), Some(Masculine), None),
+    ("brise", Some("fr"), Some(Feminine), None),
+    ("sillage", Some("fr"), Some(Masculine), None),
+    ("senda", Some("es"), Some(Feminine), Some(Spain)),
+    ("lino", Some("es"), Some(Masculine), Some(Spain)),
+    ("luciernaga", Some("es"), Some(Feminine), Some(Mexican)),
+    ("destello", Some("es"), Some(Masculine), Some(Mexican)),
+    ("calandria", Some("es"), Some(Feminine), Some(Argentine)),
+    ("compas", Some("es"), Some(Masculine), Some(Argentine)),
+    ("hornero", Some("es"), Some(Masculine), Some(Argentine)),
+    ("bossa", Some("pt"), Some(Feminine), Some(Brazilian)),
+    ("tempo", Some("pt"), Some(Masculine), Some(Brazilian)),
+    ("yaz", Some("tr"), Some(Feminine), None),
+    ("orkun", Some("tr"), Some(Masculine), None),
+    ("yomna", Some("ar"), Some(Feminine), Some(Egyptian)),
+    ("nader", Some("ar"), Some(Masculine), Some(Egyptian)),
+    ("nira", Some("hi"), Some(Feminine), None),
+    ("harema", Some("ja"), Some(Feminine), None),
+    ("shida", Some("ja"), Some(Masculine), None),
+    ("noeul", Some("ko"), Some(Feminine), None),
+    ("sandeul", Some("ko"), Some(Masculine), None),
+    ("bailin", Some("zh"), Some(Feminine), None),
+    ("tanyang", Some("zh"), Some(Masculine), None),
 ];
 
 /// The voice for a character when nobody chose one. This is the only place
@@ -104,7 +145,7 @@ fn known(model: &Model) -> impl Iterator<Item = &'static Known> {
 
 /// Whether Heya knows that the model has it.
 pub(super) fn has(model: &Model, voice: &str) -> bool {
-    known(model).any(|(name, _)| *name == voice)
+    known(model).any(|(name, ..)| *name == voice)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
@@ -117,6 +158,9 @@ pub(in crate::http) struct Voice {
     /// The language it was made for, such as `de`. Null for any. It can speak
     /// the others too, with an accent.
     pub(in crate::http) language: Option<&'static str>,
+    /// Null when nobody says so, as for an own voice.
+    pub(in crate::http) gender: Option<Gender>,
+    pub(in crate::http) accent: Option<Accent>,
 }
 
 /// Why another voice speaks than the one that was chosen.
@@ -191,7 +235,7 @@ pub(super) fn refusal(settings: &Settings, model: &str, voice: &str) -> Option<S
 }
 
 fn problem(settings: &Settings, model: &Model, voice: &str) -> Option<Problem> {
-    let known_elsewhere = LIVE.iter().any(|(name, _)| *name == voice);
+    let known_elsewhere = LIVE.iter().any(|(name, ..)| *name == voice);
     let reason = if known_elsewhere && !has(model, voice) {
         ("not_in_model", None)
     } else {
@@ -254,10 +298,12 @@ impl Choice {
 /// asked for.
 pub(super) fn list(settings: &Settings) -> Vec<Voice> {
     let model = settings.model(Task::Host);
-    let built_in = known(&model).map(|(name, language)| Voice {
+    let built_in = known(&model).map(|(name, language, gender, accent)| Voice {
         name: (*name).into(),
         title: None,
         language: *language,
+        gender: *gender,
+        accent: *accent,
     });
     let own = memory()
         .own
@@ -303,6 +349,8 @@ fn own(answer: &Value) -> Vec<Voice> {
                 name: id.into(),
                 title: title.filter(|title| !title.is_empty()),
                 language: None,
+                gender: None,
+                accent: None,
             })
         })
         .take(MOST)
@@ -376,6 +424,19 @@ mod tests {
         // Even a suggestion that was refused is tried, before nobody speaks.
         refuse(&live, "gpt-live-1.2", "stone", "No");
         assert_eq!(Choice::of(&live, "late_night", None).voices, ["stone"]);
+    }
+
+    #[test]
+    fn the_list_says_how_a_voice_sounds() {
+        let list = list(&settings("gpt-live-1.2", &[]));
+        let sound = |name: &str| {
+            let one = list.iter().find(|voice| voice.name == name).unwrap();
+            (one.gender, one.accent)
+        };
+        assert_eq!(sound("halo"), (Some(Feminine), Some(British)));
+        assert_eq!(sound("cedar"), (Some(Masculine), None));
+        assert_eq!(sound("alloy"), (None, None));
+        assert_eq!(json!(SouthernUs), "southern_us");
     }
 
     #[test]

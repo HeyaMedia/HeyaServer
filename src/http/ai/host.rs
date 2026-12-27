@@ -715,7 +715,6 @@ async fn speak(
         voices: &host.choice.voices,
         language: &between.language,
         angle: ANGLES[angle],
-        introduce: said.is_empty(),
         duration_ms: next.duration_ms,
     };
     let spoken = script
@@ -817,7 +816,6 @@ async fn sample(
             language: &wish.language,
             // Each voice begins in its own way.
             angle: ANGLES[place % ANGLES.len()],
-            introduce: true,
             duration_ms: None,
         };
         let data = invented();
