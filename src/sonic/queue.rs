@@ -354,13 +354,14 @@ async fn neighbours(
              JOIN library_files b ON b.library_path_id=d.library_path_id
                AND regexp_replace(b.path,'/[^/]*$','')=d.folder
                AND b.class='primary' AND b.status='ok'
-         ), eligible AS NOT MATERIALIZED (",
-        eligible_files!(),
-        "), open AS (
+         ), open AS (
              SELECT f.file_id,f.content_stamp,w.n,
                  row_number() OVER (ORDER BY w.n,w.path) AS place,
                  row_number() OVER (PARTITION BY w.n ORDER BY w.path) AS track
-             FROM near w JOIN eligible f ON f.file_id=w.id
+             FROM near w CROSS JOIN LATERAL (SELECT * FROM (",
+        eligible_files!(),
+        // Song by song: a join reads every song of the server for a few.
+        ") f WHERE f.file_id=w.id OFFSET 0) f
              WHERE f.library_id=$1 AND (w.id=ANY($4) OR NOT EXISTS (
                  SELECT FROM sonic_analysis p WHERE p.file_id=w.id AND p.model_version=$2
                    AND p.clap_version=$3 AND p.clap_embedding IS NOT NULL
