@@ -1,13 +1,25 @@
-# Playback and automatic hardware selection
+# Playback
 
-Use the playback API to start a player with a compatible source.
-The server uses the source streams and the player's capabilities to select a playback method.
+Heya plays a file as it is when the player can read it. Otherwise the server copies or converts what the player cannot use. This page explains how the server decides, for developers of clients and for administrators who want to know why a video is converted.
 
-## Contract
+## Contents
 
-Use an [account session](client.md) for all requests except ticketed URLs.
-For catalog video, use the [video playback intent](client.md#video-playback-intent) to select a version, part and tracks.
-For direct requests against a specific file, use the following routes.
+- [Start a file](#start-a-file): profile, tracks and the four playback methods
+- [Languages for a library, series or film](#library-series-and-film-rules)
+- [Copied video](#copied-video), [the next video](#preparing-the-next-video), [browsers](#browser-playback)
+- [Text subtitles](#text-subtitles)
+- [Video quality](#video-quality) and [quality limits](#quality-limits)
+- [Who is on screen](#who-is-on-screen)
+- [Skip markers](#skip-markers)
+- [Defaults](#defaults) and [failure modes](#failure-modes)
+
+Pages of their own: [song playback](music-playback.md) with loudness and music quality, and [hardware conversion](hardware.md).
+
+## Start a file
+
+Send the token of the [sign-in](client.md#sign-in) with each request. An address with a ticket needs no token.
+
+To play a film or an episode, send `POST /v1/play`. [Play video](client.md#video-playback-intent) explains it. The routes below play one file.
 
 | Request | Result |
 | --- | --- |
@@ -36,6 +48,8 @@ Use `preset: "portable"` for MP4 or MP3, H.264, stereo AAC or MP3, and HLS fallb
 Supply `containers`, `video_codecs`, `audio_codecs`, `max_channels`, `ten_bit`, or `hls` to override a preset.
 The three arrays replace the preset lists.
 
+### Video limits and HDR
+
 Set `video_limits` to state the highest level and bit depth that each video codec decodes.
 The server applies an entry to direct play and copies. The entry replaces `ten_bit` for that codec.
 Levels use FFprobe numbers: 153 is HEVC 5.1, 13 is AV1 5.1, and 51 is VP9 5.1.
@@ -62,8 +76,8 @@ Read `plan.source_dynamic_range` for the source and `plan.output.dynamic_range` 
 Video range values are `sdr`, `hdr10`, `hlg`, `dolby_vision`, and `unknown`. Audio-only plans use `null`.
 A direct HDR stream keeps its source range when `plan.client_tone_mapping` is true. The native player maps those frames for the display.
 The server rejects conversion when HDR metadata has no recognized transfer function.
-The native client checks OpenGL availability and libmpv tone mapping options before it requests this path.
-If OpenGL symbols are missing, the client uses the software renderer and requests server conversion for HDR.
+
+### Choose tracks
 
 Set `audio_stream` and `subtitle_stream` to absolute FFprobe stream indices to select tracks.
 The server selects default audio when `audio_stream` is absent.
@@ -71,7 +85,7 @@ Set `forced_subtitles` to select a flagged subtitle when `subtitle_stream` is ab
 The server prefers a forced track that matches the selected audio language.
 Without an explicit track, the server follows the `audioLanguage` and `subtitles` preferences of the account.
 A series or a library can have its own languages. The series comes first, then the library, then the account.
-See [library and series rules](#library-and-series-rules).
+See [library and series rules](#library-series-and-film-rules).
 With `subtitlesForeignOnly`, audio in the subtitle language shows only forced subtitles.
 `subtitleFormat` decides between several subtitles in the same language. It is
 `any`, or up to three kinds (`styled`, `text`, `image`) separated by commas, best
@@ -84,6 +98,7 @@ karaoke or foreign parts, such as `Signs & Songs`. A title that names the whole 
 `Full Subtitles + Signs & Songs`, `Dialogue & Signs` or `SDH`. So a language preference picks the full dialogue,
 and `subtitlesForeignOnly` picks the signs track for audio in that language.
 An explicit `subtitle_stream` or track choice always applies.
+
 Resolve returned URLs against the server origin.
 Keep tickets out of logs, diagnostics, and persistent state.
 
@@ -94,7 +109,17 @@ Keep tickets out of logs, diagnostics, and persistent state.
 | `convert_audio` | Open HLS with converted AAC audio and any copied video |
 | `transcode` | Open HLS with H.264 video and compatible audio |
 
-### Library, series and film rules
+## Keep a session
+
+A client asks `GET /v1/playback/{id}` every 10 seconds, also while paused.
+HTTP 401 means the login ended.
+HTTP 404 means the playback session is unavailable to this login.
+After either answer, close the player. After a network failure, keep it open and ask again.
+
+A restart of the server does not end a session. The next server reads its plan from the database and goes on with the same ID, tickets and segments.
+An application keeps its session and asks again while the server is away.
+
+## Library, series and film rules
 
 A rule replaces the account preferences for one library, series or film. Read the rules with `GET /v1/languages/rules`.
 Send all fields to `PUT /v1/languages/rules/{id}` with a library, series or film ID. A null or absent field removes that value.
@@ -115,7 +140,7 @@ It does not save a switch to a commentary track.
 
 A null `subtitles_foreign_only` follows the library, then the account.
 
-### Copied video
+## Copied video
 
 The server copies video when the player decodes it and no other rule requires conversion.
 The `native` preset receives copies in fragmented MP4. Other players receive H.264 in MPEG transport stream segments.
@@ -133,7 +158,7 @@ HEVC, AV1 and VP9 copies always use fragmented MP4.
 | The same stream without `keyframe_start`, or without a keyframe in 12 seconds | Convert |
 | Dolby Vision profile 7 or 8.1, `portable` preset with `hdr` | Copy the HDR10 base layer |
 | Dolby Vision profile 7 or 8.1, `native` preset with `hdr` or `client_tone_mapping` | Play the original file |
-| Other Dolby Vision, without `dolby_vision` | Convert. Profile 5 needs [a second FFmpeg](#dolby-vision-profile-5) |
+| Other Dolby Vision, without `dolby_vision` | Convert. Profile 5 needs [a second FFmpeg](hardware.md#dolby-vision-profile-5) |
 
 A copy in fragmented MP4 also requires an MP4, Matroska, WebM or MPEG transport stream source.
 H.264 transport stream segments from these sources come from the same MP4 cut, so no frame repeats.
@@ -148,16 +173,7 @@ Its media playlist refers to `init.mp4` and numbered `.m4s` segments. Each copie
 One copied segment can use up to 128 MiB. The server converts a file whose segments can exceed this size.
 The plan then reports `segment_size`.
 
-The desktop client checks the playback session every 10 seconds, including while paused.
-HTTP 401 means the login ended.
-HTTP 404 means the playback session is unavailable to this login.
-Either response closes the player even if it already buffered the entire file.
-A network interruption alone does not close the player.
-
-A restart of the server does not end a session. The next server reads its plan from the database and goes on with the same ID, tickets and segments.
-An application keeps its session and asks again while the server is away.
-
-### Preparing the next video
+## Preparing the next video
 
 The current ticket stays active during preparation. Preparation issues no ticket and writes no progress.
 Only prepare an automatic transition that the server offered. Keep the confirmation prompt for consecutive episodes.
@@ -188,7 +204,7 @@ The original `/next` request still works without preparation.
 Cancel preparation on pause, seek, failure, manual changes or close.
 After a concurrent position or track update, HTTP 409 with `playback_changed` means the old transition cannot commit.
 
-### Browser playback
+## Browser playback
 
 For browsers that can play fragmented MP4 but have no HLS player, send the following profile to
 [`POST /v1/play`](client.md#video-playback-intent). List the formats the browser actually supports.
@@ -206,8 +222,7 @@ For browsers that can play fragmented MP4 but have no HLS player, send the follo
 }
 ```
 
-The web client probes HEVC, AV1 and VP9 levels with `canPlayType` and sends the confirmed `video_limits`.
-It claims at most level 5.1. It sets `hdr` only for a high dynamic range display with a 10-bit decoder.
+Check HEVC, AV1 and VP9 levels with `canPlayType`, and send those that work as `video_limits`.
 Without an entry, the server does not copy that codec into the fragmented MP4 stream.
 
 For a compatible file, the player receives the original range-capable URL.
@@ -240,53 +255,7 @@ The server checks the saved index for that file version, stream and duration fir
 A cache miss starts an immediate keyframe scan with a 15-second budget.
 The preview endpoint reads the saved frame for the requested interval or renders a frame on demand.
 
-Music playback prefers the track or album gain supplied by tags. Bit-perfect playback bypasses normalization.
-For a single-stream track, Heya fills each missing level from its own measurement. See [loudness](#song-and-album-loudness).
-If a song has no tag and no measurement, playback can start one and wait up to five seconds.
-A slower measurement can finish in the background without changing gain during playback.
-See [background preparation](library.md#prepare-playback-and-artwork) for the corresponding queues and CLI commands.
-Save progress through the [client API](client.md).
-
-### Song and album loudness
-
-The `audio_preparation` queue measures every music file in one FFmpeg `ebur128` pass.
-The same pass writes the fingerprint input, so whichever of the two jobs runs first decodes the file once.
-Each song keeps its integrated loudness, true peak and a histogram of its 400 ms gating blocks.
-
-Album loudness is EBU R128 over the histograms of all songs of the album together.
-Gating ignores order, so this equals one pass over the album in playing order.
-The album true peak is the highest song peak.
-The server stores a key over the album's files and computes the value again when they change.
-It updates an album when a song is measured, and checks all albums every ten minutes without reading media.
-A song that failed to measure does not hold back the rest of its album.
-
-The `loudness` object of `POST /v1/play/audio` carries `track` and `album` levels.
-Each has `replay_gain_db`, `r128_gain_db`, `peak` and `source`, which is `tag` or `measured`.
-A measured level is written as a ReplayGain value against -18 LUFS.
-The server keeps a tag unless it differs from the measurement by more than 10 dB.
-`measured` and `measured_album` give the raw loudness in LUFS and true peak in dBTP.
-Album playback takes the album level. `gain_source` is `replay_gain`, `r128` or `original_mix` for a measurement.
-
-### How a song begins and ends
-
-`edges` describes the first and the last minute of a song, so that a player can let the next one begin while it fades.
-The answers of `POST /v1/play/audio`, `POST /v1/play/audio/prepare` and `POST /v1/songs/analyze` have it. It is left out until it is measured, and for files with several audio streams.
-
-All times are milliseconds from the first sample.
-
-| Field | Value |
-| --- | --- |
-| `length_ms` | Length of the decoded sound |
-| `sound_start_ms`, `sound_end_ms` | First and last sound above -60 dBFS. Null for silence |
-| `fade_in_end_ms`, `fade_out_start_ms` | The recording's own fade. Null without one |
-| `opening` | Loudness of each tenth of a second, at most 600 numbers from 0 to 255. Half of a number, less 70, is the level in LUFS |
-| `ending` | The same for the last minute |
-| `ending_start_ms` | Where `ending` begins |
-
-The analysis measures new songs. The task `song_edges` reads only the two minutes of songs from before, except for MP3 files, which it reads whole.
-It waits while music analysis has work. It measures two songs at once, or one while something plays.
-
-### Text subtitles
+## Text subtitles
 
 The default `subtitle_delivery` value is `webvtt`.
 For a host without a text track API, request `subtitle_delivery: "cues"` in the profile.
@@ -302,7 +271,7 @@ Render the text as plain text with line breaks.
 The server removes styling, voice annotations and position settings.
 The selected track retains its `forced` flag. Bitmap overlays remain part of the converted video.
 
-#### Styled subtitles
+### Styled subtitles
 
 For an ASS or SSA track, the response also contains `styled_subtitle_url` and `subtitle_fonts_url`.
 A player that includes libass can draw these instead of the plain text.
@@ -316,7 +285,7 @@ The server keeps extracted tracks and fonts in `styled-subtitles` under `HEYA_DA
 The first request for an embedded track reads the whole file, so it can take some time.
 Downloaded subtitles have no styled form.
 
-### Video quality
+## Video quality
 
 Set `profile.quality` on `POST /v1/play`. For the file planning and playback routes, set `quality` in the profile body.
 Read `playback.plan.quality` for the effective selection and `playback.plan.quality_options` for the available choices.
@@ -355,55 +324,7 @@ Direct playback selects the returned streams by source index. Converted playback
 Track changes and renewals retain the quality choice. If that choice becomes incompatible, the plan can fall back to `auto` and report `quality_fallback`.
 Advancing to another file also preserves the requested quality when compatible.
 
-### Music streaming quality
-
-The desktop app can ask `/v1/play/audio` for a smaller copy of a song: a native
-profile with `hls` false, no fragmented MP4, and `max_kbps` of 320, 256, 192 or
-128. The client setting is per device. The default is the original file.
-
-The server sends the original file when:
-
-- The song is already lossy at or below that bitrate.
-- The profile asks for bit-perfect or exclusive output.
-- The item is an audiobook chapter.
-- The player needs a stream converted for another reason.
-- The copy is not ready within two seconds.
-
-The copy is the whole song as AAC-LC in M4A, with the `moov` box first and no
-edit list. Mono stays mono; more than two channels become stereo. Rates above
-48 kHz become 44.1 or 48 kHz. The reply's `gapless` values are the samples to
-drop from the start and the end of the decoded file. `url` is
-`/v1/playback/{id}/audio.m4a`, which takes the same ticket checks as the
-original file and serves byte ranges. This route is not in the OpenAPI document.
-
-#### Songs that a browser cannot read
-
-A player gets such a copy instead of a refusal when its profile:
-
-- has `hls` false and no fragmented MP4,
-- names its `containers` and `audio_codecs`, with `mp4` and `aac` among them,
-- does not ask for bit-perfect or exclusive output.
-
-A file that the player reads itself comes first, unless the listener picked another. The copy has 320 kbps, or the next step within `max_kbps` and the account's music limit.
-Chapters get one too: the whole file is converted, and `file_position_ms` holds.
-`POST /v1/play/audio/prepare` follows the same rules.
-
-The reply waits until the copy is complete, so seeking works at once. These refusals can follow:
-
-| Code | Status | What the client does |
-| --- | --- | --- |
-| `busy` | 429 | Ask again. After 60 seconds the server stops waiting, but goes on converting. |
-| `too_long_to_convert` | 422 | Give up. The decoded sound would exceed 2 GiB: about 100 minutes in stereo at 48 kHz. |
-| `copy_failed` | 422 | Give up. The file could not be converted. |
-
-#### How copies are kept
-
-Each play also starts the copy of the song that follows. At most two copies are
-encoded at once, and each takes one of the conversion places. Copies are kept in
-`HEYA_DATA_DIR/music-quality`, up to 4 GiB. The least recently used are removed
-first, except copies that a session is reading.
-
-### Quality limits
+## Quality limits
 
 `max_width` and `max_height` describe the display dimensions in pixels for automatic quality.
 Video conversion preserves display aspect ratio and fits the requested dimensions.
@@ -422,19 +343,12 @@ For tone-mapped video at 720p or higher, a one-second initial segment reduces st
 The server retains one media playlist for copy plans and conversions with one viable rendition.
 Rendition rates and `plan.output` describe encoded media. For adaptive HLS, `plan.output` describes the highest rendition.
 
-The native player measures bytes per elapsed second or uses the demuxer's timed input rate.
-The statistics overlay shows this transfer rate separately from the video bitrate and rendition target.
-Transfer speed includes server delays. It cannot establish the maximum network speed.
-The player lowers quality for persistent stalls or a draining buffer with insufficient input.
-An increase requires eight buffered seconds, three samples with headroom and 20 seconds since the last change.
-
-After an interruption the client requests renewal at the last file position.
-It limits automatic recovery to two attempts until playback advances 30 seconds or the file changes.
+After an interruption, renew the session at the last position.
 For a repeated direct playback failure, `decoder_failed: true` on `/renew` requests compatible server conversion for that file.
 The server also accepts it for any plan that copies video.
 An early end preserves the position and does not advance to the next part.
 
-### Who is on screen
+## Who is on screen
 
 `GET /v1/items/{id}/on-screen` says when the cast of a film or an episode is in the picture. `file_id` names the file that plays.
 
@@ -449,7 +363,11 @@ For a show, the server keeps up to 20 sure faces of each person, so that other e
 Animated titles and libraries of the kind `anime` are left out. The library setting `on_screen` turns it off. `state` is then `none` for every title, and what was found comes back with the setting.
 If the file cannot be read or no photo of the cast shows a face, the server tries again at a start three days later.
 
-### Skip markers
+## Skip markers
+
+Heya knows where an intro, a recap, the credits and a preview are, so that a player can offer to skip them. The times come from chapters in the file, from TheIntroDB and AniSkip, and from the sound and the picture of the video. Found times are estimates.
+
+### Markers in a client
 
 Read `markers` from the playback response or each video source on the item.
 Each marker contains `kind`, `start_ms`, `end_ms`, and `origin`.
@@ -459,32 +377,37 @@ The player performs the skip. Credits have no skip preference.
 Offer a skip action only while the position falls inside that interval.
 Seek to `end_ms` so viewers can still watch later scenes.
 
+### Episodes
+
 The server recognizes explicit intro, recap, credit and preview chapters during playback planning and item reads.
 A preview chapter counts only in the second half of the file.
 Credits that only a preview follows are closing credits. Stored credits end where a preview chapter starts.
 Previews come from chapters only. Episode detection finds intros and credits.
 The online services supply intros, credits, recaps and previews.
 An online preview also counts only in the second half of the file.
-Use `make cli ARGS='library markers tv'` to compare episode audio in the library named `tv`.
+Use `heya library markers tv` to compare the sound of the episodes in the library named `tv`.
 The `markers` queue processes one library at a time per worker.
 It compares the beginning and end of episodes with up to two nearby episodes in the same season.
 It skips clips shorter than 90 seconds and files containing several episodes.
 Detected matches supplement named chapters.
 The marker origin is `chapter`, `chromaprint`, `online` or `blackframe`.
 
+### Films
+
 For a movie library the same job reads credits from the picture.
 It looks for the longest nearly black stretch of one minute or more in the last quarter of the file, at most 15 minutes.
 It decodes key frames only.
 It skips files whose chapters name the credits and files with online credits.
 Online credits that arrive later replace the guess.
-Movie libraries are read on request only: `make cli ARGS='library markers movies'`.
+Movie libraries are read on request only: `heya library markers movies`.
 Add `--file <id>` to read one file at once, without the queue.
 Credits over a bright picture are found late or not at all.
-Audio matching is an estimate.
 
-The server can also look markers up at TheIntroDB and AniSkip. New servers start with this on. Servers from before keep their setting.
+### Online services
+
+The server can also look markers up at TheIntroDB and AniSkip. This is on in a new server.
 **These services see the titles and the server's address, but no account.** A run over a library asks for each episode or movie in it, so in time they see the titles of the whole library.
-Turn lookups off in Administration, under Skip intro/credits, or send `{"online_markers":false}` with `PUT /v1/admin/markers`. `GET` reads the setting, and for each library how many videos have times and from where.
+Turn lookups off under **Administration** → **Skip intro/credits**, or send `{"online_markers":false}` with `PUT /v1/admin/markers`. `GET` reads the setting, and for each library how many videos have times and from where.
 
 - **When a file plays:** a lookup holds up playback for at most 0.3 seconds. A late result is kept for the next time.
 - **When a library finds markers:** the job asks for each file whose chapters do not name both intro and credits. Then it makes only what is missing. It does not read a season that has everything.
@@ -495,34 +418,12 @@ Turn lookups off in Administration, under Skip intro/credits, or send `{"online_
 The server keeps results for 30 days, asks again after 7 days when nothing was found, and after an hour when a lookup failed.
 Chapters and local detection take precedence. The server ignores times for a cut of another length.
 
+### Results
+
 Read `marker_processed`, `marker_reused` and `marker_failed` on the job. `marker_online` counts markers from the services, and `marker_detected` those made here.
 The worker caches fingerprints and checks the file stamp before reuse.
 Run detection again after adding episodes, or set [automatic detection](admin.md#automatic-skip-markers) for the library.
 Removing or replacing a reference file invalidates its matches on rescan.
-
-## Dolby Vision profile 5
-
-Profile 5 has no HDR10 or SDR base layer. A plain tone map gives green and purple pictures, so conversion
-has to apply the Dolby Vision data of each frame. Common FFmpeg builds cannot do this.
-Heya uses the `tonemapx` filter of [jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg/releases)
-(GPL version 3), and `tonemap_videotoolbox` on macOS. Heya runs it as a separate program, for these files and for HDR10 on Metal.
-The result is SDR in BT.709, at most 1920 by 1080. HDR players get the same SDR conversion.
-The `native` preset converts profile 5 too, because libmpv draws it with wrong colors in the app.
-
-The server looks for the program in this order:
-
-1. The path in `HEYA_DOVI_FFMPEG`. If set, the server checks no other location.
-2. `ffmpeg` on `PATH`.
-3. `tools/jellyfin-ffmpeg/ffmpeg` under `HEYA_DATA_DIR`.
-4. `/usr/lib/jellyfin-ffmpeg/ffmpeg`, where the Linux packages install it.
-
-To add it on macOS, unpack the `portable_macarm64-gpl` or `portable_mac64-gpl` release into
-`tools/jellyfin-ffmpeg` under `HEYA_DATA_DIR`. The server finds it within a minute.
-
-Preview frames and seek thumbnails use the same program. Without it, profile 5 has wrong colors there.
-Thumbnails that already exist keep their colors until the server makes them again.
-Burning a bitmap subtitle into profile 5 reshapes the full source frame on the processor and can fall
-behind playback.
 
 ## Defaults
 
@@ -532,101 +433,20 @@ A converted or MPEG transport stream segment can use up to 32 MiB. A copied MP4 
 Stopping playback invalidates the ticket and clears that session's cached segments.
 A ticket expires after four hours or when its login ends.
 
-### Device selection
-
-Run `make cli ARGS=hardware` to list FFmpeg candidates.
-The server checks VideoToolbox on macOS, NVIDIA devices, Linux render nodes, and Windows display adapters where available.
-A listing alone cannot confirm that a driver, codec, or filter works.
-
-On the first conversion, Heya times short FFmpeg runs on the requested source.
-Each run converts two seconds. The time counts from when FFmpeg has opened the source, so a slow open does not fail a path.
-For a source on a network share, the server first reads that part of the file once.
-It tests software, same-device processing, mixed software and hardware, and transfers between adapters.
-For compatible PQ sources, Heya can measure hardware tone mapping on a Video Acceleration API (VAAPI) device.
-Quick Sync under Linux uses the same filters and differs only in the encoder.
-It uses OpenCL there when the card's OpenCL driver and `tonemap_opencl` of jellyfin-ffmpeg are present, as in the OpenVINO image.
-Otherwise it uses `tonemap_vaapi`, whose shadows are a little darker.
-On macOS, with [jellyfin-ffmpeg](#dolby-vision-profile-5) installed, the VideoToolbox path for an HDR10 source
-tone maps with Metal. Without the program, that path tone maps on the processor.
-The HDR10 base layer of a Dolby Vision source is tone mapped with OpenCL or on the processor.
-The processor uses `tonemapx` when FFmpeg has it.
-Other routes can use software tone mapping with hardware decoding or encoding.
-VAAPI and Linux Quick Sync devices also place bitmap subtitles. Other devices use software composition, and can still decode and encode.
-Blu-ray subtitles keep their shape when the file leaves out the black bars.
-The measurements include scaling and any required video filters.
-The server can continue a long calibration on later segments.
-Workloads separate the input format, frame rate, filters, audio, output size, target bitrate and transport.
-The process keeps successful measurements for 30 minutes. Failed paths shorten the measurement lifetime to three minutes.
-If all samples fail, measurement resumes after 30 seconds. Hardware cooldowns still apply.
-Device discovery refreshes after five minutes, or 30 seconds for an incomplete listing or a software-only host.
-
-The server uses the path that asks the least of the processor. A path has up to three steps there: decoding, filters and encoding.
-Between equals it prefers CUDA, then Quick Sync, then VA-API, then others, and one device for the whole path.
-The sample must show that a path keeps up: two seconds of video in at most 1.5 seconds, multiplied by one plus the active work on its busiest device.
-A path that does not keep up gives way to the next one. When none does, the fastest is used.
-It tries up to three paths if conversion fails or produces invalid output. The last attempt favors software.
-After two failed paths of one card, its other paths rest too, so the next segment does not wait for them.
-It can try a software segment after a software benchmark times out.
-A failed hardware path enters a three-minute cooldown for that workload. A failed software conversion waits 15 seconds.
-Preview jobs measure decoding separately.
-Processes under the same service account share six video or preview slots in the local user cache.
-File locks protect each slot. Closing a stream or losing its process releases the lock, so stale records carry no load.
-The cache stores device identifiers and expiring failure hashes. It contains no media paths, tickets or login data.
-Use a local cache that supports file locking. With no writable cache, each process uses its own six slots and cooldowns.
-Separate hosts or service accounts have independent capacity. Each process also has four copy, subtitle or keyframe slots.
-
-### Administration
-
-Use `GET /v1/admin/hardware` for local timings and device candidates, shared load and cooldown counts.
-In `benchmarks`, `processor_steps` counts the steps on the processor. `chosen` marks the path of an idle server and says why.
-Its values are `on_card`, `least_processor`, `fastest` and `processor`.
-Quick Sync and VAAPI on one render node share that load.
-Use `GET /v1/admin/playback` for current sessions, playback plans, segment positions, seeks, bytes, errors, decoders, and encoders.
-A song that a client requested with `preload` is listed once the client plays it.
-The server sees that from the client's player reports, or from the first progress of that playback.
-`position_ms` follows the player while it is connected.
-A client that plays a song from its own storage reads nothing, so `delivered_bytes` can stay 0.
-The plan's top-level codec and container names describe the source.
-Use `plan.output` for the delivered format and target rate.
-After a successful retry, the administration plan includes `pipeline_failover` and the session reports the final decoder and encoder.
-For HLS, `last_segment_kbps` measures segment size over media duration, including transport overhead.
-It does not measure network speed.
-Direct reads report bytes in batches.
-A stopped transfer can leave a partial batch unreported.
-Use `DELETE /v1/admin/playback/{id}` to stop a session.
-Clients can still play data they already buffered.
-
 ## Failure modes
 
 A missing grant or expired ticket prevents new reads.
 If the file changed, rescan the library and request a new plan.
 HTTP 422 indicates an invalid profile, invalid stream, unknown duration, unsupported subtitle, or incompatible output.
-Without [an FFmpeg that converts it](#dolby-vision-profile-5), a profile 5 request that needs conversion
+Without [an FFmpeg that converts it](hardware.md#dolby-vision-profile-5), a profile 5 request that needs conversion
 returns HTTP 422 with `dolby_vision_profile_5`.
-Video conversion uses FFmpeg with `libx264` or a working hardware encoder.
-Tone mapping requires FFmpeg with `tonemap` and either `zscale` or color transfer conversion in `scale`.
-DVD and DVB overlays use reference scaling where FFmpeg supports it.
-Bitmap cues that started more than 12 seconds before a segment can disappear after a seek.
-HTTP 503 with `conversion_failed` means the server could not deliver a segment.
-Check the measured routes, installed FFmpeg codecs, device access, and source file.
-
-### Hardware readiness
-
-Driver discovery cannot confirm sustained throughput, HDR color accuracy or recovery from device loss.
-Those results remain unverified on Apple, Intel, AMD and NVIDIA hardware.
-Copied HEVC, AV1, VP9 and HDR playback remain unverified in browsers and the native player.
-Dolby Vision removal and native direct play remain unverified with a Dolby Vision source.
-DVD and DVB timing after a seek also depends on the source's bitmap events and FFmpeg build.
-Preparation reduces server startup work. The native player still opens the next decoder after the switch, so a short gap can remain.
+HTTP 503 with `conversion_failed` means that the server could not deliver a part of the video. See [hardware conversion](hardware.md#failure-modes).
 
 ## Source
 
 - [Decision rules](../src/http/playback/plan.rs)
-- [Device selection](../src/accelerator.rs)
-- [Rendering and cache](../src/http/playback/render.rs)
+- [Conversion and cache](../src/http/playback/render.rs)
 - [Copied MP4 segments](../src/http/playback/mp4.rs)
-- [Next video preparation](../src/http/playback/intent/warm.rs)
-- [Skip marker detection](../src/library/markers/mod.rs)
-- [Generated episode tests](../tests/service/markers.rs)
-- [Playback tests](../tests/playback.py)
-- [Native playback test](../../tests/native_video.py)
+- [Preparation of the next video](../src/http/playback/intent/warm.rs)
+- [Skip markers](../src/library/markers/mod.rs)
+- [Tests](../tests/playback.py)

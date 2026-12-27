@@ -211,7 +211,7 @@ For an album or song, title and artist must agree, or no rule but `only` takes i
 
 ### Let a model look at what is left
 
-This needs the [AI provider](#ai-provider) with its task `tidy` turned on. It suggests matches. It does not rename a file, and it makes up no titles.
+This needs the [AI provider](admin.md#ai-provider) with its task `tidy` turned on. It suggests matches. It does not rename a file, and it makes up no titles.
 
 1. When the run is `found`, send `ask`. `to_ask` says how many titles are still to be looked at, and `asked` how many are done. `asking` is true until it ends.
 2. `stop_asking` ends it. What was suggested stays. It also ends when the administrator who asked turns AI off or is no administrator any more, and after three answers in a row that nobody can use. When it ends before it is done, `asking` is false and `ai_trouble` has the [code](assistant.md#ask-a-question).

@@ -1,12 +1,21 @@
-# User profile
+# Profile API
 
-The profile API stores application preferences and personal library state for the signed-in account. Each device uses its own Heya session. The session API lists and revokes devices for that account.
+The profile holds what belongs to an account: preferences, playlists, lists, loved songs, the queue and the play history. This reference is for client developers.
 
-## Contract
+Send the token of the [sign-in](client.md#sign-in) with each request. The server selects the account from it and shows only titles that the account may see.
 
-Send the session token in the `Authorization: Bearer` header. The server selects the account from the session and checks its library grants.
+## Contents
 
-### Sessions
+- [Sessions](#sessions) and [API tokens](#api-tokens)
+- [Sections](#sections): what the profile holds
+- [Read a section](#reads), [change it](#operations) and [follow changes](#change-feed)
+- Playlists: [pins and covers](#pins-and-covers), [description and tags](#playlist-description-and-tags), [several people](#playlists-for-several-people)
+- History: [progress](#listening-history), [statistics](#play-statistics), [plays](#play-history)
+- [Defaults](#defaults) and [failure modes](#failure-modes)
+
+[ListenBrainz and Last.fm](listening-services.md) and [imports](import.md) have their own pages.
+
+## Sessions
 
 `GET /v1/sessions` returns the account's active sign-ins, newest first. It omits [API tokens](#api-tokens). Each row has the following fields.
 
@@ -27,7 +36,7 @@ Send the session token in the `Authorization: Bearer` header. The server selects
 It ends your other sign-ins. Set `revoke_api_tokens` to `true` to revoke your API tokens too. The default is `false`.
 A wrong `current_password` returns HTTP 403 `wrong_password` and counts like a wrong sign-in. After too many, the request returns HTTP 429 `too_many_attempts`, and so does a sign-in to the account. Your sessions stay signed in. The right password clears the count. The audit list records each wrong password as `account.password_refused`.
 
-### API tokens
+## API tokens
 
 A personal API token lets a script or tool use your account without your password.
 Send it as a bearer token, like a session token. The server stores only its digest.
@@ -70,305 +79,7 @@ A token ends when it expires or when someone revokes it.
 An administrator password reset, role change, account disablement, or account deletion also ends it.
 The `heya user password`, `promote`, and `disable` commands have the same effect.
 
-### ListenBrainz
-
-The server can send your completed songs to your ListenBrainz profile. It sends nothing until you store your user token.
-These requests require a password sign-in.
-
-| Request | Behavior |
-| --- | --- |
-| `GET /v1/account/scrobbling` | Returns `listenbrainz` and `lastfm`, each a connection or `null`, and `lastfm_available` |
-| `PUT /v1/account/scrobbling/listenbrainz` | Checks `token` with ListenBrainz, stores it and returns the connection |
-| `DELETE /v1/account/scrobbling/listenbrainz` | Forgets the token and state. Returns HTTP 204. |
-
-The connection has the following fields.
-
-| Field | Value |
-| --- | --- |
-| `user_name` | ListenBrainz user that owns the token |
-| `since` | UTC timestamp of the connection |
-| `last_sent_at` | UTC timestamp of the last accepted listen, or `null` |
-| `waiting` | Completed songs that are not sent yet |
-| `refused` | `true` when ListenBrainz refuses the token |
-
-The server seals the token and never returns it.
-
-#### What the server sends
-
-The server sends one listen for each completed song. The [listening progress](client.md#listening-progress) rule decides when a song is complete.
-It sends songs that complete after you connect. It never sends earlier history, films, episodes or audiobooks.
-
-| Field | Value |
-| --- | --- |
-| `listened_at` | Time when the song started |
-| `track_name` | Track title |
-| `artist_name` | Track artists, or the album artist when the track has none |
-| `release_name` | Album title |
-| `additional_info.media_player` | `Heya` |
-| `additional_info.duration_ms` | File duration, when known |
-| `additional_info.recording_mbid` | MusicBrainz recording ID, when known |
-| `additional_info.release_mbid` | MusicBrainz release ID, when known |
-| `additional_info.artist_mbids` | MusicBrainz artist IDs, when known |
-
-The server sends nothing else about the song, you or your devices. It does not send device names, library names, file paths, the server address or your user name.
-The request carries your token and the user agent `heya`. ListenBrainz also sees the public network address of the server.
-
-#### Delivery
-
-A worker sends the listens, at most 100 in each request. Playback never waits for ListenBrainz.
-
-- The worker retries after a network error, HTTP 429 or a server error. It follows the `X-RateLimit-Reset-In` header after HTTP 429.
-- ListenBrainz can receive a listen twice. It removes copies with the same time and track.
-- The server drops a listen that ListenBrainz rejects as invalid. It still sends the others.
-- After HTTP 401, the server stops and sets `refused`. Listens wait until you store a new token.
-- A new token of the same ListenBrainz user keeps the waiting listens. A token of another user starts a new connection and drops them, as `DELETE` does.
-
-#### Loved songs
-
-The server sends each loved song as ListenBrainz feedback with score 1. Removing the love sends score 0.
-It does not import loves. It skips a song without a MusicBrainz recording ID, and albums and artists.
-
-A new connection sends loves. A connection made before this feature does not, until the account turns it on.
-Loves made before the connection are not sent.
-
-Turn it on or off with `PATCH /v1/account/scrobbling/listenbrainz`:
-
-```json
-{"loves":false}
-```
-
-The answer is the connection, which includes `loves`. HTTP 409 `not_connected` means that no token is stored.
-
-#### Send songs you already love
-
-A connection sends only later loves. To send the songs that you love now, ask once for each service:
-
-| Request | Result |
-| --- | --- |
-| `POST /v1/account/scrobbling/listenbrainz/loves` | Queues every loved song for ListenBrainz |
-| `POST /v1/account/scrobbling/lastfm/loves` | Queues every loved song for Last.fm |
-
-The request has no body. The server never does this on its own. It answers HTTP 202:
-
-```json
-{"queued":120,"already_waiting":0,"skipped":3}
-```
-
-| Field | Songs |
-| --- | --- |
-| `queued` | Added to the queue by this request |
-| `already_waiting` | Already in the queue. They are not sent twice. |
-| `skipped` | ListenBrainz needs a recording ID, and Last.fm needs an artist and title |
-
-The request includes the loved songs of libraries that you can read. It does not queue albums, artists or removed loves.
-A song that was sent before is sent again. HTTP 409 `not_connected` means that the service is not connected.
-HTTP 409 `loves_off` means that sending loves is off. ListenBrainz sends completed listens after the waiting loves.
-
-### Pins and covers
-
-Pinned playlists come first, in the order that the account chooses. Pinned lists get a [Home row](browse.md#pinned-lists).
-Send these operations to `POST /v1/profile/playlists/ops` or `POST /v1/profile/lists/ops`:
-
-```json
-{"op_id":"<UUIDv7>","op":"pin","id":"playlist-…","before":"playlist-…"}
-{"op_id":"<UUIDv7>","op":"unpin","id":"playlist-…"}
-```
-
-Playlists and lists have separate orders. `pin` also moves a pinned entry. Without `before`, the entry goes last.
-If `before` is no longer pinned, the answer is HTTP 409 `target_changed`.
-
-A list or playlist entry has `pinned`, its place from 0. A playlist entry also has `cover`, the address of its own picture:
-
-```json
-{"name":"Road","count":2,"tracks":["…"],"pinned":0,"cover":"/v1/playlists/playlist-…/cover?v=cac8d36827c4"}
-```
-
-Both fields are absent when they do not apply. A client then draws its own cover.
-
-| Route | Purpose |
-| --- | --- |
-| `POST /v1/playlists/{id}/cover` | Stores the request body as the cover. Returns HTTP 204. |
-| `GET /v1/playlists/{id}/cover?w=480` | Returns a WebP preview |
-| `DELETE /v1/playlists/{id}/cover` | Removes the cover. Returns HTTP 204. |
-
-Only the owner can use these routes. An upload has the same limits as [item artwork](admin.md#item-editing).
-
-### ListenBrainz history import
-
-A connected account can add its past listens to Heya.
-
-| Request | Result |
-| --- | --- |
-| `POST /v1/account/scrobbling/listenbrainz/import` | Starts the import. Returns HTTP 202 and the progress. It also returns the progress if an import runs. |
-| `GET /v1/account/scrobbling/listenbrainz/import` | Returns `import`, or `null` if none started since the server started |
-
-| Field | Content |
-| --- | --- |
-| `state` | `running`, `done` or `failed` |
-| `total` | Listens that ListenBrainz reports, or `null` |
-| `read` | Listens read so far |
-| `added` | Plays added |
-| `already_here` | Listens of songs here that already had a play |
-| `unmatched` | Listens of songs that are not in your libraries |
-| `repeated` | Reports of a listen that another report told of already |
-| `unreadable` | Listens without an artist, a title or a time that can be read |
-| `error` | `token_refused`, `not_connected` or `service_unavailable` |
-
-When the import is done, `read` is the sum of `added`, `already_here`, `unmatched`, `repeated` and `unreadable`.
-
-Two programs can report one listen. Two reports of a song are one listen when the second comes within
-15 seconds of the first, or at about half of the song. The same applies at the end of the song, when
-another song begins there. The first report counts.
-A song that you stop and begin again stays two listens.
-
-The server matches a listen by recording ID. Otherwise it matches artist and title, and the lengths
-must differ by 5 seconds or less when both are known.
-A listen near a play of this server is that play. Near means within the song length plus one minute.
-A listen of a song that is in none of your libraries stays in your history with its names only.
-It becomes a play, with the same ID, when the song arrives. The server looks at songs an hour after
-they are added, and at all songs when your libraries or your age limit change. It does not look again
-at a song that was renamed later. Start the import again for that.
-
-An imported play names its service in `source`. The server never sends it back.
-It raises the play count and the time of the last play.
-To continue after a failure or a restart, start the import again. It adds only what is missing.
-
-### Playlist description and tags
-
-A playlist, smart or not, can have a description and tags. Send them to `POST /v1/profile/playlists/ops`:
-
-```json
-{"op_id":"<UUIDv7>","op":"describe","id":"playlist-…","description":"For long drives","tags":["road","summer"]}
-```
-
-`create` also accepts `description` and `tags`. A field that you leave out stays as it is. `""` or `[]` clears it.
-A description holds at most 2,000 characters. A playlist holds at most 20 tags of at most 40 characters each.
-A tag cannot contain a comma or a control character. The server trims tags and removes repeats without regard to case.
-
-A playlist entry has `description` and `tags` when they are set. `PATCH` changes to the section do not change them.
-[Search](browse.md) finds a playlist by a tag as well as by its name.
-
-### Playlists for several people
-
-The owner of a playlist can add accounts of the server, to listen or also to change it. A smart playlist works as well:
-its rules look in the libraries and at the plays of whoever opens it.
-
-| Request | Effect |
-| --- | --- |
-| `GET /v1/playlists/{id}/people` | Returns `owner`, `mine` and `people` with `id`, `name` and `may_change` |
-| `GET /v1/playlists/{id}/people/found?q=` | The owner finds accounts to add. Accounts that take no [party invitations](rooms.md) are left out. |
-| `PUT /v1/playlists/{id}/people/{account}` | With `{"may_change":true}`, the owner adds an account or sets what it may do |
-| `DELETE /v1/playlists/{id}/people/{account}` | The owner takes an account off, or an account leaves. Returns HTTP 204. |
-
-The playlist then stands in the `playlists` section of each of them, with the same ID. Its entry has `shared`:
-
-```json
-{"owner":{"id":"…","name":"Ann"},"mine":false,"may_change":true,"people":2,"hidden":3,"added":{"<song>":"Ben"}}
-```
-
-`people` counts the accounts besides the owner. `added` names who added a song, when it was not the owner.
-`hidden` counts the songs that this account cannot open. Nobody learns which ones, and a change keeps them.
-
-Whoever may change the playlist adds, removes and sorts songs, and changes its name, cover, description and tags.
-Others get HTTP 403 `playlist_listen_only`. Only the owner adds and removes people, others get HTTP 403 `playlist_not_yours`.
-Each account pins the playlist for itself. `delete` by anyone but the owner only leaves the playlist.
-If the owner deletes it, or the account of the owner is deleted, it is gone for all.
-At most 50 accounts can have a playlist besides its owner. More return HTTP 409 `playlist_full`.
-Only the owner can sync the playlist with another service.
-
-### ListenBrainz playlist sync
-
-A connected account can sync a playlist with ListenBrainz. Sync is off until you link the playlist.
-
-| Request | Behavior |
-| --- | --- |
-| `GET /v1/playlists/{id}/sync` | Returns `{"sync": …}`, or `null` when the playlist is not linked |
-| `PUT /v1/playlists/{id}/sync` | With `{}`, creates a private ListenBrainz playlist. With `{"remote_id":"…"}`, links one that you can edit. Then syncs. |
-| `POST /v1/playlists/{id}/sync` | Syncs now |
-| `DELETE /v1/playlists/{id}/sync` | Stops the sync. Both playlists stay. Returns HTTP 204. |
-| `GET /v1/account/scrobbling/listenbrainz/playlists` | Returns `own` and `generated`, such as Weekly Jams |
-| `POST /v1/account/scrobbling/listenbrainz/playlists` | With `remote_id` and `op_id`, creates a playlist here and returns `playlist_id` |
-
-`{id}` is the playlist UUID without the `playlist-` prefix.
-A listed remote playlist has `remote_id`, `name`, `series`, `date` and `playlist_id`, the playlist here that uses it.
-
-The sync state has the following fields.
-
-| Field | Value |
-| --- | --- |
-| `service` | `listenbrainz` |
-| `mode` | `sync` changes both sides. `follow` only reads ListenBrainz. |
-| `remote_id`, `url` | The ListenBrainz playlist |
-| `synced_at` | UTC timestamp of the last successful sync, or `null` |
-| `error` | Why the last attempt stopped, or `null` |
-| `songs` | Songs of the last sync that are in your libraries |
-| `missing` | Remote songs that are not in your libraries: `recording_mbid`, `title` and `artist` |
-| `not_sent` | Songs without a recording ID. They stay here. |
-
-An import of your own playlist syncs. An import of a generated playlist, or of another listener's, follows it.
-A followed generated playlist moves to each new edition of its `series`. Songs that you add to it stay at the end.
-Other changes to a followed playlist are replaced by the next edition or change.
-
-The server syncs a linked playlist within a minute after a change here, and reads ListenBrainz every 15 minutes.
-It matches a song by recording ID. Otherwise it matches artist and title, as the [history import](#listenbrainz-history-import) does.
-
-#### Changes on both sides
-
-The server keeps the songs of the last sync and compares each side with them.
-
-- Only one side changed: the other side takes the change, including removals and the order.
-- Both sides changed: the result has the songs of both, in the local order. Nothing is removed, so a removed song can come back.
-- A song that your libraries do not have stays in the ListenBrainz playlist.
-- A song without a recording ID stays in the local playlist.
-
-The name and description follow the same rule. When both sides changed, the local value wins.
-A new name from ListenBrainz is not used if another playlist here has it. Tags are not synced.
-
-To change the remote songs, the server adds the new list and then removes the old one. A failure between the two
-leaves repeated songs, never missing ones. The server changes nothing when ListenBrainz returns an empty playlist
-that had songs. It reports `remote_emptied`. Unlink the playlist to keep your copy.
-
-| `error` | Condition |
-| --- | --- |
-| `token_refused` | ListenBrainz does not accept the token |
-| `remote_missing` | The ListenBrainz playlist is gone or hidden |
-| `remote_forbidden` | You cannot edit the ListenBrainz playlist |
-| `remote_emptied` | The ListenBrainz playlist has no songs but had some |
-| `remote_rejected` | ListenBrainz rejects a change |
-| `remote_too_long`, `remote_unreadable` | The playlist has more than 10,000 songs, or a song without a recording ID |
-| `local_changed` | The playlist changed during the sync. The next sync includes the change. |
-| `smart_playlist` | Rules pick the songs, so the playlist cannot sync |
-| `service_unavailable`, `sync_failed` | ListenBrainz or the server did not finish the sync |
-
-Deleting the playlist here does not delete the ListenBrainz playlist. Disconnecting ListenBrainz removes all links.
-
-### Last.fm
-
-An administrator first enters the server's [Last.fm API key](admin.md#lastfm-api-key). `lastfm_available` then is `true`.
-
-| Request | Behavior |
-| --- | --- |
-| `POST /v1/account/scrobbling/lastfm/authorize` | Returns `url` and `token`. Open `url` and allow the server. |
-| `PUT /v1/account/scrobbling/lastfm` | With `{"token":"…"}`, stores the session and returns the connections |
-| `PATCH /v1/account/scrobbling/lastfm` | With `{"loves":false}`, stops sending loves |
-| `POST /v1/account/scrobbling/lastfm/loves` | [Queues the songs that you already love](#send-songs-you-already-love) |
-| `DELETE /v1/account/scrobbling/lastfm` | Forgets the session and state. Returns HTTP 204. |
-| `POST /v1/account/scrobbling/lastfm/import` | Starts the history import. Returns HTTP 202. |
-| `GET /v1/account/scrobbling/lastfm/import` | Returns the import progress |
-
-The `lastfm` connection has the same fields as the ListenBrainz connection.
-Delivery, loved songs and the history import work as they do for ListenBrainz, with these differences.
-
-- A request holds at most 50 listens.
-- A listen carries `artist`, `track`, `timestamp`, `album`, `duration` and the recording `mbid`, and nothing else about you or the song.
-- Last.fm identifies a loved song by artist and title, so a recording ID is not needed.
-- When a song starts, the server also sends it as the current song. A failed call is not repeated.
-- Last.fm removes old listens. A listen that it ignores still counts as sent.
-- There is no playlist sync. The Last.fm API has no playlist methods.
-
-The server seals the session key and never returns it.
-
-### Sections
+## Sections
 
 | Section | Key | Value |
 | --- | --- | --- |
@@ -397,7 +108,7 @@ A profile `subscriptions` entry requires a podcast in the catalog.
 The named list, playlist, and queue edit limit is 500 visible members. The server accepts up to 100 bookmarks per book.
 Named list and playlist IDs accept up to 128 ASCII letters, digits, hyphens, or underscores. The queue index starts at zero.
 
-A thumb on an album or artist covers their songs. See [thumbs on albums and artists](sonic.md#thumbs-on-albums-and-artists). Browse and item responses do not carry reactions. Read them from `GET /v1/profile/reactions`.
+A thumb on an album or artist covers their songs. See [thumbs on albums and artists](mixes.md#thumbs-on-albums-and-artists). Browse and item responses do not carry reactions. Read them from `GET /v1/profile/reactions`.
 
 `saved` accepts movies, series, seasons, TV episodes, artists, books and audiobooks. Send the UUID of the title, also for a season or an episode.
 Named lists accept the same title types as `saved`. Each list keeps its own ordered membership.
@@ -430,7 +141,7 @@ Named lists accept the same title types as `saved`. Each list keeps its own orde
 | `homeRows` | Ordered array of `{"id":"movies","shown":true}` |
 | `equalizer` | `{"on":false,"preset":"Flat","gains":[0,0,0,0,0,0,0,0,0,0]}` |
 
-### Reads
+## Reads
 
 `GET /v1/profile/{section}` returns a page with the section revision.
 
@@ -450,7 +161,7 @@ The server checks current grants on each page. It filters unavailable media, inc
 Their `entries` map each ID on the page to `true`. Use `limit` from 1 to 50. The default is 30.
 To read album and artist card data, send those IDs to `POST /v1/browse/resolve`.
 
-### Operations
+## Operations
 
 Send one edit to `POST /v1/profile/{section}/ops`.
 Use `lists`, `playlists`, `loved`, `loved_albums`, `loved_artists`, or `queue` as the section.
@@ -482,7 +193,7 @@ Send `expected_revision` as a decimal string when a revision guard is required. 
 | `move` | `id`, `item`, optional `before` | Move the member | `item` and any `before` must remain visible members |
 
 A smart playlist or list picks its members on each read. Its `tracks` or `items` stay empty, and its entry carries `rules`.
-A playlist takes [song rules](browse.md#smart-lists). A list takes [rules with `media`](browse.md#smart-lists-of-movies-and-series).
+A playlist takes [song rules](lists.md#smart-lists). A list takes [rules with `media`](lists.md#smart-lists-of-movies-and-series).
 The other kind returns `400 invalid_input`. So does adding, removing or moving a member.
 Read the members with `GET /v1/browse?view=smart&list=<id>`.
 
@@ -538,13 +249,13 @@ For `replace`, `index` refers to the request array before deduplication. Use ind
 Use `album_playback` to set the album playback purpose. The queue entry includes `purpose` when set.
 
 Send catalog IDs in `item`, `items`, and `before`. The server also accepts valid composite references for songs and playable items.
-It returns canonical UUIDs and keeps the first occurrence of each member. For legacy queue duplicates, the selected occurrence takes precedence.
+It returns canonical UUIDs and keeps the first occurrence of each member.
 For audiobook queues and bookmarks, use the chapter's `id`. A standalone chapter uses its file UUID.
 Embedded chapters share a file and each has a separate ID. Use the book UUID as the bookmark's `parent`
 and measure `at` in whole seconds from the chapter start.
 Each operation accepts up to 500 input items. The server checks availability and grants before applying an edit.
 
-#### Chosen files
+### Chosen files
 
 Use `files` to play a chosen [album edition](client.md#album-editions). It is an array of up to 500 file UUIDs.
 Each file must be a playable primary file of a track in the same operation's `items`.
@@ -558,7 +269,9 @@ It wins over the [file picked for the song](client.md#song-files).
 - `insert_next` clears the choice of each item it names, unless `files` gives a new one.
 - `append` keeps the choice of a track that is already queued, unless `files` gives a new one.
 - Other operations keep the choice. Removing a track also removes its choice.
-- The deprecated `PATCH` form sends no files, so a `PATCH` that writes the queue clears every choice.
+- A `PATCH` of the queue clears every choice.
+
+### Answers and retries
 
 The response contains the `section`, the first page in `state`, the `applied_revision` as a decimal string, and the boolean `unchanged`.
 For a named list or playlist, `id` is the affected collection ID. Its current value is in `entry`, or `null` after deletion.
@@ -606,7 +319,7 @@ For a missing collection, add, rename, and delete return `404 not_found`. A move
 Review the returned state before preparing a new request. An add, rename, or create can use the current revision when its intent still applies.
 Review moves and deletions against the new state before trying again. Use a new `op_id` for a revised request.
 
-### Change feed
+## Change feed
 
 Use `GET /v1/profile/changes` to read the account's profile, then send `GET /v1/profile/changes?since=<cursor>` to check for changes.
 Without `since`, the answer holds the first page of every section. With the cursor of an answer, `sections` is empty
@@ -622,7 +335,7 @@ and the cursor is the same while nothing changed. After any change, the answer h
 }
 ```
 
-The `profile` event of [live events](subtitles-and-events.md#live-events) tells a client when to ask.
+The `profile` event of [live events](events.md#live-events) tells a client when to ask.
 Its `sections` object holds one counter for each part of the profile: the sections of the feed, `progress`, `history`,
 `podcasts`, and `radio`. A counter only grows. Read a part again when its counter differs from the one you hold.
 A part that is missing never changed. `edit_revision` is the revision of the account's own edits, the same value as
@@ -641,10 +354,10 @@ For loved sections, `order` contains the IDs on that page and `count` contains t
 
 Keep the cursor after applying the response. Treat it as opaque. It does not expire.
 
-### Legacy updates
+## Change preferences and other keys
 
 `PATCH /v1/profile/{section}` applies up to 100 operations at the supplied revision. It accepts a body of up to 512 KiB.
-Use profile operations for new writes to lists, playlists, loved sections, and the queue. The PATCH form for these sections is deprecated.
+For lists, playlists, loved sections and the queue, use [operations](#operations). `PATCH` still accepts them, but is deprecated there.
 
 ```json
 {
@@ -655,18 +368,84 @@ Use profile operations for new writes to lists, playlists, loved sections, and t
 ```
 
 Supply at least one key in `set` or `remove`. Use each key once. Setting a key replaces its visible value. Updating a named list or playlist preserves members hidden by grants or availability. Removing the list deletes all its members.
-When a legacy update loves several tracks, the new batch appears in key order. Existing tracks keep their places.
 
 The response contains the resulting revision, such as `{"revision":"5"}`. The server applies all operations in one transaction. An edit that leaves the stored values unchanged keeps the same revision. After a conflict, read the section again and apply the user's intended edit to the new state.
 
-### Preferences on multiple devices
+If another device saved first, read the new revision and send only the keys that the person changed.
 
-Read preferences through the change feed. If another device saved first, read the new revision and retry only the keys the user changed.
-After a second conflict, keep the pending edit available. The TV layout stays on the device.
+## Pins and covers
 
-Run `make backend-native-sync` on macOS to test both directions and a client restart against a disposable server.
+Pinned playlists come first, in the order that the account chooses. Pinned lists get a [Home row](browse.md#pinned-lists).
+Send these operations to `POST /v1/profile/playlists/ops` or `POST /v1/profile/lists/ops`:
 
-### Listening history
+```json
+{"op_id":"<UUIDv7>","op":"pin","id":"playlist-…","before":"playlist-…"}
+{"op_id":"<UUIDv7>","op":"unpin","id":"playlist-…"}
+```
+
+Playlists and lists have separate orders. `pin` also moves a pinned entry. Without `before`, the entry goes last.
+If `before` is no longer pinned, the answer is HTTP 409 `target_changed`.
+
+A list or playlist entry has `pinned`, its place from 0. A playlist entry also has `cover`, the address of its own picture:
+
+```json
+{"name":"Road","count":2,"tracks":["…"],"pinned":0,"cover":"/v1/playlists/playlist-…/cover?v=cac8d36827c4"}
+```
+
+Both fields are absent when they do not apply. A client then draws its own cover.
+
+| Route | Purpose |
+| --- | --- |
+| `POST /v1/playlists/{id}/cover` | Stores the request body as the cover. Returns HTTP 204. |
+| `GET /v1/playlists/{id}/cover?w=480` | Returns a WebP preview |
+| `DELETE /v1/playlists/{id}/cover` | Removes the cover. Returns HTTP 204. |
+
+Only the owner can use these routes. An upload has the same limits as [item artwork](matching.md#edit-details-and-pictures).
+
+## Playlist description and tags
+
+A playlist, smart or not, can have a description and tags. Send them to `POST /v1/profile/playlists/ops`:
+
+```json
+{"op_id":"<UUIDv7>","op":"describe","id":"playlist-…","description":"For long drives","tags":["road","summer"]}
+```
+
+`create` also accepts `description` and `tags`. A field that you leave out stays as it is. `""` or `[]` clears it.
+A description holds at most 2,000 characters. A playlist holds at most 20 tags of at most 40 characters each.
+A tag cannot contain a comma or a control character. The server trims tags and removes repeats without regard to case.
+
+A playlist entry has `description` and `tags` when they are set. `PATCH` changes to the section do not change them.
+[Search](browse.md) finds a playlist by a tag as well as by its name.
+
+## Playlists for several people
+
+The owner of a playlist can add accounts of the server, to listen or also to change it. A smart playlist works as well:
+its rules look in the libraries and at the plays of whoever opens it.
+
+| Request | Effect |
+| --- | --- |
+| `GET /v1/playlists/{id}/people` | Returns `owner`, `mine` and `people` with `id`, `name` and `may_change` |
+| `GET /v1/playlists/{id}/people/found?q=` | The owner finds accounts to add. Accounts that take no [party invitations](rooms.md) are left out. |
+| `PUT /v1/playlists/{id}/people/{account}` | With `{"may_change":true}`, the owner adds an account or sets what it may do |
+| `DELETE /v1/playlists/{id}/people/{account}` | The owner takes an account off, or an account leaves. Returns HTTP 204. |
+
+The playlist then stands in the `playlists` section of each of them, with the same ID. Its entry has `shared`:
+
+```json
+{"owner":{"id":"…","name":"Ann"},"mine":false,"may_change":true,"people":2,"hidden":3,"added":{"<song>":"Ben"}}
+```
+
+`people` counts the accounts besides the owner. `added` names who added a song, when it was not the owner.
+`hidden` counts the songs that this account cannot open. Nobody learns which ones, and a change keeps them.
+
+Whoever may change the playlist adds, removes and sorts songs, and changes its name, cover, description and tags.
+Others get HTTP 403 `playlist_listen_only`. Only the owner adds and removes people, others get HTTP 403 `playlist_not_yours`.
+Each account pins the playlist for itself. `delete` by anyone but the owner only leaves the playlist.
+If the owner deletes it, or the account of the owner is deleted, it is gone for all.
+At most 50 accounts can have a playlist besides its owner. More return HTTP 409 `playlist_full`.
+Only the owner can sync the playlist with another service.
+
+## Listening history
 
 `GET /v1/profile/history` returns the latest progress for each visible audio item with a positive position or a finished flag. It orders entries by most recent update.
 
@@ -687,9 +466,9 @@ See [listening progress](client.md#listening-progress) for timing and retry beha
 }
 ```
 
-Send `next` as `before` to read older progress. Positions use milliseconds. Write progress through `PUT /v1/items/{id}/progress`. Each item has one progress record. The TypeScript adapter can poll the first page while the history view is open.
+Send `next` as `before` to read older progress. Positions use milliseconds. Write progress through `PUT /v1/items/{id}/progress`. Each item has one progress record.
 
-### Play statistics
+## Play statistics
 
 `GET /v1/profile/stats` summarizes what the account played.
 Set `days` to a number from 1 to 3650, or omit it for everything. Set `group` to count one kind of title.
@@ -700,7 +479,7 @@ are not in your libraries count too: `plays_outside` says how many. An entry of 
 a library has a null `id`, with `title` and, for an album or a song, `artist_title`.
 Set `part` to `numbers` for all but the sound labels, or to `labels` for those alone.
 
-### Play history
+## Play history
 
 The play history has one entry for each play of the signed-in account.
 
@@ -744,12 +523,12 @@ The following fields appear when they apply.
     "id": "01a29d60-af77-723e-ae89-c43b8f1d42cb",
     "item_id": "01a29578-014f-77c8-beef-3e6f80fb822d",
     "kind": "track",
-    "title": "adore u",
-    "creator": "Fred Again, Obongjayar",
+    "title": "First Song",
+    "creator": "Example Artist, Second Singer",
     "artist_id": "01a29578-014f-77c8-beef-3e118ffcafea",
-    "artist_title": "Fred Again",
+    "artist_title": "Example Artist",
     "album_id": "01a29578-014f-77c8-beef-3e2e7e216ec7",
-    "album_title": "Ten Days",
+    "album_title": "First Album",
     "number": 2,
     "poster": null,
     "backdrop": null,
@@ -769,7 +548,7 @@ The following fields appear when they apply.
 
 The `before` parameter of `DELETE` is a UTC timestamp, not a page cursor.
 
-#### What removal changes
+### What removal changes
 
 - Each removed play with `completed` set to `true` lowers the play count of its title by one.
 - The last played time changes only when a removed play set it.
@@ -794,9 +573,6 @@ A removal raises the profile revision, so the event stream tells other devices.
 | --- | --- |
 | `400 invalid_input` | Invalid key, value, limit, cursor, or operation list |
 | `400 invalid_name` | A collection name is empty, reserved, contains a control character, or exceeds its limit |
-| `400 token_refused` | ListenBrainz or Last.fm does not accept the token |
-| `409 not_configured` | The server has no Last.fm API key |
-| `409 not_connected` | The account is not connected to the service |
 | `401 invalid_session` | Missing, expired, or revoked session |
 | `403 sign_in_required` | An API token made a request that requires a password sign-in |
 | `409 token_limit` | The account already has 50 live API tokens |
@@ -807,26 +583,8 @@ A removal raises the profile revision, so the event stream tells other devices.
 | `409 name_taken` | The account already has a collection with that name in this section |
 | `410 operation_expired` | The operation ID is outside the accepted time window or is not a UUIDv7 |
 | `413` | The request body exceeds 512 KiB |
-| `503 service_unavailable` | ListenBrainz or Last.fm did not answer |
 
 ## Source
 
-Operation and legacy writes use `READ COMMITTED`. They lock the account, the section revision, and the affected grants in that order.
-Media validation reads catalog rows without locking them. Each response checks grants and availability again in its read snapshot.
-
-See [profile routes](../src/http/profile.rs), [database schema](../migrations/0001_heya.sql), and [acceptance tests](../tests/profile.py).
-
-Run these commands from the Heya project root to test against disposable PostgreSQL. Each test starts its own server on loopback.
-
-```sh
-cargo build --locked -p heya
-HEYA_TEST_BACKEND="$PWD/target/debug/heya" python3 -u backend/tests/profile.py
-HEYA_TEST_BACKEND="$PWD/target/debug/heya" python3 -u backend/tests/profile_visibility.py
-```
-
-The tests cover lost responses, simultaneous retries, feed reconnects, sleeping sessions, and cursor renewal.
-They check unshuffle after additions, playback advances, and grant changes across two devices.
-They cover queue selection through grant changes, loved-track ordering, and an exhausted connection pool.
-They verify that logout rejects both routes with `401` and that each account has its own cursor and operation IDs.
-The [visibility tests](../tests/profile_visibility.py) also check delayed publication, embedded chapter bookmarks,
-queue restoration and podcast membership across devices.
+- [Profile routes](../src/http/profile.rs)
+- [Tests](../tests/profile.py) and [visibility tests](../tests/profile_visibility.py)

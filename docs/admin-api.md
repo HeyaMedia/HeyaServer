@@ -344,7 +344,7 @@ A film that was paused for too long ends with `playback_ended` and the reason `p
 | `PUT`, `DELETE /ai/key` | Stores or forgets the key |
 | `GET /ai/models` | The models for each task. `again=true` asks the provider again, at most every ten seconds. |
 | `POST /ai/test` | Asks one short question, with `task`, `model` and `prices` as options. Returns `result` and `cents`. |
-| `GET`, `PUT /translation` | The translators for [lyrics](client.md#translated-lyrics) |
+| `GET`, `PUT /translation` | The translators for [lyrics](lyrics.md#translated-lyrics) |
 | `PUT`, `DELETE /translation/{translator}/key` | The key of one translator |
 | `GET`, `PUT /subtitles` | The account for [subtitles from online](subtitles.md#subtitle-lookup) |
 | `GET /subtitles/account` | Checks that account and its remaining downloads |

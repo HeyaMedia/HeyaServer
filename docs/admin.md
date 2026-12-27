@@ -49,7 +49,7 @@ An administrator has every permission.
 | `may_download` | On | Download files and keep songs on a device. Reading a book is not a download. |
 | `may_edit_metadata` | Off | Correct details and pictures of titles in the libraries of the account |
 | `may_see_activity` | Off | See what plays now from those libraries, and find titles that nobody has started |
-| `may_translate` | On | Have lyrics [translated](client.md#translated-lyrics) |
+| `may_translate` | On | Have lyrics [translated](lyrics.md#translated-lyrics) |
 | `may_fetch_subtitles` | On | Download [subtitles](subtitles.md#subtitle-lookup) |
 | `may_share_playing` | On without an age limit | Show others outside this server what it plays, such as in Discord. The server has no connection to Discord. The client follows this setting. |
 | `may_use_ai` | Off | Use the features that ask an [AI provider](#ai-provider), which cost money |
@@ -260,7 +260,7 @@ Last.fm needs an API key and a secret for each server.
 1. Create an API account at Last.fm.
 2. Enter the key and the secret in the client.
 
-Each person can then [connect a profile](profile.md#lastfm). Without the key, their plays wait.
+Each person can then [connect a profile](listening-services.md#lastfm). Without the key, their plays wait.
 
 ## AI provider
 

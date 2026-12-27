@@ -12,7 +12,7 @@ These rules are for everyone who changes this repository, people and coding agen
 - Make every client for another machine in `src/outbound.rs`, so that `HEYA_OFFLINE` holds.
 - Ask `src/rights.rs` what an account may do.
 - Never change or delete a media file, unless a person asked for that action in Heya.
-- Leave the credentials of metadata providers in Heya Metadata. This server holds only its own token.
+- Leave the credentials of metadata providers in Heya Metadata.
 
 ## API
 

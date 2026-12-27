@@ -1,65 +1,55 @@
-# Heya client API
+# Client API
 
-The client API provides account sessions, library browsing, playback, and reading progress.
-The [local API reference](http://127.0.0.1:3070/docs) lists the request and response types.
+This page is for developers who write a client for Heya Server. It explains how to sign in, find something to play, play it and save the progress.
 
-## Contract
+Related pages: [browse and search](browse.md), [playback in detail](playback.md), [profile, playlists and history](profile.md), [lyrics](lyrics.md), [artwork](artwork.md) and [live events](events.md).
 
-Accounts start without library access.
-Use the command line on the server to create an account and grant access to existing libraries.
-These examples use the local development database after `make backend-fixtures`.
+## Contents
 
-```sh
-make cli ARGS='user add reader'
-make cli ARGS='user grant reader books'
-make cli ARGS='user grant reader movies'
-make cli ARGS='user list'
-```
+- [API reference](#api-reference)
+- [Sign in](#sign-in)
+- [Libraries and items](#libraries-and-items)
+- [Play music and audiobooks](#play-music-and-audiobooks)
+- [Songs for a client without a connection](#keep-songs-on-the-clients-disk)
+- [Play video](#video-playback-intent)
+- [Files and tickets](#files-and-tickets)
+- [Progress and next episode](#progress-and-next-episode)
+- [Defaults](#defaults) and [failure modes](#failure-modes)
 
-For a local desktop connection, choose **Use local server** on the sign-in screen.
-Sign in at `http://127.0.0.1:3070`.
-From fixtures, choose **Settings** → **Server** → **Use server**.
-Browse your shared libraries under **Movies**, **TV**, **Music**, and **Books**.
-TV includes anime libraries. Books includes audiobooks.
-The [playback API](playback.md) supplies the player with a temporary stream URL and skip markers.
+## API reference
 
-The password prompt hides input.
-New passwords must contain 12 to 1024 bytes in UTF-8.
-Each ASCII character takes one byte. Some characters take more than one.
-For automated setup, `user add NAME --password-stdin` reads one line.
-Keep passwords and tokens out of command arguments and logs.
+Each server describes its own API. Open `/docs` on the server, such as `http://127.0.0.1:3070/docs`, for all requests and types. `heya openapi` prints the same contract as JSON.
+
+## Sign in
 
 | Request | Result |
 | --- | --- |
 | `POST /v1/sessions` | Accepts `username`, `password`, and optional `client_name` up to 80 characters. Returns a bearer token. |
-| `GET /v1/sessions/current` | Returns the account ID, username, and `admin` flag. Use this flag to show [server administration](admin.md). |
+| `GET /v1/sessions/current` | Returns the account ID, username, and `admin` flag. |
 | `DELETE /v1/sessions/current` | Ends this session and invalidates its tickets. |
+
+Send the token in the `Authorization: Bearer TOKEN` header of each request. Use HTTPS outside a home network.
+
+An account sees only the libraries that an [administrator](admin.md#accounts) shares with it. Use the `admin` flag to show [server administration](admin-api.md).
+
+A person can also make an [API token](profile.md#api-tokens) for a script.
+
+## Libraries and items
+
+| Request | Result |
+| --- | --- |
 | `GET /v1/libraries` | Lists allowed libraries and the number of root items. |
-| `GET /v1/browse` | Select bounded [shelves, title details or search results](browse.md). |
-| `GET /v1/browse/revision` | Check whether grants or catalog data changed. |
-| `POST /v1/browse/resolve` | Read a queue of up to 100 selected item IDs and their ancestors. |
-| `GET /v1/profile/{section}` | Read [saved account data](profile.md) with its revision. |
-| `PATCH /v1/profile/{section}` | Change selected keys at the supplied revision. |
+| `GET /v1/browse` | Reads [shelves, title details or search results](browse.md). |
+| `GET /v1/browse/revision` | Tells whether grants or catalog data changed. |
+| `POST /v1/browse/resolve` | Reads a queue of up to 100 selected item IDs and their ancestors. |
+| `GET /v1/profile/{section}` | Reads [saved account data](profile.md) with its revision. |
+| `PATCH /v1/profile/{section}` | Changes selected keys at the supplied revision. |
 | `GET /v1/items` | Lists root items. Filters include `library_id`, `parent_id`, `kind`, `q`, and `continuing`. |
 | `GET /v1/items?flat=true` | Pages through all accessible levels and includes compact source information for videos and books. |
 | `GET /v1/items/{id}` | Returns an item, its sources, shared metadata, and local edits. |
 | `GET /v1/items/{id}/artwork/{role}` | Returns a sized, authenticated [WebP preview](artwork.md). |
 | `GET /v1/items/{id}/lyrics` | Reads lyrics for a granted track with `has_lyrics: true`. |
 | `GET /v1/items/{id}/chapters` | Lists available audiobook chapters in playback order, with this account's progress. |
-| `PUT /v1/items/{id}/watched` | Set completion or clear progress on a video, audiobook, or audiobook chapter. |
-| `PUT /v1/items/{id}/continue` | Hide an existing position from Continue with `{"hidden":true}`. Restore it with `{"hidden":false}`. |
-| `PUT /v1/items/{id}/progress` | Stores `position`, `unit`, and `finished` for the current user. |
-| `POST /v1/play` | Start a video from a catalog item and the player's capabilities. |
-| `POST /v1/play/audio` | Start or preload a track or audiobook chapter. Send `preload: true` for a song that starts later: the server then waits up to 5 seconds for its volume instead of 0.3. |
-| `POST /v1/songs/analyze` | Send up to 20 songs that are about to play, as `{items: [{id, file_id?}]}` in playing order. The answer gives `loudness` and `audible` as they are known, and `pending` for songs with more to come. The event `song_measured` on `/v1/events/ws` names `item_id` and `file_id`. A new loudness applies from the next start of a song. |
-| `POST /v1/play/audio/order` | Read the current member and neighbors without a ticket. |
-| `GET /v1/languages` | List audio and subtitle preference choices. |
-| `POST /v1/play/{id}/next` | Open the next part or episode in the current playback session. |
-| `POST /v1/play/{id}/tracks` | Select audio or subtitles while playing. |
-| `POST /v1/play/{id}/renew` | Replace a playback session before its ticket expires. |
-| `POST /v1/files/{id}/ticket` | Issues a temporary relative URL for one source. |
-| `GET /v1/files/{id}/artwork` | Reads a granted artwork file with a valid JPEG, PNG, GIF or WebP signature. |
-| `GET /v1/files/{id}/content` | Returns the original file. Supports `HEAD` and one byte range. |
 
 List and detail results include the latest local metadata snapshot's display fields when available.
 Local title, description and genre edits take precedence.
@@ -67,7 +57,8 @@ Local title, description and genre edits take precedence.
 `progress_at` records when this account last saved progress.
 The `continue_hidden` flag affects the account's Continue shelf. It preserves the saved position, timestamp and completion state.
 Use a local movie, series, episode, book or audiobook ID to hide or restore a shelf entry.
-Browsing does not submit new metadata requests.
+
+### Tags and quality of a song
 
 For a track, read `sources[].probe.music` from the item detail response.
 Each key in `tags` has an array of text values, including repeated credits.
@@ -83,88 +74,11 @@ For example, `FLAC 24/96` means 24 bits per sample at 96 kHz. `MP3 320` means 32
 An album shows its best available file. Use each track's own label in track lists.
 On a track, the server puts the preferred source first. A player can still require a different compatible format.
 
-For lyrics, place a UTF-8 `.lrc` file beside the audio file with the same base name.
-Without that file, the server reads embedded text lyrics from the audio file on demand.
-The lyrics endpoint checks the library grant and file identity. Item details omit the lyrics text.
-Run a library scan. Heya accepts files up to 256 KiB and returns up to 4,096 lines.
-Each line has `text` and `at_ms`. Plain lyrics have a null time.
-The server applies the LRC offset, expands repeated timestamps and orders the lines.
-After a file change, HTTP 409 indicates that the library needs another scan.
-
-### Lyrics from online
-
-Heya can ask [Unison](https://unison.betterlyrics.org) and [LRCLIB](https://lrclib.net) for lyrics.
-It asks only when somebody opens the lyrics of a song, and only when the library's metadata lookup setting is on.
-A service learns the artist, title, album, length and ISRC of the song. It learns nothing about the server or the listener.
-The server keeps the answer in its database. It never writes to a library folder.
-
-What shows first:
-
-1. What the account chose for this song
-2. Online lyrics with a time for each word, if the song's own lyrics have none
-3. The song's own lyrics: the file beside it, then the ones inside it
-4. The online lyrics with the best timing
-
-An administrator chooses the services, their order and whether rule 2 applies at `/v1/admin/lyrics`.
-
-Read the lyrics at `GET /v1/items/{id}/lyrics/sheet`. Add `?others=true` to ask the services even if the song has its own lyrics.
-Change the choice at `PUT /v1/items/{id}/lyrics/choice` with `show`, `hide`, `shift_ms` or `reset`.
-Add `?romanize=true` to either route for Japanese lines in Latin letters.
-Show the `credit` with its links below the last line. The licence of Unison requires it.
-Show the text as plain text, never as markup.
-
-`GET /v1/items/{id}/lyrics` gives only the lines. Its last line holds the credit, if a service asks for one.
-Its `lyrics-source` header is `sidecar`, `embedded`, `catalog`, `unison`, `lrclib` or `none`.
-
-| Answer | Meaning |
-| --- | --- |
-| `missing` or `[]` | No service has the song. The server asks again after 14 days, or when the tags or the length change. |
-| `pending` is `true` | The server still asks. Better lyrics can be there after two seconds. |
-| 503 `lyrics_pending` | The same, and the song has nothing to show yet. |
-| 503 `lyrics_unavailable` | A service did not answer, and nothing else is there. |
-
-Lyrics that were found are checked again after 30 days.
-
-### Japanese lyrics in Latin letters
-
-`language` on the sheet is `ja` when the lyrics have kana, and `ko` when they have Korean letters.
-With `?romanize=true`, Japanese lines and the voices behind them have `romanized`:
-
-| Field | Content |
-| --- | --- |
-| `text` | The line in Latin letters, such as `ugokenaku natte` |
-| `words` | One entry for each entry in `words` of the line, with the same times. An entry can be empty when the one before it has the reading of both. |
-
-If the lyrics bring their own spelling, that one is used. Otherwise the server makes it with a dictionary. Nothing is sent to a service.
-The first use downloads the dictionary (11 MB) from GitHub into `models/lyrics` in the data directory. Until it is there, `pending` is `true` and `romanized` is missing.
-If the download fails, the server tries again after ten minutes.
-Readings in songs are often special, so some words are wrong.
-`has_lyrics` is also `true` for a track that the server can still look up.
-
-### Translated lyrics
-
-With `?translate=en`, each line of the sheet has `translation` in that language. Use a code such as `en`, `da` or `pt-BR`.
-
-1. A translation that comes with the lyrics is used first.
-2. Otherwise the server uses one that it made before.
-3. Otherwise it asks a translator, DeepL or Google. The translator gets the lines of the song, but no title, account or server name.
-
-A line has no `translation` if it has no words or is the same in both languages.
-
-| Field | Meaning |
-| --- | --- |
-| `translation` | Who made it, in `maker` and `name`. Show the name with the lines |
-| `translators` | The translators that this account can use now |
-| `untranslated` | Why there is none: `same_language`, `limit`, `not_allowed` or `unavailable` |
-| `pending` | `true` while the translator works. Ask again after two seconds |
-
-An administrator stores the keys and limits at `/v1/admin/translation`. Without a key, nothing is sent.
-Each translator gets at most 450,000 characters in a month, and each account can use 20,000 in a day. Both can be changed.
-The keys are stored encrypted. The server never returns them.
+### Pictures, titles and lengths
 
 `artwork` maps each role of an item, such as `poster` or `backdrop`, to a sized address on your Heya server.
 An answer never names a provider's address. A role without a picture is absent.
-Send your session header with the address. See [artwork previews](artwork.md) for widths and caching.
+Send the token with the address. [Artwork](artwork.md) lists the widths.
 
 List and detail results include `parent_title` and the episode field `series_title` when available.
 Episodes include `absolute_number`, their position across all regular seasons, when one is known.
@@ -173,95 +87,35 @@ The `playable` field indicates that the server found a source that passed inspec
 Use the playback plan to check compatibility with a specific player.
 Album lists for an artist put the latest year first. Tracks follow disc and track numbers.
 
-Send the session token in the `Authorization: Bearer TOKEN` header.
-A player that cannot send headers can use a file ticket instead.
-Resolve the returned URL against the server origin.
-Pass the complete URL to the player or reader.
-Treat that URL as a secret.
-
-### Keep songs on the client's disk
-
-`POST /v1/play/audio/prepare` describes up to 20 songs without opening a playback session.
-It answers with the levels that are stored and measures nothing. Send the songs to `POST /v1/songs/analyze` to have them measured.
-Send `items`, each with `item_id` and optionally the chosen `file_id` and `album: true`, and the same `profile` as for `POST /v1/play/audio`.
-
-Each entry in `items` has a `status`:
-
-| Status | Meaning |
-| --- | --- |
-| `ready` | Download `url` with the account token. `version`, `size_bytes`, `kbps`, `duration_ms`, `loudness`, `gapless` and `audible` describe it |
-| `preparing` | A smaller copy is being made. Ask again in a few seconds |
-| `unavailable` | See `code`. `needs_conversion` means that this device cannot play the file as it is |
-
-Both kinds of `url` answer range requests and send `ETag`, which is `"` + `version` + `"`.
-To continue a download, send `Range` with `If-Range`. If the file changed, the answer is 200 with the whole new file.
-
-The server chooses the file as for playback. It makes one smaller copy at a time for these requests.
-It can remove an old copy to save space. Ask to prepare it again when its address answers 404.
-
-### Plays reported later
-
-`PUT /v1/listens` takes up to 100 plays of songs as `listens`. Send it for plays made while the server did not answer, or for every play.
-
-| Field | Meaning |
-| --- | --- |
-| `id` | A UUIDv7 that the client makes for the play. Sending it again changes nothing |
-| `item_id`, `file_id` | The song and the file that was played |
-| `started_at`, `observed_at` | When the play began, and when the values below were true |
-| `position_ms`, `listened_ms`, `finished` | The position, the time really played without pauses and seeks, and whether it ended |
-
-The response has one entry in `results` for each play: `id`, `accepted` and, when refused, `code`.
-Remove accepted plays. `not_found`, `too_old`, `invalid` and `conflict` stay refused. Send `in_future` again after the client's clock is right.
-
-The server counts at most the time between `started_at` and `observed_at`, and at most the length of the file.
-A song counts as played once, after half its length or four minutes. Plays under five seconds keep no history.
-The server accepts plays that started in the last 30 days, and a clock that is up to five minutes ahead.
-An older play doesn't change a newer position.
-Don't also send `playback_id` with the progress of a song that you report here, or one play counts twice.
-
-### Waveform for the seek bar
-
-`POST /v1/play/audio` states where a track is audible in `audible.start_ms` and
-`audible.end_ms`, for a player that crossfades. The end is the last part within
-34 dB of the loudest part. Neither value leaves out more than 15 seconds. The
-values come from sonic analysis, or else from a stored waveform. A value is null
-when neither has read that part, and for audiobook chapters.
-
-`GET /v1/items/{id}/waveform` returns the loudness shape of a track.
-
-| Field | Content |
-| --- | --- |
-| `ready` | `false` while the server reads the song |
-| `peaks` | Values from 0 to 255, from start to end. The loudest is 255. |
-
-The array has up to 256 values from sonic analysis, or up to 800 values that the server computes.
-Draw it to the width of the bar. HTTP 202 has `ready: false` and `Retry-After: 2`; ask again.
-The server computes one song at a time and keeps the result in `HEYA_DATA_DIR/waveforms`.
-HTTP 404 `no_waveform` means the song did not decode. The server tries again after ten minutes.
-
-### Browse and play
+### Find what to play
 
 Use the [video detail response](browse.md#video-details) for the Play button, ordered sections and episode navigation.
 Use `parent_id` for children of a series, season, artist, or album.
 Use `q` for a title or creator search across accessible levels.
 Use `continuing=true` to resume unfinished items, most recent first.
 
-For playback, send the item and device capabilities to the server.
-For a file download, use the source ID for ticket and content requests.
 A multipart film or audiobook can have several sources in position order.
 The `probe` field contains [inspection results](library.md#media-inspection).
 For books, open `item.reader.file_id` using `item.reader.format` (`epub`, `cbz`, or `pdf`).
 Browse and detail responses select the first inspected, unencrypted, supported source up to 256 MiB in source order.
-If `reader` is absent, the native app cannot open any of the sources. The client can still show the book details.
-For video, use `probe.format`, `probe.streams`, and `probe.chapters` to inspect the actual container and tracks.
-Use the content route for the original bytes.
-Use the [playback API](playback.md) to plan playback, request converted streams, display previews, and close playback sessions.
+If `reader` is absent, the server found no file that a reader can open. The client can still show the book details.
 
 For an analyzed track, `GET /v1/items/{id}/sonic` returns the waveform, features, and predicted styles.
 For a track, album, or artist, `GET /v1/items/{id}/similar` returns ranked matches from accessible libraries.
 See [sonic analysis](sonic.md) for coverage and scoring.
 
-### Music and audiobook playback
+## Play music and audiobooks
+
+| Request | Result |
+| --- | --- |
+| `POST /v1/play` | Start a video from a catalog item and the player's capabilities. |
+| `POST /v1/play/audio` | Start or preload a track or audiobook chapter. Send `preload: true` for a song that starts later: the server then waits up to 5 seconds for its volume instead of 0.3. |
+| `POST /v1/songs/analyze` | Send up to 20 songs that are about to play, as `{items: [{id, file_id?}]}` in playing order. The answer gives `loudness` and `audible` as they are known, and `pending` for songs with more to come. The event `song_measured` on `/v1/events/ws` names `item_id` and `file_id`. A new loudness applies from the next start of a song. |
+| `POST /v1/play/audio/order` | Read the current member and neighbors without a ticket. |
+| `GET /v1/languages` | List audio and subtitle preference choices. |
+| `POST /v1/play/{id}/next` | Open the next part or episode in the current playback session. |
+| `POST /v1/play/{id}/tracks` | Select audio or subtitles while playing. |
+| `POST /v1/play/{id}/renew` | Replace a playback session before its ticket expires. |
 
 Send `POST /v1/play/audio` with the signed-in session.
 Use `start` to play from the beginning or `resume` to use the account's saved position.
@@ -301,7 +155,7 @@ Each successful request creates a four-hour ticket. Preloading leaves the queue 
 Keep the current ticket until its deck stops playing.
 Wait for its final progress write before you send `DELETE /v1/playback/{id}`.
 
-#### Album editions
+### Album editions
 
 `music.editions` on an album lists each edition with its `tracks`, as `track_id` and `file_id` pairs.
 To play an edition, send its `file_id` values as `files` in a [queue operation](profile.md#chosen-files).
@@ -316,7 +170,7 @@ Between equal files, the edition with `preferred` set to true wins.
 
 Loudness and gapless data describe the file in `file_id`.
 
-#### Song files
+### Song files
 
 A song can have several files: different formats, album editions or libraries.
 Each account can pick the file that plays.
@@ -346,7 +200,7 @@ If the picked file is gone or cannot play, the server plays the default.
 An unknown or inaccessible track returns `404` with `not_found`.
 A file that is not in the list returns `400` with `invalid_input`.
 
-#### Audio quality
+### Audio quality
 
 Declare supported containers, codecs, channels, `max_sample_rate` in hertz and `max_bit_depth` in bits.
 Use `max_opus_channels` for a separate Opus decoder limit.
@@ -366,7 +220,7 @@ If normalization is enabled, apply `loudness.gain_db` once. A null value means n
 The `gapless` object reports source delay and padding in samples. Unknown values are null.
 If the decoder trims samples, do not trim them again.
 
-#### Listening progress
+### Listening progress
 
 For a track, send `PUT /v1/items/{id}/progress` with `unit` set to `ms`, `position`, `finished` and these fields.
 
@@ -383,7 +237,67 @@ Track items and `GET /v1/profile/history` include `play_count` and the most rece
 Position-only writes keep their previous behavior and add no plays.
 For a book, use [audiobook chapter progress](#audiobook-chapters-and-progress).
 
-### Video playback intent
+### Waveform for the seek bar
+
+`POST /v1/play/audio` states where a track is audible in `audible.start_ms` and
+`audible.end_ms`, for a player that crossfades. The end is the last part within
+34 dB of the loudest part. Neither value leaves out more than 15 seconds. The
+values come from sonic analysis, or else from a stored waveform. A value is null
+when neither has read that part, and for audiobook chapters.
+
+`GET /v1/items/{id}/waveform` returns the loudness shape of a track.
+
+| Field | Content |
+| --- | --- |
+| `ready` | `false` while the server reads the song |
+| `peaks` | Values from 0 to 255, from start to end. The loudest is 255. |
+
+The array has up to 256 values from sonic analysis, or up to 800 values that the server computes.
+Draw it to the width of the bar. HTTP 202 has `ready: false` and `Retry-After: 2`; ask again.
+The server computes one song at a time and keeps the result in `HEYA_DATA_DIR/waveforms`.
+HTTP 404 `no_waveform` means the song did not decode. The server tries again after ten minutes.
+
+## Keep songs on the client's disk
+
+`POST /v1/play/audio/prepare` describes up to 20 songs without opening a playback session.
+It answers with the levels that are stored and measures nothing. Send the songs to `POST /v1/songs/analyze` to have them measured.
+Send `items`, each with `item_id` and optionally the chosen `file_id` and `album: true`, and the same `profile` as for `POST /v1/play/audio`.
+
+Each entry in `items` has a `status`:
+
+| Status | Meaning |
+| --- | --- |
+| `ready` | Download `url` with the account token. `version`, `size_bytes`, `kbps`, `duration_ms`, `loudness`, `gapless` and `audible` describe it |
+| `preparing` | A smaller copy is being made. Ask again in a few seconds |
+| `unavailable` | See `code`. `needs_conversion` means that this device cannot play the file as it is |
+
+Both kinds of `url` answer range requests and send `ETag`, which is `"` + `version` + `"`.
+To continue a download, send `Range` with `If-Range`. If the file changed, the answer is 200 with the whole new file.
+
+The server chooses the file as for playback. It makes one smaller copy at a time for these requests.
+It can remove an old copy to save space. Ask to prepare it again when its address answers 404.
+
+### Plays reported later
+
+`PUT /v1/listens` takes up to 100 plays of songs as `listens`. Send it for plays made while the server did not answer, or for every play.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | A UUIDv7 that the client makes for the play. Sending it again changes nothing |
+| `item_id`, `file_id` | The song and the file that was played |
+| `started_at`, `observed_at` | When the play began, and when the values below were true |
+| `position_ms`, `listened_ms`, `finished` | The position, the time really played without pauses and seeks, and whether it ended |
+
+The response has one entry in `results` for each play: `id`, `accepted` and, when refused, `code`.
+Remove accepted plays. `not_found`, `too_old`, `invalid` and `conflict` stay refused. Send `in_future` again after the client's clock is right.
+
+The server counts at most the time between `started_at` and `observed_at`, and at most the length of the file.
+A song counts as played once, after half its length or four minutes. Plays under five seconds keep no history.
+The server accepts plays that started in the last 30 days, and a clock that is up to five minutes ahead.
+An older play does not change a newer position.
+Do not also send `playback_id` with the progress of a song that you report here, or one play counts twice.
+
+## Video playback intent
 
 Send the catalog selection to `POST /v1/play` with the signed-in session.
 Use the selected episode as `item` for a specific episode. Omit `context` for a movie.
@@ -428,7 +342,7 @@ The response is HTTP 201. Use these fields on the current player.
 | `previous` | Display record of the previous episode. Absent at the start of the sequence and for a movie |
 
 Use `GET /v1/languages` for the settings menu. Store language codes in `audioLanguage` and `subtitles`.
-Previous display names remain valid. Embedded track IDs are FFprobe stream indices.
+Embedded track IDs are FFprobe stream indices.
 For direct playback, apply changes to `plan.audio` and `plan.subtitle` in the player.
 When the server supplies a separate `subtitle_url`, use the format in `playback.plan.subtitle_delivery`.
 The default is `webvtt`. A `cues` response uses JSON and absolute file times.
@@ -457,8 +371,8 @@ Use the playback session ID in these routes. An accepted transition or renewal r
 | `POST /v1/play/{id}/tracks` with `{"audio_track":1,"subtitle_track":-1,"part_position_ms":12000}` | HTTP 200 with `reused`, `plan`, `audio_tracks`, `subtitle_tracks`, `languages`, `summary` and `replacement`. Keep the old URL when `reused` is true. Otherwise open the new play response in `replacement`. |
 
 Send `playback_id`, `file_id`, `observed_at`, `unit: "ms"` and the file-relative `position`
-to the existing item progress route. The server checks the login, converts to whole-work progress and determines completion.
-Keep the existing playback heartbeat and DELETE routes. Never save a playback URL in the profile.
+to `PUT /v1/items/{id}/progress`. The server checks the login, converts to whole-work progress and determines completion.
+Never save a playback URL in the profile.
 An expired or closed session must not create another ticket. If renewal fails, start again with `resume`.
 Unavailable or ungranted IDs return 404. A changed file returns 409 with `rescan_required`.
 When an automatic transition returns 409, check for `autoplay_disabled`, `confirmation_required`,
@@ -468,7 +382,7 @@ An unsupported profile or source returns 422. For example, `no_compatible_output
 requested capabilities cannot play this source. If conversion requires a missing FFmpeg executable,
 the server returns 503 with `transcoder_unavailable`. Direct playback can still work.
 
-#### Episode order
+### Episode order
 
 A series plays by season and episode number. A `random` request shuffles that list instead.
 The server returns the seed of the order in `context.shuffle`, an unsigned 32-bit number.
@@ -484,7 +398,29 @@ A file with several episodes plays once, under its first episode.
 A series leaves out season zero when a regular season has episodes. A season context on season zero shuffles the specials.
 An episode that a later scan adds can fall before the current position. It then waits for a new order.
 
-### Progress and next episode
+## Files and tickets
+
+| Request | Result |
+| --- | --- |
+| `POST /v1/files/{id}/ticket` | Issues a temporary relative URL for one source. |
+| `GET /v1/files/{id}/artwork` | Reads a granted artwork file with a valid JPEG, PNG, GIF or WebP signature. |
+| `GET /v1/files/{id}/content` | Returns the original file. Supports `HEAD` and one byte range. |
+
+A player that cannot send headers can use a ticket.
+
+1. Ask for the ticket.
+2. Resolve the returned address against the address of the server.
+3. Give the complete address to the player.
+
+Treat that address as a secret, and do not store it.
+
+## Progress and next episode
+
+| Request | Result |
+| --- | --- |
+| `PUT /v1/items/{id}/watched` | Set completion or clear progress on a video, audiobook, or audiobook chapter. |
+| `PUT /v1/items/{id}/continue` | Hide an existing position from Continue with `{"hidden":true}`. Restore it with `{"hidden":false}`. |
+| `PUT /v1/items/{id}/progress` | Stores `position`, `unit`, and `finished` for the current user. |
 
 Use `watch_state` for the label and `progress_fraction` for the bar.
 A fraction ranges from 0 to 1. A null fraction means the total is unknown.
@@ -546,7 +482,7 @@ Use the audiobook ID in the progress path and send the chapter ID in the body.
 For example, send `{"chapter_id":"<UUID>","unit":"ms","position":14000,"finished":false}`.
 Send `observed_at` on delayed observations and keep it when retrying.
 The server keeps the chapter and the position in it. When a chapter becomes shorter, the position moves to its end.
-Older clients can omit the chapter ID to send a book-wide offset or mark the book complete.
+Without a chapter ID, the position counts from the start of the book.
 
 Browse, item detail, and progress responses include `next` when the audiobook has a playable chapter.
 Its fields include `id`, `file_id`, `kind: "chapter"`, `title`, `position`, `unit`, `number`, `start_ms`, and `duration_ms`.
@@ -581,38 +517,34 @@ A partial position in the first section qualifies for Continue and the in-progre
 
 For PDF and CBZ, send `unit: "page"` and a one-based page number. Use zero for an unopened file.
 Omit `locator` for these formats. The server uses the page count to calculate the total progress.
-The server still accepts legacy character positions without a locator.
 Set `finished: true` to remove a completed book from Continue.
-
 
 ## Defaults
 
 The local server listens on `127.0.0.1:3070`.
-Use HTTPS before sending credentials across a network.
 Sessions expire after 30 days.
 Tickets expire after four hours or when the session ends, whichever comes first.
 Item lists default to 50 results and accept `limit` up to 200 and a zero-based `offset`.
 
 ## Failure modes
 
-An incorrect sign-in returns HTTP 401 with `invalid_credentials`.
-An expired session returns HTTP 401 with `invalid_session`.
-If sign-in returns HTTP 429 with `busy`, retry after a short delay.
-An inaccessible item or file returns HTTP 404.
-An invalid reading unit, page number, or EPUB locator returns HTTP 400.
-A changed file returns HTTP 409 until a successful rescan.
-An invalid range returns HTTP 416.
-Request a new ticket when a player needs to reopen an expired URL.
+| Status | Code or cause | What to do |
+| --- | --- | --- |
+| 400 | An invalid reading unit, page number or EPUB locator | Correct the request. |
+| 401 | `invalid_credentials` | Ask for the name and password again. |
+| 401 | `invalid_session` | Sign in again. |
+| 404 | The item or file does not exist, or the account cannot see it | Read the list again. |
+| 409 | The file changed | Wait for the next scan. |
+| 416 | An invalid range | Correct the range. |
+| 429 | `busy` during sign-in | Try again after a short time. |
 
-Use `heya user revoke NAME LIBRARY` to remove a grant and invalidate existing tickets for that library.
-Use `heya user disable NAME` to revoke all sessions and prevent sign-in.
-These controls apply to subsequent requests.
-They cannot recall bytes already delivered to a client.
+When an address of a ticket has expired, ask for a new ticket.
+
+An administrator can take back access to a library or disable an account at any time. The next request then fails.
 
 ## Source
 
-- [Account commands](../src/account.rs)
 - [Session and catalog routes](../src/http/client.rs)
-- [Audiobook chapter and reader progress](../src/http/client/reading.rs)
+- [Audiobook chapters and reader progress](../src/http/client/reading.rs)
 - [File delivery](../src/http/files.rs)
-- [Integration tests](../tests/service/client.rs)
+- [Tests](../tests/service/client.rs)
