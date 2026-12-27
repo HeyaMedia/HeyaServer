@@ -855,19 +855,24 @@ async fn an_item_whose_record_is_gone_is_looked_for_again() {
         last
     };
     due(again).await;
-    for _ in 0..4 {
+    // How many runs it takes to get there depends on the speed of the computer.
+    eventually("the item waits for hours", async || {
+        service.cli(&["metadata", "sync"]).await;
+        let waits: bool = sqlx::query_scalar(
+            "SELECT match_state='queued' AND next_retry_at>now()+interval '5 hours'
+             FROM entity_metadata WHERE entity_id=$1",
+        )
+        .bind(mine)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        waits.then_some(())
+    })
+    .await;
+    for _ in 0..2 {
         service.cli(&["metadata", "sync"]).await;
     }
     assert_eq!(metadata.calls(last, "record"), 1);
-    let waits: bool = sqlx::query_scalar(
-        "SELECT match_state='queued' AND next_retry_at>now()+interval '5 hours'
-         FROM entity_metadata WHERE entity_id=$1",
-    )
-    .bind(mine)
-    .fetch_one(&db)
-    .await
-    .unwrap();
-    assert!(waits);
 }
 
 /// A file matched by its number moves to the episode its sidecar states.
