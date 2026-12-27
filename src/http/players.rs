@@ -23,7 +23,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use super::{
-    ApiError, Problem,
+    ApiError, Problem, cast,
     client::{Identity, Session, hidden, protected},
 };
 
@@ -48,6 +48,16 @@ pub(super) struct Playing {
 }
 
 impl Playing {
+    fn idle() -> Self {
+        Self {
+            item: None,
+            position_ms: 0,
+            duration_ms: None,
+            paused: false,
+            volume: 1.0,
+        }
+    }
+
     fn sounds(&self) -> bool {
         self.item.is_some() && !self.paused
     }
@@ -57,9 +67,19 @@ struct Player {
     name: Option<String>,
     playing: Playing,
     at: Instant,
+    /// Set for a device that the server steers. It has no WebSocket.
+    device: Option<cast::Device>,
 }
 
 impl Player {
+    /// A device stays while an app sees it or something plays there.
+    fn live(&self) -> bool {
+        match &self.device {
+            Some(device) => self.playing.item.is_some() || device.seen(),
+            None => self.at.elapsed() < STALE,
+        }
+    }
+
     fn now(&self) -> Playing {
         let mut playing = self.playing.clone();
         if playing.sounds() {
@@ -154,7 +174,7 @@ pub(super) fn expire(account: Uuid) {
         return;
     };
     let before = entry.len();
-    entry.retain(|_, player| player.at.elapsed() < STALE);
+    entry.retain(|_, player| player.live());
     if entry.len() != before {
         changed(account);
     }
@@ -165,7 +185,7 @@ fn connected(account: Uuid, session: Uuid) -> Option<Playing> {
     accounts()
         .get(&account)?
         .get(&session)
-        .filter(|player| player.at.elapsed() < STALE)
+        .filter(|player| player.live())
         .map(|player| player.playing.clone())
 }
 
@@ -180,7 +200,7 @@ pub(super) fn place(account: Uuid, session: Uuid) -> Option<(Uuid, u64)> {
     let player = accounts
         .get(&account)?
         .get(&session)
-        .filter(|player| player.at.elapsed() < STALE)?;
+        .filter(|player| player.live())?;
     let now = player.now();
     Some((now.item?, now.position_ms))
 }
@@ -196,11 +216,109 @@ pub(super) fn resting(account: Uuid) -> bool {
     accounts().get(&account).is_some_and(|players| {
         let mut live = players
             .values()
-            .filter(|player| player.at.elapsed() < STALE)
+            .filter(|player| player.live())
+            // A silent device says nothing about the apps.
+            .filter(|player| player.device.is_none() || player.playing.item.is_some())
             .peekable();
         live.peek().is_some()
             && live.all(|player| player.playing.item.is_none() || player.playing.paused)
     })
+}
+
+/// The app of `session` sees these devices now, and no others.
+pub(super) fn nearby(account: Uuid, session: Uuid, found: Vec<cast::Device>) {
+    let mut accounts = accounts();
+    let players = accounts.entry(account).or_default();
+    let mut news = false;
+    for player in players.values_mut() {
+        if let Some(device) = &mut player.device {
+            device.unseen_by(session);
+        }
+    }
+    for mut device in found {
+        let id = device.player(account);
+        device.seen_by(session);
+        let player = players.entry(id).or_insert_with(|| {
+            news = true;
+            Player {
+                name: None,
+                playing: Playing::idle(),
+                at: Instant::now(),
+                device: None,
+            }
+        });
+        news |= player.name.as_deref() != Some(&device.name);
+        player.name = Some(device.name.clone());
+        if let Some(known) = &mut player.device {
+            news |= known.update(device);
+        } else {
+            player.device = Some(device);
+        }
+    }
+    let before = players.len();
+    players.retain(|_, player| player.live());
+    news |= players.len() != before;
+    drop(accounts);
+    if news {
+        changed(account);
+    }
+}
+
+/// The device behind a player and the account that has it.
+pub(super) fn device(id: Uuid) -> Option<(Uuid, cast::Device)> {
+    accounts().iter().find_map(|(&account, players)| {
+        let device = players.get(&id)?.device.clone()?;
+        Some((account, device))
+    })
+}
+
+/// What the driver of a device says about it. With a title, that one stands
+/// still in the list until the device reports it.
+pub(super) fn device_is(
+    account: Uuid,
+    id: Uuid,
+    device: &cast::Device,
+    state: cast::State,
+    opens: Option<(Uuid, u64)>,
+) {
+    let mut accounts = accounts();
+    let players = accounts.entry(account).or_default();
+    let player = players.entry(id).or_insert_with(|| Player {
+        name: Some(device.name.clone()),
+        playing: Playing::idle(),
+        at: Instant::now(),
+        device: Some(device.clone()),
+    });
+    if let Some(device) = &mut player.device {
+        device.state = state;
+    }
+    if let Some((item, position_ms)) = opens {
+        player.at = Instant::now();
+        player.playing = Playing {
+            item: Some(item),
+            position_ms,
+            duration_ms: None,
+            paused: true,
+            volume: player.playing.volume,
+        };
+    }
+    drop(accounts);
+    changed(account);
+}
+
+/// Nothing plays on this device any more.
+pub(super) fn device_rests(account: Uuid, id: Uuid) {
+    if let Some(player) = accounts()
+        .get_mut(&account)
+        .and_then(|players| players.get_mut(&id))
+    {
+        player.playing = Playing {
+            volume: player.playing.volume,
+            ..Playing::idle()
+        };
+        player.at = Instant::now();
+    }
+    changed(account);
 }
 
 /// Hand a command to a session's player. False when it is not connected.
@@ -222,13 +340,24 @@ struct PlayerView {
     name: Option<String>,
     /// Whether this is the player of the session that asks.
     this: bool,
+    /// `cast` is a Chromecast that the server steers.
+    kind: cast::PlayerKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    /// Whether the device shows films. Absent for an app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    video: Option<bool>,
+    /// Absent for an app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<cast::State>,
     #[serde(flatten)]
     playing: Playing,
 }
 
 #[derive(Serialize, JsonSchema)]
 pub(super) struct Players {
-    /// The players that reported within the last 45 seconds, by name.
+    /// The players that reported within the last 45 seconds, and the devices
+    /// that an app of the account sees, by name.
     players: Vec<PlayerView>,
 }
 
@@ -241,11 +370,18 @@ pub(super) fn view(account: Uuid, session: Uuid) -> Players {
     };
     let mut players: Vec<_> = entry
         .iter()
-        .filter(|(_, player)| player.at.elapsed() < STALE)
+        .filter(|(_, player)| player.live())
         .map(|(&id, player)| PlayerView {
             id,
             name: player.name.clone(),
             this: id == session,
+            kind: match player.device {
+                Some(_) => cast::PlayerKind::Cast,
+                None => cast::PlayerKind::App,
+            },
+            model: player.device.as_ref().map(|device| device.model.clone()),
+            video: player.device.as_ref().map(|device| device.video),
+            state: player.device.as_ref().map(|device| device.state),
             playing: player.now(),
         })
         .collect();
@@ -276,6 +412,12 @@ pub(super) enum Command {
     Start {
         position_ms: Option<u64>,
     },
+    /// Play a movie or an episode. Only for a device that shows films. Without
+    /// a position it goes on where the account stopped.
+    Open {
+        item: Uuid,
+        position_ms: Option<u64>,
+    },
 }
 
 impl Command {
@@ -284,6 +426,10 @@ impl Command {
             Self::Seek { position_ms }
             | Self::Start {
                 position_ms: Some(position_ms),
+            }
+            | Self::Open {
+                position_ms: Some(position_ms),
+                ..
             } => *position_ms <= MAX_POSITION,
             Self::Volume { level } => (0.0..=1.0).contains(level),
             _ => true,
@@ -308,7 +454,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/players/{id}/commands", post_with(command, |op| {
             protected(op).id("commandPlayer").tag("Playback")
                 .summary("Control another player of the account")
-                .description("The player receives the command as a `command` event on its WebSocket.")
+                .description("The player receives the command as a `command` event on its WebSocket. For a player with the kind `cast`, the server does it. The answer does not wait for the device: its `state` in the list is `connecting`, and `unreachable` when it does not answer.")
                 .response::<202, ()>()
                 .response::<400, Json<Problem>>()
         }))
@@ -368,15 +514,16 @@ async fn report(
         .filter(|(id, player)| started && **id != session.id && player.playing.sounds())
         .map(|(id, _)| *id)
         .collect();
-    let name = players
+    let (name, device) = players
         .remove(&session.id)
-        .map_or(name, |before| before.name);
+        .map_or((name, None), |before| (before.name, before.device));
     players.insert(
         session.id,
         Player {
             name,
             playing,
             at: Instant::now(),
+            device,
         },
     );
     drop(accounts);
@@ -407,7 +554,8 @@ async fn command(
     Path(Identity { id }): Path<Identity>,
     Json(command): Json<Command>,
 ) -> Result<StatusCode, ApiError> {
-    if !command.valid() {
+    let films = device(id).is_some_and(|(_, device)| device.video);
+    if !command.valid() || matches!(command, Command::Open { .. }) && !films {
         return Err(invalid());
     }
     if !send_to(session.user, id, Instruction::Control(command)) {
@@ -425,6 +573,7 @@ mod tests {
         let at = Instant::now() - Duration::from_secs(10);
         let mut player = Player {
             name: None,
+            device: None,
             playing: Playing {
                 item: Some(Uuid::from_u128(1)),
                 position_ms: 5_000,

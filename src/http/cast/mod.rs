@@ -1,0 +1,452 @@
+//! Playback on a Chromecast. An app finds the devices and reports them. The
+//! server connects to one, steers it and lets it fetch the title, so music
+//! goes on when the app closes. Such a device is a player of the account like
+//! any other, with a sign-in of its own.
+mod driver;
+mod inside;
+mod link;
+mod title;
+
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
+};
+
+use aide::axum::{ApiRouter, routing::put_with};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{Path, Request},
+    http::{HeaderValue, Method, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::{
+    ApiError, Problem,
+    client::{SignedIn, protected},
+    players::{self, Command, Instruction, Signal},
+    server::{self, Place},
+};
+use crate::addresses::private_ip;
+
+/// The server setting with the address that devices fetch from.
+pub(super) const ADDRESS: &str = "cast_address";
+const MOST: usize = 50;
+/// An app reports every five minutes.
+const FORGET: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PlayerKind {
+    App,
+    Cast,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "DeviceState")]
+pub(super) enum State {
+    #[default]
+    Ready,
+    Connecting,
+    /// The last try did not reach it.
+    Unreachable,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Device {
+    /// What the device calls itself for ever, unlike its address.
+    key: String,
+    pub(super) name: String,
+    pub(super) model: String,
+    pub(super) video: bool,
+    pub(super) state: State,
+    address: SocketAddr,
+    /// The address of this server as the app that saw it uses it.
+    server: String,
+    seen: HashMap<Uuid, Instant>,
+}
+
+impl Device {
+    /// The ID of the player and of its sign-in: the same for each app of the
+    /// account, and after a restart.
+    pub(super) fn player(&self, account: Uuid) -> Uuid {
+        let mut hash = Sha256::new();
+        hash.update(b"heya.cast.player:");
+        hash.update(account.as_bytes());
+        hash.update(self.key.as_bytes());
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&hash.finalize()[..16]);
+        uuid::Builder::from_custom_bytes(bytes).into_uuid()
+    }
+
+    pub(super) fn seen(&self) -> bool {
+        self.seen.values().any(|at| at.elapsed() < FORGET)
+    }
+
+    pub(super) fn seen_by(&mut self, session: Uuid) {
+        self.seen.insert(session, Instant::now());
+    }
+
+    pub(super) fn unseen_by(&mut self, session: Uuid) {
+        self.seen.remove(&session);
+    }
+
+    /// Take over what an app says now. Whether the list shows it differently.
+    pub(super) fn update(&mut self, new: Self) -> bool {
+        let state = match self.state {
+            State::Unreachable => State::Ready,
+            state => state,
+        };
+        let shown = |device: &Self| (device.model.clone(), device.video, device.state);
+        let before = shown(self);
+        let mut seen = std::mem::take(&mut self.seen);
+        seen.extend(new.seen.iter());
+        *self = Self { state, seen, ..new };
+        shown(self) != before
+    }
+}
+
+pub(super) fn routes() -> ApiRouter<PgPool> {
+    ApiRouter::new()
+        .api_route(
+            "/v1/players/nearby",
+            put_with(nearby, |op| {
+                protected(op)
+                    .id("reportNearbyDevices")
+                    .tag("Playback")
+                    .summary("Report the Chromecasts that this app sees on its network")
+                    .description("The list replaces the last one of this sign-in. Send it when it changes and every five minutes. A device is a player of the account while one of its apps sees it, and while the server plays there. `not_a_private_address` means that a device is not at home.")
+                    .response::<204, ()>()
+                    .response::<400, Json<Problem>>()
+                    .response::<403, Json<Problem>>()
+            }),
+        )
+        // Outside the OpenAPI document: only a device that plays reads it.
+        .route(
+            "/v1/players/pictures/{key}",
+            axum::routing::get(picture),
+        )
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum DeviceKind {
+    Cast,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NearbyDevice {
+    #[serde(rename = "kind")]
+    _kind: DeviceKind,
+    /// The `id` of its announcement, which stays when the address changes.
+    key: String,
+    name: String,
+    model: String,
+    /// An IP address of the home network.
+    address: IpAddr,
+    port: u16,
+    /// Whether it has a screen.
+    video: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Nearby {
+    /// The address of this server as the app uses it: scheme, host and port.
+    server: String,
+    /// At most 50.
+    devices: Vec<NearbyDevice>,
+}
+
+/// An address at home. This computer counts only in a debug build, where a
+/// stand-in for a device runs on it.
+fn at_home(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    private_ip(ip) && (!ip.is_loopback() || cfg!(debug_assertions))
+}
+
+async fn nearby(
+    SignedIn(session): SignedIn,
+    Json(input): Json<Nearby>,
+) -> Result<StatusCode, ApiError> {
+    let refused = |code| ApiError::new(StatusCode::BAD_REQUEST, code);
+    let fits = |text: &str, most| (1..=most).contains(&text.trim().chars().count());
+    let server = server::plain(&input.server).ok_or_else(|| refused("invalid_input"))?;
+    if input.devices.len() > MOST {
+        return Err(refused("invalid_input"));
+    }
+    let mut found = Vec::with_capacity(input.devices.len());
+    for device in input.devices {
+        let known = fits(&device.key, 200) && fits(&device.name, 200) && device.port > 0;
+        if !known || device.model.chars().count() > 200 {
+            return Err(refused("invalid_input"));
+        }
+        if !at_home(device.address) {
+            return Err(refused("not_a_private_address"));
+        }
+        found.push(Device {
+            key: device.key,
+            // The name of a sign-in has at most 80 characters.
+            name: device.name.trim().chars().take(80).collect(),
+            model: device.model,
+            video: device.video,
+            state: State::Ready,
+            address: SocketAddr::new(device.address, device.port),
+            server: server.clone(),
+            seen: HashMap::new(),
+        });
+    }
+    players::nearby(session.user, session.id, found);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The address that an administrator chose.
+pub(super) async fn chosen_address(pool: &PgPool) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar("SELECT value FROM config WHERE account_id IS NULL AND key=$1")
+        .bind(ADDRESS)
+        .fetch_optional(pool)
+        .await
+}
+
+fn host_ip(url: &str) -> Option<IpAddr> {
+    let url = reqwest::Url::parse(url).ok()?;
+    url.host_str()?.trim_matches(['[', ']']).parse().ok()
+}
+
+/// Where a device finds this server. It asks a public DNS server, so an IP
+/// address at home is best, and it cannot check the certificate of one.
+fn best_address(used: &str, own: Vec<String>) -> String {
+    let near = |url: &String| {
+        url.starts_with("http://")
+            && host_ip(url).is_some_and(|ip| private_ip(ip) && !ip.is_loopback())
+    };
+    let used = used.to_owned();
+    if near(&used) {
+        return used;
+    }
+    own.into_iter().find(near).unwrap_or(used)
+}
+
+async fn fetch_address(pool: &PgPool, used: &str) -> sqlx::Result<String> {
+    if let Some(chosen) = chosen_address(pool).await? {
+        return Ok(chosen);
+    }
+    let mut own = server::own(&mut *pool.acquire().await?).await?;
+    own.retain(|address| address.place == Place::Home);
+    own.extend(server::found());
+    let own = own.into_iter().map(|address| address.url).collect();
+    Ok(best_address(used, own))
+}
+
+/// The devices that a driver steers now.
+static DRIVERS: LazyLock<Mutex<HashMap<Uuid, mpsc::Sender<Command>>>> =
+    LazyLock::new(Mutex::default);
+
+fn drivers() -> MutexGuard<'static, HashMap<Uuid, mpsc::Sender<Command>>> {
+    DRIVERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Do what players of the account tell the devices, until the server stops.
+/// What plays goes on without the server. The next start, with `resume`, takes
+/// the devices up again.
+pub(crate) fn follow(
+    pool: PgPool,
+    stop: CancellationToken,
+    resume: bool,
+) -> impl Future<Output = ()> {
+    let mut signals = players::subscribe();
+    async move {
+        if resume && let Err(error) = driver::resume(&pool, &stop).await {
+            tracing::warn!(%error, "could not look for the Chromecasts that played");
+        }
+        loop {
+            let signal = tokio::select! {
+                () = stop.cancelled() => return,
+                signal = signals.recv() => signal,
+            };
+            match signal {
+                Ok(Signal::Command {
+                    player,
+                    command: Instruction::Control(command),
+                }) => tell(&pool, &stop, player, command),
+                Err(broadcast::error::RecvError::Closed) => return,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn tell(pool: &PgPool, stop: &CancellationToken, player: Uuid, command: Command) {
+    let mut drivers = drivers();
+    if let Some(driver) = drivers.get(&player) {
+        // Without room somebody presses faster than the device follows.
+        let _ = driver.try_send(command);
+        return;
+    }
+    // Only these two begin something.
+    if !matches!(command, Command::Start { .. } | Command::Open { .. }) {
+        return;
+    }
+    let Some((account, device)) = players::device(player) else {
+        return;
+    };
+    let (send, commands) = mpsc::channel(32);
+    let _ = send.try_send(command);
+    drivers.insert(player, send);
+    driver::spawn(pool, stop, account, device, commands, None);
+}
+
+/// The picture of what a device plays. The device has no sign-in for the
+/// pictures of the library, so each one gets an address that nobody can guess.
+struct Shown {
+    key: String,
+    kind: HeaderValue,
+    bytes: Bytes,
+}
+
+static PICTURES: LazyLock<Mutex<HashMap<Uuid, Shown>>> = LazyLock::new(Mutex::default);
+
+fn pictures() -> MutexGuard<'static, HashMap<Uuid, Shown>> {
+    PICTURES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Show this picture for the player, in place of its last one.
+fn show(player: Uuid, kind: &str, bytes: Bytes) -> Option<String> {
+    let shown = Shown {
+        key: crate::account::token(),
+        kind: HeaderValue::from_str(kind).ok()?,
+        bytes,
+    };
+    let path = format!("/v1/players/pictures/{}", shown.key);
+    pictures().insert(player, shown);
+    Some(path)
+}
+
+async fn picture(Path(key): Path<String>) -> Result<Response, ApiError> {
+    let pictures = pictures();
+    let shown = pictures.values().find(|shown| shown.key == key);
+    let shown = shown.ok_or_else(super::client::hidden)?;
+    let headers = [(header::CONTENT_TYPE, shown.kind.clone())];
+    Ok((headers, shown.bytes.clone()).into_response())
+}
+
+/// The page on a Chromecast comes from Google, so its browser reads a stream
+/// or subtitles only when this server allows it. Whoever has the ticket may
+/// read the file anyway, and no cookie is involved.
+pub(super) async fn open_to_devices(request: Request, next: Next) -> Response {
+    let uri = request.uri();
+    let ticket = |query: &str| query.split('&').any(|part| part.starts_with("ticket="));
+    let open = uri.path().starts_with("/v1/players/pictures/")
+        || uri.path().starts_with("/v1/") && uri.query().is_some_and(ticket);
+    if !open || !request.headers().contains_key(header::ORIGIN) {
+        return next.run(request).await;
+    }
+    let mut response = if request.method() == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(request).await
+    };
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS"),
+        (
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "Range, Content-Type, Accept-Encoding",
+        ),
+        (
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "Accept-Ranges, Content-Length, Content-Range",
+        ),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(key: &str) -> Device {
+        Device {
+            key: key.into(),
+            name: "Living room".into(),
+            model: "Chromecast".into(),
+            video: true,
+            state: State::Unreachable,
+            address: "192.168.1.9:8009".parse().unwrap(),
+            server: "http://192.168.1.2:3070".into(),
+            seen: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_device_is_one_player_for_each_account() {
+        let (one, two) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        assert_eq!(device("a").player(one), device("a").player(one));
+        assert_ne!(device("a").player(one), device("a").player(two));
+        assert_ne!(device("a").player(one), device("b").player(one));
+    }
+
+    #[test]
+    fn a_device_stays_while_one_app_sees_it() {
+        let (one, two) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut known = device("a");
+        known.seen_by(one);
+        let mut again = device("a");
+        again.state = State::Ready;
+        again.seen_by(two);
+        // A report is a reason to try it again.
+        assert!(known.update(again.clone()) && known.state == State::Ready);
+        assert!(!known.update(again));
+        known.unseen_by(one);
+        assert!(known.seen());
+        known.unseen_by(two);
+        assert!(!known.seen());
+    }
+
+    #[test]
+    fn a_device_fetches_from_an_ip_address_at_home() {
+        let home = || {
+            let all = ["https://heya.example.com", "http://192.168.1.2:3070"];
+            all.map(String::from).to_vec()
+        };
+        for (used, own, best) in [
+            ("http://10.0.0.5:3070", home(), "http://10.0.0.5:3070"),
+            (
+                "https://heya.example.com",
+                home(),
+                "http://192.168.1.2:3070",
+            ),
+            ("http://nas.local:3070", home(), "http://192.168.1.2:3070"),
+            ("http://127.0.0.1:3070", home(), "http://192.168.1.2:3070"),
+            (
+                "https://heya.example.com",
+                vec![],
+                "https://heya.example.com",
+            ),
+        ] {
+            assert_eq!(best_address(used, own), best, "{used}");
+        }
+    }
+
+    #[test]
+    fn only_a_device_at_home_is_connected_to() {
+        assert!(at_home("192.168.1.9".parse().unwrap()));
+        assert!(!at_home("8.8.8.8".parse().unwrap()));
+        assert!(!at_home("::ffff:8.8.8.8".parse().unwrap()));
+    }
+}

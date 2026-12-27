@@ -10,7 +10,9 @@ pub(crate) use client::{artwork_address, judge_covers, list_credits, rejudge_cov
 pub(crate) use playback::{playing, runs};
 mod acme;
 mod bulk;
+mod cast;
 pub(crate) use acme::follow as follow_domain;
+pub(crate) use cast::follow as follow_casts;
 mod certificate;
 mod client;
 mod cloudflare;
@@ -135,6 +137,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(first_admin::routes())
         .merge(profile::routes())
         .merge(players::routes())
+        .merge(cast::routes())
         .merge(events::routes())
         .merge(listen::routes())
         .merge(admin::routes())
@@ -222,6 +225,7 @@ pub fn router(pool: PgPool, web: Option<Web>) -> Router {
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             events::note_changes(told.clone(), request, next)
         }))
+        .layer(middleware::from_fn(cast::open_to_devices))
         .layer(middleware::from_fn(network::place))
         .layer(middleware::from_fn(secure::guard))
         .layer(middleware::from_fn(access_log))

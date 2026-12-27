@@ -1,0 +1,517 @@
+//! Playback on a Chromecast. A stand-in on this computer speaks its protocol
+//! and fetches what it is told to play, as the page of Google does.
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use reqwest::Method;
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{broadcast, mpsc},
+};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use uuid::Uuid;
+
+use super::{
+    play_audio::album,
+    support::{Api, Postgres, Service, eventually},
+    video_made::drawn,
+};
+
+const RECEIVER: &str = "urn:x-cast:com.google.cast.receiver";
+const MEDIA: &str = "urn:x-cast:com.google.cast.media";
+const PAGE: &str = "page-1";
+
+#[derive(Default)]
+struct State {
+    open: bool,
+    /// What was loaded, and the status and first bytes of its address.
+    loaded: Vec<(Value, u16, Vec<u8>)>,
+    picture: Option<u16>,
+    player: String,
+    reason: Option<&'static str>,
+    place: f64,
+    media: i64,
+    volume: f64,
+    connections: u32,
+}
+
+impl State {
+    fn receiver(&self, request: &Value) -> Value {
+        let page = json!({"appId": "CC1AD845", "sessionId": "session-1", "transportId": PAGE});
+        let apps = if self.open { vec![page] } else { vec![] };
+        json!({"type": "RECEIVER_STATUS", "requestId": request,
+            "status": {"applications": apps, "volume": {"level": self.volume}}})
+    }
+
+    fn media(&self, request: &Value) -> Value {
+        let status = match self.loaded.last() {
+            Some((load, ..)) if self.media > 0 => vec![json!({
+                "mediaSessionId": self.media, "playerState": self.player,
+                "idleReason": self.reason, "currentTime": self.place, "media": load["media"],
+            })],
+            _ => vec![],
+        };
+        json!({"type": "MEDIA_STATUS", "requestId": request, "status": status})
+    }
+}
+
+/// What the test does to the device.
+#[derive(Clone, Copy)]
+enum Event {
+    /// The title played to its end.
+    Finish,
+    /// The network of the device goes away for a moment.
+    Drop,
+    /// Somebody opens another app on it.
+    Taken,
+}
+
+#[derive(Clone)]
+struct Device {
+    port: u16,
+    state: Arc<Mutex<State>>,
+    events: broadcast::Sender<Event>,
+}
+
+fn text(out: &mut Vec<u8>, tag: u8, text: &str) {
+    out.push(tag);
+    let mut length = text.len();
+    while length >= 0x80 {
+        out.push(length as u8 | 0x80);
+        length >>= 7;
+    }
+    out.push(length as u8);
+    out.extend(text.as_bytes());
+}
+
+async fn write(stream: &mut TlsStream<TcpStream>, from: &str, space: &str, body: &Value) {
+    let mut message = vec![0x08, 0];
+    text(&mut message, 0x12, from);
+    text(&mut message, 0x1a, "*");
+    text(&mut message, 0x22, space);
+    message.extend([0x28, 0]);
+    text(&mut message, 0x32, &body.to_string());
+    let _ = stream
+        .write_all(&(message.len() as u32).to_be_bytes())
+        .await;
+    let _ = stream.write_all(&message).await;
+    let _ = stream.flush().await;
+}
+
+/// The namespace and the content of a message.
+fn read(message: &[u8]) -> (String, Value) {
+    let (mut at, mut space, mut body) = (0, String::new(), Value::Null);
+    let number = |at: &mut usize| {
+        let (mut value, mut shift) = (0usize, 0);
+        loop {
+            let byte = message[*at];
+            *at += 1;
+            value |= usize::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte < 0x80 {
+                return value;
+            }
+        }
+    };
+    while at < message.len() {
+        let tag = number(&mut at);
+        let value = number(&mut at);
+        if tag & 7 == 2 {
+            let field = &message[at..at + value];
+            at += value;
+            match tag >> 3 {
+                4 => space = String::from_utf8(field.to_vec()).unwrap(),
+                6 => body = serde_json::from_slice(field).unwrap(),
+                _ => {}
+            }
+        }
+    }
+    (space, body)
+}
+
+impl Device {
+    async fn start() -> Self {
+        let made = rcgen::generate_simple_self_signed(vec!["cast".into()]).unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let device = Self {
+            port: listener.local_addr().unwrap().port(),
+            state: Arc::new(Mutex::new(State {
+                volume: 0.5,
+                ..State::default()
+            })),
+            events: broadcast::channel(8).0,
+        };
+        let own = device.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (own, acceptor) = (own.clone(), acceptor.clone());
+                tokio::spawn(async move {
+                    if let Ok(stream) = acceptor.accept(socket).await {
+                        own.state.lock().unwrap().connections += 1;
+                        own.serve(stream).await;
+                    }
+                });
+            }
+        });
+        device
+    }
+
+    async fn serve(self, mut stream: TlsStream<TcpStream>) {
+        let mut events = self.events.subscribe();
+        let (loads, mut fetched) = mpsc::unbounded_channel::<Value>();
+        let mut bytes = Vec::new();
+        loop {
+            while bytes.len() >= 4 {
+                let length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+                if bytes.len() < 4 + length {
+                    break;
+                }
+                let (space, body) = read(&bytes[4..4 + length]);
+                bytes.drain(..4 + length);
+                if let Some((from, answer)) = self.answer(&space, &body, &loads) {
+                    write(&mut stream, from, &space, &answer).await;
+                }
+            }
+            tokio::select! {
+                read = stream.read_buf(&mut bytes) => if read.unwrap_or(0) == 0 { return },
+                Some(request) = fetched.recv() => {
+                    let status = self.state.lock().unwrap().media(&request);
+                    write(&mut stream, PAGE, MEDIA, &status).await;
+                }
+                event = events.recv() => match event.unwrap() {
+                    Event::Drop => return,
+                    Event::Finish => {
+                        let status = {
+                            let mut state = self.state.lock().unwrap();
+                            (state.player, state.reason) = ("IDLE".into(), Some("FINISHED"));
+                            state.media(&json!(0))
+                        };
+                        write(&mut stream, PAGE, MEDIA, &status).await;
+                    }
+                    Event::Taken => {
+                        let status = {
+                            let mut state = self.state.lock().unwrap();
+                            state.open = false;
+                            state.receiver(&json!(0))
+                        };
+                        write(&mut stream, "receiver-0", RECEIVER, &status).await;
+                    }
+                }
+            }
+        }
+    }
+
+    fn answer(
+        &self,
+        space: &str,
+        body: &Value,
+        loads: &mpsc::UnboundedSender<Value>,
+    ) -> Option<(&'static str, Value)> {
+        let mut state = self.state.lock().unwrap();
+        let request = &body["requestId"];
+        match (space, body["type"].as_str().unwrap()) {
+            (RECEIVER, kind) => {
+                match kind {
+                    "LAUNCH" => state.open = true,
+                    "STOP" => (state.open, state.media) = (false, 0),
+                    "SET_VOLUME" => state.volume = body["volume"]["level"].as_f64().unwrap(),
+                    _ => {}
+                }
+                Some(("receiver-0", state.receiver(request)))
+            }
+            (MEDIA, "LOAD") => {
+                let (own, load, loads) = (self.clone(), body.clone(), loads.clone());
+                tokio::spawn(async move { own.load(load, loads).await });
+                None
+            }
+            (MEDIA, kind) => {
+                match kind {
+                    "PLAY" => state.player = "PLAYING".into(),
+                    "PAUSE" => state.player = "PAUSED".into(),
+                    "SEEK" => state.place = body["currentTime"].as_f64().unwrap(),
+                    _ => {}
+                }
+                Some((PAGE, state.media(request)))
+            }
+            (space, "PING") if space.ends_with("heartbeat") => {
+                Some(("receiver-0", json!({"type": "PONG"})))
+            }
+            _ => None,
+        }
+    }
+
+    /// Fetch as a browser on another origin does.
+    async fn load(self, load: Value, loads: mpsc::UnboundedSender<Value>) {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let origin = |request: reqwest::RequestBuilder| {
+            request.header("origin", "https://www.gstatic.com").send()
+        };
+        let url = load["media"]["contentId"].as_str().unwrap().to_owned();
+        let asked = client.request(Method::OPTIONS, &url);
+        assert_eq!(origin(asked).await.unwrap().status(), 204);
+        let answer = origin(client.get(&url).header("range", "bytes=0-6")).await;
+        let answer = answer.unwrap();
+        assert_eq!(answer.headers()["access-control-allow-origin"], "*");
+        let status = answer.status().as_u16();
+        let bytes = answer.bytes().await.unwrap().to_vec();
+        let mut picture = None;
+        if let Some(url) = load["media"]["metadata"]["images"][0]["url"].as_str() {
+            picture = Some(origin(client.get(url)).await.unwrap().status().as_u16());
+        }
+        let request = load["requestId"].clone();
+        {
+            let mut state = self.state.lock().unwrap();
+            state.place = load["currentTime"].as_f64().unwrap();
+            (state.player, state.reason) = ("PLAYING".into(), None);
+            (state.media, state.picture) = (state.media + 1, picture);
+            state.loaded.push((load, status, bytes));
+        }
+        let _ = loads.send(request);
+    }
+
+    fn report(&self, server: &str, address: &str) -> Value {
+        json!({"server": server, "devices": [{"kind": "cast", "key": "abc", "name": "Living room",
+            "model": "Chromecast Ultra", "address": address, "port": self.port, "video": true}]})
+    }
+
+    fn with<T>(&self, look: impl FnOnce(&State) -> T) -> T {
+        look(&self.state.lock().unwrap())
+    }
+}
+
+async fn player(api: &Api<'_>, shows: impl Fn(&Value) -> bool) -> Value {
+    eventually("the list of players shows the device so", async || {
+        let list = api.get("/v1/players").await;
+        let all = list["players"].as_array().unwrap();
+        let found = all.iter().find(|player| player["kind"] == "cast")?;
+        shows(found).then(|| found.clone())
+    })
+    .await
+}
+
+async fn command(api: &Api<'_>, id: &str, body: Value) {
+    let path = format!("/v1/players/{id}/commands");
+    api.request(Method::POST, &path, Some(&body), 202).await;
+}
+
+async fn titles(db: &PgPool, kind: &str) -> Vec<Uuid> {
+    let list = "SELECT id FROM entities WHERE kind=$1 ORDER BY display_title,id";
+    let list = sqlx::query_scalar(list).bind(kind);
+    list.fetch_all(db).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let (music, films) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    album(music.path()).await;
+    let encode = ["-c:v", "libx264", "-pix_fmt", "yuv420p"];
+    let clip = films.path().join("Clip (2024).mp4");
+    drawn("color=blue:size=320x180:rate=24:d=60", &encode, &clip).await;
+    service.cli(&["migrate"]).await;
+    for (name, kind, root) in [("songs", "music", &music), ("films", "movies", &films)] {
+        let root = root.path().to_str().unwrap();
+        service.cli(&["library", "add", name, kind, root]).await;
+        service.cli(&["library", "scan", name]).await;
+    }
+    let (songs, film) = (titles(&db, "track").await, titles(&db, "movie").await[0]);
+    let owner = service.create_account("owner", true).await;
+    let guest = service.create_account("guest", false).await;
+    for library in ["songs", "films"] {
+        service.cli(&["user", "grant", "owner", library]).await;
+    }
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    let other = Api::login(&service, &server, &guest).await;
+
+    // An app reports what it sees. Only its account gets the device.
+    let device = Device::start().await;
+    let here = server.url("");
+    let nearby = "/v1/players/nearby";
+    let away = device.report(&here, "8.8.8.8");
+    let refused = api.request(Method::PUT, nearby, Some(&away), 400).await;
+    assert_eq!(refused["code"], "not_a_private_address");
+    let near = device.report(&here, "127.0.0.1");
+    api.request(Method::PUT, nearby, Some(&near), 204).await;
+    let idle = player(&api, |_| true).await;
+    let id = idle["id"].as_str().unwrap().to_owned();
+    assert_eq!(idle["name"], "Living room");
+    assert_eq!(
+        (&idle["state"], &idle["video"]),
+        (&json!("ready"), &json!(true))
+    );
+    assert!(idle["item"].is_null());
+    assert_eq!(other.get("/v1/players").await["players"], json!([]));
+    let start = json!({"command": "start"});
+    let path = format!("/v1/players/{id}/commands");
+    other.request(Method::POST, &path, Some(&start), 404).await;
+
+    // The queue starts, and the device can read the song and its cover.
+    let queue = json!({"op_id": Uuid::now_v7(), "op": "replace", "items": songs, "index": 0,
+        "expected_revision": api.get("/v1/profile/queue?format=operations").await["revision"]});
+    let ops = "/v1/profile/queue/ops";
+    api.request(Method::POST, ops, Some(&queue), 200).await;
+    command(&api, &id, start.clone()).await;
+    let playing = player(&api, |p| {
+        !p["item"].is_null() && p["paused"] == false && p["state"] == "ready"
+    })
+    .await;
+    assert_eq!(playing["item"], json!(songs[0]));
+    assert_eq!(playing["volume"], 0.5);
+    device.with(|state| {
+        let (load, status, bytes) = &state.loaded[0];
+        assert_eq!((*status, &bytes[..4]), (206, &b"fLaC"[..]));
+        assert_eq!(load["media"]["contentType"], "audio/flac");
+        assert_eq!(load["media"]["metadata"]["artist"], "Sine");
+        assert_ne!(state.picture, Some(404));
+    });
+
+    // Its commands.
+    command(&api, &id, json!({"command": "pause"})).await;
+    player(&api, |p| p["paused"] == true && p["state"] == "ready").await;
+    command(&api, &id, json!({"command": "seek", "position_ms": 3000})).await;
+    player(&api, |p| p["position_ms"] == 3000).await;
+    command(&api, &id, json!({"command": "volume", "level": 0.25})).await;
+    player(&api, |p| p["volume"] == 0.25).await;
+    assert_eq!(device.with(|state| state.volume), 0.25);
+
+    // The end of a song leads to the next, for the queue of the account too.
+    device.events.send(Event::Finish).ok().unwrap();
+    player(&api, |p| {
+        p["item"] == json!(songs[1]) && p["paused"] == false
+    })
+    .await;
+    let current: Uuid = sqlx::query_scalar(
+        "SELECT i.entity_id FROM lists l JOIN list_items i ON i.id=l.current_item_id
+         WHERE l.type='queue'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(current, songs[1]);
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM playback_sessions")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(open, 1);
+
+    // A lost connection comes back without a new load.
+    let loads = device.with(|state| state.loaded.len());
+    device.events.send(Event::Drop).ok().unwrap();
+    player(&api, |p| p["state"] == "connecting").await;
+    player(&api, |p| p["state"] == "ready" && p["paused"] == false).await;
+    assert_eq!(device.with(|state| state.loaded.len()), loads);
+
+    // Every change of the queue was accepted.
+    assert!(
+        !server.log().contains("could not change the queue"),
+        "{}",
+        server.log()
+    );
+
+    // So does a restart of the server, before any app says anything.
+    server.stop().await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    let again = player(&api, |p| p["state"] == "ready" && p["paused"] == false).await;
+    assert_eq!(
+        (again["id"].as_str().unwrap(), &again["item"]),
+        (&*id, &json!(songs[1]))
+    );
+    assert_eq!(device.with(|state| state.loaded.len()), loads);
+    // This server has another port now, which the app reports.
+    let near = device.report(&server.url(""), "127.0.0.1");
+    api.request(Method::PUT, nearby, Some(&near), 204).await;
+    command(&api, &id, json!({"command": "next"})).await;
+    player(&api, |p| {
+        p["item"] == json!(songs[2]) && p["paused"] == false
+    })
+    .await;
+
+    // A film takes the place of the music.
+    command(
+        &api,
+        &id,
+        json!({"command": "open", "item": film, "position_ms": 20_000}),
+    )
+    .await;
+    player(&api, |p| p["item"] == json!(film) && p["paused"] == false).await;
+    device.with(|state| {
+        let (load, status, _) = state.loaded.last().unwrap();
+        assert!([200, 206].contains(status), "{status}");
+        assert_eq!(load["currentTime"], 20.0);
+        assert_eq!(load["media"]["metadata"]["metadataType"], 1);
+    });
+
+    // Stop closes the page and keeps the place.
+    command(&api, &id, json!({"command": "stop"})).await;
+    player(&api, |p| p["item"].is_null()).await;
+    eventually("the page is closed", async || {
+        (!device.with(|state| state.open)).then_some(())
+    })
+    .await;
+    let place = api.get(&format!("/v1/items/{film}")).await["item"]["position"].as_i64();
+    assert!(
+        place.is_some_and(|ms| (20_000..40_000).contains(&ms)),
+        "{place:?}"
+    );
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM cast_playbacks")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+
+    // Somebody else opens another app there: Heya lets go.
+    command(&api, &id, start.clone()).await;
+    player(&api, |p| {
+        p["paused"] == false && p["state"] == "ready" && !p["item"].is_null()
+    })
+    .await;
+    device.events.send(Event::Taken).ok().unwrap();
+    player(&api, |p| p["item"].is_null() && p["state"] == "ready").await;
+
+    // A device that is off.
+    let mut gone = device.report(&server.url(""), "127.0.0.1");
+    gone["devices"][0]["port"] = 1.into();
+    api.request(Method::PUT, nearby, Some(&gone), 204).await;
+    command(&api, &id, start).await;
+    let off = player(&api, |p| p["state"] == "unreachable").await;
+    assert!(off["item"].is_null());
+
+    // The address for devices is a setting.
+    let setting = "/v1/admin/network/casting";
+    assert_eq!(api.get(setting).await, json!({"address": null}));
+    let wrong = json!({"address": "nas"});
+    api.request(Method::PUT, setting, Some(&wrong), 400).await;
+    let right = json!({"address": "http://192.168.1.2:3070"});
+    api.request(Method::PUT, setting, Some(&right), 204).await;
+    assert_eq!(api.get(setting).await, right);
+
+    // Without a report the device leaves the list.
+    let none = json!({"server": server.url(""), "devices": []});
+    api.request(Method::PUT, nearby, Some(&none), 204).await;
+    let list = api.get("/v1/players").await;
+    assert_eq!(list["players"], json!([]));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    server.stop().await;
+}

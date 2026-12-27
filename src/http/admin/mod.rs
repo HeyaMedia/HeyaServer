@@ -6,6 +6,7 @@ mod addresses;
 mod ai;
 mod apps;
 mod cards;
+mod casting;
 mod certificate;
 mod clean_up;
 mod dashboard;
@@ -383,6 +384,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(metadata::routes())
         .merge(network::routes())
         .merge(addresses::routes())
+        .merge(casting::routes())
         .merge(certificate::routes())
         .merge(domain::routes())
         .merge(secure::routes())

@@ -204,6 +204,12 @@ async fn run(
             pool.clone(),
             http::router(db::connect_for_pages().await?, web),
         );
+        // A second server beside this one leaves what plays already to the first.
+        let casts = http::follow_casts(pool.clone(), stop.clone(), !development);
+        tasks.spawn(async move {
+            casts.await;
+            Ok(())
+        });
         // The server that owns the database does these. A second one would send
         // everybody out of the rooms and mix its load into the history.
         if !development {

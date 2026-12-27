@@ -134,6 +134,15 @@ Clients get a list of addresses after sign-in and use the best one for their pla
 
 The server can also [announce itself](operations.md#let-devices-find-the-server) on the local network.
 
+### Address for Chromecasts
+
+A Chromecast fetches music and films from the server itself. The server has to reach the device at its port, usually 8009.
+
+Heya uses the address of the app when that is an IP address at home, or else an address of the server at home.
+Set another one with `PUT /v1/admin/network/casting` and `{"address":"http://192.168.1.2:3070"}`. `null` lets the server choose again.
+
+Use an IP address. A Chromecast asks a public DNS server, so it does not find a name that only your network knows.
+
 ### HTTPS
 
 The server answers HTTPS and HTTP at the same port. There are three ways to get a certificate.

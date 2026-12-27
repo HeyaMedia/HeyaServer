@@ -32,6 +32,8 @@ fn running(caller: &Caller) -> Vec<(Uuid, String, bool)> {
     let all = view["players"].as_array();
     all.into_iter()
         .flatten()
+        // A device is not an app that somebody has open.
+        .filter(|player| player["kind"] == "app" || !player["item"].is_null())
         .filter_map(|player| {
             let name = player["name"].as_str().unwrap_or("Heya").to_owned();
             let sounds = !player["item"].is_null() && player["paused"] != true;

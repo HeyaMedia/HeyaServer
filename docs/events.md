@@ -35,7 +35,7 @@ Each text frame contains one JSON object. Use its `type` field to select the mes
 | `activity` | `active` and `recent` are replacement arrays. Only administrators receive these messages. | Replace both activity lists. |
 | `queue` | — | Read the profile's queue section again. |
 | `profile` | `sections` and `edit_revision` say [what changed](profile.md#change-feed). Sent after `connected`, then after each change. While something plays, a change of progress and history alone comes at most every 10 seconds. | Use `GET /v1/profile/changes` with the last accepted `since` cursor. |
-| `players` | `players` lists the account's players: `id`, `name`, `this`, `item`, `position_ms`, `duration_ms`, `paused` and `volume`. | Replace the list. Advance the position of a playing entry locally. |
+| `players` | `players` lists the account's players: `id`, `name`, `this`, `item`, `position_ms`, `duration_ms`, `paused`, `volume` and `kind`. A [Chromecast](#chromecasts) also has `model`, `video` and `state`. | Replace the list. Advance the position of a playing entry locally. |
 | `assistant` | One part of an [answer](assistant.md): `answer_id`, `conversation_id`, `number` and `part`. Sent to the sign-in that asked. | Add the part to the answer. |
 | `playback_ended` | `playback_id`, and `reason`: `stopped` by an administrator, `paused_too_long`, `expired`, or `revoked` because the sign-in or the right to play ended. Sent to the sign-in that plays, within about five seconds. Not sent when the client itself ends or replaces a playback. | Stop this playback. |
 | `command` | `command` names the action, with its value. | Apply it to this session's player. |
@@ -91,8 +91,38 @@ A player that starts to play pauses the others. Send a command to another player
 | `volume` | `level`, from 0 to 1 |
 | `select` | `item`, a song of the account's queue |
 | `start` | Optional `position_ms`. Plays the account's queue on that player |
+| `open` | `item`, a movie or an episode, and optional `position_ms`. Only for a Chromecast with `video` |
 
-The server delivers commands to open WebSockets only and does not store them.
+The server delivers commands to open WebSockets only and does not store them. It carries out the commands for a Chromecast itself.
+
+### Chromecasts
+
+The server steers a Chromecast and sends it the title, so playback goes on when the app closes and after a restart of the server.
+The app finds the devices, because the search often does not reach the server's network.
+
+1. Search for `_googlecast._tcp` with mDNS.
+2. Send what you find with `PUT /v1/players/nearby`. The list replaces the last one of this sign-in.
+3. Send it again when it changes, when the WebSocket opens and every five minutes. The server forgets a device 15 minutes after the last report.
+
+```json
+{"server":"http://192.168.1.2:3070","devices":[{"kind":"cast","key":"ID","name":"Living room","model":"Chromecast","address":"192.168.1.9","port":8009,"video":true}]}
+```
+
+`key` is the `id` in the announcement, and `server` is the address that the app uses for Heya. At most 50 devices are allowed.
+An address outside the home networks returns HTTP 400 with `not_a_private_address`. An API token cannot report devices.
+
+A reported device is a player of that account with `kind` set to `cast`. `video` says whether it has a screen.
+
+| `state` | Meaning |
+| --- | --- |
+| `ready` | It waits for a title, or plays the one in `item` |
+| `connecting` | The server opens a title or looks for the device again. `item` and `position_ms` are set already |
+| `unreachable` | It did not answer. The next command or report clears this |
+
+`start` and `open` make a sign-in for the device with its name. The rights, limits and history are those of the account. If someone ends the sign-in, playback stops.
+`stop` saves the place and closes the page on the device. Heya also lets go when somebody opens another app there.
+
+A Chromecast plays the audio track and subtitles that the server chooses. An administrator can set [the address it fetches from](admin.md#address-for-chromecasts).
 
 ### Administrator commands
 
@@ -156,3 +186,4 @@ Disable response buffering for this address on a reverse proxy. The server sends
 - [WebSocket](../src/http/events/live.rs)
 - [Server-sent events](../src/http/events.rs)
 - [Players](../src/http/players.rs)
+- [Chromecasts](../src/http/cast/mod.rs)

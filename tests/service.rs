@@ -26,6 +26,8 @@ mod artist_join;
 mod artwork;
 #[path = "service/browse.rs"]
 mod browse;
+#[path = "service/casting.rs"]
+mod casting;
 #[path = "service/client.rs"]
 mod client;
 #[path = "service/item_pages.rs"]

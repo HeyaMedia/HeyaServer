@@ -182,7 +182,7 @@ fn check(name: &str, value: &str) -> Result<()> {
 }
 
 /// Store the settings and record them, then apply them to this process.
-async fn save(
+pub(super) async fn save(
     pool: &PgPool,
     actor: &Admin,
     action: &'static str,

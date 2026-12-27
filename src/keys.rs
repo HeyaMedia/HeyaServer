@@ -122,6 +122,7 @@ impl<'name> Key<'name> {
                 Server,
                 "lyrics_sources"
                 | "translators"
+                | "cast_address"
                 | "ai_address"
                 | "ai_model_assistant"
                 | "ai_model_titles"

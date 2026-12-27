@@ -1,0 +1,962 @@
+//! Steer one device: open a title, follow what the device says about it, and
+//! go on to the next one.
+use std::{net::SocketAddr, time::Duration};
+
+use axum::http::{Method, StatusCode};
+use chrono::Utc;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::{sync::mpsc, time::MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::{
+    Device, State, fetch_address,
+    inside::{self, Reply},
+    link::{DEVICE, Link, MEDIA, Message, RECEIVER},
+    pictures, show,
+    title::{Title, film_profile, load, song_profile},
+};
+use crate::{
+    account,
+    http::{
+        players::{self, Command},
+        profile,
+    },
+};
+
+/// Google's own page for media, which plays any address.
+const APP: &str = "CC1AD845";
+const TICK: Duration = Duration::from_secs(5);
+/// How long the device may take for an answer.
+const ANSWER: Duration = Duration::from_secs(10);
+/// A television wakes up first.
+const LAUNCH: Duration = Duration::from_secs(25);
+const LOAD: Duration = Duration::from_secs(40);
+/// The waits before each new try after the connection was lost.
+const TRIES: [u64; 8] = [1, 2, 4, 8, 15, 30, 30, 30];
+/// Titles in a row that did not play, after which the driver gives up.
+const FAILURES: u32 = 3;
+/// Up to here, "previous" is the title before. Later it begins this one again.
+const JUST_BEGUN: u64 = 5_000;
+
+/// Why the driver leaves the device.
+#[derive(Debug, PartialEq)]
+enum End {
+    /// Nothing more to play, or somebody pressed stop.
+    Done,
+    /// Somebody else uses the device, or closed the page there.
+    Taken,
+    Unreachable,
+    /// The server stops. The device plays on.
+    Shutdown,
+}
+
+/// A title that did not open. The driver can go on with another one.
+enum Failed {
+    Title(String),
+    End(End),
+}
+
+impl From<End> for Failed {
+    fn from(end: End) -> Self {
+        Self::End(end)
+    }
+}
+
+type Step<T = ()> = Result<T, End>;
+
+/// The page on the device.
+struct Page {
+    link: Link,
+    /// Its ID, to close it.
+    session: String,
+    transport: String,
+    /// The ID of what is loaded.
+    media: Option<i64>,
+}
+
+struct Driver {
+    pool: PgPool,
+    stop: CancellationToken,
+    account: Uuid,
+    id: Uuid,
+    device: Device,
+    token: String,
+    page: Option<Page>,
+    title: Option<Title>,
+    volume: f64,
+    failures: u32,
+    ticks: u32,
+}
+
+/// What played before the server started.
+pub(super) struct Before {
+    session: String,
+    title: Title,
+}
+
+pub(super) fn spawn(
+    pool: &PgPool,
+    stop: &CancellationToken,
+    account: Uuid,
+    device: Device,
+    mut commands: mpsc::Receiver<Command>,
+    before: Option<Before>,
+) {
+    let mut driver = Driver {
+        pool: pool.clone(),
+        stop: stop.clone(),
+        account,
+        id: device.player(account),
+        device,
+        token: String::new(),
+        page: None,
+        title: None,
+        volume: 1.0,
+        failures: 0,
+        ticks: 0,
+    };
+    tokio::spawn(async move {
+        let mut before = before;
+        loop {
+            let end = driver.run(&mut commands, before.take()).await;
+            tracing::debug!(player = %driver.id, ?end, "a Chromecast was left");
+            if end == End::Shutdown {
+                return;
+            }
+            driver.leave(end).await;
+            // A command that came meanwhile begins again. The lock is held, so
+            // none can come after the last look.
+            let mut drivers = super::drivers();
+            loop {
+                match commands.try_recv() {
+                    Ok(command @ (Command::Start { .. } | Command::Open { .. })) => {
+                        let own = drivers.get(&driver.id);
+                        let _ = own.map(|own| own.try_send(command));
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        drivers.remove(&driver.id);
+                        return;
+                    }
+                }
+            }
+            drop(drivers);
+            // An app may have seen it at another address since.
+            if let Some((_, device)) = players::device(driver.id) {
+                driver.device = device;
+            }
+        }
+    });
+}
+
+/// Take up the devices that played when the server stopped.
+pub(super) async fn resume(pool: &PgPool, stop: &CancellationToken) -> sqlx::Result<()> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        account_id: Uuid,
+        name: Option<String>,
+        device_key: String,
+        model: String,
+        address: String,
+        port: i32,
+        shows_video: bool,
+        server_url: String,
+        app_session: String,
+        entity_id: Uuid,
+        file_id: Uuid,
+        playback_id: Uuid,
+        is_video: bool,
+        start_ms: i64,
+        duration_ms: Option<i64>,
+        play_id: Uuid,
+        started_at: crate::Timestamp,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT s.account_id,s.device_name AS name,c.device_key,c.model,host(c.address) AS address,
+                c.port,c.shows_video,c.server_url,c.app_session,c.entity_id,c.file_id,
+                c.playback_id,c.is_video,c.start_ms,c.duration_ms,c.play_id,c.started_at
+         FROM cast_playbacks c JOIN account_sessions s ON s.id=c.session_id
+         JOIN accounts a ON a.id=s.account_id
+         WHERE s.revoked_at IS NULL AND s.expires_at>now() AND NOT a.disabled",
+    )
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let Ok(ip) = row.address.parse() else {
+            continue;
+        };
+        let device = Device {
+            key: row.device_key,
+            name: row.name.unwrap_or_default(),
+            model: row.model,
+            video: row.shows_video,
+            state: State::Connecting,
+            address: SocketAddr::new(ip, u16::try_from(row.port).unwrap_or_default()),
+            server: row.server_url,
+            seen: Default::default(),
+        };
+        let mut title = Title::known(row.is_video, row.entity_id, row.file_id, row.playback_id);
+        title.start_ms = u64::try_from(row.start_ms).unwrap_or_default();
+        title.duration_ms = row.duration_ms.and_then(|ms| u64::try_from(ms).ok());
+        (title.play, title.started) = (row.play_id, row.started_at);
+        let before = Before {
+            session: row.app_session,
+            title,
+        };
+        let (send, commands) = mpsc::channel(32);
+        super::drivers().insert(device.player(row.account_id), send);
+        spawn(pool, stop, row.account_id, device, commands, Some(before));
+    }
+    Ok(())
+}
+
+impl Driver {
+    async fn run(&mut self, commands: &mut mpsc::Receiver<Command>, before: Option<Before>) -> End {
+        let stop = self.stop.clone();
+        let work = async {
+            match before {
+                Some(before) => self.take_up(before).await?,
+                None => {
+                    let Some(command) = commands.recv().await else {
+                        return Err(End::Done);
+                    };
+                    self.begin(command).await?;
+                }
+            }
+            self.steer(commands).await
+        };
+        tokio::select! {
+            () = stop.cancelled() => End::Shutdown,
+            end = work => match end {
+                Ok(()) => End::Done,
+                Err(end) => end,
+            },
+        }
+    }
+
+    /// What the list of players says about this device.
+    fn say(&self, state: State, opens: Option<(Uuid, u64)>) {
+        players::device_is(self.account, self.id, &self.device, state, opens);
+    }
+
+    /// The sign-in of the device. Its token is new each time and stays in
+    /// memory. A sign-in that somebody ended comes back only with a new start.
+    async fn sign_in(&mut self, anew: bool) -> Step {
+        self.token = account::token();
+        let row = sqlx::query(
+            "INSERT INTO account_sessions AS s (id,token_hash,account_id,device_name,expires_at)
+             SELECT $1,$2,a.id,$4,now()+interval '30 days' FROM accounts a
+             WHERE a.id=$3 AND NOT a.disabled
+             ON CONFLICT (id) DO UPDATE SET token_hash=excluded.token_hash,
+                 device_name=excluded.device_name,revoked_at=NULL,
+                 last_seen_at=greatest(s.last_seen_at,now()),
+                 created_at=CASE WHEN $5 THEN now() ELSE s.created_at END,
+                 expires_at=excluded.expires_at
+             WHERE $5 OR s.revoked_at IS NULL",
+        )
+        .bind(self.id)
+        .bind(account::digest(&self.token))
+        .bind(self.account)
+        .bind(&self.device.name)
+        .bind(anew)
+        .execute(&self.pool)
+        .await;
+        match row {
+            Ok(done) if done.rows_affected() == 1 => {}
+            Ok(_) => return Err(End::Done),
+            Err(error) => {
+                tracing::warn!(%error, "could not sign a Chromecast in");
+                return Err(End::Done);
+            }
+        }
+        Ok(())
+    }
+
+    async fn ask(&self, method: Method, path: &str, body: Value) -> Reply {
+        inside::ask(&self.pool, &self.token, method, path, Some(body)).await
+    }
+
+    async fn begin(&mut self, command: Command) -> Step {
+        self.failures = 0;
+        match command {
+            Command::Start { position_ms } => {
+                let queued = profile::queued_song(&self.pool, self.account).await;
+                let Some((song, waits)) = queued.ok().flatten() else {
+                    return Err(End::Done);
+                };
+                let at = position_ms.unwrap_or(u64::try_from(waits).unwrap_or_default());
+                self.say(State::Connecting, Some((song, at)));
+                self.sign_in(true).await?;
+                self.connect().await?;
+                self.songs_from(song, at).await
+            }
+            Command::Open { item, position_ms } => {
+                self.say(State::Connecting, Some((item, position_ms.unwrap_or(0))));
+                self.sign_in(true).await?;
+                self.connect().await?;
+                self.open_film(item, position_ms).await
+            }
+            _ => Err(End::Done),
+        }
+    }
+
+    /// Reach the device and open the page on it.
+    async fn connect(&mut self) -> Step {
+        let found = async {
+            let mut link = Link::open(self.device.address).await?;
+            let status = |body: &Value| body["type"] == "RECEIVER_STATUS";
+            let ask = json!({"type": "GET_STATUS"});
+            // Only a Chromecast answers this.
+            let answer = link.answer((DEVICE, RECEIVER), ask, ANSWER, status);
+            let mut answer = answer.await?;
+            if page_on(&answer).is_none() {
+                let launch = json!({"type": "LAUNCH", "appId": APP});
+                let opened = |body: &Value| status(body) && page_on(body).is_some();
+                let opened = link.answer((DEVICE, RECEIVER), launch, LAUNCH, opened);
+                answer = opened.await?;
+            }
+            let (session, transport) = page_on(&answer).unwrap_or_default();
+            link.greet(&transport).await?;
+            anyhow::Ok((link, session, transport, volume_in(&answer)))
+        };
+        match found.await {
+            Ok((link, session, transport, volume)) => {
+                self.volume = volume.unwrap_or(self.volume);
+                self.page = Some(Page {
+                    link,
+                    session,
+                    transport,
+                    media: None,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                tracing::info!(%error, "could not reach a Chromecast");
+                Err(End::Unreachable)
+            }
+        }
+    }
+
+    /// Find the page again with what played there.
+    async fn rejoin(&mut self, session: &str) -> Step {
+        let Some(at) = self
+            .title
+            .as_ref()
+            .map(|title| (title.item, title.now_ms()))
+        else {
+            return Err(End::Done);
+        };
+        self.page = None;
+        self.say(State::Connecting, Some(at));
+        for wait in TRIES {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let Ok(mut link) = Link::open(self.device.address).await else {
+                continue;
+            };
+            let status = json!({"type": "GET_STATUS"});
+            let known = |body: &Value| body["type"] == "RECEIVER_STATUS";
+            let answer = link.answer((DEVICE, RECEIVER), status.clone(), ANSWER, known);
+            let Ok(answer) = answer.await else {
+                continue;
+            };
+            let Some((_, transport)) = page_on(&answer).filter(|page| page.0 == session) else {
+                return Err(End::Taken);
+            };
+            if link.greet(&transport).await.is_err() {
+                continue;
+            }
+            let playing = |body: &Value| body["type"] == "MEDIA_STATUS";
+            let media = link.answer((&transport, MEDIA), status, ANSWER, playing);
+            let Ok(media) = media.await else {
+                continue;
+            };
+            self.volume = volume_in(&answer).unwrap_or(self.volume);
+            let on = &media["status"][0];
+            let address = on["media"]["contentId"].as_str().unwrap_or_default();
+            // While nobody was connected it can have ended by itself.
+            let ours = self.title.as_ref().is_some_and(|t| t.is_at(address));
+            if !ours
+                && on["playerState"]
+                    .as_str()
+                    .is_some_and(|state| state != "IDLE")
+            {
+                return Err(End::Taken);
+            }
+            self.page = Some(Page {
+                link,
+                session: session.to_owned(),
+                transport,
+                media: on["mediaSessionId"].as_i64(),
+            });
+            self.say(State::Ready, None);
+            if on.is_null() || !ours {
+                return self.go_on().await;
+            }
+            return self.status(&media).await;
+        }
+        Err(End::Unreachable)
+    }
+
+    async fn take_up(&mut self, before: Before) -> Step {
+        self.title = Some(before.title);
+        self.sign_in(false).await?;
+        self.rejoin(&before.session).await?;
+        // The history says how much was heard before: at most up to here.
+        if let Some(title) = &mut self.title {
+            let since = (Utc::now() - title.started).to_std().unwrap_or_default();
+            title.listened = since.min(Duration::from_millis(title.position_ms));
+        }
+        Ok(())
+    }
+
+    async fn steer(&mut self, commands: &mut mpsc::Receiver<Command>) -> Step {
+        let mut ticks = tokio::time::interval(TICK);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            let page = self.page.as_mut().ok_or(End::Unreachable)?;
+            let result = tokio::select! {
+                command = commands.recv() => match command {
+                    Some(command) => self.obey(command).await,
+                    None => return Err(End::Done),
+                },
+                message = page.link.next() => match message {
+                    Some(message) => self.hear(message).await,
+                    None => Err(End::Unreachable),
+                },
+                _ = ticks.tick() => self.tick().await,
+            };
+            match result {
+                Err(End::Unreachable) => {
+                    let session = self.page.take().map(|page| page.session);
+                    self.rejoin(&session.ok_or(End::Unreachable)?).await?;
+                }
+                result => result?,
+            }
+        }
+    }
+
+    async fn tick(&mut self) -> Step {
+        self.ticks += 1;
+        if let Some(page) = &mut self.page {
+            let status = json!({"type": "GET_STATUS"});
+            let asked = page.link.ask(&page.transport, MEDIA, status).await;
+            asked.map_err(|_| End::Unreachable)?;
+        }
+        // Players report every 15 seconds.
+        if self.ticks.is_multiple_of(3) {
+            self.report().await?;
+            self.keep_place(false).await;
+        }
+        Ok(())
+    }
+
+    /// Tell the page about what is loaded there.
+    async fn media(&mut self, mut body: Value) -> Step {
+        let page = self.page.as_mut().ok_or(End::Unreachable)?;
+        let Some(media) = page.media else {
+            return Ok(());
+        };
+        body["mediaSessionId"] = media.into();
+        let asked = page.link.ask(&page.transport, MEDIA, body).await;
+        asked.map(drop).map_err(|_| End::Unreachable)
+    }
+
+    async fn obey(&mut self, command: Command) -> Step {
+        match command {
+            Command::Play {} => self.media(json!({"type": "PLAY"})).await,
+            Command::Pause {} => self.media(json!({"type": "PAUSE"})).await,
+            Command::Seek { position_ms } => {
+                let start = self.title.as_ref().map_or(0, |title| title.start_ms);
+                let to = position_ms.saturating_sub(start) as f64 / 1000.0;
+                self.media(json!({"type": "SEEK", "currentTime": to})).await
+            }
+            Command::Volume { level } => {
+                self.volume = f64::from(level);
+                let page = self.page.as_mut().ok_or(End::Unreachable)?;
+                let body = json!({"type": "SET_VOLUME", "volume": {"level": level}});
+                let asked = page.link.ask(DEVICE, RECEIVER, body).await;
+                asked.map_err(|_| End::Unreachable)?;
+                self.report().await
+            }
+            Command::Next {} => {
+                self.failures = 0;
+                self.next(false).await
+            }
+            Command::Previous {} => self.previous().await,
+            Command::Select { item } => {
+                self.failures = 0;
+                self.songs_from(item, 0).await
+            }
+            Command::Start { position_ms } => {
+                let queued = profile::queued_song(&self.pool, self.account).await;
+                let Some((song, waits)) = queued.ok().flatten() else {
+                    return Ok(());
+                };
+                self.failures = 0;
+                let waits = u64::try_from(waits).unwrap_or_default();
+                self.songs_from(song, position_ms.unwrap_or(waits)).await
+            }
+            Command::Open { item, position_ms } => {
+                self.failures = 0;
+                self.open_film(item, position_ms).await
+            }
+            Command::Stop {} => Err(End::Done),
+        }
+    }
+
+    async fn previous(&mut self) -> Step {
+        let Some(title) = &self.title else {
+            return Ok(());
+        };
+        let (film, playback, item) = (title.film, title.playback, title.item);
+        if title.now_ms() > JUST_BEGUN {
+            return self.media(json!({"type": "SEEK", "currentTime": 0})).await;
+        }
+        if film {
+            let path = format!("/v1/play/{playback}/previous");
+            let answer = self.ask(Method::POST, &path, json!({})).await.json();
+            return match answer {
+                Ok(answer) => self.opened_film(answer, None).await,
+                Err(_) => self.media(json!({"type": "SEEK", "currentTime": 0})).await,
+            };
+        }
+        let previous = match self.order(item).await {
+            Some(order) => id(&order["previous_id"]),
+            None => self.title.as_ref().and_then(|title| title.previous),
+        };
+        match previous {
+            Some(song) => self.songs_from(song, 0).await,
+            None => self.media(json!({"type": "SEEK", "currentTime": 0})).await,
+        }
+    }
+
+    async fn hear(&mut self, message: Message) -> Step {
+        let page = self.page.as_ref().ok_or(End::Unreachable)?;
+        match message.body["type"].as_str() {
+            Some("RECEIVER_STATUS") => {
+                if page_on(&message.body).is_none_or(|(session, _)| session != page.session) {
+                    return Err(End::Taken);
+                }
+                if let Some(volume) = volume_in(&message.body)
+                    && (volume - self.volume).abs() > 0.001
+                {
+                    self.volume = volume;
+                    self.report().await?;
+                }
+                Ok(())
+            }
+            Some("MEDIA_STATUS") => self.status(&message.body).await,
+            // The page closed its side.
+            Some("CLOSE") if message.peer == page.transport => Err(End::Taken),
+            _ => Ok(()),
+        }
+    }
+
+    async fn status(&mut self, body: &Value) -> Step {
+        let Some(on) = body["status"].as_array().and_then(|all| all.first()) else {
+            return Ok(());
+        };
+        let page = self.page.as_ref().ok_or(End::Unreachable)?;
+        let Some(title) = &mut self.title else {
+            return Ok(());
+        };
+        let state = on["playerState"].as_str().unwrap_or_default();
+        if on["mediaSessionId"].as_i64() != page.media {
+            let other = on["media"]["contentId"].as_str();
+            let taken = other.is_some_and(|address| !title.is_at(address)) && state != "IDLE";
+            return if taken { Err(End::Taken) } else { Ok(()) };
+        }
+        let place = on["currentTime"].as_f64();
+        let place = place.map_or(title.now_ms(), |s| (s.max(0.0) * 1000.0) as u64);
+        let before = (title.sounds, title.paused, title.now_ms());
+        title.heard(place, state == "PLAYING", state == "PAUSED");
+        if state == "IDLE" {
+            return match on["idleReason"].as_str() {
+                Some("FINISHED") => self.go_on().await,
+                Some("ERROR") => self.failed_here().await,
+                Some("CANCELLED") => Err(End::Done),
+                _ => Ok(()),
+            };
+        }
+        let title = self.title.as_ref().ok_or(End::Done)?;
+        let now = (title.sounds, title.paused);
+        if (before.0, before.1) != now || before.2.abs_diff(place) > 2_000 {
+            self.report().await?;
+            if title_rests(now) {
+                self.keep_place(false).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The title has ended.
+    async fn go_on(&mut self) -> Step {
+        self.failures = 0;
+        self.keep_place(true).await;
+        self.next(true).await
+    }
+
+    /// The device could not go on: with a new ticket it can after a long
+    /// pause. Otherwise the next title is tried.
+    async fn failed_here(&mut self) -> Step {
+        let title = self.title.as_mut().ok_or(End::Done)?;
+        let (film, item, at) = (title.film, title.item, title.now_ms() + title.start_ms);
+        let first = !std::mem::replace(&mut title.again, true);
+        if first {
+            if film {
+                self.open_film(item, Some(at)).await?;
+            } else {
+                self.songs_from(item, at).await?;
+            }
+            if let Some(title) = self.title.as_mut().filter(|title| title.item == item) {
+                title.again = true;
+            }
+            return Ok(());
+        }
+        self.failures += 1;
+        if film || self.failures >= FAILURES {
+            return Err(End::Done);
+        }
+        self.next(true).await
+    }
+
+    async fn next(&mut self, automatic: bool) -> Step {
+        let title = self.title.as_ref().ok_or(End::Done)?;
+        if title.film {
+            let path = format!("/v1/play/{}/next", title.playback);
+            let body = json!({ "automatic": automatic });
+            return match self.ask(Method::POST, &path, body).await.json() {
+                Ok(answer) => self.opened_film(answer, None).await,
+                // Nothing follows, or the person wants to be asked first.
+                Err(_) if automatic => Err(End::Done),
+                Err(_) => Ok(()),
+            };
+        }
+        let known = title.next;
+        // The queue may have changed since this song began.
+        let next = match self.order(title.item).await {
+            Some(order) => id(&order["next_id"]),
+            None => known,
+        };
+        match next {
+            Some(song) => self.songs_from(song, 0).await,
+            None if automatic => Err(End::Done),
+            None => Ok(()),
+        }
+    }
+
+    /// The place of a song in the queue as it is now.
+    async fn order(&self, song: Uuid) -> Option<Value> {
+        let body = json!({"item": song, "intent": "start", "context": "queue"});
+        let path = "/v1/play/audio/order";
+        self.ask(Method::POST, path, body).await.json().ok()
+    }
+
+    /// Play this song of the queue, or the first one after it that plays.
+    async fn songs_from(&mut self, song: Uuid, at: u64) -> Step {
+        let (mut song, mut at) = (song, at);
+        loop {
+            match self.open_song(song, at).await {
+                Ok(()) => return Ok(()),
+                Err(Failed::End(end)) => return Err(end),
+                Err(Failed::Title(why)) => {
+                    tracing::info!(%song, why, "a Chromecast could not play a song");
+                    self.failures += 1;
+                    let next = self.order(song).await;
+                    let next = next.and_then(|order| id(&order["next_id"]));
+                    match next.filter(|_| self.failures < FAILURES) {
+                        Some(next) => (song, at) = (next, 0),
+                        None => return Err(End::Done),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn open_song(&mut self, song: Uuid, at: u64) -> Result<(), Failed> {
+        let body = json!({"item": song, "intent": "start", "context": "queue",
+            "profile": song_profile()});
+        let answer = self.ask(Method::POST, "/v1/play/audio", body).await;
+        let answer = answer.json().map_err(refusal)?;
+        let mut title = Title::song(&answer).ok_or_else(|| Failed::Title("answer".into()))?;
+        title.position_ms = title.duration_ms.map_or(at, |end| at.min(end));
+        // The queue shows this song as its current one everywhere.
+        let select = json!({"op_id": Uuid::now_v7(), "op": "select", "item": song});
+        self.queue(select).await;
+        self.load(title, &answer).await?;
+        let (index, total) = (answer["index"].as_u64(), answer["total"].as_u64());
+        if index.zip(total).is_some_and(|(i, n)| i + 3 >= n)
+            && let Some(order) = self.order(song).await
+        {
+            // A long list comes in pages, and a radio adds songs. In every other
+            // queue there is nothing to add.
+            for more in ["continue_queue", "extend_music"] {
+                let mut change = json!({"op_id": Uuid::now_v7(), "op": more,
+                    "expected_revision": order["context"]["revision"], "expected_current": song});
+                if more == "extend_music" {
+                    change["source"] = "continue".into();
+                }
+                if self.queue(change).await {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Change the queue of the account. Whether that did something.
+    async fn queue(&self, change: Value) -> bool {
+        let path = "/v1/profile/queue/ops";
+        match self.ask(Method::POST, path, change).await.json() {
+            Ok(_) => true,
+            Err((StatusCode::CONFLICT, _)) => false,
+            Err((status, code)) => {
+                tracing::warn!(%status, code, "a Chromecast could not change the queue");
+                false
+            }
+        }
+    }
+
+    async fn open_film(&mut self, item: Uuid, at: Option<u64>) -> Step {
+        let intent = if at.is_some() { "start" } else { "resume" };
+        let body = json!({"item": item, "intent": intent,
+            "profile": film_profile(&self.device.model)});
+        match self.ask(Method::POST, "/v1/play", body).await.json() {
+            Ok(answer) => self.opened_film(answer, at).await,
+            Err((status, code)) => {
+                tracing::info!(%status, code, "a Chromecast could not play a film");
+                Err(End::Done)
+            }
+        }
+    }
+
+    async fn opened_film(&mut self, answer: Value, at: Option<u64>) -> Step {
+        let mut title = Title::film(&answer).ok_or(End::Done)?;
+        if let Some(at) = at {
+            title.position_ms = at.saturating_sub(title.start_ms);
+        }
+        match self.load(title, &answer).await {
+            Ok(()) => Ok(()),
+            Err(Failed::End(end)) => Err(end),
+            Err(Failed::Title(why)) => {
+                tracing::info!(why, "a Chromecast could not play a film");
+                Err(End::Done)
+            }
+        }
+    }
+
+    /// Give the page a title, in place of the one before.
+    async fn load(&mut self, title: Title, answer: &Value) -> Result<(), Failed> {
+        self.keep_place(false).await;
+        self.close_playback().await;
+        let place = title.position_ms + title.start_ms;
+        self.say(State::Connecting, Some((title.item, place)));
+        // An app may have reported another address since the last title.
+        if let Some((_, device)) = players::device(self.id) {
+            self.device.server = device.server;
+        }
+        let base = fetch_address(&self.pool, &self.device.server).await;
+        let base = base.unwrap_or_else(|_| self.device.server.clone());
+        let picture = self.picture(&answer["item"]).await;
+        let body = load(&title, answer, &base, picture);
+        let address = body["media"]["contentId"].clone();
+        self.title = Some(title);
+        let page = self.page.as_mut().ok_or(End::Unreachable)?;
+        page.media = None;
+        let loaded = |body: &Value| {
+            let on = &body["status"][0];
+            body["type"] == "MEDIA_STATUS" && on["media"]["contentId"] == address
+        };
+        let to = (page.transport.as_str(), MEDIA);
+        let status = match page.link.answer(to, body, LOAD, loaded).await {
+            Ok(status) => status,
+            Err(error) if error.to_string() == "not connected" => {
+                return Err(End::Unreachable.into());
+            }
+            Err(error) => return Err(Failed::Title(error.to_string())),
+        };
+        page.media = status["status"][0]["mediaSessionId"].as_i64();
+        self.remember().await;
+        self.say(State::Ready, None);
+        if let Some(title) = &mut self.title {
+            title.heard(title.position_ms, true, false);
+        }
+        // Whatever it says about the state is read as any other word of it.
+        if let Some(page) = &mut self.page {
+            page.link.put_back(status);
+        }
+        Ok(self.report().await?)
+    }
+
+    /// Keep what plays, to find it again after a restart.
+    async fn remember(&self) {
+        let (Some(page), Some(title)) = (&self.page, &self.title) else {
+            return;
+        };
+        let ms = |value: u64| i64::try_from(value).unwrap_or_default();
+        let kept = sqlx::query(
+            "INSERT INTO cast_playbacks(session_id,device_key,model,address,port,shows_video,
+                 server_url,app_session,entity_id,file_id,playback_id,is_video,start_ms,
+                 duration_ms,play_id,started_at)
+             VALUES($1,$2,$3,$4::inet,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+             ON CONFLICT (session_id) DO UPDATE SET (device_key,model,address,port,shows_video,
+                 server_url,app_session,entity_id,file_id,playback_id,is_video,start_ms,
+                 duration_ms,play_id,started_at)=(excluded.device_key,excluded.model,
+                 excluded.address,excluded.port,excluded.shows_video,excluded.server_url,
+                 excluded.app_session,excluded.entity_id,excluded.file_id,excluded.playback_id,
+                 excluded.is_video,excluded.start_ms,excluded.duration_ms,excluded.play_id,
+                 excluded.started_at)",
+        )
+        .bind(self.id)
+        .bind(&self.device.key)
+        .bind(&self.device.model)
+        .bind(self.device.address.ip().to_string())
+        .bind(i32::from(self.device.address.port()))
+        .bind(self.device.video)
+        .bind(&self.device.server)
+        .bind(&page.session)
+        .bind(title.item)
+        .bind(title.file)
+        .bind(title.playback)
+        .bind(title.film)
+        .bind(ms(title.start_ms))
+        .bind(title.duration_ms.map(ms))
+        .bind(title.play)
+        .bind(title.started)
+        .execute(&self.pool)
+        .await;
+        if let Err(error) = kept {
+            tracing::warn!(%error, "could not keep what a Chromecast plays");
+        }
+    }
+
+    /// The cover or poster, at an address for this device.
+    async fn picture(&self, item: &Value) -> Option<String> {
+        let art = &item["artwork"];
+        let path = ["cover", "poster", "still", "backdrop"]
+            .iter()
+            .find_map(|slot| art[slot].as_str())?;
+        let read = inside::ask(&self.pool, &self.token, Method::GET, path, None);
+        let reply = read.await;
+        (reply.status.is_success() && reply.kind.starts_with("image/"))
+            .then(|| show(self.id, &reply.kind, reply.bytes))?
+    }
+
+    /// Report as every player does.
+    async fn report(&self) -> Step {
+        let Some(title) = &self.title else {
+            return Ok(());
+        };
+        let end = title.duration_ms;
+        let place = title.now_ms() + title.start_ms;
+        let body = json!({"item": title.item, "duration_ms": end,
+            "position_ms": end.map_or(place, |end| place.min(end)),
+            "paused": title.paused, "volume": self.volume.clamp(0.0, 1.0)});
+        let reply = self.ask(Method::PUT, "/v1/players/current", body).await;
+        // Somebody ended the sign-in of the device.
+        match reply.status {
+            StatusCode::UNAUTHORIZED => Err(End::Done),
+            _ => Ok(()),
+        }
+    }
+
+    /// Save the place of a film, or the play of a song.
+    async fn keep_place(&self, ended: bool) {
+        let Some(title) = &self.title else {
+            return;
+        };
+        let now = Utc::now();
+        let place = match title.duration_ms.filter(|_| ended) {
+            Some(end) => end.saturating_sub(title.start_ms),
+            None => title.now_ms(),
+        };
+        let reply = if title.film {
+            let path = format!("/v1/items/{}/progress", title.item);
+            let body = json!({"position": place, "unit": "ms", "finished": ended,
+                "observed_at": now, "file_id": title.file, "playback_id": title.playback});
+            self.ask(Method::PUT, &path, body).await
+        } else {
+            let heard = if title.sounds {
+                title.listened + title.at.elapsed()
+            } else {
+                title.listened
+            };
+            let listen = json!({"id": title.play, "item_id": title.item, "file_id": title.file,
+                "started_at": title.started, "observed_at": now, "position_ms": place,
+                "listened_ms": heard.as_millis() as u64, "finished": ended});
+            let body = json!({ "listens": [listen] });
+            self.ask(Method::PUT, "/v1/listens", body).await
+        };
+        if !reply.status.is_success() {
+            tracing::debug!(status = %reply.status, "a Chromecast could not save its place");
+        }
+    }
+
+    async fn close_playback(&mut self) {
+        if let Some(title) = self.title.take() {
+            let path = format!("/v1/playback/{}", title.playback);
+            self.ask(Method::DELETE, &path, json!({})).await;
+        }
+    }
+
+    async fn leave(&mut self, end: End) {
+        self.keep_place(false).await;
+        self.close_playback().await;
+        if end == End::Done
+            && let Some(page) = &mut self.page
+        {
+            let body = json!({"type": "STOP", "sessionId": page.session});
+            let closed = |body: &Value| body["type"] == "RECEIVER_STATUS";
+            let to = (DEVICE, RECEIVER);
+            let _ = page.link.answer(to, body, ANSWER, closed).await;
+        }
+        self.page = None;
+        pictures().remove(&self.id);
+        let gone = sqlx::query("DELETE FROM cast_playbacks WHERE session_id=$1");
+        if let Err(error) = gone.bind(self.id).execute(&self.pool).await {
+            tracing::warn!(%error, "could not forget what a Chromecast played");
+        }
+        let idle = json!({"volume": self.volume.clamp(0.0, 1.0)});
+        self.ask(Method::PUT, "/v1/players/current", idle).await;
+        players::device_rests(self.account, self.id);
+        self.say(
+            match end {
+                End::Unreachable => State::Unreachable,
+                _ => State::Ready,
+            },
+            None,
+        );
+    }
+}
+
+fn id(value: &Value) -> Option<Uuid> {
+    value.as_str()?.parse().ok()
+}
+
+fn refusal((status, code): (StatusCode, String)) -> Failed {
+    if status == StatusCode::UNAUTHORIZED {
+        return Failed::End(End::Done);
+    }
+    Failed::Title(format!("{status} {code}"))
+}
+
+fn title_rests((sounds, paused): (bool, bool)) -> bool {
+    !sounds && paused
+}
+
+/// The page of Google that is open on the device: its ID and its address.
+fn page_on(status: &Value) -> Option<(String, String)> {
+    let apps = status["status"]["applications"].as_array()?;
+    let app = apps.iter().find(|app| app["appId"] == APP)?;
+    Some((
+        app["sessionId"].as_str()?.to_owned(),
+        app["transportId"].as_str()?.to_owned(),
+    ))
+}
+
+fn volume_in(status: &Value) -> Option<f64> {
+    status["status"]["volume"]["level"].as_f64()
+}

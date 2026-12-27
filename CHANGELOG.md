@@ -5,6 +5,11 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- Play on a Chromecast: the queue, movies and episodes, with pause, seek, volume, next and previous. The server steers the device, so it plays on when you close the app. The app has to find the device first and needs a version that can do that.
+- `PUT /v1/admin/network/casting` sets the address that a Chromecast fetches from. Without it the server chooses an IP address at home.
+
 ## 0.1.22 (2026-12-27)
 
 ### Added
