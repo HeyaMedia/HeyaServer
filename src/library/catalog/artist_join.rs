@@ -293,8 +293,8 @@ async fn join(
         "UPDATE entities SET parent_id=$1,changed_at=clock_timestamp() WHERE parent_id=ANY($2)",
         "UPDATE entities SET changed_at=clock_timestamp() WHERE $1::uuid IS NOT NULL
              AND id IN (SELECT entity_id FROM music_credits WHERE artist_id=ANY($2))",
-        "INSERT INTO music_credits(entity_id,artist_id,role)
-             SELECT entity_id,$1,role FROM music_credits WHERE artist_id=ANY($2)
+        "INSERT INTO music_credits(entity_id,artist_id,role,record,position)
+             SELECT entity_id,$1,role,record,position FROM music_credits WHERE artist_id=ANY($2)
              ON CONFLICT DO NOTHING",
         "DELETE FROM music_credits WHERE $1::uuid IS NOT NULL AND artist_id=ANY($2)",
         "UPDATE music_person_credits SET artist_id=$1 WHERE artist_id=ANY($2)",

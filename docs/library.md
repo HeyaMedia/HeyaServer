@@ -267,6 +267,14 @@ An album stays with the first artist if only its album artist tag names the othe
 A part of a joint credit without an ID goes to the artist that keeps the name. With an ID it goes to the artist that has it.
 An `artist.nfo` does not apply to a joint album credit in its folder.
 
+#### Performers on compilations
+
+Some files name only "Various Artists" as the artist of the song. If the tags name somebody else as well, that is the performer.
+If not, Heya takes the artists that the matched record credits. It uses the artist that the library has, by its ID or by a name that means only one artist, and adds one that is missing.
+A song stays without a performer if a name could mean several artists.
+The performers go when the song gets another match. They are no evidence for a match. Names in the tags replace them.
+The server looks every 10 minutes. It asks again after a day for a song whose record names nobody.
+
 #### A wrong artist ID in the tags
 
 A tag can name another artist of the same name. After matching, Heya compares each matched artist with the artist credits of its matched albums.

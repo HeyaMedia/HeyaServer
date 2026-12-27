@@ -262,6 +262,13 @@ async fn run(
         });
         let (own, end) = (pool.clone(), stop.clone());
         tasks.spawn(async move {
+            tokio::select! {
+                () = end.cancelled() => Ok(()),
+                read = metadata::read_performers(&own) => read,
+            }
+        });
+        let (own, end) = (pool.clone(), stop.clone());
+        tasks.spawn(async move {
             runtime::guarded("music collections", || {
                 library::music_collections::follow(own.clone(), end.clone())
             })

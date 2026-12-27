@@ -154,7 +154,10 @@ async fn export(
     };
     let rows: Vec<Exported> = sqlx::query_as(
         "SELECT t.display_title AS title,
-            coalesce((SELECT value FROM library_files_details
+            coalesce((SELECT string_agg(p.display_title,', ' ORDER BY c.position)
+                      FROM music_credits c JOIN entities p ON p.id=c.artist_id
+                      WHERE c.entity_id=t.id AND c.role='performer' AND c.record IS NOT NULL),
+                     (SELECT value FROM library_files_details
                       WHERE file_id=file.id AND key='probe_music_tag_artist'
                       ORDER BY ordinal LIMIT 1),artist.display_title) AS artist,
             coalesce(t.duration_ms,file.duration_ms)::bigint AS duration_ms,

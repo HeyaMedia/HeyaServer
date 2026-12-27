@@ -109,6 +109,16 @@ pub(super) struct Plan(
     pub Spellings,
 );
 
+/// What to look up for an artist that a record credits, as the scan asks for one
+/// that a tag names.
+pub(super) fn artist(performer: &super::Performer) -> Option<Discovery> {
+    let mut item = Item::new(Layout::Artist, None, bounded(&performer.name));
+    if let Some(mbid) = performer.mbid {
+        item.details.insert("musicbrainz".into(), mbid.to_string());
+    }
+    item.discovery()
+}
+
 pub(super) fn sort_title(title: &str) -> String {
     let mut lower = title.to_lowercase();
     lower.truncate(lower.floor_char_boundary(2_500));

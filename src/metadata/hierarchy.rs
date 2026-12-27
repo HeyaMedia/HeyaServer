@@ -269,7 +269,8 @@ pub(super) async fn prepare(
                 CASE WHEN $2 THEN s.absolute_number ELSE coalesce(t.track_number,s.episode_number,n.season_number) END AS number,
                 CASE e.kind WHEN 'album' THEN p.title WHEN 'track' THEN coalesce(
                     (SELECT string_agg(a.title,' & ' ORDER BY a.title,a.id) FROM music_credits c
-                     JOIN entities a ON a.id=c.artist_id WHERE c.entity_id=e.id AND c.role='performer'),gp.title) END AS creator
+                     JOIN entities a ON a.id=c.artist_id WHERE c.entity_id=e.id AND c.role='performer'
+                       AND c.record IS NULL),gp.title) END AS creator
          FROM entities e JOIN entities p ON p.id=e.parent_id LEFT JOIN entities gp ON gp.id=p.parent_id
          LEFT JOIN tv_episodes s ON s.id=e.id LEFT JOIN tv_seasons n ON n.id=e.id
          LEFT JOIN music_tracks t ON t.id=e.id LEFT JOIN entity_metadata m ON m.entity_id=e.id

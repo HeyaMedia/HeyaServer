@@ -247,9 +247,18 @@ macro_rules! page {
              ) tv ON true
              LEFT JOIN LATERAL (
                 SELECT album.id AS album_id,album.display_title AS album_title,
-                    artist.id AS artist_id,artist.display_title AS artist_title
+                    coalesce(own.id,artist.id) AS artist_id,
+                    coalesce(own.names,artist.display_title) AS artist_title
                 FROM entities album
                 LEFT JOIN entities artist ON artist.id=album.parent_id AND artist.available
+                -- Who performs a song on a compilation.
+                LEFT JOIN LATERAL (
+                    SELECT (array_agg(a.id ORDER BY c.position,a.sort_title,a.id))[1] AS id,
+                        string_agg(a.display_title,', ' ORDER BY c.position,a.sort_title,a.id) AS names
+                    FROM music_credits c JOIN entities a ON a.id=c.artist_id AND a.available
+                    WHERE c.entity_id=e.entity_id AND c.role='performer'
+                    HAVING NOT bool_or(a.id=album.parent_id)
+                ) own ON true
                 WHERE album.id=e.parent_id AND e.kind='track' AND album.available OFFSET 0
              ) music ON true
              LEFT JOIN tv_episodes te ON te.id=e.entity_id

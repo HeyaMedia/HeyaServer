@@ -24,6 +24,7 @@ mod listed;
 mod music_credits;
 mod music_series;
 pub(crate) mod other_names;
+mod performers;
 mod person_join;
 mod ratings;
 pub(crate) mod sure_album;
@@ -70,7 +71,7 @@ pub(crate) use items::{
 pub(crate) use keywords::fill_keywords;
 pub(crate) use snapshots::{Recheck, clear_projection as clear_match, recheck, relanguage};
 pub(crate) use storefront::queue as queue_store_tags;
-pub use sync::{consume, merged_artists, read_album_series};
+pub use sync::{consume, merged_artists, read_album_series, read_performers};
 pub(crate) use writer::{NFO_ORDINAL, PROVIDER_ORDINAL, set_title};
 
 #[derive(Args)]

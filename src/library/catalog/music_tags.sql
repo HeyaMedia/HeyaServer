@@ -44,8 +44,8 @@ WITH scope AS MATERIALIZED (
            (row_number() OVER (PARTITION BY p.id ORDER BY p.priority,p.ordinal)-1)::integer AS ordinal,
            CASE WHEN p.performer AND p.members=1 THEN coalesce(
                (SELECT CASE WHEN count(*)=1 THEN min(c.artist_id::text)::uuid END
-                FROM music_credits c WHERE c.entity_id=p.id AND c.role='performer'),
-               CASE WHEN NOT EXISTS (SELECT FROM music_credits c WHERE c.entity_id=p.id AND c.role='performer')
+                FROM music_credits c WHERE c.entity_id=p.id AND c.role='performer' AND c.record IS NULL),
+               CASE WHEN NOT EXISTS (SELECT FROM music_credits c WHERE c.entity_id=p.id AND c.role='performer' AND c.record IS NULL)
                     THEN s.primary_artist_id END) END AS artist_id
     FROM printed p JOIN scope s USING(id)
 ), save_names AS (

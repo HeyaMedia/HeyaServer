@@ -290,7 +290,7 @@ fn isrc(tag: &str) -> Option<String> {
 /// The names of MusicBrainz's special artist "Various Artists", one in each of
 /// its languages, and spellings that files have. Its other aliases also name
 /// series and stations, which must not mean every artist.
-const EVERYONE: [&str; 38] = [
+pub(super) const EVERYONE: [&str; 38] = [
     "Various",
     "VA",
     "Various Artist",
@@ -657,7 +657,7 @@ pub(super) async fn load_with(
                      FROM music_contributors k WHERE k.entity_id=e.id AND k.source='local'
                        AND k.label='joint_artist'),
                     (SELECT string_agg(a.title,' & ' ORDER BY a.title,a.id) FROM music_credits c
-                     JOIN entities a ON a.id=c.artist_id WHERE c.entity_id=e.id AND c.role='performer'
+                     JOIN entities a ON a.id=c.artist_id WHERE c.entity_id=e.id AND c.role='performer' AND c.record IS NULL
                        AND NOT EXISTS (SELECT FROM music_contributors k WHERE k.entity_id=e.id
                            AND k.label='album_artist' AND k.artist_id=c.artist_id)),
                     grandparent.title) END AS artist,

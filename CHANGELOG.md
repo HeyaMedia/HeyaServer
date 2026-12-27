@@ -17,6 +17,9 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - A radio plays a song once. The copy on a compilation and the other mixes of a song by the same artist no longer follow it in the same queue. This holds for every radio, mix, guest DJ and changing playlist, and for the songs that are added at the end of a queue. Of two copies the whole song in the better file is played. A thumbs down is still for one mix only.
 - Songs on compilations count for the artist who performs them, not for "Various Artists", when a radio spreads its artists.
+- Songs on compilations whose files say only "Various Artists" get their performers from the record that they are matched to. The names go away again when the match changes.
+- The play history, lyrics searches, exported playlists and loved songs on Last.fm name the performer of a song on a compilation.
+- The performers of a song stand in the credited order, and each song lists them with their IDs (`performers`).
 
 ## 0.1.15 - 2026-12-27
 

@@ -99,6 +99,8 @@ mod network;
 mod on_screen;
 #[path = "service/other_names.rs"]
 mod other_names;
+#[path = "service/performers.rs"]
+mod performers;
 #[path = "service/person_redirect.rs"]
 mod person_redirect;
 #[path = "service/play_audio.rs"]

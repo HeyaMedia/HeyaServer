@@ -385,6 +385,11 @@ async fn save_credits(
         .await?;
     }
     if !recordings.is_empty() {
+        // The tags name them now, so what a record said goes.
+        sqlx::query("DELETE FROM music_credits WHERE entity_id=ANY($1) AND record IS NOT NULL")
+            .bind(&recordings)
+            .execute(&mut *conn)
+            .await?;
         sqlx::query(
             "INSERT INTO music_credits(entity_id,artist_id,role)
              SELECT entity_id,artist_id,'performer' FROM unnest($1::uuid[],$2::uuid[]) AS v(entity_id,artist_id)

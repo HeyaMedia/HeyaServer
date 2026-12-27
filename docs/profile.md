@@ -728,6 +728,7 @@ The list omits plays of items that the account cannot see.
 Each entry has `id`, `item_id`, `kind`, `title`, `started_at`, `played_ms`, `duration_ms`, `completed`, `device` and `source`.
 A listen of a song that is not in your libraries has a null `item_id` and text names only.
 It also has `artwork`, like other browse answers.
+For a song on a compilation, `artist_id` and `artist_title` are its performer, not the artist of the album.
 A song uses album artwork that it lacks. An episode uses series artwork that it lacks.
 The following fields appear when they apply.
 

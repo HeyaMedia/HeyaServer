@@ -1,6 +1,6 @@
 //! Build display cards from the local catalog and typed inventory.
 //! Browsing does not read provider documents or contact metadata services.
-use super::Item;
+use super::{Item, SongPerformer};
 use crate::keys::{Key, Scope};
 use crate::library::{
     Kind,
@@ -1205,19 +1205,30 @@ async fn music_creators(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) -> 
     if tracks.is_empty() {
         return Ok(());
     }
-    let rows = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT c.entity_id,string_agg(a.display_title,', ' ORDER BY a.sort_title,a.id)
+    let rows = sqlx::query_as::<_, (Uuid, Uuid, String)>(
+        "SELECT c.entity_id,a.id,a.display_title
          FROM music_credits c JOIN entities track ON track.id=c.entity_id
          JOIN entities a ON a.id=c.artist_id AND a.library_id=track.library_id AND a.available
-         WHERE c.entity_id=ANY($1) AND c.role='performer' GROUP BY c.entity_id",
+         LEFT JOIN LATERAL (
+             SELECT min(k.ordinal) AS place FROM music_contributors k
+             WHERE k.entity_id=c.entity_id AND k.source='local' AND k.role='performer'
+               AND lower(k.name) IN (lower(a.title),lower(a.display_title))
+         ) tag ON c.position IS NULL
+         WHERE c.entity_id=ANY($1) AND c.role='performer'
+         ORDER BY c.entity_id,coalesce(c.position,tag.place),a.sort_title,a.id",
     )
     .bind(tracks)
     .fetch_all(pool)
     .await?;
-    for (id, creator) in rows {
-        if let Some(item) = items.get_mut(&id) {
-            item.creator = Some(creator);
-        }
+    for (song, id, title) in rows {
+        let Some(item) = items.get_mut(&song) else {
+            continue;
+        };
+        item.creator = Some(match &item.creator {
+            Some(before) if !item.performers.is_empty() => format!("{before}, {title}"),
+            _ => title.clone(),
+        });
+        item.performers.push(SongPerformer { id, title });
     }
     Ok(())
 }

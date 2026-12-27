@@ -26,9 +26,9 @@ pub(crate) mod title_streams;
 pub(crate) mod trickplay;
 pub(crate) mod unused;
 pub(crate) use catalog::{
-    Credited, absolute_only, alike, arrange, artist_key, credited_songs, is_joint,
-    join_artist_entries, join_songs, mend_album_artists, pieces, place_episodes, retry_aired,
-    tidy_artists, tidy_credit_names, tidy_credits,
+    Artists, Credited, Performed, Performer, absolute_only, alike, arrange, artist_key,
+    credited_songs, is_joint, join_artist_entries, join_songs, mend_album_artists, perform, pieces,
+    place_episodes, retry_aired, tidy_artists, tidy_credit_names, tidy_credits,
 };
 mod joint_split;
 pub(crate) mod missing;

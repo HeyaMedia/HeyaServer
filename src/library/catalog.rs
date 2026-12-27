@@ -8,6 +8,7 @@ mod joint;
 mod namesakes;
 mod order;
 mod owners;
+mod performers;
 mod plan;
 mod project;
 mod song_join;
@@ -21,6 +22,7 @@ pub(crate) use credit_names::{run as tidy_credit_names, tidy as tidy_credits};
 pub(crate) use joint::{Credited, alike, arrange, credited_songs, is_joint, pieces};
 pub(crate) use order::{absolute_only, place_episodes};
 pub(crate) use owners::mend as mend_album_artists;
+pub(crate) use performers::{Artists, Performed, Performer, perform};
 pub(crate) use plan::{artist_key, namesake_key};
 pub(crate) use project::tidy_artists;
 pub(crate) use song_join::run as join_songs;
@@ -333,7 +335,7 @@ async fn apply_batch(
          FROM lineage l LEFT JOIN tv_episodes ep ON ep.id=l.id LEFT JOIN tv_seasons s ON s.id=l.id
          UNION
          SELECT l.file_id,c.artist_id,'artist',NULL::integer FROM lineage l
-         JOIN music_credits c ON c.entity_id=l.id",
+         JOIN music_credits c ON c.entity_id=l.id AND c.record IS NULL",
     )
     .bind(library_id)
     .bind(&files)

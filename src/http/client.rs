@@ -696,6 +696,13 @@ pub(in crate::http) struct Trailer {
     duration_ms: Option<i64>,
 }
 
+/// An artist who performs a song.
+#[derive(Serialize, JsonSchema)]
+struct SongPerformer {
+    id: Uuid,
+    title: String,
+}
+
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 pub(in crate::http) struct Item {
     /// The local trailer of a Home banner title, null without one. Absent on
@@ -780,6 +787,11 @@ pub(in crate::http) struct Item {
     kind: String,
     title: String,
     creator: Option<String>,
+    /// Who performs a song, in the credited order, when that is not only the
+    /// artist of its album.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    performers: Vec<SongPerformer>,
     year: Option<i32>,
     disc: Option<i32>,
     number: Option<i32>,

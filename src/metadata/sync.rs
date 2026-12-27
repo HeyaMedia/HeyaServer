@@ -414,6 +414,18 @@ pub async fn read_album_series(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
+/// Name the performers that no tag names, for as long as the server runs.
+pub async fn read_performers(pool: &PgPool) -> Result<()> {
+    let Ok(token) = std::env::var("HEYA_METADATA_TOKEN") else {
+        return std::future::pending().await;
+    };
+    let root =
+        std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
+    let client = crate::outbound::metadata(&root, &token)?.background();
+    super::performers::run(pool, &client).await;
+    Ok(())
+}
+
 pub async fn consume(pool: &PgPool) -> Result<()> {
     use crate::runtime::{after_start, guarded};
     let Ok(token) = std::env::var("HEYA_METADATA_TOKEN") else {

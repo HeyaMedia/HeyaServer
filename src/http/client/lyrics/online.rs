@@ -130,12 +130,16 @@ async fn kept(pool: &PgPool, id: Uuid) -> sqlx::Result<Vec<Kept>> {
     .await
 }
 
-/// The song as people who send lyrics know it: by the tags of its file.
+/// The song as people who send lyrics know it: by the tags of its file, but not
+/// by a tag that says "Various Artists" where the performer is known.
 async fn song(pool: &PgPool, account: Uuid, id: Uuid) -> Result<Row, ApiError> {
     sqlx::query_as(
         "SELECT coalesce(tag.title,t.display_title) AS title,
             coalesce(tag.album,album.display_title) AS album,
-            coalesce(tag.artist,artist.display_title) AS artist,tag.isrc,
+            coalesce((SELECT string_agg(p.display_title,', ' ORDER BY c.position)
+                FROM music_credits c JOIN entities p ON p.id=c.artist_id
+                WHERE c.entity_id=t.id AND c.role='performer' AND c.record IS NOT NULL),
+                tag.artist,artist.display_title) AS artist,tag.isrc,
             coalesce(file.duration_ms,t.duration_ms)::bigint AS duration_ms,
             EXISTS(SELECT FROM libraries_config c WHERE c.library_id=t.library_id
                 AND c.library_path_id IS NULL AND c.key='metadata_lookups'
