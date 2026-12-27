@@ -108,8 +108,8 @@ async fn change(
 }
 
 async fn remove(actor: Admin, State(pool): State<PgPool>) -> Result<Json<ServerDomain>> {
-    let left = cloudflare::clear(&pool).await?;
     let mut tx = pool.begin().await?;
+    let left = cloudflare::clear(&pool, &mut tx).await?;
     sqlx::query("DELETE FROM server_cloudflare")
         .execute(&mut *tx)
         .await?;
@@ -224,8 +224,8 @@ async fn try_again(conn: &mut sqlx::PgConnection) -> sqlx::Result<()> {
 }
 
 async fn disconnect(actor: Admin, State(pool): State<PgPool>) -> Result<Json<ServerDomain>> {
-    let left = cloudflare::clear(&pool).await?;
     let mut tx = pool.begin().await?;
+    let left = cloudflare::clear(&pool, &mut tx).await?;
     sqlx::query("DELETE FROM server_cloudflare")
         .execute(&mut *tx)
         .await?;

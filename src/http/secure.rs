@@ -92,7 +92,8 @@ pub(super) async fn stored(pool: &PgPool) -> sqlx::Result<Secure> {
 
 /// HTTPS works in some way: with a certificate here, or through a proxy.
 pub(super) fn possible() -> bool {
-    door::has_tls() || !networks().proxies.is_empty()
+    let networks = networks();
+    door::has_tls() || !networks.proxies.is_empty() || !networks.edges.is_empty()
 }
 
 /// Whether a request may come over HTTP.

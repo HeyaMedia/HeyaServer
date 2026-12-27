@@ -196,7 +196,6 @@ async fn run(
         jobs::settings::follow(pool);
         http::follow_networks(pool).await?;
         http::follow_certificate(pool).await?;
-        http::follow_domain(pool);
         http::listening(socket.local_addr()?);
         tokio::spawn(http::measure_folders());
         tokio::spawn(http::read_schedules(pool.clone()));
@@ -207,6 +206,7 @@ async fn run(
         // The server that owns the database does these. A second one would send
         // everybody out of the rooms and mix its load into the history.
         if !development {
+            http::follow_domain(pool);
             http::recall_playbacks(pool).await;
             let announcement =
                 http::announce_on_network(pool.clone(), socket.local_addr()?, stop.clone());

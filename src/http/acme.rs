@@ -25,6 +25,7 @@ use rustls::{
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::PgPool;
+use tokio::sync::Semaphore;
 
 use super::{
     certificate,
@@ -37,6 +38,8 @@ const SCOPE: &[u8] = b"acme account";
 const WHAT: &str = "the key of the account at the certificate authority";
 /// How long one order may take, as PostgreSQL writes it.
 const TURN: &str = "10 minutes";
+/// Anybody can ask for a proof, and must not take the connections to the database.
+static ASKING: Semaphore = Semaphore::const_new(2);
 const LOOK: Duration = Duration::from_secs(5);
 /// Between two attempts that fail, in minutes. The authority allows five
 /// refusals for one name in an hour.
@@ -158,6 +161,7 @@ pub(super) async fn answer(pool: &PgPool, hello: &ClientHello<'_>) -> Option<Opt
 }
 
 async fn proof(pool: &PgPool, name: String) -> Option<ServerConfig> {
+    let _turn = ASKING.acquire().await.ok()?;
     let digest: Vec<u8> =
         sqlx::query_scalar("SELECT proof FROM server_domain WHERE name=$1 AND proof IS NOT NULL")
             .bind(&name)
@@ -329,7 +333,9 @@ async fn account(pool: &PgPool, turn: &Turn) -> Done<Account> {
         // With another data directory the key is lost. A new account is free.
         if let Ok(text) = secret::open(SCOPE, sealed, WHAT) {
             let credentials: AccountCredentials =
-                serde_json::from_slice(&text).map_err(anyhow::Error::from)?;
+                // The error could quote the key.
+                serde_json::from_slice(&text)
+                    .map_err(|_| Trouble("failed", "the stored account is damaged".into()))?;
             return Ok(client().from_credentials(credentials).await?);
         }
     }

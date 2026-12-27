@@ -10,7 +10,7 @@ use reqwest::{Method, StatusCode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 use super::reach;
 use crate::smb::secret::{self, Password};
@@ -18,14 +18,22 @@ use crate::smb::secret::{self, Password};
 const API: &str = "https://api.cloudflare.com/client/v4";
 const SCOPE: &[u8] = b"cloudflare token";
 const WHAT: &str = "the token for Cloudflare";
-/// Shows a person in the list of Cloudflare where a record comes from.
-const COMMENT: &str = "made by Heya";
 const TURN: &str = "3 minutes";
 const AGAIN: i64 = 5;
 /// Until every name server of Cloudflare knows a new record.
 const SPREAD: Duration = Duration::from_secs(20);
 
 pub(super) type Done<T> = Result<T, Trouble>;
+
+/// Shows a person in the list of Cloudflare where a record comes from, and tells
+/// the records of this server from those of another Heya.
+fn comment() -> Done<String> {
+    let id = secret::mac("heya.cloudflare.comment", &[]).map_err(|error| {
+        tracing::error!(%error, "could not read the server key");
+        Trouble("failed", String::new())
+    })?;
+    Ok(format!("made by Heya ({})", hex::encode(&id[..4])))
+}
 
 /// A code for the client, and the words of Cloudflare.
 #[derive(Debug)]
@@ -84,6 +92,7 @@ pub(super) fn within(name: &str, zone: &str) -> bool {
 #[derive(Deserialize)]
 struct Record {
     id: String,
+    name: String,
     #[serde(rename = "type")]
     kind: String,
     content: String,
@@ -176,7 +185,10 @@ impl Api {
     async fn records(&self, zone: &str, name: &str) -> Done<Vec<Record>> {
         let path = format!("/zones/{zone}/dns_records");
         let query = [("name.exact", name), ("per_page", "100")];
-        self.call(Method::GET, &path, &query, None).await
+        let mut found: Vec<Record> = self.call(Method::GET, &path, &query, None).await?;
+        // Records can be deleted because of this list, so do not rely on the filter.
+        found.retain(|record| record.name.eq_ignore_ascii_case(name));
+        Ok(found)
     }
 
     async fn create(&self, zone: &str, record: &Value) -> Done<Record> {
@@ -201,12 +213,13 @@ impl Api {
     /// What is at this name and not made by this server, as a person reads it.
     pub(super) async fn taken(&self, pool: &PgPool, zone: &str, name: &str) -> Done<Vec<String>> {
         let own = own_record(pool, name, "A").await?;
+        let comment = comment()?;
         let found = self.records(zone, name).await?;
         let others = found
             .iter()
             .filter(|r| r.leads_somewhere() && Some(&r.id) != own.as_ref());
         Ok(others
-            .filter(|r| r.comment.as_deref() != Some(COMMENT))
+            .filter(|r| r.comment.as_ref() != Some(&comment))
             .map(|r| format!("{} {}", r.kind, r.content))
             .collect())
     }
@@ -381,7 +394,6 @@ pub(super) async fn turn(pool: &PgPool) -> sqlx::Result<()> {
     let result = tokio::time::timeout(Duration::from_secs(150), point(pool, &row))
         .await
         .unwrap_or_else(|_| Err(Trouble("cloudflare_unreachable", String::new())));
-    let fine = result.is_ok();
     let (problem, detail) = match result {
         Ok(()) => (None, None),
         Err(Trouble(code, detail)) => {
@@ -392,14 +404,13 @@ pub(super) async fn turn(pool: &PgPool) -> sqlx::Result<()> {
     };
     sqlx::query(
         "UPDATE server_cloudflare SET next_at=now()+make_interval(mins=>$2),busy_until=NULL,
-             problem=$3,detail=$4,take_over=take_over AND NOT $5
+             problem=$3,detail=$4
          WHERE changed_at=$1",
     )
     .bind(row.changed_at)
     .bind(i32::try_from(AGAIN).unwrap_or(5))
     .bind(problem)
     .bind(detail)
-    .bind(fine)
     .execute(pool)
     .await?;
     Ok(())
@@ -433,6 +444,11 @@ async fn point(pool: &PgPool, row: &Row) -> Done<()> {
     if let Some(home) = home {
         wanted.push((home_name(&row.domain), home, false));
     }
+    // The permission is for once, whatever comes of it.
+    sqlx::query("UPDATE server_cloudflare SET take_over=false WHERE changed_at=$1")
+        .bind(row.changed_at)
+        .execute(pool)
+        .await?;
     for (name, address, proxied) in &wanted {
         set(pool, &api, row, name, *address, *proxied).await?;
     }
@@ -461,6 +477,22 @@ async fn forget(pool: &PgPool, name: &str, kind: &str) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// Keeps an administrator's change waiting until a record is made and noted, so
+/// that none is left behind. An error when the settings have changed already.
+async fn hold(
+    pool: &PgPool,
+    changed_at: DateTime<Utc>,
+) -> Done<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    let same: Option<bool> =
+        sqlx::query_scalar("SELECT true FROM server_cloudflare WHERE changed_at=$1 FOR SHARE")
+            .bind(changed_at)
+            .fetch_optional(&mut *tx)
+            .await?;
+    same.map(|_| tx)
+        .ok_or_else(|| Trouble("failed", "the settings have changed".into()))
+}
+
 /// Make this name lead to this address, and leave the records of others alone
 /// unless an administrator allowed it.
 async fn set(
@@ -471,6 +503,8 @@ async fn set(
     address: Ipv4Addr,
     proxied: bool,
 ) -> Done<()> {
+    let _held = hold(pool, row.changed_at).await?;
+    let comment = comment()?;
     let zone = &row.zone_id;
     let address = address.to_string();
     let known = own_record(pool, name, "A").await?;
@@ -481,7 +515,7 @@ async fn set(
         // With the comment, it was made just before this server stopped.
         .partition(|r| {
             Some(&r.id) == known.as_ref()
-                || known.is_none() && r.kind == "A" && r.comment.as_deref() == Some(COMMENT)
+                || known.is_none() && r.kind == "A" && r.comment.as_ref() == Some(&comment)
         });
     if !others.is_empty() && !row.take_over {
         let taken: Vec<_> = others
@@ -496,7 +530,7 @@ async fn set(
     // One minute, since the address of a home can change at any time. Behind the
     // proxy only "automatic" is possible.
     let record = json!({"type":"A","name":name,"content":address,"proxied":proxied,
-        "ttl":if proxied { 1 } else { 60 },"comment":COMMENT});
+        "ttl":if proxied { 1 } else { 60 },"comment":comment});
     let record = match own.into_iter().next() {
         Some(own) if own.content == address && own.proxied == proxied => own,
         Some(own) => api.change(zone, &own.id, &record).await?,
@@ -506,9 +540,13 @@ async fn set(
     Ok(())
 }
 
-/// Delete the records of this server. Gives back the names that stay, when
+/// Delete the records of this server. `conn` holds the settings, so that no
+/// record is made meanwhile. Gives back the names that stay, when
 /// Cloudflare does not let it.
-pub(super) async fn clear(pool: &PgPool) -> sqlx::Result<Vec<String>> {
+pub(super) async fn clear(pool: &PgPool, conn: &mut PgConnection) -> sqlx::Result<Vec<String>> {
+    sqlx::query("SELECT FROM server_cloudflare FOR UPDATE")
+        .execute(conn)
+        .await?;
     let api = row(pool).await?.and_then(|row| row.api().ok());
     let own: Vec<(String, String, String, String)> =
         sqlx::query_as("SELECT name,kind,zone_id,record_id FROM server_dns_records ORDER BY name")
@@ -532,6 +570,7 @@ pub(super) async fn clear(pool: &PgPool) -> sqlx::Result<Vec<String>> {
 pub(super) struct Proofs {
     api: Api,
     zone: String,
+    changed_at: DateTime<Utc>,
     /// The second name, which leads into the home.
     pub(super) home: Option<String>,
 }
@@ -546,19 +585,22 @@ impl Proofs {
             api: row.api()?,
             home: row.home_address.is_some().then(|| home_name(&row.domain)),
             zone: row.zone_id,
+            changed_at: row.changed_at,
         }))
     }
 
     pub(super) async fn publish(&self, pool: &PgPool, name: &str, value: &str) -> Done<()> {
+        let _held = hold(pool, self.changed_at).await?;
+        let comment = comment()?;
         let name = format!("_acme-challenge.{name}");
         // What an order that broke off left behind.
         for old in self.api.records(&self.zone, &name).await? {
-            if old.kind == "TXT" && old.comment.as_deref() == Some(COMMENT) {
+            if old.kind == "TXT" && old.comment.as_ref() == Some(&comment) {
                 self.api.delete(&self.zone, &old.id).await?;
             }
         }
         let record = json!({"type":"TXT","name":name,"content":format!("\"{value}\""),
-            "ttl":60,"comment":COMMENT});
+            "ttl":60,"comment":comment});
         let record = self.api.create(&self.zone, &record).await?;
         remember(pool, &name, "TXT", &self.zone, &record).await?;
         Ok(())

@@ -2,6 +2,7 @@
 //! HTTP request begins with, so the address without TLS stays as it is, and a
 //! router or a cluster has to know one port only.
 use std::{
+    collections::VecDeque,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -24,8 +25,8 @@ use sqlx::PgPool;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, mpsc},
-    task::JoinHandle,
+    sync::mpsc,
+    task::{AbortHandle, JoinHandle},
     time::timeout,
 };
 use tokio_rustls::{LazyConfigAcceptor, server::TlsStream};
@@ -144,7 +145,7 @@ impl Listener for Door {
 }
 
 async fn accept(mut socket: TcpListener, ready: mpsc::Sender<(Stream, Visitor)>, pool: PgPool) {
-    let places = Arc::new(Semaphore::new(WAITING));
+    let mut waiting = Waiting::default();
     loop {
         // Waits and goes on when the computer has no more files to open.
         let (stream, address) = Listener::accept(&mut socket).await;
@@ -153,20 +154,34 @@ async fn accept(mut socket: TcpListener, ready: mpsc::Sender<(Stream, Visitor)>,
         if let Err(error) = stream.set_nodelay(true) {
             tracing::debug!(%error, "could not send without a delay");
         }
-        // Without a place the connection closes, so that silent ones cannot
-        // keep the others out for longer than their time.
-        let Ok(place) = places.clone().try_acquire_owned() else {
-            continue;
-        };
         let (ready, pool) = (ready.clone(), pool.clone());
-        tokio::spawn(async move {
-            let greeted = greet(stream, &pool).await;
-            drop(place);
-            if let Some(stream) = greeted {
+        let greeting = tokio::spawn(async move {
+            if let Some(stream) = greet(stream, &pool).await {
                 let tls = matches!(stream, Stream::Tls(_));
                 let _ = ready.send((stream, Visitor { address, tls })).await;
             }
         });
+        waiting.add(greeting.abort_handle(), WAITING);
+    }
+}
+
+/// Connections that have not said what they want, oldest first.
+#[derive(Default)]
+struct Waiting(VecDeque<AbortHandle>);
+
+impl Waiting {
+    /// When there are too many, the oldest goes. Silent ones then keep nobody
+    /// out, since a real client speaks at once.
+    fn add(&mut self, new: AbortHandle, most: usize) {
+        if self.0.len() >= most {
+            self.0.retain(|greeting| !greeting.is_finished());
+        }
+        if self.0.len() >= most
+            && let Some(oldest) = self.0.pop_front()
+        {
+            oldest.abort();
+        }
+        self.0.push_back(new);
     }
 }
 
@@ -286,6 +301,21 @@ mod tests {
         let made = rcgen::generate_simple_self_signed([name.to_owned()]).unwrap();
         let key = made.signing_key.serialize_der().try_into().unwrap();
         (made.cert.der().clone(), key)
+    }
+
+    #[tokio::test]
+    async fn silent_connections_make_room_for_new_ones() {
+        let mut waiting = Waiting::default();
+        let silent: Vec<_> = (0..3)
+            .map(|_| tokio::spawn(std::future::pending::<()>()))
+            .collect();
+        for one in &silent {
+            waiting.add(one.abort_handle(), 2);
+        }
+        let mut silent = silent.into_iter();
+        assert!(silent.next().unwrap().await.unwrap_err().is_cancelled());
+        assert!(silent.all(|one| !one.is_finished()));
+        assert_eq!(waiting.0.len(), 2);
     }
 
     #[tokio::test]

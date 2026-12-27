@@ -278,11 +278,9 @@ async fn zones(headers: HeaderMap) -> Response {
 
 async fn records(State(a): Shared, Query(query): Query<HashMap<String, String>>) -> Response {
     let now = a.now.lock().unwrap();
-    let named = now
-        .records
-        .iter()
-        .filter(|r| r["name"] == query["name.exact"]);
-    fine(named.cloned().collect())
+    assert!(query.contains_key("name.exact"));
+    // As if Cloudflare did not know the filter any more.
+    fine(json!(now.records))
 }
 
 async fn add_record(State(a): Shared, Json(mut record): Json<Value>) -> Response {
@@ -389,7 +387,7 @@ async fn a_domain_gets_its_certificate_and_a_new_one_in_time() {
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.setting(
         "HEYA_TEST_ACME_URL",
-        &format!("{}/directory", authority.root),
+        format!("{}/directory", authority.root),
     );
     service.cli(&["migrate"]).await;
     let owner = service.create_account("owner", true).await;
@@ -513,9 +511,13 @@ async fn a_domain_at_cloudflare_follows_the_server() {
         "proxied":true,"comment":null});
     let mail = json!({"id":"mail","type":"MX","name":NAME,"content":"mail.example.net",
         "proxied":false,"comment":null});
+    let heya = json!({"id":"heya","type":"A","name":NAME,"content":"9.9.9.1",
+        "proxied":false,"comment":"made by Heya (another)"});
+    let shop = json!({"id":"shop","type":"CNAME","name":"shop.example.com",
+        "content":"shop.example.net","proxied":false,"comment":null});
     {
         let mut now = authority.now.lock().unwrap();
-        now.records = vec![other, mail.clone()];
+        now.records = vec![other, heya, mail.clone(), shop.clone()];
         now.address = "8.8.8.8";
     }
     let pg = Postgres::start().await;
@@ -574,8 +576,11 @@ async fn a_domain_at_cloudflare_follows_the_server() {
     let far = json!({"token":"one-zone","home_address":"8.8.4.4"});
     refuse(far, 400, "invalid_home_address").await;
     let taken = refuse(json!({"token":"one-zone"}), 409, "name_taken").await;
-    assert_eq!(taken["value"], format!("{NAME}: CNAME shop.example.net"));
-    assert_eq!(authority.now.lock().unwrap().records.len(), 2);
+    assert_eq!(
+        taken["value"],
+        format!("{NAME}: CNAME shop.example.net, A 9.9.9.1")
+    );
+    assert_eq!(authority.now.lock().unwrap().records.len(), 4);
 
     let mut body = json!({"token":"one-zone","take_over":true,"home_address":"192.168.1.5"});
     owner
@@ -633,5 +638,5 @@ async fn a_domain_at_cloudflare_follows_the_server() {
     let gone = owner.request(Method::DELETE, CLOUDFLARE, None, 200).await;
     assert_eq!(gone["cloudflare"], Value::Null);
     assert_eq!(gone["left"], json!([]));
-    assert_eq!(authority.now.lock().unwrap().records, [mail]);
+    assert_eq!(authority.now.lock().unwrap().records, [mail, shop]);
 }

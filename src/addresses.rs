@@ -141,6 +141,9 @@ pub(crate) struct Networks {
     pub(crate) home: Vec<Range>,
     /// Whose word about a client counts. Empty means nobody's.
     pub(crate) proxies: Vec<Range>,
+    /// The networks of Cloudflare, when the server's own domain goes through it.
+    /// Anybody can send requests from there, so only Cloudflare's own header counts.
+    pub(crate) edges: Vec<Range>,
     pub(crate) usual: Vec<Range>,
 }
 
@@ -156,6 +159,8 @@ pub(crate) struct Forwarded<'a> {
     pub(crate) addresses: Option<&'a str>,
     pub(crate) scheme: Option<&'a str>,
     pub(crate) host: Option<&'a str>,
+    /// `CF-Connecting-IP`, which Cloudflare writes and nobody can choose.
+    pub(crate) visitor: Option<&'a str>,
     /// Another header that only a proxy adds, such as `Forwarded`.
     pub(crate) other: bool,
 }
@@ -186,8 +191,13 @@ impl Networks {
         Self {
             home,
             proxies,
+            edges: Vec::new(),
             usual,
         }
+    }
+
+    pub(crate) fn with_edges(self, edges: Vec<Range>) -> Self {
+        Self { edges, ..self }
     }
 
     pub(crate) fn at_home(&self, ip: IpAddr) -> bool {
@@ -200,7 +210,11 @@ impl Networks {
     }
 
     fn trusted(&self, ip: IpAddr) -> bool {
-        self.proxies.iter().any(|r| r.contains(ip))
+        self.edge(ip) || self.proxies.iter().any(|r| r.contains(ip))
+    }
+
+    fn edge(&self, ip: IpAddr) -> bool {
+        self.edges.iter().any(|r| r.contains(ip))
     }
 
     /// Read from the right: each proxy adds the address it was asked from at
@@ -223,11 +237,19 @@ impl Networks {
         };
         let mut address = None;
         let mut known = true;
-        for part in sent.addresses.unwrap_or_default().rsplit(',') {
-            let Some(ip) = hop(part) else {
+        let hops = sent.addresses.unwrap_or_default().rsplit(',').map(hop);
+        for ip in std::iter::once(Some(proxy)).chain(hops) {
+            let Some(ip) = ip else {
                 known = false;
                 break;
             };
+            if self.edge(ip) {
+                // Nobody asks Cloudflare from a private address.
+                let visitor = sent.visitor.and_then(hop).filter(|ip| public_ip(*ip));
+                known = visitor.is_some();
+                address = visitor.or(Some(ip));
+                break;
+            }
             address = Some(ip);
             if !self.trusted(ip) {
                 break;
@@ -385,6 +407,32 @@ mod tests {
             ask(&net, "10.0.0.56", Some("unknown, 10.0.0.9")),
             is("10.0.0.9", false, false)
         );
+    }
+
+    #[test]
+    fn a_stranger_at_cloudflare_cannot_say_that_it_is_at_home() {
+        let net = Networks::new(vec![], ranges(&["10.0.0.0/24"]), &[])
+            .with_edges(ranges(&["104.16.0.0/13", "2a06:98c0::/29"]));
+        let ask = |peer: &str, addresses, visitor| {
+            let sent = Forwarded {
+                addresses: Some(addresses),
+                visitor,
+                ..Default::default()
+            };
+            let c = net.client(Some(peer.parse().unwrap()), sent);
+            (c.address.unwrap().to_string(), c.home)
+        };
+        let far = ("8.8.8.8".to_owned(), false);
+        let edge = ("104.16.0.1".to_owned(), false);
+        let lie = "192.168.1.5";
+        assert_eq!(ask("104.16.0.1", lie, Some("8.8.8.8")), far);
+        assert_eq!(ask("104.16.0.1", lie, None), edge);
+        assert_eq!(ask("104.16.0.1", lie, Some(lie)), edge);
+        // Through a proxy at home as well.
+        let both = "192.168.1.5, 104.16.0.1";
+        assert_eq!(ask("10.0.0.56", both, Some("8.8.8.8")), far);
+        // Who does not come from Cloudflare cannot use its header.
+        assert_eq!(ask("10.0.0.56", "8.8.8.8", Some("9.9.9.9")), far);
     }
 
     #[test]

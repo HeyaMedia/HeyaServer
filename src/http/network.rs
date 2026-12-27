@@ -49,7 +49,7 @@ pub(crate) async fn follow(pool: &PgPool) -> sqlx::Result<()> {
 pub(super) async fn load(pool: &PgPool) -> sqlx::Result<()> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT kind,range::text FROM network_ranges
-         UNION SELECT 'proxy',unnest(proxy_ranges)::text FROM server_cloudflare WHERE proxied
+         UNION SELECT 'edge',unnest(proxy_ranges)::text FROM server_cloudflare WHERE proxied
          ORDER BY 2",
     )
     .fetch_all(pool)
@@ -60,7 +60,7 @@ pub(super) async fn load(pool: &PgPool) -> sqlx::Result<()> {
             .filter_map(|row| row.1.parse().ok())
             .collect()
     };
-    let networks = Networks::new(named("home"), named("proxy"), &own());
+    let networks = Networks::new(named("home"), named("proxy"), &own()).with_edges(named("edge"));
     {
         let mut now = NETWORKS.write().unwrap_or_else(PoisonError::into_inner);
         if **now != networks {
@@ -97,14 +97,20 @@ fn joined(headers: &HeaderMap, name: &str) -> Option<String> {
 pub(super) fn client(parts: &Parts) -> Client {
     let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
     let peer = peer.map(|info| info.0.ip().to_canonical());
-    let [addresses, scheme, host] = ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]
-        .map(|name| joined(&parts.headers, name));
+    let [addresses, scheme, host, visitor] = [
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+        "cf-connecting-ip",
+    ]
+    .map(|name| joined(&parts.headers, name));
     let mut client = networks().client(
         peer,
         Forwarded {
             addresses: addresses.as_deref(),
             scheme: scheme.as_deref(),
             host: host.as_deref(),
+            visitor: visitor.as_deref(),
             other: ["forwarded", "x-real-ip", "cf-connecting-ip"]
                 .iter()
                 .any(|name| parts.headers.contains_key(*name)),
