@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Fixed
+
+- The first administrator of a new server may open all libraries. Until now a library that they added stayed closed to them until they granted it to themselves.
+
 ## 0.1.19 (2026-12-27)
 
 ### Changed

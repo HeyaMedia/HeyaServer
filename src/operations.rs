@@ -107,6 +107,7 @@ pub async fn setup(pool: &PgPool) -> Result<()> {
     .fetch_optional(&mut *tx)
     .await?;
     let id = id.context("another operator created an account")?;
+    crate::rights::set_all_libraries(&mut tx, id, true).await?;
     crate::library::markers::online::start_enabled(&mut tx).await?;
     db::audit_by(
         &mut tx,
@@ -121,9 +122,7 @@ pub async fn setup(pool: &PgPool) -> Result<()> {
     println!(
         "Intro and credits times come from TheIntroDB and AniSkip. They see the titles in your video libraries and this server's address. You can turn this off in Administration, under Skip intro/credits."
     );
-    println!(
-        "Add a library in Administration, then grant access with `heya user grant <name> <library>`."
-    );
+    println!("Add a library in Administration. This account may open all libraries.");
     Ok(())
 }
 
