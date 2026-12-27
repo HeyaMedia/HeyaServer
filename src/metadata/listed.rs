@@ -903,7 +903,7 @@ async fn settle(
     }
     let candidates = match waiting.receipt {
         Some(receipt) if job.match_state == "needs_review" => {
-            match client.lookup_status(receipt).await {
+            match super::acoustid::answer(pool, client, receipt).await {
                 Ok(result) if result.request_id == receipt => result.candidates,
                 // Without the candidates it is not known what was offered.
                 Ok(_)

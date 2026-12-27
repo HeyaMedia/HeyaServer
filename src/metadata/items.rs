@@ -396,15 +396,12 @@ pub(crate) async fn review_search(
 }
 
 pub(crate) async fn review_candidates(pool: &PgPool, id: Uuid) -> Result<Vec<Hit>> {
-    if let Ok(client) = review_client() {
-        super::acoustic::renew_review(pool, &client, id).await?;
-    }
     let Some(receipt) = sqlx::query_scalar::<_, Uuid>(
         "SELECT m.lookup_request_key FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
          WHERE m.entity_id=$1 AND m.match_state='needs_review' AND e.available AND m.lookup_request_key IS NOT NULL",
     ).bind(id).fetch_optional(pool).await? else { return Ok(Vec::new()); };
-    let result = match review_client()?.lookup_status(receipt).await {
+    let result = match super::acoustid::answer(pool, &review_client()?, receipt).await {
         Ok(result) => result,
         Err(Error::Service {
             status: 404 | 410, ..
@@ -538,23 +535,29 @@ fn choice(job: &Job) -> Option<(&str, Uuid)> {
     Some((mode, Uuid::parse_str(key).ok()?))
 }
 
-pub(super) async fn acoustic_input(
-    pool: &PgPool,
-    track: Uuid,
-    file: Uuid,
-    key: Option<Uuid>,
-) -> Result<Option<heya_metadata_client::api::FingerprintLookup>> {
+/// The fingerprint of one version of a file, as AcoustID takes it.
+pub(super) struct Sound {
+    pub(super) stamp: String,
+    pub(super) seconds: i64,
+    pub(super) fingerprint: String,
+}
+
+pub(super) async fn sound(pool: &PgPool, track: Uuid, file: Uuid) -> Result<Option<Sound>> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use heya_metadata_client::api::{FingerprintInput, FingerprintLookup};
     use rusty_chromaprint::{Configuration, FingerprintCompressor};
-    let row = sqlx::query_as::<_, (i64, Vec<u8>)>(
-        "SELECT e.duration_ms,a.fingerprint FROM entities e JOIN entity_files ef ON e.id=ef.entity_id
+    let row = sqlx::query_as::<_, (i64, Vec<u8>, String)>(
+        "SELECT e.duration_ms,a.fingerprint,f.content_stamp
+         FROM entities e JOIN entity_files ef ON e.id=ef.entity_id
          JOIN library_files f ON f.id=ef.file_id JOIN sonic_analysis a ON a.file_id=f.id
          WHERE e.id=$1 AND f.id=$2 AND e.available AND e.kind='track' AND f.status='ok'
            AND NOT f.rescan_needed AND e.duration_ms BETWEEN 1000 AND 86400000
            AND octet_length(a.fingerprint) BETWEEN 64 AND 65536",
-    ).bind(track).bind(file).fetch_optional(pool).await?;
-    let (Some((millis, raw)), Some(key)) = (row, key) else {
+    )
+    .bind(track)
+    .bind(file)
+    .fetch_optional(pool)
+    .await?;
+    let Some((millis, raw, stamp)) = row else {
         return Ok(None);
     };
     let (words, tail) = raw.as_chunks::<4>();
@@ -565,15 +568,10 @@ pub(super) async fn acoustic_input(
     let config = Configuration::preset_test2();
     let packed = FingerprintCompressor::from(&config).compress(&words);
     let fingerprint = URL_SAFE_NO_PAD.encode(packed);
-    if !(16..=65536).contains(&fingerprint.len()) {
-        return Ok(None);
-    }
-    Ok(Some(FingerprintLookup {
-        key,
-        input: FingerprintInput {
-            duration: ((millis + 500) / 1000) as i32,
-            fingerprint,
-        },
+    Ok((16..=65536).contains(&fingerprint.len()).then(|| Sound {
+        stamp,
+        seconds: (millis + 500) / 1000,
+        fingerprint,
     }))
 }
 
@@ -1050,7 +1048,7 @@ async fn submit_one(
     if job.match_state == "pending"
         && let Some(receipt) = job.lookup_request_key
     {
-        match client.lookup_status(receipt).await {
+        match super::acoustid::answer(pool, client, receipt).await {
             Ok(result) if result.request_id == receipt => {
                 let complete = !matches!(result.state, LookupState::Pending);
                 Box::pin(outcome(pool, client, &job, &result, cache)).await?;
@@ -1104,7 +1102,7 @@ async fn submit_one(
                 search_again(pool, &job).await?;
                 return Ok(step);
             };
-            match client.lookup_status(receipt).await {
+            match super::acoustid::answer(pool, client, receipt).await {
                 Ok(result) if result.request_id == receipt => {
                     match candidate(&result, id, &evidence.kind) {
                         Some(hit) => {
@@ -1162,11 +1160,18 @@ async fn submit_one(
         }
     }
     let submission = if let Some(("fingerprint", file)) = choice(&job) {
-        let Some(request) = acoustic_input(pool, job.id, file, job.lookup_retry_key).await? else {
+        let Some(sound) = sound(pool, job.id, file).await? else {
             terminal(pool, &job, "failed", Some("fingerprint_unavailable")).await?;
             return Ok(step);
         };
-        client.lookup_fingerprint(&request).await
+        match super::acoustid::ask(pool, file, &sound).await? {
+            Ok(result) => Ok(Submission::Complete(result)),
+            // AcoustID says nothing about the queue of the metadata service.
+            Err(error) => {
+                work::failure(pool, &job, work::code(&error), work::transient(&error)).await?;
+                return Ok(step);
+            }
+        }
     } else {
         let request = input(&job, evidence, selection)?;
         if ask == Ask::KnownSongs {

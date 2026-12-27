@@ -1,5 +1,6 @@
 //! Direct catalogue reads are stateless. Library operations persist locally.
 mod acoustic;
+pub(crate) mod acoustid;
 mod ahead;
 mod album_editions;
 mod artist_names;

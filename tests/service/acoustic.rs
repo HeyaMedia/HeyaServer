@@ -1,13 +1,14 @@
-//! Automatic fingerprint matching against a stub metadata service.
+//! Automatic fingerprint matching against stubs of AcoustID and the metadata
+//! service.
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::{
-    Json, Router,
+    Form, Json, Router,
     extract::{Path as Segment, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -17,12 +18,13 @@ use uuid::Uuid;
 
 use crate::support::{Api, Postgres, Service, eventually};
 
-/// What the stub answers for one fingerprint, chosen by its length in seconds.
+/// What AcoustID answers for one fingerprint, chosen by its length in seconds.
 #[derive(Clone)]
 enum Answer {
     Candidates(Vec<Value>),
-    Failed(&'static str),
-    Paused,
+    /// An error with this code.
+    Failed(i64),
+    Busy,
 }
 
 #[derive(Default)]
@@ -32,11 +34,10 @@ struct Catalogue {
     roots: BTreeMap<String, Uuid>,
     discographies: BTreeMap<Uuid, Value>,
     answers: BTreeMap<i64, Answer>,
-    /// Candidate token to catalog record.
-    tokens: BTreeMap<Uuid, Uuid>,
-    results: BTreeMap<Uuid, Value>,
-    /// Length and idempotency key of each fingerprint submission.
-    sent: Vec<(i64, String)>,
+    /// The length of each fingerprint that was asked for.
+    sent: Vec<i64>,
+    /// What AcoustID says about the key of the owner.
+    approval: &'static str,
 }
 
 impl Catalogue {
@@ -62,7 +63,7 @@ impl Catalogue {
             .push(link);
     }
 
-    /// A catalog recording and the fingerprint candidate that points at it.
+    /// A catalog recording and how AcoustID names it.
     fn candidate(
         &mut self,
         title: &str,
@@ -71,22 +72,19 @@ impl Catalogue {
         groups: &[(Uuid, &str)],
     ) -> Value {
         let id = self.edition("recording", title, json!({"isrcs":[]}));
-        let mbid = Uuid::new_v4();
-        self.records.get_mut(&id).unwrap()["record"]["ids"] = json!({"musicbrainz":mbid});
-        let token = Uuid::new_v4();
-        self.tokens.insert(token, id);
+        self.records.get_mut(&id).unwrap()["record"]["ids"] = json!({"musicbrainz":id});
         let groups: Vec<_> = groups
             .iter()
-            .map(|(id, title)| json!({"id":id,"title":title,"primary_type":"Album","secondary_types":[]}))
+            .map(|(id, title)| json!({"id":id,"title":title,"type":"Album"}))
             .collect();
-        json!({"id":null,"musicbrainz":mbid,"kind":"recording","title":title,"date":null,"candidate":token,
-            "recording":{"score":score,"duration_ms":seconds*1000,"title":title,
-                "artists":["Alex Duo"],"release_groups":groups}})
+        json!({"score":score,"recordings":[{"id":id,"title":title,"duration":seconds,
+            "artists":[{"name":"Alex Duo"}],"releasegroups":groups}]})
     }
 
     /// The record behind a candidate.
     fn target(&self, candidate: &Value) -> Uuid {
-        self.tokens[&candidate["candidate"].as_str().unwrap().parse().unwrap()]
+        let id = candidate["recordings"][0]["id"].as_str().unwrap();
+        id.parse().unwrap()
     }
 }
 
@@ -116,8 +114,9 @@ impl Metadata {
                 }),
             )
             .route("/v1/lookups", post(lookup))
-            .route("/v1/lookups/fingerprint", post(fingerprint))
-            .route("/v1/lookups/{id}", get(result))
+            .route("/v2/lookup", post(fingerprint))
+            .route("/v2/user/request_link", get(link_request))
+            .route("/v2/user/link_status", get(link_status))
             .route("/v1/catalog/{id}", get(record))
             .route("/v1/catalog/{id}/links", get(links))
             .route("/v1/catalog/{id}/discography", get(discography))
@@ -135,6 +134,7 @@ impl Metadata {
     fn configure(&self, service: &mut Service, cache: &Path) {
         service.setting("HEYA_METADATA_URL", &self.origin);
         service.setting("HEYA_METADATA_TOKEN", "acoustic-fixture");
+        service.setting("HEYA_TEST_ACOUSTID_URL", &self.origin);
         service.setting("HEYA_DATA_DIR", cache.to_str().unwrap());
     }
 
@@ -142,14 +142,10 @@ impl Metadata {
         self.index.lock().unwrap().answers.insert(seconds, answer);
     }
 
-    fn keys(&self, seconds: i64) -> Vec<String> {
+    /// How often this song was asked for.
+    fn times(&self, seconds: i64) -> usize {
         let index = self.index.lock().unwrap();
-        index
-            .sent
-            .iter()
-            .filter(|row| row.0 == seconds)
-            .map(|row| row.1.clone())
-            .collect()
+        index.sent.iter().filter(|sent| **sent == seconds).count()
     }
 
     fn submissions(&self) -> usize {
@@ -165,11 +161,12 @@ impl Drop for Metadata {
 
 async fn lookup(State(index): State<Index>, Json(payload): Json<Value>) -> Json<Value> {
     let index = index.lock().unwrap();
-    let target = match payload["candidate"].as_str() {
-        Some(token) => index.tokens.get(&token.parse().unwrap()),
+    let target = match payload["entity_id"].as_str() {
+        Some(id) => Some(id.parse::<Uuid>().unwrap()),
         None => index
             .roots
-            .get(payload["evidence"]["kind"].as_str().unwrap()),
+            .get(payload["evidence"]["kind"].as_str().unwrap())
+            .copied(),
     };
     Json(match target {
         Some(id) => json!({"request_id":Uuid::new_v4(),"state":"ready","entity_id":id}),
@@ -177,36 +174,51 @@ async fn lookup(State(index): State<Index>, Json(payload): Json<Value>) -> Json<
     })
 }
 
-async fn fingerprint(State(index): State<Index>, Json(payload): Json<Value>) -> Response {
-    let mut index = index.lock().unwrap();
-    let seconds = payload["input"]["duration"].as_i64().unwrap();
-    let key = payload["key"].as_str().unwrap().to_owned();
-    index.sent.push((seconds, key));
-    let request = Uuid::new_v4();
-    let body = match index.answers.get(&seconds) {
-        None => json!({"request_id":request,"state":"no_match"}),
-        Some(Answer::Candidates(candidates)) => {
-            json!({"request_id":request,"state":"needs_selection","candidates":candidates})
-        }
-        Some(Answer::Failed(code)) => {
-            json!({"request_id":request,"state":"failed","error_code":code})
-        }
-        Some(Answer::Paused) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"code":"provider_paused"})),
-            )
-                .into_response();
-        }
-    };
-    index.results.insert(request, body.clone());
-    Json(body).into_response()
+/// The key of the application is ours. The one of the owner counts only once
+/// AcoustID has their approval.
+fn refuses(headers: &HeaderMap, code: i64) -> Response {
+    assert!(headers.contains_key("acoustid-app-key"));
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"status":"error","error":{"code":code,"message":"refused"}})),
+    )
+        .into_response()
 }
 
-async fn result(State(index): State<Index>, Segment(id): Segment<Uuid>) -> Response {
-    match index.lock().unwrap().results.get(&id) {
-        Some(body) => Json(body.clone()).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({"code":"not_found"}))).into_response(),
+async fn link_request(headers: HeaderMap) -> Json<Value> {
+    assert!(headers.contains_key("acoustid-app-key"));
+    let expires = chrono::Utc::now() + chrono::Duration::minutes(15);
+    Json(
+        json!({"status":"ok","user":{"apikey":"owner-key","link":{"code":"AB12-CD34",
+        "url":"https://acoustid.org/link?code=AB12-CD34","expires":expires.to_rfc3339()}}}),
+    )
+}
+
+async fn link_status(State(index): State<Index>, headers: HeaderMap) -> Json<Value> {
+    assert_eq!(headers["acoustid-user-key"], "owner-key");
+    let state = index.lock().unwrap().approval;
+    Json(json!({"status":"ok","key":{"state":state}}))
+}
+
+async fn fingerprint(
+    State(index): State<Index>,
+    headers: HeaderMap,
+    Form(form): Form<BTreeMap<String, String>>,
+) -> Response {
+    let mut index = index.lock().unwrap();
+    if headers["acoustid-user-key"] != "owner-key" || index.approval != "approved" {
+        return refuses(&headers, 6);
+    }
+    assert!(form["fingerprint"].len() >= 16 && form["meta"] == "recordings releasegroups");
+    let seconds = form["duration"].parse().unwrap();
+    index.sent.push(seconds);
+    match index.answers.get(&seconds) {
+        None => Json(json!({"status":"ok","results":[]})).into_response(),
+        Some(Answer::Candidates(results)) => {
+            Json(json!({"status":"ok","results":results})).into_response()
+        }
+        Some(Answer::Failed(code)) => refuses(&headers, *code),
+        Some(Answer::Busy) => StatusCode::TOO_MANY_REQUESTS.into_response(),
     }
 }
 
@@ -292,6 +304,29 @@ impl Fixture {
         };
         fixture.scan().await;
         fixture
+    }
+
+    /// Connect AcoustID as an administrator does.
+    async fn connect(&self, name: &str) {
+        let path = "/v1/admin/metadata/acoustid";
+        let admin = self.service.create_account(name, true).await;
+        let server = self.service.start("serve").await;
+        let api = Api::login(&self.service, &server, &admin).await;
+        assert_eq!(api.get(path).await["state"], "none");
+        let waiting = api.request(reqwest::Method::POST, path, None, 200).await;
+        assert_eq!(waiting["state"], "waiting");
+        assert_eq!(waiting["code"], "AB12-CD34");
+        assert_eq!(waiting["link"], "https://acoustid.org/link?code=AB12-CD34");
+        self.metadata.index.lock().unwrap().approval = "pending";
+        assert_eq!(api.get(path).await["state"], "waiting");
+        self.metadata.index.lock().unwrap().approval = "approved";
+        eventually("the approval", async || {
+            let now = api.get(path).await;
+            assert!(!now.to_string().contains("owner-key"));
+            (now["state"] == "connected" && now["link"].is_null()).then_some(())
+        })
+        .await;
+        server.stop().await;
     }
 
     async fn scan(&self) {
@@ -483,7 +518,6 @@ async fn fingerprint_evidence_decides_unmatched_tracks() {
         (fixture.state(6).await? == ("ready".into(), Some(tracks[5]))).then_some(())
     })
     .await;
-    assert_eq!(fixture.metadata.submissions(), 0, "no fingerprints yet");
     fixture.analyze(1, length(1)).await;
     for (number, _) in CASES {
         fixture.analyze(*number, length(*number)).await;
@@ -496,6 +530,10 @@ async fn fingerprint_evidence_decides_unmatched_tracks() {
     .execute(&fixture.db)
     .await
     .unwrap();
+    // Nobody is asked without the owner's key.
+    fixture.sync().await;
+    assert_eq!(fixture.metadata.submissions(), 0);
+    fixture.connect("owner").await;
     let before = fixture.state(1).await;
     let numbers: Vec<_> = CASES.iter().map(|case| case.0).collect();
     fixture.finish(&numbers).await;
@@ -526,7 +564,7 @@ async fn fingerprint_evidence_decides_unmatched_tracks() {
         );
     }
     assert_eq!(fixture.state(1).await, before);
-    assert!(fixture.metadata.keys(length(1)).is_empty());
+    assert_eq!(fixture.metadata.times(length(1)), 0);
     let (choice, alternatives): (Option<String>, Option<i32>) = sqlx::query_as(
         "SELECT review_choice_key,acoustid_alternatives FROM entity_metadata WHERE entity_id=$1",
     )
@@ -551,7 +589,7 @@ async fn fingerprint_evidence_decides_unmatched_tracks() {
     fixture.scan().await;
     fixture.analyze(12, length(12)).await;
     fixture.finish(&[12]).await;
-    assert_eq!(fixture.metadata.keys(length(12)).len(), 2);
+    assert_eq!(fixture.metadata.times(length(12)), 2);
     assert_eq!(fixture.metadata.submissions(), sent + 1);
 
     // The admin responses carry the evidence. Without a probe, a rescan does
@@ -600,13 +638,9 @@ async fn fingerprint_failures_are_not_misses() {
     let mut index = Catalogue::default();
     let hit = index.candidate("Lonely", 300, 0.98, &[(Uuid::new_v4(), "Offshore")]);
     let target = index.target(&hit);
-    let mut old = hit.clone();
-    old.as_object_mut().unwrap().remove("recording");
     let manual = index.candidate("Chosen", 400, 0.98, &[]);
     index.answers.insert(400, Answer::Candidates(vec![manual]));
-    index
-        .answers
-        .insert(300, Answer::Failed("provider_disabled"));
+    index.answers.insert(300, Answer::Failed(4));
     let files = ["01 - Lonely.flac".to_owned(), "02 - Chosen.flac".to_owned()];
     let fixture = Fixture::start(index, &files).await;
     eventually("artist finished", async || {
@@ -621,6 +655,7 @@ async fn fingerprint_failures_are_not_misses() {
         .then_some(())
     })
     .await;
+    fixture.connect("owner").await;
     // An administrator asked for this one.
     fixture.analyze(2, 400).await;
     let chosen = fixture.track(2).await;
@@ -661,42 +696,44 @@ async fn fingerprint_failures_are_not_misses() {
     };
 
     let cases = [
-        (Answer::Failed("provider_disabled"), "provider_disabled"),
-        (
-            Answer::Failed("credentials_rejected"),
-            "credentials_rejected",
-        ),
-        (Answer::Paused, "credentials_rejected"),
-        (Answer::Candidates(vec![old]), "outdated_server"),
+        (Answer::Failed(4), Some("provider_disabled")),
+        // Neither says anything about the key.
+        (Answer::Failed(5), Some("acoustid_unavailable")),
+        (Answer::Busy, Some("lookup_rate_limited")),
+        (Answer::Failed(6), Some("credentials_rejected")),
     ];
     for (count, (answer, expected)) in cases.into_iter().enumerate() {
         fixture.metadata.answer(300, answer);
         fixture.elapse().await;
         fixture.sync().await;
-        assert_eq!(status().await.as_deref(), Some(expected));
+        assert_eq!(status().await.as_deref(), expected, "{count}");
         assert_eq!(fixture.outcome(1).await.0, None);
         // The sync may have looked the song up by name; nothing identified it.
         assert_eq!(fixture.state(1).await.and_then(|state| state.1), None);
-        // The service backs off instead of asking again.
+        // The server backs off instead of asking again.
         fixture.sync().await;
-        let keys = fixture.metadata.keys(300);
-        assert_eq!(keys.len(), count + 1);
-        assert!(!keys[..count].contains(&keys[count]), "a new key each time");
+        assert_eq!(fixture.metadata.times(300), count + 1);
     }
-    let hours: f64 = sqlx::query_scalar(
-        "SELECT extract(epoch FROM acoustid_retry_at-now())::float8/3600 FROM sonic_analysis
-         WHERE acoustid_error='outdated_server'",
-    )
-    .fetch_one(&fixture.db)
-    .await
-    .unwrap();
-    // It may be a service that is being replaced: asked again within the hour.
-    assert!((0.9..=1.0).contains(&hours), "{hours}");
 
-    fixture.metadata.answer(300, Answer::Candidates(vec![hit]));
+    // AcoustID does not take the key any more, so nobody is asked with it.
     fixture.elapse().await;
+    fixture.sync().await;
+    assert_eq!(fixture.metadata.times(300), 4);
+    let (state, key): (String, Option<String>) =
+        sqlx::query_as("SELECT state,sealed_key FROM acoustid_connection")
+            .fetch_one(&fixture.db)
+            .await
+            .unwrap();
+    assert_eq!((state.as_str(), key), ("refused", None));
+    // The owner disconnects and connects again. What was refused is asked at once.
+    sqlx::query("DELETE FROM acoustid_connection")
+        .execute(&fixture.db)
+        .await
+        .unwrap();
+    fixture.metadata.answer(300, Answer::Candidates(vec![hit]));
+    fixture.connect("second").await;
     fixture.finish(&[1]).await;
     assert_eq!(fixture.state(1).await, Some(("ready".into(), Some(target))));
     assert_eq!(manual_row().await, asked);
-    assert_eq!(fixture.metadata.keys(400).len(), 1);
+    assert_eq!(fixture.metadata.times(400), 1);
 }

@@ -1,6 +1,7 @@
 //! Admin permissions never imply library access. Every operation authenticates
 //! an ordinary session first and checks the account's current role.
 mod accounts;
+mod acoustid;
 mod addresses;
 mod ai;
 mod apps;
@@ -377,6 +378,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(short_songs::routes())
         .merge(stream_limits::routes())
         .merge(subtitles::routes())
+        .merge(acoustid::routes())
         .merge(support::routes())
         .merge(metadata::routes())
         .merge(network::routes())

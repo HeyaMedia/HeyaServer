@@ -83,7 +83,14 @@ A book without a match keeps the details from its file.
 
 ## Automatic fingerprint matching
 
-A song that did not match can be found by its sound. Heya computes a fingerprint from up to 120 seconds of audio and asks AcoustID through the metadata service. The sound itself never leaves the server.
+A song that did not match can be found by its sound. Heya computes a fingerprint from up to 120 seconds of audio and asks [AcoustID](https://acoustid.org). The sound itself never leaves the server.
+
+This is off until an administrator connects AcoustID under **Administration > Metadata**. Heya shows a link and a short code. Sign in at AcoustID, approve Heya, and the lookups start. AcoustID wants to know who asks, so each server uses the key of its own owner.
+
+- The server sends the length and the fingerprint of a song, the key of Heya and your key. It asks at most once a second.
+- Heya only looks songs up. It submits nothing in your name.
+- Your key is stored encrypted and never shown. To remove it, choose **Disconnect**, or withdraw it at AcoustID.
+- AcoustID forgets a key that was not used for a year. Heya then asks you to connect again.
 
 This starts only after the artist and the album had their lookup. Each version of a file is asked about once. A person can also start it with **Identify with AcoustID**.
 

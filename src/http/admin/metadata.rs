@@ -20,8 +20,9 @@ mod waiting;
 
 use super::*;
 use crate::metadata::{
-    FingerprintCandidate, FingerprintMatch, Recheck, fingerprint_candidates, fingerprint_matches,
-    queue_hierarchy, recheck, retry_in, review_candidates, select_in, set_title,
+    FingerprintCandidate, FingerprintMatch, Recheck, acoustid, fingerprint_candidates,
+    fingerprint_matches, queue_hierarchy, recheck, retry_in, review_candidates, select_in,
+    set_title,
 };
 use futures_util::{StreamExt, stream};
 pub(crate) use grouping::sort_reviews;
@@ -1020,6 +1021,9 @@ async fn decide(
                 || matches!(state.as_deref(), Some("queued" | "pending" | "ready"))
             {
                 return Err(conflict("match_busy_or_disabled"));
+            }
+            if !acoustid::connection(&mut *tx).await?.connected() {
+                return Err(conflict("acoustid_not_connected"));
             }
             // Pin this attempt to the current file. The worker rechecks the
             // association before sending only the compressed fingerprint.

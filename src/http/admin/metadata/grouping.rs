@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{cache, review, *};
-use crate::metadata::review_client;
+use crate::metadata::{acoustid, review_client};
 
 const BATCH: i64 = 20;
 /// Between two batches, and after a pass that found nothing or no room.
@@ -97,8 +97,7 @@ async fn pass(pool: &PgPool, failed: &mut HashMap<Uuid, Instant>) -> anyhow::Res
         };
         // An empty answer also comes from a lookup that the service forgot.
         let group = match group {
-            Some("none") => client
-                .lookup_status(receipt)
+            Some("none") => acoustid::answer(pool, client, receipt)
                 .await
                 .ok()
                 .filter(|found| {

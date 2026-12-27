@@ -3,11 +3,11 @@
 //! track keeps its state until a candidate passes or needs a review.
 mod rules;
 
-use super::{Tx, documents, evidence, hierarchy, items, snapshots, work, work::Job};
+use super::{Tx, acoustid, documents, evidence, hierarchy, items, snapshots, work, work::Job};
 use anyhow::Result;
 use heya_metadata_client::{
     Client, Error, Read, Submission,
-    api::{Detail, Discovery, FingerprintLookup, Hit, Lookup, LookupResult, LookupState},
+    api::{Detail, Discovery, Hit, Lookup, LookupResult, LookupState},
 };
 use rules::{Local, Verdict};
 use schemars::JsonSchema;
@@ -22,11 +22,10 @@ use std::{
 use uuid::Uuid;
 
 /// Errors that concern every lookup. None of them is a miss.
-const GATES: [&str; 5] = [
+const GATES: [&str; 4] = [
     "provider_disabled",
     "credentials_rejected",
     "provider_paused",
-    "outdated_server",
     "lookup_rate_limited",
 ];
 const HOUR: f64 = 3_600.0;
@@ -98,7 +97,10 @@ const USABLE: &str = "f.status='ok' AND f.class='primary' AND NOT f.rescan_neede
 const TRIED: &str = "EXISTS (SELECT FROM entity_files x
     JOIN library_files g ON g.id=x.file_id
     JOIN sonic_analysis s ON s.file_id=g.id AND s.acoustid_stamp=g.content_stamp
-    WHERE x.entity_id=w.id AND s.acoustid_outcome IS NOT NULL)";
+    WHERE x.entity_id=w.id AND s.acoustid_outcome IS NOT NULL
+      -- A review needs its candidates. Without them the song is asked again.
+      AND (s.acoustid_outcome<>'review'
+        OR EXISTS (SELECT FROM acoustid_answers n WHERE n.file_id=s.file_id)))";
 
 #[derive(sqlx::FromRow)]
 struct Attempt {
@@ -139,8 +141,10 @@ pub(crate) struct FingerprintCandidate {
 
 #[derive(Clone, Default, Serialize, JsonSchema, sqlx::FromRow)]
 pub(crate) struct FingerprintSummary {
-    /// Result of the latest answered lookup.
-    #[schemars(extend("enum" = ["unknown","working","not_configured","refused","paused","outdated_server"]))]
+    /// Whether songs are looked up: not_connected without a key that the owner
+    /// approved, refused when AcoustID does not take that key any more, and
+    /// otherwise the result of the latest answered lookup.
+    #[schemars(extend("enum" = ["not_connected","refused","unknown","working","not_configured","paused"]))]
     status: String,
     /// Unmatched tracks without a final answer for their current file.
     waiting: i64,
@@ -158,11 +162,14 @@ pub(crate) async fn summary(pool: &PgPool) -> sqlx::Result<FingerprintSummary> {
             SELECT DISTINCT x.entity_id FROM sonic_analysis s
             JOIN library_files g ON g.id=s.file_id AND g.content_stamp=s.acoustid_stamp
             JOIN entity_files x ON x.file_id=g.id
-            WHERE s.acoustid_outcome IS NOT NULL
+            WHERE s.acoustid_outcome IS NOT NULL AND (s.acoustid_outcome<>'review'
+                OR EXISTS (SELECT FROM acoustid_answers n WHERE n.file_id=s.file_id))
          ) SELECT
-         coalesce((SELECT CASE acoustid_error WHEN 'provider_disabled' THEN 'not_configured'
-                WHEN 'credentials_rejected' THEN 'refused' WHEN 'provider_paused' THEN 'paused'
-                WHEN 'outdated_server' THEN 'outdated_server' ELSE 'working' END
+         coalesce((SELECT CASE state WHEN 'refused' THEN 'refused' WHEN 'waiting' THEN 'not_connected' END
+            FROM acoustid_connection),
+         CASE WHEN NOT EXISTS (SELECT FROM acoustid_connection) THEN 'not_connected' END,
+         (SELECT CASE acoustid_error WHEN 'provider_disabled' THEN 'not_configured'
+                WHEN 'credentials_rejected' THEN 'refused' WHEN 'provider_paused' THEN 'paused' ELSE 'working' END
             FROM sonic_analysis WHERE acoustid_checked_at IS NOT NULL
             ORDER BY acoustid_checked_at DESC LIMIT 1),'unknown') AS status,
          (SELECT count(*) FROM wanted w WHERE w.id NOT IN (SELECT entity_id FROM asked)) AS waiting,
@@ -262,55 +269,6 @@ pub(super) async fn asked(pool: &PgPool, file: Uuid, state: &LookupState) -> sql
     Ok(())
 }
 
-/// Candidate tokens expire after 15 minutes. An automatic review can wait much
-/// longer, so ask again before an administrator chooses. The service answers
-/// from its cache and issues new tokens only for expired ones.
-pub(super) async fn renew_review(pool: &PgPool, client: &Client, id: Uuid) -> Result<()> {
-    let sql = format!(
-        "SELECT m.acoustid_receipt,f.id FROM entity_metadata m
-         JOIN entity_files ef ON ef.entity_id=m.entity_id
-         JOIN library_files f ON f.id=ef.file_id
-         JOIN sonic_analysis a ON a.file_id=f.id AND a.acoustid_stamp=f.content_stamp
-         WHERE m.entity_id=$1 AND m.match_state='needs_review' AND m.lookup_request_key=m.acoustid_receipt
-           AND a.acoustid_outcome='review' AND a.acoustid_checked_at<now()-interval '1 minute'
-           AND {USABLE} LIMIT 1"
-    );
-    let Some((receipt, file)) = sqlx::query_as::<_, (Uuid, Uuid)>(sqlx::AssertSqlSafe(sql))
-        .bind(id)
-        .fetch_optional(pool)
-        .await?
-    else {
-        return Ok(());
-    };
-    // The same key replays a lookup that was still pending on the last visit.
-    let key = derive(b"renew", receipt, id);
-    let Some(request) = items::acoustic_input(pool, id, file, Some(key)).await? else {
-        return Ok(());
-    };
-    let Ok(Submission::Complete(result)) = client.lookup_fingerprint(&request).await else {
-        return Ok(());
-    };
-    if !matches!(result.state, LookupState::NeedsSelection) || result.request_id.is_nil() {
-        return Ok(());
-    }
-    let mut tx = pool.begin().await?;
-    sqlx::query(
-        "UPDATE entity_metadata SET lookup_request_key=$3,acoustid_receipt=$3
-         WHERE entity_id=$1 AND match_state='needs_review' AND lookup_request_key=$2",
-    )
-    .bind(id)
-    .bind(receipt)
-    .bind(result.request_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("UPDATE sonic_analysis SET acoustid_checked_at=now() WHERE file_id=$1")
-        .bind(file)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 /// Ordinary lookups come first. A problem with the key or the server pauses
 /// all fingerprint lookups.
 async fn may_submit(pool: &PgPool) -> sqlx::Result<bool> {
@@ -393,6 +351,10 @@ pub(super) async fn pass(
     client: &Client,
     cache: &mut hierarchy::EditionCache,
 ) -> Result<bool> {
+    // The approval counts even when nobody has the page open any more.
+    if !acoustid::settle(pool).await?.connected() {
+        return Ok(false);
+    }
     let queued = prepare(pool).await?;
     if !may_submit(pool).await? {
         return Ok(queued);
@@ -462,7 +424,9 @@ fn request_error(error: &Error, attempts: i32) -> Step {
         Error::Service { code, .. } if code == "provider_paused" => {
             later("provider_paused", HOUR, true)
         }
-        Error::Service { status: 429, .. } => later("lookup_rate_limited", 30.0, false),
+        Error::Service { status: 429, .. } => {
+            later("lookup_rate_limited", backoff(attempts) / 2.0, false)
+        }
         // An uncertain submission keeps its key.
         error if work::transient(error) => later(work::code(error), backoff(attempts), false),
         // It holds back every lookup, so ask again soon.
@@ -527,11 +491,10 @@ async fn look(
     if started.rows_affected() != 1 {
         return Ok(true);
     }
-    let Some(request) = items::acoustic_input(pool, attempt.track, attempt.file, Some(key)).await?
-    else {
+    let Some(sound) = items::sound(pool, attempt.track, attempt.file).await? else {
         return Ok(true);
     };
-    let step = decide(pool, client, cache, &attempt, &request).await?;
+    let step = decide(pool, client, cache, &attempt, key, &sound).await?;
     match step {
         Step::Done(outcome) => {
             sqlx::query(
@@ -586,27 +549,15 @@ async fn decide(
     client: &Client,
     cache: &mut hierarchy::EditionCache,
     attempt: &Attempt,
-    request: &FingerprintLookup,
+    key: Uuid,
+    sound: &items::Sound,
 ) -> Result<Step> {
-    let result = match client.lookup_fingerprint(request).await {
-        Ok(Submission::Complete(result)) if !result.request_id.is_nil() => result,
-        Ok(Submission::Pending(receipt)) => {
-            return Ok(waiting(attempt.attempts, receipt.retry_after.as_secs_f64()));
-        }
-        Ok(_) => return Ok(later("invalid_response", DAY, true)),
+    let result = match acoustid::ask(pool, attempt.file, sound).await? {
+        Ok(result) => result,
         Err(error) => return Ok(request_error(&error, attempt.attempts)),
     };
-    match result.state {
-        LookupState::NoMatch => return Ok(Step::Done("no_match")),
-        LookupState::Pending => return Ok(waiting(attempt.attempts, 0.0)),
-        LookupState::NeedsSelection => {}
-        _ => return Ok(unanswered(&result, attempt.attempts)),
-    }
     if result.candidates.is_empty() {
         return Ok(Step::Done("no_match"));
-    }
-    if result.candidates.iter().any(|hit| hit.recording.is_none()) {
-        return Ok(later("outdated_server", HOUR, true));
     }
     let Some((local, discovery)) = local(pool, attempt.track, attempt.file).await? else {
         return Ok(later("changed", 60.0, true));
@@ -624,7 +575,7 @@ async fn decide(
                 hit: &result.candidates[index],
                 alternatives,
                 receipt: result.request_id,
-                key: request.key,
+                key,
             };
             bind(pool, client, cache, attempt, accepted).await
         }

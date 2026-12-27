@@ -364,6 +364,19 @@ A model that speaks live has a price for a minute, `minute_cents`. Other prices 
 
 Each account has its own switch at `GET` and `PUT /v1/account/ai`, with `on` and `may_use_history`. An API token cannot change it.
 
+### AcoustID
+
+`/v1/admin/metadata/acoustid` holds the connection for [songs found by their sound](enrichment.md#automatic-fingerprint-matching). All three methods answer with `state`, `link`, `code`, `expires_at` and `connected_at`. The key is in no answer.
+
+| Request | Effect |
+| --- | --- |
+| `GET` | Reads the state: `none`, `waiting`, `connected` or `refused`. While it waits, this also asks AcoustID for the approval. Ask again every few seconds. |
+| `POST` | Gets a link for the approval. A link that is still open is given again. `503 acoustid_unavailable` means that AcoustID did not answer. |
+| `DELETE` | Removes the key, or stops waiting. |
+
+A link that was declined or ran out leads back to `none`. `refused` means that AcoustID does not take the key any more.
+**Identify with AcoustID** answers `409 acoustid_not_connected` without a connection.
+
 ## Database, logs and support
 
 | Request | Behavior |
