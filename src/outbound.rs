@@ -115,7 +115,7 @@ mod tests {
                 }
                 if path.extension().is_none_or(|kind| kind != "rs")
                     || path.ends_with("outbound.rs")
-                    || path.ends_with("tests.rs")
+                    || path.to_string_lossy().ends_with("tests.rs")
                 {
                     continue;
                 }
