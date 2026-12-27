@@ -9,7 +9,7 @@ use super::support::{Api, Postgres, Service, eventually};
 
 type Asked = Arc<Mutex<Vec<Value>>>;
 
-/// Knows the song 1 and the album 2, and no other record.
+/// Knows the song 1, the album 2 and the artist 3, and no other record.
 async fn names(State(asked): State<Asked>, Json(query): Json<Value>) -> Json<Value> {
     asked.lock().unwrap().push(query["ids"].clone());
     Json(json!([
@@ -18,6 +18,7 @@ async fn names(State(asked): State<Asked>, Json(query): Json<Value>) -> Json<Val
             {"name":"Hevy Rotasion","source":"hint"},
             {"name":"Something new","source":"not yet known"}]},
         {"id":Uuid::from_u128(2),"names":[]},
+        {"id":Uuid::from_u128(3),"names":[{"name":"Paper Lantern","source":"release"}]},
     ]))
 }
 
@@ -56,14 +57,16 @@ async fn a_japanese_song_is_found_by_its_english_and_romaji_names() {
              (3,'matched','ヘビーローテーション','AKB48','track','album'),
              (4,'copy','ヘビーローテーション','AKB48','track','album'),
              (5,'kana','さくら','AKB48','track','album'),
-             (6,'other','A heavy rotation of songs','AKB48','track','album')) v(n,k,t,a,kind,p) ORDER BY n;
-         INSERT INTO music_artists(id) VALUES(md5('artist')::uuid);
+             (6,'other','A heavy rotation of songs','AKB48','track','album'),
+             (7,'korean','종이등','','artist','')) v(n,k,t,a,kind,p) ORDER BY n;
+         INSERT INTO music_artists(id) VALUES(md5('artist')::uuid),(md5('korean')::uuid);
          INSERT INTO music_albums(id,primary_artist_id) VALUES(md5('album')::uuid,md5('artist')::uuid);
          INSERT INTO music_tracks(id,track_number)
          SELECT md5(k)::uuid,n FROM (VALUES ('matched',1),('copy',2),('kana',3),('other',4)) v(k,n);
          INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key,language)
          VALUES(md5('matched')::uuid,'ready','00000000-0000-0000-0000-000000000001','en-US'),
-               (md5('album')::uuid,'ready','00000000-0000-0000-0000-000000000002','en-US')
+               (md5('album')::uuid,'ready','00000000-0000-0000-0000-000000000002','en-US'),
+               (md5('korean')::uuid,'ready','00000000-0000-0000-0000-000000000003','en-US')
          ON CONFLICT(entity_id) DO UPDATE SET match_state='ready',language=excluded.language,
              provider_entity_key=excluded.provider_entity_key",
     )
@@ -77,7 +80,7 @@ async fn a_japanese_song_is_found_by_its_english_and_romaji_names() {
             .fetch_one(&db)
             .await
             .unwrap();
-        (done == 3).then_some(())
+        (done == 4).then_some(())
     })
     .await;
     worker.stop().await;
@@ -98,15 +101,17 @@ async fn a_japanese_song_is_found_by_its_english_and_romaji_names() {
         ]
     );
     // Nobody asks for the album: its title is in Latin letters.
-    assert_eq!(*asked.lock().unwrap(), [json!([Uuid::from_u128(1)])]);
+    let songs = json!([Uuid::from_u128(1)]);
+    let artists = json!([Uuid::from_u128(3)]);
+    assert_eq!(*asked.lock().unwrap(), [songs, artists]);
 
     let running = service.start("serve").await;
     let api = Api::login(&service, &running, &viewer).await;
-    let titles = async |query: &str| -> Vec<(String, Value)> {
+    let search = async |group: &str, query: &str| -> Vec<(String, Value)> {
         let mut url = Url::parse("http://localhost/v1/browse").unwrap();
         url.query_pairs_mut()
             .append_pair("view", "search")
-            .append_pair("group", "songs")
+            .append_pair("group", group)
             .append_pair("q", query);
         let path = format!("/v1/browse?{}", url.query().unwrap());
         let page = api.request(Method::GET, &path, None, 200).await;
@@ -123,6 +128,7 @@ async fn a_japanese_song_is_found_by_its_english_and_romaji_names() {
             })
             .collect()
     };
+    let titles = async |query: &str| search("songs", query).await;
     let japanese = ("ヘビーローテーション".to_owned(), json!("Heavy Rotation"));
     // The name counts like a title: before a title that only holds the words.
     let found = titles("heavy rotation").await;
@@ -141,6 +147,10 @@ async fn a_japanese_song_is_found_by_its_english_and_romaji_names() {
     }
     // How it sounds is for search only.
     assert_eq!(titles("sakura").await, [("さくら".into(), Value::Null)]);
+
+    // An artist is found by the name that releases use.
+    let korean = [("종이등".into(), json!("Paper Lantern"))];
+    assert_eq!(search("music", "paper lantern").await, korean);
 
     // A song that loses its record loses the names that came with it.
     sqlx::raw_sql(

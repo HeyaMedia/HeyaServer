@@ -1,5 +1,5 @@
-//! Names of songs and albums in another script than their title, so that a
-//! Japanese song is found by its English and romaji names.
+//! Names of songs, albums and artists in another script than their title, so that
+//! a Japanese song is found by its English and romaji names.
 //!
 //! A record does not hold them. They are asked for once per matched item whose
 //! title is not in Latin letters, and again when its record changes. An item
@@ -28,6 +28,29 @@ macro_rules! foreign {
     () => {
         "e.kind IN ('track','album') AND e.available
            AND e.display_title ~ '[^\\u0001-\\u024f\\u2000-\\u206f]'"
+    };
+}
+
+/// An artist of that sort. There are few of them, and the index has no artists.
+macro_rules! foreign_artist {
+    () => {
+        "e.kind='artist' AND e.available
+           AND e.display_title ~ '[^\\u0001-\\u024f\\u2000-\\u206f]'"
+    };
+}
+
+/// The items of a condition whose names are due.
+macro_rules! due {
+    ($those:expr) => {
+        concat!(
+            "SELECT e.id,m.provider_entity_key,e.display_title
+             FROM entities e JOIN entity_metadata m ON m.entity_id=e.id
+             WHERE ",
+            $those,
+            " AND m.provider_entity_key IS NOT NULL
+               AND m.names_for IS DISTINCT FROM m.provider_entity_key
+             ORDER BY e.id LIMIT $1"
+        )
     };
 }
 
@@ -68,18 +91,16 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
 
 /// Ask for the names of the next items. False when none are due.
 async fn step(pool: &PgPool, client: &Client) -> Result<bool> {
-    let items: Vec<(Uuid, Uuid, String)> = sqlx::query_as(concat!(
-        "SELECT e.id,m.provider_entity_key,e.display_title
-         FROM entities e JOIN entity_metadata m ON m.entity_id=e.id
-         WHERE ",
-        foreign!(),
-        " AND m.provider_entity_key IS NOT NULL
-           AND m.names_for IS DISTINCT FROM m.provider_entity_key
-         ORDER BY e.id LIMIT $1"
-    ))
-    .bind(BATCH)
-    .fetch_all(pool)
-    .await?;
+    let mut items: Vec<(Uuid, Uuid, String)> = sqlx::query_as(due!(foreign!()))
+        .bind(BATCH)
+        .fetch_all(pool)
+        .await?;
+    if items.is_empty() {
+        items = sqlx::query_as(due!(foreign_artist!()))
+            .bind(BATCH)
+            .fetch_all(pool)
+            .await?;
+    }
     if items.is_empty() {
         return Ok(false);
     }
@@ -201,7 +222,7 @@ async fn write(
     tx.commit().await
 }
 
-/// Songs and albums without a record: names of the same one in another folder,
+/// Songs, albums and artists without a record: names of the same one in another folder,
 /// or else how the title sounds. Those that lost their record lose its names.
 async fn unmatched(pool: &PgPool) -> Result<()> {
     let items: Vec<(Uuid, String)> = sqlx::query_as(concat!(
@@ -209,6 +230,8 @@ async fn unmatched(pool: &PgPool) -> Result<()> {
         "SELECT o.id,o.display_title FROM (
              SELECT e.id,e.display_title FROM entities e WHERE ",
         foreign!(),
+        " UNION SELECT e.id,e.display_title FROM entities e WHERE ",
+        foreign_artist!(),
         " UNION SELECT e.id,e.display_title FROM entities e
              WHERE e.id IN (SELECT entity_id FROM entity_names)
          ) o LEFT JOIN entity_metadata m ON m.entity_id=o.id

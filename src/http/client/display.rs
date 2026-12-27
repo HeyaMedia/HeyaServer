@@ -1389,7 +1389,7 @@ pub(super) async fn decorate_selection(
     };
     let titles: Vec<_> = items
         .iter()
-        .filter(|i| !pictures && matches!(i.kind.as_str(), "track" | "album"))
+        .filter(|i| !pictures && matches!(i.kind.as_str(), "track" | "album" | "artist"))
         .filter(|i| crate::metadata::other_names::is_foreign(&i.title))
         .map(|i| (i.id, i.title.clone()))
         .collect();

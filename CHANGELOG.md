@@ -9,7 +9,12 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- An artist whose name is in another script, such as a Japanese or Korean one, is found by the names in Latin letters that releases use.
 - Songs go to a Chromecast as one stream that the server mixes like the app: an album has no gap, other songs follow your crossfade setting or MixRamp, and with DJ mixing the beats of two songs meet. Volume leveling can also make a quiet song louder there. An account with a limit for music still gets one song after the other.
+
+### Fixed
+
+- When the folder of a watched library goes away, the reason shows at once. For a moment it could say that the watcher did not run.
 
 ## 0.1.26 (2026-12-27)
 
