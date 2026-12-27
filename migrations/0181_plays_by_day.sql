@@ -13,3 +13,4 @@ CREATE INDEX entity_progress_day ON entity_progress (
 ALTER TABLE entity_copies SET (autovacuum_vacuum_scale_factor = 0.02);
 ALTER TABLE entity_progress SET (autovacuum_vacuum_scale_factor = 0.02);
 ALTER TABLE account_album_plays SET (autovacuum_vacuum_scale_factor = 0.02);
+ALTER TABLE music_credits SET (autovacuum_vacuum_scale_factor = 0.02);
