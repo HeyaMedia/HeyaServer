@@ -9,6 +9,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - The server can speak HTTPS with your own certificate, at the same port as HTTP. An administrator sends the files under `/v1/admin/network/certificate`, and a new certificate counts without a restart.
 
+### Changed
+
+- Background work no longer waits for the disk after everything that it saves. Thousands of such waits held up what people save and play. A crash of PostgreSQL can lose its last second, which the next run makes again. What people save, and the notes about files beside the media, still wait.
+
 ### Removed
 
 - The addresses `/v1/admin/libraries/{id}/missing` and `/missing/held`. The clean-up does their work since 0.1.13. The app before 0.1.6 shows these pages empty.

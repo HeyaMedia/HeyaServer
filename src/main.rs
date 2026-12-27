@@ -81,7 +81,15 @@ async fn start() -> Result<()> {
         return command.run().await;
     }
 
-    let pool = db::connect().await?;
+    let serves = matches!(
+        cli.command,
+        Command::Serve { .. } | Command::Worker { .. } | Command::Cron { action: None }
+    );
+    let pool = if serves {
+        db::connect_for_work().await?
+    } else {
+        db::connect().await?
+    };
     if let Command::Migrate = cli.command {
         db::migrate(&pool).await?;
         println!("{TITLE} · database up to date");

@@ -279,11 +279,13 @@ async fn move_sheets(
         .await?;
         match moved {
             Ok(true) => {
+                let mut tx = crate::db::begin_kept(pool).await?;
                 sqlx::query("UPDATE saved_files SET path=$2 WHERE id=$1")
                     .bind(row)
                     .bind(&to)
-                    .execute(pool)
+                    .execute(&mut *tx)
                     .await?;
+                tx.commit().await?;
             }
             Ok(false) => {}
             Err(error) => tracing::info!(%error, "seek-bar pictures stay at the old place"),

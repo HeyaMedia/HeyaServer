@@ -18,13 +18,30 @@ static MIGRATIONS: LazyLock<Migrator> = LazyLock::new(|| {
 });
 
 pub async fn connect() -> Result<PgPool> {
-    connect_up_to(limit("HEYA_DB_MAX_CONNS", 56)?, 0, 100).await
+    connect_up_to(limit("HEYA_DB_MAX_CONNS", 56)?, 0, 100, Commit::OnDisk).await
+}
+
+/// Connections of a server for its background work. What it saves came from the
+/// media, the metadata service or an analysis, and a job does it again when a
+/// crash of PostgreSQL loses the last second. So no commit waits for the disk,
+/// and nobody who saves something stands behind thousands of them. What must be
+/// on the disk before the next step uses `begin_kept`.
+pub async fn connect_for_work() -> Result<PgPool> {
+    connect_up_to(limit("HEYA_DB_MAX_CONNS", 56)?, 0, 100, Commit::Soon).await
 }
 
 /// Connections for pages alone. Matching can use all of the others at once,
 /// and a page would wait for seconds until one is free.
 pub async fn connect_for_pages() -> Result<PgPool> {
-    connect_up_to(limit("HEYA_DB_PAGE_CONNS", 24)?, 4, 400).await
+    connect_up_to(limit("HEYA_DB_PAGE_CONNS", 24)?, 4, 400, Commit::OnDisk).await
+}
+
+/// When a commit answers.
+#[derive(Clone, Copy, PartialEq)]
+enum Commit {
+    OnDisk,
+    /// PostgreSQL writes it to the disk within a second.
+    Soon,
 }
 
 /// The most connections of one pool, from the environment. Background work
@@ -42,7 +59,7 @@ fn limit(variable: &str, default: u32) -> Result<u32> {
         .with_context(|| format!("{variable} must be a number from {least} to 200"))
 }
 
-async fn connect_up_to(most: u32, open: u32, statements: usize) -> Result<PgPool> {
+async fn connect_up_to(most: u32, open: u32, statements: usize, commit: Commit) -> Result<PgPool> {
     let url = env::var("HEYA_DATABASE_URL")
         .context("set HEYA_DATABASE_URL to a dedicated PostgreSQL database")?;
     // JIT compiles a statement on every run. Planner overestimates trigger it on
@@ -58,6 +75,10 @@ async fn connect_up_to(most: u32, open: u32, statements: usize) -> Result<PgPool
         // Home. A plan takes about 120 KB in PostgreSQL, so only the
         // connections for pages keep more.
         .statement_cache_capacity(statements);
+    let options = match commit {
+        Commit::OnDisk => options,
+        Commit::Soon => options.options([("synchronous_commit", "off")]),
+    };
     PgPoolOptions::new()
         .max_connections(most)
         // A new connection has planned nothing, and the first pages on it are
@@ -113,6 +134,16 @@ pub(crate) async fn begin_found(
     conn: &mut sqlx::PgConnection,
 ) -> sqlx::Result<Transaction<'_, sqlx::Postgres>> {
     sqlx::Connection::begin_with(conn, "BEGIN; SET LOCAL synchronous_commit=off").await
+}
+
+/// A transaction that is on the disk when it ends, also on a connection for
+/// background work. For a note that must outlive a crash, such as the one about
+/// a file that Heya is going to write beside the media.
+pub(crate) async fn begin_kept(
+    pool: &PgPool,
+) -> sqlx::Result<Transaction<'static, sqlx::Postgres>> {
+    pool.begin_with("BEGIN; SET LOCAL synchronous_commit=on")
+        .await
 }
 
 /// Let the commit of a transaction that began in the usual way not wait for the
@@ -401,6 +432,23 @@ mod tests {
         tx.commit().await?;
         drop(conn);
         assert_eq!(outside().await?, "on");
+
+        // Background work saves soon, but what must outlive a crash does wait.
+        let work = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                url.parse::<PgConnectOptions>()?
+                    .options([("jit", "off")])
+                    .options([("synchronous_commit", "off")]),
+            )
+            .await?;
+        let both = "SELECT current_setting('synchronous_commit')||current_setting('jit')";
+        let soon: String = sqlx::query_scalar(both).fetch_one(&work).await?;
+        assert_eq!(soon, "offoff");
+        let mut tx = begin_kept(&work).await?;
+        let kept: String = sqlx::query_scalar(setting).fetch_one(&mut *tx).await?;
+        assert_eq!(kept, "on");
+        tx.commit().await?;
 
         // One that is given up, as when a player leaves, takes its write along.
         let mut tx = begin_unsynced(&pool).await?;

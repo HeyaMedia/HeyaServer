@@ -469,7 +469,9 @@ async fn perform(pool: &PgPool, side: &Side, step: &Step) -> Result<()> {
     }
     // The row comes before the file and names what is there now as well, so
     // that no file of ours is ever unknown, also when the write fails.
-    row(false).execute(pool).await?;
+    let mut tx = crate::db::begin_kept(pool).await?;
+    row(false).execute(&mut *tx).await?;
+    tx.commit().await?;
     tokio::task::spawn_blocking(move || -> Result<()> {
         // Only the very file that the plan was made with is replaced.
         write::put(&root, &home, &path, &new, before.as_deref().map(Mark::of))?;
