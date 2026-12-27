@@ -266,8 +266,11 @@ impl Link {
         .context("no answer")?
     }
 
-    /// Read an answer about the media once more with the next messages.
+    /// Read an answer about the media once more with the next messages. What
+    /// the device said about the media before it is about an older title, and
+    /// would look as if somebody else played something there.
     pub(super) fn put_back(&mut self, body: Value) {
+        self.waiting.retain(|message| message.space != MEDIA);
         self.waiting.push_front(Message {
             peer: String::new(),
             space: MEDIA.into(),

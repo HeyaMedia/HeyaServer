@@ -1,6 +1,7 @@
 //! Playback on a Chromecast. A stand-in on this computer speaks its protocol
 //! and fetches what it is told to play, as the page of Google does.
 use std::{
+    panic::Location,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -240,7 +241,9 @@ impl Device {
             (MEDIA, "LOAD") => {
                 let (own, load, loads) = (self.clone(), body.clone(), loads.clone());
                 tokio::spawn(async move { own.load(load, loads).await });
-                None
+                // A last word about the title before, as after a question that
+                // crossed with this one.
+                Some((PAGE, state.media(&json!(0))))
             }
             (MEDIA, kind) => {
                 match kind {
@@ -319,14 +322,24 @@ impl Device {
     }
 }
 
-async fn player(api: &Api<'_>, shows: impl Fn(&Value) -> bool) -> Value {
-    eventually("the list of players shows the device so", async || {
-        let list = api.get("/v1/players").await;
-        let all = list["players"].as_array().unwrap();
-        let found = all.iter().find(|player| player["kind"] == "cast")?;
-        shows(found).then(|| found.clone())
-    })
-    .await
+/// Wait until the device looks so in the list of players. It names the place
+/// in the test and what the list said last when that never happens.
+#[track_caller]
+fn player(api: &Api<'_>, shows: impl Fn(&Value) -> bool) -> impl Future<Output = Value> {
+    let asked = Location::caller();
+    async move {
+        let mut last = Value::Null;
+        for _ in 0..600 {
+            last = api.get("/v1/players").await["players"].take();
+            let all = last.as_array().unwrap();
+            let found = all.iter().find(|player| player["kind"] == "cast");
+            if let Some(found) = found.filter(|found| shows(found)) {
+                return found.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{asked}: the list of players says {last}")
+    }
 }
 
 async fn command(api: &Api<'_>, id: &str, body: Value) {
