@@ -258,6 +258,13 @@ jobs:
           test -x "$RUNNER_TEMP/program/bin/heya"
           df -h /
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The registry keeps the system libraries below the program. So a new
+      # version has the same layers there, and an update fetches only the program.
       - name: Build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -269,6 +276,7 @@ jobs:
           build-args: |
             HEYA_ORT=${{ env.ORT }}
             WEB_DIR=/usr/share/heya/web
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-libs-${{ env.VARIANT }}-${{ env.ARCH }}
           load: true
           provenance: false
           tags: heya-server:test
@@ -277,12 +285,6 @@ jobs:
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
       - name: Start it against a throwaway database
         run: scripts/smoke-image heya-server:test
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: needs.prepare.outputs.publish == 'true'
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
       # Without a tag. The same builder reuses every layer of the checked image,
       # and a later job names it, once the checks of this commit passed.
       - name: Upload by digest
@@ -303,6 +305,18 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+      - name: Keep the system libraries
+        if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: libs-${{ env.ORT || 'cpu' }}
+          platforms: linux/${{ env.ARCH }}
+          build-args: HEYA_ORT=${{ env.ORT }}
+          provenance: false
+          outputs: type=cacheonly
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-libs-${{ env.VARIANT }}-${{ env.ARCH }}
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache-libs-${{ env.VARIANT }}-${{ env.ARCH }},mode=max,ignore-error=true
       - name: Record the digest
         if: needs.prepare.outputs.publish == 'true'
         env:

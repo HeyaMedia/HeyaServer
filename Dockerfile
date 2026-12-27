@@ -82,13 +82,14 @@ FROM ffmpeg-${TARGETARCH} AS ffmpeg
 
 # mesa-vulkan-drivers gives WebGPU inference its Intel and AMD devices.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
-COPY --from=ffmpeg /ffmpeg.deb /tmp/ffmpeg.deb
-RUN rm -f /etc/apt/sources.list.d/debian.sources \
+# Packages are mounted, not copied: a copied one stays in the image for ever.
+RUN --mount=type=bind,from=ffmpeg,source=/ffmpeg.deb,target=/tmp/ffmpeg.deb \
+    rm -f /etc/apt/sources.list.d/debian.sources \
     && echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261215T000000Z/ trixie main' > /etc/apt/sources.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl libarchive-tools libgomp1 libvulkan1 mesa-vulkan-drivers /tmp/ffmpeg.deb \
     && ln -s /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/lib/jellyfin-ffmpeg/ffprobe /usr/local/bin/ \
-    && rm -rf /var/lib/apt/lists/* /tmp/ffmpeg.deb
+    && rm -rf /var/lib/apt/lists/*
 
 FROM runtime AS libs-cpu
 
@@ -121,18 +122,21 @@ ADD --checksum=sha256:a9b637846c579d7b81b17b6585e0c7b1947574e8d13cf83d7307ce50cd
     https://files.pythonhosted.org/packages/7f/8b/d2fb2611cd8160cb4c0e5401b9d87312961d77891eade431381e396a8d83/openvino-2026.4.1-22982-cp313-cp313-manylinux_2_28_x86_64.whl /tmp/openvino.whl
 RUN mkdir /out && bsdtar -xf /tmp/openvino.whl -C /out 'openvino/libs/*' 'openvino-*.dist-info/*'
 
+FROM scratch AS intel
+ADD --checksum=sha256:552916f771d8ec69a04e88f7c5a760f29c9cb2302dbf721ebde2144eae94817f \
+    https://github.com/intel/intel-graphics-compiler/releases/download/v2.43.9/intel-igc-core-2_2.43.9+23453_amd64.deb /igc-core.deb
+ADD --checksum=sha256:aec09bf2e1f30f6bfb79597a42b3f7d9935c5835c5cfbf863f28ceff48fc88d6 \
+    https://github.com/intel/intel-graphics-compiler/releases/download/v2.43.9/intel-igc-opencl-2_2.43.9+23453_amd64.deb /igc-opencl.deb
+ADD --checksum=sha256:9d54a23957cb695a9602d389e70d124b3734331a732e7e20074bb6894e221d22 \
+    https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/intel-opencl-icd_26.44.40734.8-0_amd64.deb /opencl.deb
+ADD --checksum=sha256:053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d \
+    https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/libigdgmm12_22.10.2_amd64.deb /gmm.deb
+
 FROM runtime AS libs-openvino
 COPY --from=wheels-openvino /out/ /usr/local/lib/openvino-package/
-ADD --checksum=sha256:552916f771d8ec69a04e88f7c5a760f29c9cb2302dbf721ebde2144eae94817f \
-    https://github.com/intel/intel-graphics-compiler/releases/download/v2.43.9/intel-igc-core-2_2.43.9+23453_amd64.deb /tmp/intel/igc-core.deb
-ADD --checksum=sha256:aec09bf2e1f30f6bfb79597a42b3f7d9935c5835c5cfbf863f28ceff48fc88d6 \
-    https://github.com/intel/intel-graphics-compiler/releases/download/v2.43.9/intel-igc-opencl-2_2.43.9+23453_amd64.deb /tmp/intel/igc-opencl.deb
-ADD --checksum=sha256:9d54a23957cb695a9602d389e70d124b3734331a732e7e20074bb6894e221d22 \
-    https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/intel-opencl-icd_26.44.40734.8-0_amd64.deb /tmp/intel/opencl.deb
-ADD --checksum=sha256:053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d \
-    https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/libigdgmm12_22.10.2_amd64.deb /tmp/intel/gmm.deb
-RUN apt-get update && apt-get install -y --no-install-recommends /tmp/intel/*.deb \
-    && rm -rf /var/lib/apt/lists/* /tmp/intel \
+RUN --mount=type=bind,from=intel,target=/tmp/intel \
+    apt-get update && apt-get install -y --no-install-recommends /tmp/intel/*.deb \
+    && rm -rf /var/lib/apt/lists/* \
     && echo /usr/local/lib/openvino-package/openvino/libs > /etc/ld.so.conf.d/openvino.conf && ldconfig
 
 FROM libs-${HEYA_ORT:-cpu}

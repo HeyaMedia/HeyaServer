@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Changed
+
+- An update of the container image fetches only the program and the browser client, about 85 MB in place of 660 MB. The image itself is about 160 MB smaller. The first update to this version still fetches all of it.
+
 ## 0.1.27 (2026-12-27)
 
 ### Added
