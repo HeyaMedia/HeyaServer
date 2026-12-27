@@ -3,8 +3,17 @@
 # and a new one has a number of its own above them. With `--last`, only name it.
 set -euo pipefail
 
-# The commit may have the tag of a new release itself, so its parent is asked.
-last=$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*' HEAD^)
+# The newest release that was published. A tag alone does not count: its build
+# can have failed, and then no server ever ran its migrations and there is no
+# image. The commit may have the tag of a new release itself, so its parent is
+# asked.
+published=$(gh release list --exclude-drafts --limit 100 --json tagName --jq '.[].tagName')
+last=$(git tag --merged HEAD^ --sort=-v:refname --list '[0-9]*.[0-9]*.[0-9]*' |
+    grep -Fxf <(printf '%s\n' "$published") | sed -n 1p) || true
+if [[ -z "$published" || -z "$last" ]]; then
+    echo "No published release found before this commit." >&2
+    exit 1
+fi
 if [[ "${1:-}" == --last ]]; then
     echo "$last"
     exit
