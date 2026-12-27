@@ -149,7 +149,7 @@ impl<'name> Key<'name> {
                 Library,
                 "scheduled_scans" | "metadata_lookups" | "sonic_scheduled" | "watch"
                 | "marker_detection" | "use_local_data" | "auto_collections" | "save_pictures"
-                | "save_nfo",
+                | "save_nfo" | "on_screen",
             ) => Bool,
             (Library, "metadata_refresh_days") => MetadataRefreshDays,
             (Library, "metadata_language") => Text,

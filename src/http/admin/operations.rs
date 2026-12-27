@@ -162,7 +162,7 @@ pub(super) async fn queues(pool: &PgPool) -> Result<Vec<Queue>> {
         count(*) FILTER(WHERE j.state='discarded') discarded,count(*) FILTER(WHERE j.state='cancelled') cancelled,
         floor(extract(epoch FROM now()-min(j.scheduled_at) FILTER(WHERE j.state IN ('available','retryable','scheduled')
             AND j.scheduled_at<now())))::bigint oldest_wait_seconds
-        FROM (VALUES ('default'),('library'),('library_processing'),('audio_preparation'),('video_preparation'),('artwork'),('maintenance'),('sonic'),('sonic_levels'),('sonic_now'),('markers')) n(name)
+        FROM (VALUES ('default'),('library'),('library_processing'),('audio_preparation'),('video_preparation'),('artwork'),('maintenance'),('sonic'),('sonic_levels'),('sonic_now'),('on_screen'),('markers')) n(name)
         LEFT JOIN river_queue q USING(name) LEFT JOIN river_job j ON j.queue=n.name
         GROUP BY n.name,q.name,q.paused_at ORDER BY n.name").fetch_all(pool).await?;
     let mut paused = work::paused(pool).await?;
@@ -192,7 +192,7 @@ struct Pause {
     paused: bool,
 }
 
-const QUEUES: [&str; 12] = [
+const QUEUES: [&str; 13] = [
     "default",
     "library",
     "library_processing",
@@ -200,6 +200,7 @@ const QUEUES: [&str; 12] = [
     "sonic",
     "sonic_levels",
     "sonic_now",
+    "on_screen",
     "markers",
     "audio_preparation",
     "video_preparation",
@@ -368,7 +369,7 @@ fn comeback(kind: &str) -> Option<Comeback> {
         "library_scan" | "sonic_analysis" | "maintenance" => Comeback::NextRun,
         "detect_markers" => Comeback::Partly,
         // Artwork is still fetched when somebody first looks at it.
-        "artwork_warm" | "library_probe" | "reindex" | "probe" => Comeback::Lost,
+        "artwork_warm" | "library_probe" | "reindex" | "probe" | "on_screen" => Comeback::Lost,
         // Nothing else finishes the removal of a library.
         "library_purge" => Comeback::Refused,
         _ => return None,
@@ -660,7 +661,7 @@ struct Job {
     /// Markers that online services gave.
     marker_online: Option<i32>,
     queue: String,
-    #[schemars(extend("enum" = ["probe","library_scan","library_identify","library_process","library_probe","maintenance","sonic_analysis","detect_markers","track_loudness","track_fingerprint","video_keyframes","video_trickplay","artwork_warm","listenbrainz_scrobble","lastfm_scrobble","library_purge","reindex"]))]
+    #[schemars(extend("enum" = ["probe","library_scan","library_identify","library_process","library_probe","maintenance","sonic_analysis","detect_markers","track_loudness","track_fingerprint","video_keyframes","video_trickplay","artwork_warm","on_screen","listenbrainz_scrobble","lastfm_scrobble","library_purge","reindex"]))]
     kind: String,
     #[schemars(extend("enum" = ["available","scheduled","running","completed","cancelled","discarded","pending","retryable"]))]
     state: String,
@@ -785,13 +786,13 @@ async fn find_jobs(pool: &PgPool, q: JobFilter, ids: Option<&[i64]>) -> Result<V
         coalesce(
           (SELECT coalesce(p.title||' · ','')||e.title FROM entity_files s JOIN entities e ON e.id=s.entity_id
              LEFT JOIN entities p ON p.id=e.parent_id
-             WHERE s.file_id=(CASE WHEN j.kind IN ('track_loudness','track_fingerprint','video_keyframes','video_trickplay')
+             WHERE s.file_id=(CASE WHEN j.kind IN ('track_loudness','track_fingerprint','video_keyframes','video_trickplay','on_screen')
                THEN j.args->>'item_id' END)::uuid ORDER BY e.id LIMIT 1),
           (SELECT coalesce(p.title||' · ','')||e.title FROM entities e LEFT JOIN entities p ON p.id=e.parent_id
              WHERE e.id=(CASE j.kind WHEN 'artwork_warm' THEN j.args->>'item_id' WHEN 'detect_markers' THEN j.args->>'season' END)::uuid)
         ) AS about,
         CASE WHEN j.state IN ('discarded','retryable')
-          AND j.kind IN ('track_loudness','track_fingerprint','video_keyframes','video_trickplay')
+          AND j.kind IN ('track_loudness','track_fingerprint','video_keyframes','video_trickplay','on_screen')
           THEN j.errors[array_length(j.errors,1)]->>'error' END AS reason,
         CASE WHEN j.kind='detect_markers' THEN t.processed_count::integer END marker_processed,
         CASE WHEN j.kind='detect_markers' THEN t.reused_count::integer END marker_reused,
@@ -806,7 +807,7 @@ async fn find_jobs(pool: &PgPool, q: JobFilter, ids: Option<&[i64]>) -> Result<V
             ORDER BY j.id DESC LIMIT $5 OFFSET $7) j
         LEFT JOIN task_runs t ON t.job_key=j.id
         LEFT JOIN libraries l ON l.removed_at IS NULL AND (l.id=t.library_id OR (
-            j.kind IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm')
+            j.kind IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm','on_screen')
             AND l.id::text=coalesce(j.args->>'library_id',j.args->>'id')))
         ORDER BY j.id DESC")
         .bind(q.queue).bind(q.state).bind(q.kind).bind(q.before).bind(limit(q.limit)).bind(ids).bind(offset(q.offset,q.before)?).fetch_all(pool).await?)

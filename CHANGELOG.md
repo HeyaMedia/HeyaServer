@@ -24,6 +24,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - A personal token can be read only. The server then refuses every change with it.
 - Two accounts can share a daily mix of what both play, once both have agreed. Each song says whose it is.
 - A smart playlist can draw from several sources in shares, such as favorites and songs never played, and keep its songs until a chosen day.
+- The server can say which of the cast is on screen, for the title that somebody started. It compares faces with the photos of that title's cast, on the server itself, and leaves out everybody it is not sure of. Each library has a switch. The first use fetches two models of 39 MB together.
 - "Do not learn from this" for a song or a playlist: its plays stay in the history but no longer shape the mixes and the suggested albums.
 
 ### Fixed

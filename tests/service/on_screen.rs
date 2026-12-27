@@ -1,0 +1,268 @@
+use std::time::Duration;
+
+use reqwest::Method;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{
+    support::{Api, Postgres, Service, eventually},
+    video_made::drawn,
+};
+
+/// Start the film as a client does, which queues the look at its pictures.
+async fn play(api: &Api<'_>, film: Uuid) {
+    let body = json!({"item": film, "intent": "start",
+        "profile": {"preset": "native", "hdr": false, "hls": true}});
+    api.request(Method::POST, "/v1/play", Some(&body), 201)
+        .await;
+}
+
+async fn queued(db: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM river_job WHERE kind='on_screen'")
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// The other jobs of a start are queued after this one.
+async fn started(db: &PgPool) {
+    eventually("the start has queued its jobs", async || {
+        let found: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM river_job WHERE kind='video_keyframes')")
+                .fetch_one(db)
+                .await
+                .unwrap();
+        found.then_some(())
+    })
+    .await;
+}
+
+async fn forget(db: &PgPool) {
+    sqlx::raw_sql("DELETE FROM river_job")
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn who_is_on_screen_is_asked_for_by_a_start_and_kept_with_the_file() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let media = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    let clip = media.path().join("Clip (2024).mp4");
+    let encode = ["-c:v", "libx264", "-pix_fmt", "yuv420p"];
+    drawn("color=blue:size=320x180:rate=24:d=12", &encode, &clip).await;
+    service.cli(&["migrate"]).await;
+    let root = media.path().to_str().unwrap();
+    service
+        .cli(&["library", "add", "films", "movies", root])
+        .await;
+    service.cli(&["library", "scan", "films"]).await;
+    let (film, file, library): (Uuid, Uuid, Uuid) = sqlx::query_as(
+        "SELECT x.entity_id,f.id,f.library_id FROM library_files f
+         JOIN entity_files x ON x.file_id=f.id WHERE f.class='primary'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let owner = service.create_account("owner", true).await;
+    let guest = service.create_account("guest", false).await;
+    service.cli(&["user", "grant", "owner", "films"]).await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    let other = Api::login(&service, &server, &guest).await;
+    let route = format!("/v1/items/{film}/on-screen");
+    let settings = format!("/v1/admin/libraries/{library}");
+
+    // Nothing is looked at before somebody starts the film.
+    assert_eq!(api.get(&route).await["state"], "none");
+    assert_eq!(queued(&db).await, 0);
+    other.request(Method::GET, &route, None, 404).await;
+
+    // A drawn film and a library that does not want it are left alone.
+    sqlx::query("INSERT INTO entities_details(entity_id,key,value) VALUES($1,'genre','Animation')")
+        .bind(film)
+        .execute(&db)
+        .await
+        .unwrap();
+    play(&api, film).await;
+    started(&db).await;
+    assert_eq!(queued(&db).await, 0);
+    sqlx::query("DELETE FROM entities_details WHERE entity_id=$1 AND value='Animation'")
+        .bind(film)
+        .execute(&db)
+        .await
+        .unwrap();
+    api.request(
+        Method::PATCH,
+        &settings,
+        Some(&json!({"on_screen": false})),
+        204,
+    )
+    .await;
+    forget(&db).await;
+    play(&api, film).await;
+    started(&db).await;
+    assert_eq!(queued(&db).await, 0);
+    api.request(
+        Method::PATCH,
+        &settings,
+        Some(&json!({"on_screen": true})),
+        204,
+    )
+    .await;
+
+    // A start asks for it, a little later than the start itself.
+    forget(&db).await;
+    play(&api, film).await;
+    eventually("the film is queued", async || {
+        (queued(&db).await == 1).then_some(())
+    })
+    .await;
+    let later: bool = sqlx::query_scalar(
+        "SELECT scheduled_at>now()+interval '5 seconds' FROM river_job WHERE kind='on_screen'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(later);
+    assert_eq!(api.get(&route).await["state"], "working");
+
+    // What was found: two people, one of them gone for a moment.
+    sqlx::query(
+        "WITH someone AS (
+             INSERT INTO people(name) VALUES('Ada Actor'),('Ben Player') RETURNING id,name
+         ), parts AS (
+             INSERT INTO credits(entity_id,person_id,role,character,ordinal)
+             SELECT $1,id,'cast',CASE name WHEN 'Ada Actor' THEN 'Captain' ELSE 'Cook' END,
+                 CASE name WHEN 'Ada Actor' THEN 0 ELSE 1 END FROM someone
+         ), looked AS (
+             INSERT INTO on_screen_files(file_id,stamp,state)
+             SELECT id,content_stamp,'ready' FROM library_files WHERE id=$2 RETURNING file_id
+         ) INSERT INTO on_screen_times(file_id,person_id,from_ms,to_ms,x)
+         SELECT file_id,someone.id,t.a,t.b,t.x FROM looked,someone,
+             (VALUES ('Ada Actor',0,4000,250),('Ada Actor',8000,10000,300),
+                     ('Ben Player',2000,4000,700)) t(name,a,b,x)
+         WHERE t.name=someone.name",
+    )
+    .bind(film)
+    .bind(file)
+    .execute(&db)
+    .await
+    .unwrap();
+    let found = api.get(&route).await;
+    assert_eq!(found["state"], "ready");
+    let people = found["people"].as_array().unwrap();
+    assert_eq!(people.len(), 2);
+    assert_eq!(people[0]["character"], "Captain");
+    assert_eq!(
+        people[0]["seen"],
+        json!([[0, 4000, 250], [8000, 10000, 300]])
+    );
+    assert_eq!(people[0]["scenes"], json!([[0, 10000]]));
+    assert_eq!(people[1]["scenes"], json!([[2000, 4000]]));
+
+    // It is made once, for this content of the file.
+    forget(&db).await;
+    play(&api, film).await;
+    started(&db).await;
+    assert_eq!(queued(&db).await, 0);
+    sqlx::query("UPDATE on_screen_files SET stamp='another'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let old = api.get(&route).await;
+    assert_eq!(
+        (&old["state"], &old["people"]),
+        (&json!("none"), &json!([]))
+    );
+    server.stop().await;
+}
+
+/// The whole way with a real clip, by hand. The folder holds `clip.mp4` and
+/// `cast.json`, a list of `[name, address of the photo]`. It fetches the models
+/// and the photos.
+#[tokio::test]
+#[ignore = "requires Docker, FFmpeg, the internet and a clip in HEYA_TEST_ON_SCREEN"]
+async fn a_real_clip_shows_its_cast() {
+    let Some(dir) = std::env::var_os("HEYA_TEST_ON_SCREEN").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let media = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    let show = media.path().join("Clip (2024)");
+    std::fs::create_dir_all(show.join("Season 01")).unwrap();
+    for name in ["Season 01/Clip S01E01.mp4", "Season 01/Clip S01E02.mp4"] {
+        std::fs::copy(dir.join("clip.mp4"), show.join(name)).unwrap();
+    }
+    service.cli(&["migrate"]).await;
+    let root = media.path().to_str().unwrap();
+    service.cli(&["library", "add", "shows", "tv", root]).await;
+    service.cli(&["library", "scan", "shows"]).await;
+    let cast: Vec<(String, String)> =
+        serde_json::from_slice(&std::fs::read(dir.join("cast.json")).unwrap()).unwrap();
+    for (place, (name, photo)) in (0_i32..).zip(cast) {
+        sqlx::query(
+            "WITH p AS (INSERT INTO people(name,photo) VALUES($1,$2) RETURNING id)
+             INSERT INTO credits(entity_id,person_id,role,ordinal)
+             SELECT e.id,p.id,'cast',$3 FROM p,entities e WHERE e.kind='series'",
+        )
+        .bind(name)
+        .bind(photo)
+        .bind(place)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let owner = service.create_account("owner", true).await;
+    service.cli(&["user", "grant", "owner", "shows"]).await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    let worker = service.start("worker").await;
+    let episodes: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM entities WHERE kind='episode' ORDER BY sort_title,entity_key",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    for episode in episodes {
+        play(&api, episode).await;
+        let begun = std::time::Instant::now();
+        let route = format!("/v1/items/{episode}/on-screen");
+        let found = loop {
+            let found: Value = api.get(&route).await;
+            if found["state"] == "ready" {
+                break found;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(400), "{found}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        println!("ready after {:?}", begun.elapsed());
+        for person in found["people"].as_array().unwrap() {
+            let seen = person["seen"].as_array().unwrap();
+            println!(
+                "{} {} times, {}",
+                person["name"],
+                seen.len(),
+                person["scenes"]
+            );
+        }
+        assert!(!found["people"].as_array().unwrap().is_empty());
+        let known: i64 = sqlx::query_scalar("SELECT count(*) FROM known_faces")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        println!("{known} learned faces");
+    }
+    worker.stop().await;
+    server.stop().await;
+}

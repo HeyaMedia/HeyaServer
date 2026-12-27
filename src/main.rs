@@ -5,6 +5,7 @@ mod background;
 mod cli;
 mod db;
 mod diagnostics;
+mod faces;
 mod http;
 mod jobs;
 mod journal;

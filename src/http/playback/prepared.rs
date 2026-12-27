@@ -423,7 +423,7 @@ impl std::fmt::Display for Unfit {
 /// Whether a failure says that the data of the file is at fault. Only what a
 /// tool says about the data counts: a share, a disk or a tool that fails says
 /// something else, and anything unknown counts for them.
-fn data_fault(error: &anyhow::Error) -> bool {
+pub(super) fn data_fault(error: &anyhow::Error) -> bool {
     const SAID: [&str; 6] = [
         "Invalid data found when processing input",
         "moov atom not found",
@@ -547,7 +547,7 @@ impl Video {
 
 /// A new folder beside the cache, so that work does not count as a change of
 /// it. What a stopped server left there goes after a day.
-fn workplace() -> Result<TempDir> {
+pub(super) fn workplace() -> Result<TempDir> {
     let dir = crate::storage::dir("video-making");
     fs::create_dir_all(&dir)?;
     for old in fs::read_dir(&dir)?.flatten() {

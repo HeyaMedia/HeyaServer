@@ -206,12 +206,12 @@ async fn snapshot(pool: &PgPool, session: &Session, catalog: bool) -> Result<Sna
             (SELECT string_agg(concat_ws('|',j.id,j.state,j.attempt,j.finalized_at),',' ORDER BY j.id)
                 FROM (
                     (SELECT id,state,attempt,finalized_at FROM river_job j
-                     WHERE j.kind NOT IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm')
+                     WHERE j.kind NOT IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm','on_screen')
                         OR EXISTS (SELECT FROM grants g WHERE g.id::text=coalesce(j.args->>'library_id',j.args->>'id'))
                      ORDER BY id DESC LIMIT 128)
                     UNION
                     (SELECT id,state,attempt,finalized_at FROM river_job j WHERE j.state='running'
-                        AND (j.kind NOT IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm')
+                        AND (j.kind NOT IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm','on_screen')
                           OR EXISTS (SELECT FROM grants g WHERE g.id::text=coalesce(j.args->>'library_id',j.args->>'id')))
                      ORDER BY id DESC LIMIT 64)
                 ) j)

@@ -149,6 +149,23 @@ async fn two_accounts_share_a_mix_while_both_agree() {
         assert_eq!(at < 3, (18..24).contains(n), "{numbers:?}");
     }
     assert_eq!(songs(&ada.get(&page).await), list);
+    // Rights that change count at once: a library that opens to her and closes.
+    let private = async || {
+        let list = songs(&ada.get(&page).await);
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM entities e JOIN libraries l ON l.id=e.library_id
+             WHERE l.name='private' AND e.id=ANY($1)",
+        )
+        .bind(list)
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    service.cli(&["user", "grant", "ada", "private"]).await;
+    assert_eq!(private().await, 3);
+    service.cli(&["user", "revoke", "ada", "private"]).await;
+    assert_eq!(private().await, 0);
+    let list = songs(&ada.get(&page).await);
     let queue = ada
         .get(&format!("/v1/music/queue?mix=made&mix_id={mix}"))
         .await;

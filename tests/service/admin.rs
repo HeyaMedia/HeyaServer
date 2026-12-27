@@ -462,6 +462,7 @@ async fn check_contract(
             "sonic_levels",
             "sonic_now",
             "markers",
+            "on_screen",
             "artwork",
             "audio_preparation",
             "video_preparation",

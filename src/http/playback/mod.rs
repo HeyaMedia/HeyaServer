@@ -7,6 +7,7 @@ mod languages;
 mod live;
 mod loudness;
 mod mp4;
+pub(crate) mod on_screen;
 mod plan;
 pub(crate) mod prepared;
 mod still;
@@ -96,6 +97,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(tracks::discovery::routes())
         .merge(tracks::downloads::routes())
         .merge(tracks::item::routes())
+        .merge(on_screen::routes())
         .merge(tracks::styled::routes())
         // Outside the OpenAPI document: only the native player reads it.
         .route(

@@ -52,7 +52,7 @@ macro_rules! queues {
 
 /// Every queue but music analysis, which has `sonic_tracks`. Scans, removals
 /// and preparation read whole files, so their limits are low.
-pub(crate) const QUEUES: [Queue; 11] = queues![
+pub(crate) const QUEUES: [Queue; 12] = queues![
     "default": 4 of 16,
     "markers": 1 of 4,
     "library": 1 of 4,
@@ -63,6 +63,7 @@ pub(crate) const QUEUES: [Queue; 11] = queues![
     "beside": 1 of 2,
     "sonic_levels": 1 of 2,
     "sonic_now": 1 of 2,
+    "on_screen": 1 of 2,
     "maintenance": 1 of 4,
 ];
 
@@ -84,7 +85,7 @@ macro_rules! limits {
 
 /// Loading a library has no total limit: a slow share is only slow. Reading a
 /// file ends only when it stands still.
-pub(crate) const LIMITS: [Limit; 18] = limits![
+pub(crate) const LIMITS: [Limit; 19] = limits![
     "library_scan": None,
     "library_identify": None,
     "library_process": None,
@@ -96,6 +97,7 @@ pub(crate) const LIMITS: [Limit; 18] = limits![
     "video_keyframes": Some(4 * 3600),
     "video_trickplay": Some(4 * 3600),
     "artwork_warm": Some(660),
+    "on_screen": Some(3600),
     "save_beside": Some(3600),
     "reindex": Some(6 * 3600),
     "cleanup": Some(15 * 60),
@@ -282,7 +284,7 @@ mod tests {
                 prepare_all: false,
                 sonic_tracks: default_sonic_tracks(),
                 sonic_memory_gb: None,
-                workers: [4, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1],
+                workers: [4, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1],
             }
         );
         assert!(Settings::from_rows(Vec::new(), Some("all")).prepare_all);

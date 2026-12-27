@@ -165,6 +165,11 @@ pub(super) fn session(
     Ok(builder.commit_from_file(path)?)
 }
 
+/// A small model that the processor runs fast enough, for other modules.
+pub(crate) fn on_processor(path: &Path) -> Result<Session> {
+    session(environment()?, path, None)
+}
+
 fn predict(session: &mut Session, input: &[f32]) -> Result<Output> {
     let tensor = TensorRef::from_array_view(([BATCH, 128, 96], input))?;
     let out = session.run(ort::inputs![tensor])?;

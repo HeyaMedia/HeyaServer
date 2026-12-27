@@ -90,7 +90,7 @@ pub(crate) use events::{
     CatalogEntity, note_change, notify_catalog_batch, notify_catalog_reset, notify_measured,
     tell_administrators,
 };
-pub(crate) use playback::{prepared, styled_name, sweep_subtitles};
+pub(crate) use playback::{on_screen, prepared, styled_name, sweep_subtitles};
 pub(crate) use web::Web;
 
 pub fn documented() -> (Router<PgPool>, OpenApi) {

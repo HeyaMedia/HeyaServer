@@ -194,6 +194,9 @@ struct Library {
     use_local_data: bool,
     /// Build collections from provider data. On unless turned off.
     auto_collections: bool,
+    /// Look who of the cast is on screen when somebody starts a title. For
+    /// films and shows; on by default.
+    on_screen: bool,
     /// Save pictures and seek-bar pictures beside the media. Off unless turned on.
     save_pictures: bool,
     /// Save details in NFO files beside the media. Off unless turned on.
@@ -241,6 +244,9 @@ struct LibraryRow {
     detect_markers: bool,
     use_local_data: bool,
     auto_collections: bool,
+    /// Look who of the cast is on screen when somebody starts a title. For
+    /// films and shows; on by default.
+    on_screen: bool,
     save_pictures: bool,
     save_nfo: bool,
     local: bool,
@@ -267,6 +273,9 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
                 AND c.key='use_local_data' AND c.value='false') use_local_data,
             NOT EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
                 AND c.key='auto_collections' AND c.value='false') auto_collections,
+            l.kind IN ('movies','tv') AND NOT EXISTS(SELECT FROM libraries_config c
+                WHERE c.library_id=l.id AND c.library_path_id IS NULL
+                AND c.key='on_screen' AND c.value='false') on_screen,
             EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
                 AND c.key='save_pictures' AND c.value='true') save_pictures,
             EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
@@ -292,6 +301,7 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
             detect_markers: row.detect_markers,
             use_local_data: row.use_local_data,
             auto_collections: row.auto_collections,
+            on_screen: row.on_screen,
             save_pictures: row.save_pictures,
             save_nfo: row.save_nfo,
             watch_status: watch_status.into(),
@@ -438,6 +448,8 @@ struct Settings {
     use_local_data: Option<bool>,
     /// Add newly matched titles to provider collections.
     auto_collections: Option<bool>,
+    /// Libraries of films and shows only.
+    on_screen: Option<bool>,
     /// Save pictures and seek-bar pictures beside the media. Needs write
     /// access to the folder, and a local folder for an SMB path.
     save_pictures: Option<bool>,
@@ -525,9 +537,23 @@ async fn configure(
             .await
             .map_err(mutation_error)?;
     }
+    if data.on_screen.is_some() {
+        let eligible: bool =
+            sqlx::query_scalar("SELECT kind IN ('movies','tv') FROM libraries WHERE id=$1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !eligible {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "video_library_required",
+            ));
+        }
+    }
     for (key, enabled) in [
         ("use_local_data", data.use_local_data),
         ("auto_collections", data.auto_collections),
+        ("on_screen", data.on_screen),
         ("save_pictures", data.save_pictures),
         ("save_nfo", data.save_nfo),
     ] {

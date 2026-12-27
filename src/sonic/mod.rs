@@ -2,6 +2,7 @@ pub(crate) mod album;
 pub(crate) mod basics;
 mod dsp;
 mod inference;
+pub(crate) use inference::on_processor;
 mod mix;
 pub(crate) use mix::Mix;
 mod models;

@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Result, ensure};
 use riverqueue::{
     Client, InsertOpts, Job, JobArgs, JobState, UniqueOpts, WorkContext, WorkOutcome, Worker,
-    WorkerTimeout, Workers,
+    WorkerTimeout, Workers, jiff::Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -25,6 +25,7 @@ pub(crate) enum Task {
     Loudness,
     Fingerprint,
     Artwork,
+    OnScreen,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
@@ -132,6 +133,7 @@ worker!(ScrubVideo, "video_trickplay", Trickplay);
 worker!(MeterTrack, "track_loudness", Loudness);
 worker!(PrintTrack, "track_fingerprint", Fingerprint);
 worker!(WarmImages, "artwork_warm", Artwork);
+worker!(LookWho, "on_screen", OnScreen);
 
 pub(super) fn register(workers: &mut Workers, pool: &PgPool) -> Result<()> {
     workers.add::<IndexVideo, _>(Runner(pool.clone()))?;
@@ -139,6 +141,7 @@ pub(super) fn register(workers: &mut Workers, pool: &PgPool) -> Result<()> {
     workers.add::<MeterTrack, _>(Runner(pool.clone()))?;
     workers.add::<PrintTrack, _>(Runner(pool.clone()))?;
     workers.add::<WarmImages, _>(Runner(pool.clone()))?;
+    workers.add::<LookWho, _>(Runner(pool.clone()))?;
     Ok(())
 }
 
@@ -148,6 +151,7 @@ impl Task {
             Self::Keyframes | Self::Trickplay => "video_preparation",
             Self::Loudness | Self::Fingerprint => "audio_preparation",
             Self::Artwork => "artwork",
+            Self::OnScreen => "on_screen",
         }
     }
 
@@ -156,6 +160,10 @@ impl Task {
         let stamp = &target.stamp;
         if self == Self::Artwork {
             return http::warm_artwork(pool, target.library_id, id).await;
+        }
+        if self == Self::OnScreen {
+            http::on_screen::look(pool, id, stamp).await?;
+            return Ok(1);
         }
         let video = matches!(self, Self::Keyframes | Self::Trickplay);
         let live: bool = sqlx::query_scalar(
@@ -206,6 +214,14 @@ impl Task {
                 JobState::Discarded,
                 JobState::Cancelled,
             ]));
+        // Let the start of the title go first.
+        let opts = if self == Self::OnScreen {
+            opts.with_scheduled_at(
+                Timestamp::now() + riverqueue::jiff::SignedDuration::from_secs(20),
+            )
+        } else {
+            opts
+        };
         macro_rules! insert {
             ($args:ident) => {
                 client.insert($args { target }).opts(opts).await?.id()
@@ -217,6 +233,7 @@ impl Task {
             Self::Loudness => insert!(MeterTrack),
             Self::Fingerprint => insert!(PrintTrack),
             Self::Artwork => insert!(WarmImages),
+            Self::OnScreen => insert!(LookWho),
         })
     }
 
@@ -240,7 +257,7 @@ impl Task {
                  ORDER BY e.id LIMIT $4",
             ).bind(after).bind(library).bind(item).bind(limit).fetch_all(pool).await?);
         }
-        let video = matches!(self, Self::Keyframes | Self::Trickplay);
+        let video = matches!(self, Self::Keyframes | Self::Trickplay | Self::OnScreen);
         // One choice for all libraries, wherever their files are.
         if video && library.is_none() && !super::settings::prepare_all() {
             return Ok(Vec::new());
@@ -342,6 +359,9 @@ pub(crate) fn played(pool: &PgPool, id: Uuid, stamp: &str) {
                     stamp,
                 };
                 let client = Client::builder(pool.clone()).build()?;
+                if http::on_screen::wanted(&pool, id, &target.stamp).await? {
+                    Task::OnScreen.enqueue(&client, target.clone()).await?;
+                }
                 let first = Task::Trickplay.enqueue(&client, target.clone()).await?;
                 let second = Task::Keyframes.enqueue(&client, target).await?;
                 for job in [first, second] {
@@ -581,6 +601,10 @@ pub(crate) struct Options {
 }
 
 pub(crate) async fn command(pool: &PgPool, library: Uuid, options: Options) -> Result<()> {
+    ensure!(
+        options.task != Task::OnScreen || options.item.is_some(),
+        "name one file: nothing is looked at ahead"
+    );
     let selection = Selection {
         library: Some(library),
         item: options.item,

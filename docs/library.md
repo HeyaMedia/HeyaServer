@@ -735,6 +735,7 @@ These counts can overlap with recognized names.
 Two library settings of `PATCH /v1/admin/libraries/{id}` are on unless turned off.
 
 - `use_local_data`: read NFO and `.plexmatch` files, and show the pictures beside the media. Turned off, the pictures are hidden at once. NFO values are dropped as their titles are scanned again.
+- `on_screen`: look [who of the cast is on screen](playback.md#who-is-on-screen) when somebody starts a title. For films and shows, on by default.
 - `auto_collections`: add matched titles to provider collections. Turned off, existing collections stay and nothing is added.
 
 ## Failure modes

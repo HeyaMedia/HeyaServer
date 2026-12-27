@@ -415,6 +415,20 @@ For a repeated direct playback failure, `decoder_failed: true` on `/renew` reque
 The server also accepts it for any plan that copies video.
 An early end preserves the position and does not advance to the next part.
 
+### Who is on screen
+
+`GET /v1/items/{id}/on-screen` says when the cast of a film or an episode is in the picture. `file_id` names the file that plays.
+
+- `state` is `ready`, `working` while the server still looks, or `none`. With `none`, show the cast as usual. With `working`, `people` holds what was found so far.
+- `people` is in the order of the cast. Each has `person_id`, `name`, `character`, `photo`, `seen` and `scenes`.
+- `seen` lists `[from, to, x]`: two times in milliseconds, and the middle of the face from 0 at the left edge to 1000. The times can be off by some seconds, because the server looks at key frames only.
+- `scenes` lists `[from, to]` and joins times when the person is gone for up to 30 seconds.
+
+The server looks at a file about 20 seconds after somebody first starts it, at low priority, and begins with the part being watched. It never looks ahead. The result stays until the file changes and is the same for everybody.
+Faces are compared only with the photos of the title's own cast, on the server itself. Somebody who is not sure enough is left out, and so are people seen from behind.
+For a show, the server keeps up to 20 sure faces of each person, so that other episodes know them in other light. Only a match with the cast photo can add one. They never leave the server, and they are deleted with the show or the person.
+Animated titles and libraries of the kind `anime` are left out. The library setting `on_screen` turns it off.
+
 ### Skip markers
 
 Read `markers` from the playback response or each video source on the item.

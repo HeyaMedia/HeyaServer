@@ -126,6 +126,7 @@ fn classify(kind: &str) -> (&'static str, &'static str) {
         "video_keyframes" => ("video_keyframes", "job"),
         "video_trickplay" => ("video_trickplay", "job"),
         "artwork_warm" => ("artwork_warm", "job"),
+        "on_screen" => ("on_screen", "job"),
         "detect_markers" => ("detect_markers", "intro"),
         "library_identify" => ("library_identify", "job"),
         "library_process" => ("library_process", "job"),
@@ -215,7 +216,7 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
                          THEN j.scheduled_at END AS resumes_at
              FROM work j LEFT JOIN task_runs t ON t.job_key=j.id
              LEFT JOIN libraries l ON l.removed_at IS NULL AND l.id=CASE
-                 WHEN j.kind IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm')
+                 WHEN j.kind IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm','on_screen')
                  AND coalesce(j.args->>'library_id',j.args->>'id') ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
                  THEN coalesce(j.args->>'library_id',j.args->>'id')::uuid END
              UNION ALL

@@ -69,6 +69,7 @@ const SERVER_SETTINGS: &[&str] = &[
     "workers_beside",
     "workers_sonic_levels",
     "workers_sonic_now",
+    "workers_on_screen",
     "workers_maintenance",
 ];
 
@@ -80,6 +81,7 @@ const LIBRARY_SETTINGS: &[&str] = &[
     "marker_detection",
     "use_local_data",
     "auto_collections",
+    "on_screen",
     "save_pictures",
     "save_nfo",
     "metadata_refresh_days",

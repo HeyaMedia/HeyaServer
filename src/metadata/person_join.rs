@@ -97,6 +97,10 @@ async fn merge(tx: &mut Tx<'_>, keep: Uuid, gone: Uuid) -> sqlx::Result<()> {
         "UPDATE credits g SET person_id=$1 WHERE g.person_id=$2 AND NOT EXISTS (
              SELECT FROM credits k WHERE k.person_id=$1 AND k.entity_id=g.entity_id AND k.role=g.role
              AND k.character IS NOT DISTINCT FROM g.character AND k.job IS NOT DISTINCT FROM g.job)",
+        "INSERT INTO on_screen_times(file_id,person_id,from_ms,to_ms,x)
+         SELECT file_id,$1,from_ms,to_ms,x FROM on_screen_times WHERE person_id=$2
+         ON CONFLICT DO NOTHING",
+        "UPDATE known_faces SET person_id=$1 WHERE person_id=$2",
         "UPDATE people k SET photo=coalesce(k.photo,g.photo),details=g.details||k.details,
              external_keys=k.external_keys||ARRAY(
                  SELECT key FROM unnest(g.external_keys||('local:'||g.id)) key

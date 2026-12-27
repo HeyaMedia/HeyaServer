@@ -95,6 +95,8 @@ mod music_releases;
 mod namesake_moves;
 #[path = "service/network.rs"]
 mod network;
+#[path = "service/on_screen.rs"]
+mod on_screen;
 #[path = "service/other_names.rs"]
 mod other_names;
 #[path = "service/person_redirect.rs"]

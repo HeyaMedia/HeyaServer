@@ -64,7 +64,12 @@ struct ItemSubtitles {
 }
 
 /// The requested file of an item that this account can see.
-async fn file(pool: &PgPool, account: Uuid, item: Uuid, requested: Option<Uuid>) -> Result<Uuid> {
+pub(in crate::http::playback) async fn file(
+    pool: &PgPool,
+    account: Uuid,
+    item: Uuid,
+    requested: Option<Uuid>,
+) -> Result<Uuid> {
     let (file, status): (Uuid, String) = sqlx::query_as(concat!(
         "SELECT f.id,f.status FROM entities i
          JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
