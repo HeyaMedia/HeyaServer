@@ -239,20 +239,13 @@ async fn run(
                 Ok(())
             });
         }
-        let done = stop.clone().cancelled_owned();
         if outbound::offline() {
             tracing::info!("offline: no requests leave this computer");
         }
         tracing::info!(address = %socket.local_addr()?, version = VERSION, "serving {TITLE}");
-        let door = http::Door::open(socket, pool.clone())?;
+        let serving = http::serve(socket, pool.clone(), app, stop.clone());
         tasks.spawn(async move {
-            let app = app.layer(axum::middleware::from_fn(http::introduce));
-            axum::serve(
-                door,
-                app.into_make_service_with_connect_info::<http::Visitor>(),
-            )
-            .with_graceful_shutdown(done)
-            .await?;
+            serving.await;
             Ok(())
         });
     }

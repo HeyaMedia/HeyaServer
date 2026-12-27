@@ -108,7 +108,7 @@ Trust only addresses that a client cannot use itself. Whoever sends from one can
 - Port 443 of the name must lead to the port of this server.
 - The order runs in the background. `ready` or `problem` tells how it went, and `detail` has the words of Let's Encrypt.
 - After a failure the server tries again after 15 minutes, one hour, six hours, and then once a day.
-- Your own certificate goes before this one.
+- Your own certificate goes before this one for as long as it is valid. From 14 days before the certificate in use ends, the dashboard says so.
 
 `PUT /network/domain/cloudflare` lets the server look after the domain at Cloudflare. No port has to be open for the certificate then.
 

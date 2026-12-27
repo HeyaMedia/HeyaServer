@@ -11,12 +11,9 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    extract::{ConnectInfo, Request, connect_info::Connected},
-    middleware::Next,
-    response::Response,
-    serve::{IncomingStream, Listener},
-};
+use axum::{Router, body::Body, extract::ConnectInfo, serve::Listener};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer},
@@ -25,11 +22,13 @@ use sqlx::PgPool;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
-    task::{AbortHandle, JoinHandle},
+    task::AbortHandle,
     time::timeout,
 };
 use tokio_rustls::{LazyConfigAcceptor, server::TlsStream};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tower::ServiceExt;
+use tower_http::timeout::TimeoutBody;
 
 use super::acme;
 
@@ -38,6 +37,10 @@ const HANDSHAKE: u8 = 0x16;
 /// A browser opens connections ahead of their first request.
 const FIRST_BYTE: Duration = Duration::from_secs(60);
 const TLS: Duration = Duration::from_secs(10);
+/// A quiet connection costs as much as half a request, so both end after this.
+const NEXT_REQUEST: Duration = Duration::from_secs(75);
+/// A body that stands still. A slow one that goes on is fine.
+const BODY: Duration = Duration::from_secs(30);
 /// Connections that have not sent anything or are in their handshake.
 const WAITING: usize = 1024;
 
@@ -70,98 +73,94 @@ pub(super) fn has_tls() -> bool {
         .is_some()
 }
 
-/// Who is at the other end, and whether the connection has TLS.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Visitor {
-    address: SocketAddr,
-    tls: bool,
-}
-
 /// Marks a request that came over TLS to this server itself.
 #[derive(Clone, Copy)]
 pub(super) struct Tls;
 
-impl Connected<IncomingStream<'_, Door>> for Visitor {
-    fn connect_info(stream: IncomingStream<'_, Door>) -> Self {
-        *stream.remote_addr()
-    }
+/// Answer requests at this port until `stop`, and then finish the ones under way.
+pub(crate) async fn serve(socket: TcpListener, pool: PgPool, app: Router, stop: CancellationToken) {
+    let patience = Patience {
+        next: NEXT_REQUEST,
+        body: BODY,
+    };
+    accept(socket, pool, app.with_state(()), stop, patience).await;
 }
 
-/// Tell the handlers the address in the form that they know.
-pub(crate) async fn introduce(mut request: Request, next: Next) -> Response {
-    let visitor = request.extensions_mut().remove::<ConnectInfo<Visitor>>();
-    if let Some(ConnectInfo(visitor)) = visitor {
-        request
-            .extensions_mut()
-            .insert(ConnectInfo(visitor.address));
-        if visitor.tls {
-            request.extensions_mut().insert(Tls);
-        }
-    }
-    next.run(request).await
+/// How long a client may say nothing.
+#[derive(Clone, Copy)]
+struct Patience {
+    /// Between two requests, and until the head of the next one is complete.
+    next: Duration,
+    /// Between two parts of what it sends after the head.
+    body: Duration,
 }
 
-pub(crate) struct Door {
-    address: SocketAddr,
-    ready: mpsc::Receiver<(Stream, Visitor)>,
-    accepting: JoinHandle<()>,
-}
-
-impl Door {
-    pub(crate) fn open(socket: TcpListener, pool: PgPool) -> io::Result<Self> {
-        let address = socket.local_addr()?;
-        let (send, ready) = mpsc::channel(64);
-        let accepting = tokio::spawn(accept(socket, send, pool));
-        Ok(Self {
-            address,
-            ready,
-            accepting,
-        })
-    }
-}
-
-impl Drop for Door {
-    fn drop(&mut self) {
-        self.accepting.abort();
-    }
-}
-
-impl Listener for Door {
-    type Io = Stream;
-    type Addr = Visitor;
-    async fn accept(&mut self) -> (Stream, Visitor) {
-        match self.ready.recv().await {
-            Some(next) => next,
-            // Only when the server ends.
-            None => std::future::pending().await,
-        }
-    }
-    fn local_addr(&self) -> io::Result<Visitor> {
-        Ok(Visitor {
-            address: self.address,
-            tls: false,
-        })
-    }
-}
-
-async fn accept(mut socket: TcpListener, ready: mpsc::Sender<(Stream, Visitor)>, pool: PgPool) {
+async fn accept(
+    mut socket: TcpListener,
+    pool: PgPool,
+    app: Router,
+    stop: CancellationToken,
+    patience: Patience,
+) {
     let mut waiting = Waiting::default();
+    let talking = TaskTracker::new();
     loop {
         // Waits and goes on when the computer has no more files to open.
-        let (stream, address) = Listener::accept(&mut socket).await;
+        let (stream, address) = tokio::select! {
+            () = stop.cancelled() => break,
+            next = Listener::accept(&mut socket) => next,
+        };
         // Send the end of an answer at once, and not when the client has
         // confirmed what came before it.
         if let Err(error) = stream.set_nodelay(true) {
             tracing::debug!(%error, "could not send without a delay");
         }
-        let (ready, pool) = (ready.clone(), pool.clone());
+        let (pool, app, stop) = (pool.clone(), app.clone(), stop.clone());
+        let talking = talking.clone();
         let greeting = tokio::spawn(async move {
             if let Some(stream) = greet(stream, &pool).await {
-                let tls = matches!(stream, Stream::Tls(_));
-                let _ = ready.send((stream, Visitor { address, tls })).await;
+                talking.spawn(talk(stream, address, app, stop, patience));
             }
         });
         waiting.add(greeting.abort_handle(), WAITING);
+    }
+    drop(socket);
+    talking.close();
+    talking.wait().await;
+}
+
+/// Answer the requests of one connection.
+async fn talk(
+    stream: Stream,
+    address: SocketAddr,
+    app: Router,
+    stop: CancellationToken,
+    patience: Patience,
+) {
+    let tls = matches!(stream, Stream::Tls(_));
+    let service = service_fn(move |request: axum::http::Request<Incoming>| {
+        let mut request = request.map(|body| Body::new(TimeoutBody::new(patience.body, body)));
+        request.extensions_mut().insert(ConnectInfo(address));
+        if tls {
+            request.extensions_mut().insert(Tls);
+        }
+        app.clone().oneshot(request)
+    });
+    let talk = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(patience.next)
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades();
+    let mut talk = std::pin::pin!(talk);
+    let done = tokio::select! {
+        done = talk.as_mut() => done,
+        () = stop.cancelled() => {
+            talk.as_mut().graceful_shutdown();
+            talk.await
+        }
+    };
+    if let Err(error) = done {
+        tracing::debug!(%error, "a connection broke off");
     }
 }
 
@@ -287,7 +286,10 @@ impl AsyncWrite for Stream {
 
 #[cfg(test)]
 mod tests {
-    use axum::{Router, middleware, routing::get};
+    use axum::{
+        extract::Request,
+        routing::{get, post},
+    };
     use tokio::io::AsyncReadExt;
 
     use super::*;
@@ -319,17 +321,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn half_a_request_ends_and_a_slow_answer_does_not() {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = socket.local_addr().unwrap();
+        let slow = || async {
+            let parts = futures_util::stream::unfold(0, |n| async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                (n < 8).then_some((Ok::<_, io::Error>("part "), n + 1))
+            });
+            Body::from_stream(parts)
+        };
+        let app = Router::new()
+            .route("/slow", get(slow))
+            .route(
+                "/push",
+                get(|socket: axum::extract::WebSocketUpgrade| async {
+                    socket.on_upgrade(|mut socket| async move {
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                        let _ = socket.send("news".into()).await;
+                    })
+                }),
+            )
+            .route("/send", post(|body: String| async { body }));
+        let pool = PgPool::connect_lazy("postgres://nowhere").unwrap();
+        let stop = CancellationToken::new();
+        let patience = Patience {
+            next: Duration::from_millis(500),
+            body: Duration::from_millis(500),
+        };
+        let serving = tokio::spawn(accept(socket, pool, app, stop.clone(), patience));
+        let say = async |parts: &[&str]| {
+            let mut stream = TcpStream::connect(at).await.unwrap();
+            for part in parts {
+                stream.write_all(part.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let mut answer = Vec::new();
+            let read = stream.read_to_end(&mut answer);
+            let _ = timeout(Duration::from_secs(5), read).await.expect("held");
+            String::from_utf8_lossy(&answer).into_owned()
+        };
+        let head = "POST /send HTTP/1.1\r\nhost: a\r\ncontent-length: 4\r\n\r\n";
+        let push = "GET /push HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\n\
+            upgrade: websocket\r\nsec-websocket-version: 13\r\n\
+            sec-websocket-key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n";
+        let (stops, goes_on, pushes) = ([head, "a"], [head, "a", "b", "c", "d"], [push]);
+        let (half, still, going, slow, pushed) = tokio::join!(
+            say(&["GET /slow HTTP/1.1\r\nhost:"]),
+            say(&stops),
+            // Longer than the limit in all, but never still for so long.
+            say(&goes_on),
+            say(&["GET /slow HTTP/1.1\r\nhost: a\r\n\r\n"]),
+            say(&pushes),
+        );
+        assert!(!half.contains("200 OK"), "{half}");
+        assert!(still.contains("400 Bad Request"), "{still}");
+        assert!(going.ends_with("abcd"), "{going}");
+        assert!(pushed.contains("101 Switching"), "{pushed}");
+        assert!(pushed.contains("news"), "{pushed}");
+        assert_eq!(slow.matches("part ").count(), 8, "{slow}");
+        stop.cancel();
+        timeout(Duration::from_secs(5), serving)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn one_port_speaks_both_and_changes_its_certificate() {
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = socket.local_addr().unwrap();
-        let app = Router::new()
-            .route("/", get(seen))
-            .layer(middleware::from_fn(introduce));
-        let door = Door::open(socket, PgPool::connect_lazy("postgres://nowhere").unwrap()).unwrap();
-        tokio::spawn(async move {
-            let app = app.into_make_service_with_connect_info::<Visitor>();
-            axum::serve(door, app).await.unwrap();
-        });
+        let app = Router::new().route("/", get(seen));
+        let pool = PgPool::connect_lazy("postgres://nowhere").unwrap();
+        tokio::spawn(serve(socket, pool, app, CancellationToken::new()));
         let ask = async |scheme: &str, trusted: Option<&CertificateDer<'static>>| {
             let mut client = reqwest::Client::builder()
                 .no_proxy()

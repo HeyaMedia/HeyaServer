@@ -6,6 +6,7 @@ use std::{
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
+use chrono::Utc;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -14,7 +15,7 @@ use sqlx::{PgConnection, PgPool};
 use x509_parser::{extensions::GeneralName, prelude::*};
 
 use super::door;
-use crate::smb::secret;
+use crate::{Timestamp, smb::secret};
 
 const SCOPE: &[u8] = b"server certificate";
 const WHAT: &str = "the key of the certificate";
@@ -29,8 +30,8 @@ pub(super) struct Certificate {
     /// `*.example.com`.
     names: Vec<String>,
     issuer: String,
-    pub(super) from: crate::Timestamp,
-    pub(super) until: crate::Timestamp,
+    pub(super) from: Timestamp,
+    pub(super) until: Timestamp,
 }
 
 impl Certificate {
@@ -146,13 +147,36 @@ pub(super) async fn from_authority(pool: &PgPool) -> sqlx::Result<Option<Pair>> 
     Ok(row.and_then(|(chain, sealed)| open(&chain, &sealed).ok()))
 }
 
-/// An administrator's own certificate goes before any other.
+/// An administrator's own certificate goes before any other while it is valid.
 async fn row(pool: &PgPool) -> sqlx::Result<Option<(String, String)>> {
-    sqlx::query_as(
-        "SELECT chain,sealed_key FROM server_certificates ORDER BY source='own' DESC LIMIT 1",
+    let rows = sqlx::query_as(
+        "SELECT chain,sealed_key FROM server_certificates ORDER BY source='own' DESC",
     )
-    .fetch_optional(pool)
-    .await
+    .fetch_all(pool)
+    .await?;
+    Ok(first_valid(rows, Utc::now()))
+}
+
+/// The first one that is still valid, or the first one when none is.
+fn first_valid(mut rows: Vec<(String, String)>, now: Timestamp) -> Option<(String, String)> {
+    let valid = rows
+        .iter()
+        .position(|(chain, _)| ends(chain).is_some_and(|end| end > now));
+    (!rows.is_empty()).then(|| rows.swap_remove(valid.unwrap_or(0)))
+}
+
+/// When the certificate at the start of a chain runs out.
+fn ends(chain: &str) -> Option<Timestamp> {
+    let first = CertificateDer::from_pem_slice(chain.as_bytes()).ok()?;
+    let (_, first) = X509Certificate::from_der(&first).ok()?;
+    chrono::DateTime::from_timestamp(first.validity().not_after.timestamp(), 0)
+}
+
+/// When the certificate in use runs out, if that is soon. Let's Encrypt's are
+/// renewed long before, so then the renewal does not work.
+pub(super) async fn ending(pool: &PgPool) -> sqlx::Result<Option<Timestamp>> {
+    let end = row(pool).await?.and_then(|(chain, _)| ends(&chain));
+    Ok(end.filter(|end| *end - Utc::now() < chrono::Duration::days(14)))
 }
 
 fn open(chain: &str, sealed: &str) -> Result<Pair, &'static str> {
@@ -209,6 +233,25 @@ pub(crate) async fn follow(pool: &PgPool) -> sqlx::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_valid_certificate_goes_before_one_that_ran_out() {
+        let made = |year| {
+            let mut wish = rcgen::CertificateParams::new(vec!["heya.example.com".into()]).unwrap();
+            wish.not_after = rcgen::date_time_ymd(year, 1, 1);
+            let key = rcgen::KeyPair::generate().unwrap();
+            (wish.self_signed(&key).unwrap().pem(), year.to_string())
+        };
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let first = |years: &[i32]| {
+            let rows = years.iter().map(|year| made(*year)).collect();
+            first_valid(rows, now).map(|(_, year)| year)
+        };
+        assert_eq!(first(&[2030, 2031]).as_deref(), Some("2030"));
+        assert_eq!(first(&[2020, 2031]).as_deref(), Some("2031"));
+        assert_eq!(first(&[2020, 2021]).as_deref(), Some("2020"));
+        assert_eq!(first(&[]), None);
+    }
 
     #[test]
     fn a_pair_is_read_and_a_wrong_one_is_named() {

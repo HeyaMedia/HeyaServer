@@ -18,7 +18,7 @@ mod discovery;
 pub(crate) use certificate::follow as follow_certificate;
 mod door;
 pub(crate) use discovery::announce as announce_on_network;
-pub(crate) use door::{Door, Visitor, introduce};
+pub(crate) use door::serve;
 mod first_admin;
 pub(crate) use first_admin::announce as announce_setup;
 pub(crate) use listen::{keep_podcasts, keep_stations};

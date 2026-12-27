@@ -1674,6 +1674,8 @@ dependencies = [
  "hex",
  "heya-metadata-client",
  "hmac",
+ "hyper",
+ "hyper-util",
  "image",
  "imagesize",
  "inotify",

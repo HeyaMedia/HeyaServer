@@ -98,6 +98,9 @@ struct Overview {
     processes: Vec<Process>,
     database: Database,
     counts: Counts,
+    /// When the certificate for HTTPS runs out, if that is within 14 days or
+    /// has happened already.
+    certificate_ends: Option<crate::Timestamp>,
     queues: Vec<operations::Queue>,
     metadata: Synchronization,
     activity: Vec<Event>,
@@ -222,6 +225,7 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
         processes,
         database,
         counts,
+        certificate_ends: crate::http::certificate::ending(&pool).await?,
         queues: queues?,
         metadata,
         activity: recent(&pool, None, 15, 0).await?,

@@ -20,6 +20,8 @@ flate2 = "1"
 hex = "0.4"
 hmac = "0.13"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 imagesize = "0.15"
 instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs", "rcgen", "time", "x509-parser"] }
