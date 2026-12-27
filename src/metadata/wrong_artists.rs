@@ -346,13 +346,14 @@ impl Fill {
 
     /// Take the kept credits of these records.
     async fn load_credits(&mut self, pool: &PgPool, records: &[Uuid]) -> sqlx::Result<()> {
-        let rows: Vec<(
+        type Named = (
             Uuid,
             Option<String>,
             Option<Uuid>,
             Option<Uuid>,
             Option<bool>,
-        )> = sqlx::query_as(
+        );
+        let rows: Vec<Named> = sqlx::query_as(
             "SELECT r.record,c.name,c.mbid,c.artist_record,c.featured
                  FROM artist_credit_reads r LEFT JOIN artist_credits c ON c.record=r.record
                  WHERE r.record=ANY($1) ORDER BY r.record,c.position",

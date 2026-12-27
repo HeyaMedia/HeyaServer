@@ -596,7 +596,7 @@ impl Reader<'_> {
         printed: Option<Uuid>,
         titles: &BTreeSet<String>,
     ) -> Option<std::result::Result<Arc<Profile>, &'static str>> {
-        if holds(&*self.releases(bound.record).await?, titles) > 0 {
+        if holds(&self.releases(bound.record).await?, titles) > 0 {
             return Some(Err("the entry's artist lists a title of this record"));
         }
         if let Some(mbid) = printed {

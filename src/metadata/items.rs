@@ -1091,13 +1091,12 @@ async fn submit_one(
                     work::failure(pool, &job, "record_pending", true).await?;
                     return Ok(step);
                 }
-                Ok(Read::Found { value, .. }) => {
-                    // A store release can be the record of an album.
+                // A store release can be the record of an album.
+                Ok(Read::Found { value, .. })
                     if evidence.kind == "release_group"
-                        && matches!(value.record.detail, Detail::Release(_))
-                    {
-                        evidence.kind = "release".into();
-                    }
+                        && matches!(value.record.detail, Detail::Release(_)) =>
+                {
+                    evidence.kind = "release".into();
                 }
                 _ => {}
             }

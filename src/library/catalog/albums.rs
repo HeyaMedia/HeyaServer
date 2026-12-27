@@ -115,10 +115,10 @@ fn shared_ids(files: &[(Uuid, Entry)]) -> Ids {
         let mut counts = BTreeMap::<&String, usize>::new();
         for (_, entry) in files {
             let group = entry.ids.get(RELEASE_IDS[0]);
-            if group.is_none() || ids.get(RELEASE_IDS[0]).is_none_or(|id| Some(id) == group) {
-                if let Some(value) = entry.ids.get(key) {
-                    *counts.entry(value).or_default() += 1;
-                }
+            if (group.is_none() || ids.get(RELEASE_IDS[0]).is_none_or(|id| Some(id) == group))
+                && let Some(value) = entry.ids.get(key)
+            {
+                *counts.entry(value).or_default() += 1;
             }
         }
         if let Some((value, _)) = counts

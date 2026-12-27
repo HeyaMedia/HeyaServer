@@ -712,9 +712,8 @@ impl ValueKind {
                 crate::jobs::settings::MOST_SONIC_MEMORY,
             )?),
             Self::RuntimeLimit => Unsigned(
-                positive_integer(raw, *crate::jobs::settings::LIMIT_RANGE.end() as _).filter(
-                    |seconds| crate::jobs::settings::LIMIT_RANGE.contains(&(*seconds as u64)),
-                )?,
+                positive_integer(raw, *crate::jobs::settings::LIMIT_RANGE.end() as _)
+                    .filter(|seconds| crate::jobs::settings::LIMIT_RANGE.contains(seconds))?,
             ),
             Self::Workers(max) => Unsigned(positive_integer(raw, max as _)?),
             Self::WorkWindow => {

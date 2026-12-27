@@ -209,10 +209,8 @@ async fn fingerprint(pool: &PgPool, video: &Video) -> Result<Option<String>> {
         file.read_exact(&mut buffer)
             .await
             .map_err(ApiError::unavailable)?;
-        for word in buffer.chunks_exact(8) {
-            hash = hash.wrapping_add(u64::from_le_bytes(
-                word.try_into().expect("eight-byte chunk"),
-            ));
+        for word in buffer.as_chunks::<8>().0 {
+            hash = hash.wrapping_add(u64::from_le_bytes(*word));
         }
     }
     Ok(Some(format!("{hash:016x}")))

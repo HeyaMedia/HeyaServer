@@ -561,12 +561,13 @@ pub(crate) async fn apply(
     for &target in sends.values() {
         *incoming.entry(target).or_default() += 1;
     }
-    let (whole, shared): (Vec<(Uuid, Uuid)>, Vec<(Uuid, Uuid)>) = sends
-        .iter()
-        .map(|(a, b)| (*a, *b))
-        .partition(|(_, target)| {
-            incoming[target] == 1 && (sends.contains_key(target) || !had.contains_key(target))
-        });
+    let (whole, shared): (Vec<_>, Vec<_>) =
+        sends
+            .iter()
+            .map(|(a, b)| (*a, *b))
+            .partition(|(_, target)| {
+                incoming[target] == 1 && (sends.contains_key(target) || !had.contains_key(target))
+            });
     let mut carried = Carried::default();
 
     // Watched state.

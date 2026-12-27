@@ -253,8 +253,9 @@ impl Profile {
             // The file as it is does not fit, whatever is in it.
             containers: Some(Vec::new()),
             passthrough: Some(
-                Some(audio.to_owned())
-                    .filter(|_| player.copy_audio)
+                player
+                    .copy_audio
+                    .then(|| audio.to_owned())
                     .into_iter()
                     .collect(),
             ),

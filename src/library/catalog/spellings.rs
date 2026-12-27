@@ -73,7 +73,7 @@ pub(super) async fn load(
     .into_iter()
     .collect();
     // A name of signs only is compared as written.
-    let new: Vec<(&String, &(String, BTreeSet<String>), String)> = names
+    let new: Vec<_> = names
         .iter()
         .filter(|(name, _)| !exact.contains(&artist_key(name)))
         .map(|(name, held)| (name, held, name_key(name)))

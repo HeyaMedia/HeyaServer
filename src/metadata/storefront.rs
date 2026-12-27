@@ -450,7 +450,7 @@ async fn editions_hold(
                 !used[at]
                     && (same || unguested(&track.title) == unguested(title))
                     && match track.duration_ms.filter(|ms| *ms > 0) {
-                        Some(theirs) => length.is_some_and(|ours| near(ours, theirs as i64)),
+                        Some(theirs) => length.is_some_and(|ours| near(ours, theirs)),
                         None if !same => false,
                         None => matches!(how, Compare::OrTitle | Compare::LooseOrTitle),
                     }
@@ -723,7 +723,7 @@ pub(super) async fn none_listed(
                         .chain(track.titles.values())
                         .any(|other| foreign(other) != foreign(name) || same(&title, &base(other)))
                         && length.zip(track.duration_ms).is_some_and(|(a, b)| {
-                            !super::hierarchy::near(a, b as i64) && a.abs_diff(b as i64) > 5_000
+                            !super::hierarchy::near(a, b) && a.abs_diff(b) > 5_000
                         })
                 })
         }))

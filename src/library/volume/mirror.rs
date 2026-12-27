@@ -480,6 +480,7 @@ pub(super) struct Mirror {
 }
 
 /// What the disk says of a name.
+#[allow(clippy::large_enum_variant)] // Read at once, never kept.
 enum There {
     /// The numbers of the disk, and those of the share where they are known.
     Yes(Stat, Option<Stat>),

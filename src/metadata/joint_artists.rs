@@ -15,7 +15,7 @@ use heya_metadata_client::{
 };
 use sqlx::{PgPool, postgres::PgAdvisoryLock};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     sync::{LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -223,11 +223,11 @@ async fn tagged(
             // goes to the name that its record spells. An ID that spells none
             // of the names says nothing.
             for &id in &ids {
-                if !records.contains_key(&id) {
+                if let Entry::Vacant(place) = records.entry(id) {
                     let Some(found) = wrong_artists::profile(client, id).await else {
                         return Ok(None);
                     };
-                    records.insert(id, found);
+                    place.insert(found);
                 }
             }
             let mut pairs: Vec<(String, Option<Uuid>)> = names

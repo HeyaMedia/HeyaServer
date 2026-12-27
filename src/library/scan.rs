@@ -599,6 +599,7 @@ impl Progressive<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn scan_path(
     pool: &PgPool,
     conn: &mut PgConnection,
@@ -889,7 +890,7 @@ fn plan<'a>(
             }
         }
     }
-    let moves = find_moves(&snapshot, previous);
+    let moves = find_moves(snapshot, previous);
     let moved_ids: HashSet<_> = moves.values().map(|(_, id)| *id).collect();
     let mut retire = moved_ids.clone();
     let mut changes = Vec::new();

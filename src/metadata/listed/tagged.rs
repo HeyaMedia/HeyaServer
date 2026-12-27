@@ -24,7 +24,7 @@ use heya_metadata_client::{
 };
 use sqlx::PgPool;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     time::{Duration, Instant},
 };
 
@@ -143,7 +143,7 @@ async fn album_list<'a>(
     album: Uuid,
     lists: &'a mut Lists,
 ) -> Result<&'a [Link]> {
-    if !lists.contains_key(&album) {
+    if let Entry::Vacant(place) = lists.entry(album) {
         let row: Option<(String, Option<String>)> = sqlx::query_as(
             "SELECT m.document_key,(SELECT d.value FROM entities_details d
                  WHERE d.entity_id=m.entity_id AND d.key='musicbrainz_release' AND d.ordinal<$2
@@ -163,7 +163,7 @@ async fn album_list<'a>(
             }
             None => Vec::new(),
         };
-        lists.insert(album, links);
+        place.insert(links);
     }
     Ok(lists.get(&album).map_or(&[], Vec::as_slice))
 }

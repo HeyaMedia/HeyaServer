@@ -38,6 +38,7 @@ pub(crate) struct Local {
 }
 
 /// What the native walk found, in walk order.
+#[allow(clippy::large_enum_variant)] // Nearly every one is a file.
 pub(crate) enum Walked<T> {
     File(T, Linked),
     /// A name that a network mount lists but cannot open.

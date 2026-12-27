@@ -437,7 +437,7 @@ pub fn summary(wanted: &Wanted) -> Summary {
         same.details.clone_from(&line.details);
     }
     let mut repeated: Vec<_> = repeated.into_values().collect();
-    repeated.sort_by(|a, b| (b.count, b.last_at).cmp(&(a.count, a.last_at)));
+    repeated.sort_by_key(|entry| std::cmp::Reverse((entry.count, entry.last_at)));
     repeated.truncate(100);
     let mut buckets: Vec<_> = buckets.into_values().collect();
     // Rounding the edges can make one bucket more.

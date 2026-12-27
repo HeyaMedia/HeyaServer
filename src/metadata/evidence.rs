@@ -149,7 +149,7 @@ fn gtin(tag: &str) -> Option<String> {
         .enumerate()
         .map(|(i, b)| u32::from(b - b'0') * if i % 2 == 0 { 1 } else { 3 })
         .sum();
-    (sum % 10 == 0 && code.bytes().any(|b| b != b'0')).then_some(code)
+    (sum.is_multiple_of(10) && code.bytes().any(|b| b != b'0')).then_some(code)
 }
 
 /// What the metadata service may check a store's records with: the lengths of

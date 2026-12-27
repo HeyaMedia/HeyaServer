@@ -1019,7 +1019,8 @@ async fn a_stated_episode_id_beats_a_match_by_number() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    let files: Vec<(String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+    type Seen = (String, String, String, Option<String>, Option<String>);
+    let files: Vec<Seen> = sqlx::query_as(
         "SELECT f.path,f.class,f.status,f.last_error,
                 (SELECT string_agg(d.key||'='||d.value,' ') FROM library_files_details d
                  WHERE d.file_id=f.id AND d.key LIKE 'nfo_%')
