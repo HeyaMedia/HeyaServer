@@ -53,6 +53,14 @@ macro_rules! titles {
     };
 }
 
+/// Whether the library of file `f` wants it.
+macro_rules! switched_on {
+    () => {
+        " NOT EXISTS (SELECT FROM libraries_config c WHERE c.library_id=f.library_id
+             AND c.library_path_id IS NULL AND c.key='on_screen' AND c.value='false') "
+    };
+}
+
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route(
         "/v1/items/{id}/on-screen",
@@ -135,18 +143,23 @@ async fn read(
     Query(version): Query<Version>,
 ) -> super::Result<Json<OnScreen>> {
     let file_id = tracks::item::file(&pool, session.user, id, version.file_id).await?;
-    let (ready, working): (bool, bool) = sqlx::query_as(
-        "SELECT EXISTS (SELECT FROM on_screen_files o WHERE o.file_id=f.id
+    // What was found stays when the library is switched off, for when it is
+    // switched on again.
+    let (on, ready, working): (bool, bool, bool) = sqlx::query_as(concat!(
+        "SELECT",
+        switched_on!(),
+        ",EXISTS (SELECT FROM on_screen_files o WHERE o.file_id=f.id
                     AND o.stamp=f.content_stamp AND o.state='ready'),
                 EXISTS (SELECT FROM river_job j WHERE j.kind='on_screen'
                     AND j.state IN ('available','scheduled','running','retryable','pending')
                     AND j.args @> jsonb_build_object('item_id',f.id,'stamp',f.content_stamp))
-         FROM library_files f WHERE f.id=$1",
-    )
+         FROM library_files f WHERE f.id=$1"
+    ))
     .bind(file_id)
     .fetch_one(&pool)
     .await?;
     let state = match (ready, working) {
+        _ if !on => Progress::None,
         (true, _) => Progress::Ready,
         (_, true) => Progress::Working,
         _ => Progress::None,
@@ -210,7 +223,8 @@ fn people(rows: Vec<Row>) -> Vec<Shown> {
 }
 
 /// Whether the file that somebody started has yet to be looked at. Drawn
-/// titles are left out: the models know real faces only.
+/// titles are left out: the models know real faces only. A look that failed is
+/// tried again after some days, when the cast can have other photos.
 pub(crate) async fn wanted(pool: &PgPool, file: Uuid, stamp: &str) -> sqlx::Result<bool> {
     sqlx::query_scalar(concat!(
         titles!(),
@@ -218,10 +232,10 @@ pub(crate) async fn wanted(pool: &PgPool, file: Uuid, stamp: &str) -> sqlx::Resu
              SELECT FROM library_files f JOIN libraries l ON l.id=f.library_id
              WHERE f.id=$1 AND f.content_stamp=$2 AND f.status='ok' AND f.class='primary'
                AND f.duration_ms>0 AND l.removed_at IS NULL AND l.kind IN ('movies','tv')
-               AND NOT EXISTS (SELECT FROM libraries_config c WHERE c.library_id=l.id
-                   AND c.library_path_id IS NULL AND c.key='on_screen' AND c.value='false')
-               AND NOT EXISTS (SELECT FROM on_screen_files o WHERE o.file_id=f.id
-                   AND o.stamp=$2 AND o.state<>'working'))
+               AND",
+        switched_on!(),
+        "AND NOT EXISTS (SELECT FROM on_screen_files o WHERE o.file_id=f.id AND o.stamp=$2
+                   AND (o.state='ready' OR o.state='failed' AND o.at>now()-interval '3 days')))
          AND EXISTS (SELECT FROM titles)
          AND NOT EXISTS (SELECT FROM titles t JOIN entities_details d ON d.entity_id=t.id
              WHERE d.key='genre' AND lower(d.value) IN ('animation','anime'))"
@@ -247,8 +261,8 @@ struct Span {
     x: i16,
 }
 
-/// Look at the file and keep who is on screen when. Without a cast with
-/// photos nothing is kept, so a later start looks again.
+/// Look at the file and keep who is on screen when. A cast without photos is
+/// seen at once, so nothing is kept of that.
 pub(crate) async fn look(pool: &PgPool, file: Uuid, stamp: &str) -> anyhow::Result<()> {
     if !wanted(pool, file, stamp).await? {
         return Ok(());
@@ -257,7 +271,7 @@ pub(crate) async fn look(pool: &PgPool, file: Uuid, stamp: &str) -> anyhow::Resu
     let Err(error) = result else {
         return Ok(());
     };
-    // Another start of a file with broken data would not go better.
+    // The next start of a file with broken data would not go better.
     let broken = error.is::<prepared::Unfit>();
     sqlx::query(
         "WITH broken AS (
@@ -316,9 +330,14 @@ async fn run(pool: &PgPool, id: Uuid, stamp: &str) -> anyhow::Result<()> {
     .bind(id)
     .fetch_optional(pool)
     .await?;
-    let mut people;
-    (models, people) = photos(models, cast).await?;
+    let (mut people, loaded);
+    (models, people, loaded) = photos(models, cast).await?;
     if people.is_empty() {
+        // Photos without a face stay so for a while. When none could be
+        // loaded, their source may be back at the next start.
+        if loaded {
+            begin(pool, id, stamp, "failed").await?;
+        }
         return Ok(());
     }
     if let Some(series) = series {
@@ -342,7 +361,7 @@ async fn run(pool: &PgPool, id: Uuid, stamp: &str) -> anyhow::Result<()> {
     .map_err(|code| anyhow::anyhow!(code).context(prepared::Unfit))?;
     let stream = plan.video.context("no video").context(prepared::Unfit)?;
     let input = file.input().await?;
-    begin(pool, id, stamp).await?;
+    begin(pool, id, stamp, "working").await?;
 
     let parts = (plan.duration_ms as u64).div_ceil(PART_MS as u64).max(1) as usize;
     let mut done = vec![false; parts];
@@ -407,18 +426,20 @@ async fn run(pool: &PgPool, id: Uuid, stamp: &str) -> anyhow::Result<()> {
 }
 
 /// The photos of the cast as faces. Somebody whose photo cannot be read or
-/// shows no face is left out.
+/// shows no face is left out. Also says whether any photo could be read.
 async fn photos(
     mut models: Models,
     cast: Vec<(Uuid, String)>,
-) -> anyhow::Result<(Models, Vec<Person>)> {
+) -> anyhow::Result<(Models, Vec<Person>, bool)> {
     let mut people = Vec::new();
+    let mut loaded = false;
     for (id, source) in cast {
         let Some(photo) =
             client::portrait_picture(id, &source, Some(480), PictureFormat::Older).await
         else {
             continue;
         };
+        loaded = true;
         let face;
         (models, face) = crate::background::compute(move || {
             let face = image::load_from_memory(&photo.data)
@@ -435,7 +456,7 @@ async fn photos(
             });
         }
     }
-    Ok((models, people))
+    Ok((models, people, loaded))
 }
 
 /// Where somebody watches the file now.
@@ -550,15 +571,16 @@ fn spans(moments: &[Moment], people: &[Person]) -> Vec<Span> {
     spans
 }
 
-async fn begin(pool: &PgPool, file: Uuid, stamp: &str) -> sqlx::Result<()> {
+async fn begin(pool: &PgPool, file: Uuid, stamp: &str, state: &str) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM on_screen_files WHERE file_id=$1")
         .bind(file)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO on_screen_files(file_id,stamp,state) VALUES ($1,$2,'working')")
+    sqlx::query("INSERT INTO on_screen_files(file_id,stamp,state) VALUES ($1,$2,$3)")
         .bind(file)
         .bind(stamp)
+        .bind(state)
         .execute(&mut *tx)
         .await?;
     tx.commit().await

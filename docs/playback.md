@@ -427,7 +427,8 @@ An early end preserves the position and does not advance to the next part.
 The server looks at a file about 20 seconds after somebody first starts it, at low priority, and begins with the part being watched. It never looks ahead. The result stays until the file changes and is the same for everybody.
 Faces are compared only with the photos of the title's own cast, on the server itself. Somebody who is not sure enough is left out, and so are people seen from behind.
 For a show, the server keeps up to 20 sure faces of each person, so that other episodes know them in other light. Only a match with the cast photo can add one. They never leave the server, and they are deleted with the show or the person.
-Animated titles and libraries of the kind `anime` are left out. The library setting `on_screen` turns it off.
+Animated titles and libraries of the kind `anime` are left out. The library setting `on_screen` turns it off. `state` is then `none` for every title, and what was found comes back with the setting.
+If the file cannot be read or no photo of the cast shows a face, the server tries again at a start three days later.
 
 ### Skip markers
 

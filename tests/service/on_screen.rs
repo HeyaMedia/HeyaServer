@@ -167,11 +167,32 @@ async fn who_is_on_screen_is_asked_for_by_a_start_and_kept_with_the_file() {
     assert_eq!(people[0]["scenes"], json!([[0, 10000]]));
     assert_eq!(people[1]["scenes"], json!([[2000, 4000]]));
 
-    // It is made once, for this content of the file.
+    // A library that is switched off shows nothing, and what was found comes
+    // back with the switch.
+    for (on, state, people) in [(false, "none", 0), (true, "ready", 2)] {
+        let change = json!({"on_screen": on});
+        api.request(Method::PATCH, &settings, Some(&change), 204)
+            .await;
+        let shown = api.get(&route).await;
+        assert_eq!(shown["state"], state);
+        assert_eq!(shown["people"].as_array().unwrap().len(), people);
+    }
+
+    // It is made once, for this content of the file. A look that failed is
+    // tried again after some days.
+    for (state, days, jobs) in [("ready", 30, 0), ("failed", 1, 0), ("failed", 4, 1)] {
+        sqlx::query("UPDATE on_screen_files SET state=$1,at=now()-make_interval(days=>$2)")
+            .bind(state)
+            .bind(days)
+            .execute(&db)
+            .await
+            .unwrap();
+        forget(&db).await;
+        play(&api, film).await;
+        started(&db).await;
+        assert_eq!(queued(&db).await, jobs, "{state} {days}");
+    }
     forget(&db).await;
-    play(&api, film).await;
-    started(&db).await;
-    assert_eq!(queued(&db).await, 0);
     sqlx::query("UPDATE on_screen_files SET stamp='another'")
         .execute(&db)
         .await
