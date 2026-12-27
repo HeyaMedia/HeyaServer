@@ -218,7 +218,9 @@ async fn snapshot(pool: &PgPool, session: &Session, catalog: bool) -> Result<Sna
           )) END jobs,
           CASE WHEN p.is_admin THEN md5(concat_ws('/',p.id,
             (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1),
-            (SELECT count(*) FROM playback_sessions WHERE expires_at>now()),
+            (SELECT string_agg(concat(p.id,p.paused),',' ORDER BY p.id) FROM playback_sessions p
+                JOIN account_sessions s ON s.id=p.account_session_id
+                WHERE p.expires_at>now() AND "#, super::playback::runs!(), r#"),
             (SELECT count(*) FROM account_sessions WHERE revoked_at IS NULL AND expires_at>now())
           )) END admin,
           marks.sections,

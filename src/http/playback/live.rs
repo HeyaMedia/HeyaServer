@@ -1,6 +1,6 @@
 //! Transient render inputs and delivery counters for issued playback plans.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
 };
 
@@ -18,7 +18,6 @@ static REASONS: LazyLock<Mutex<HashMap<Uuid, (Ended, std::time::Instant)>>> =
 /// Whom a playback was issued to, and for what.
 #[derive(Clone, Copy)]
 pub(super) struct Issued {
-    pub account: Uuid,
     pub session: Uuid,
     /// The account may hear the smaller copy of this file, not the file.
     pub copy_only: bool,
@@ -27,8 +26,6 @@ pub(super) struct Issued {
     pub app: bool,
     /// The song that was asked for, and the track that holds its file.
     pub song: Option<[Uuid; 2]>,
-    /// The client asked to load it ahead.
-    pub ahead: bool,
 }
 
 pub(super) struct Runtime {
@@ -54,8 +51,6 @@ pub(super) struct Stats {
     pub error_code: Option<String>,
     pub pipeline_failover: bool,
     pub last_read: Option<std::time::Instant>,
-    /// A song that a client loaded ahead and does not play yet.
-    pub ahead: bool,
 }
 
 fn prune(entries: &mut HashMap<Uuid, Arc<Runtime>>) {
@@ -111,74 +106,11 @@ fn runtime(
         video,
         issued,
         expires: Arc::new(Mutex::new(expires)),
-        stats: Arc::new(Mutex::new(Stats {
-            ahead: issued.ahead,
-            ..Stats::default()
-        })),
+        stats: Arc::default(),
         mutation: Arc::new(tokio::sync::Mutex::new(())),
         revision: Uuid::now_v7(),
         slot: Arc::new(slot),
     })
-}
-
-/// The clients that play. A client that tells what it plays counts once while
-/// that sounds; of another one, each stream it read from in the last minute.
-pub(super) fn active() -> u32 {
-    let entries: Vec<_> = PLANS.lock().unwrap().values().cloned().collect();
-    let mut players = HashSet::new();
-    let mut read = 0;
-    for entry in entries {
-        let stats = entry.stats();
-        if stats.ahead {
-            continue;
-        }
-        let Issued {
-            account, session, ..
-        } = entry.issued;
-        match players::paused(account, session) {
-            Some(false) => {
-                players.insert(session);
-            }
-            Some(true) => {}
-            None => {
-                read += u32::from(
-                    stats
-                        .last_read
-                        .is_some_and(|at| at.elapsed() < Duration::from_secs(60)),
-                );
-            }
-        }
-    }
-    players.len() as u32 + read
-}
-
-/// A song that was loaded ahead plays now.
-pub(in crate::http) fn started(id: Uuid) {
-    if let Some(entry) = get(id) {
-        entry.stats.lock().unwrap().ahead = false;
-    }
-}
-
-/// The player of this sign-in has the title open. Of the playbacks loaded ahead
-/// for it the oldest plays, unless another one of the same song does: a song
-/// that repeats is loaded again while it plays.
-pub(in crate::http) fn opened(session: Uuid, title: Uuid) {
-    let same: Vec<_> = PLANS
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(_, entry)| {
-            entry.issued.session == session
-                && entry.issued.song.is_some_and(|song| song.contains(&title))
-                && entry.expires() > chrono::Utc::now()
-        })
-        .map(|(id, entry)| (*id, entry.clone()))
-        .collect();
-    if same.iter().all(|(_, entry)| entry.stats().ahead)
-        && let Some((_, entry)) = same.iter().min_by_key(|(id, _)| *id)
-    {
-        entry.stats.lock().unwrap().ahead = false;
-    }
 }
 
 pub(super) fn get(id: Uuid) -> Option<Arc<Runtime>> {

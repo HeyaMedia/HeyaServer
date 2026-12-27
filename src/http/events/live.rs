@@ -746,6 +746,10 @@ async fn serve(
                 if last_pong.elapsed() >= Duration::from_secs(45)
                     || !send_message(socket, Message::Ping(Default::default())).await
                 { break; }
+                // It says nothing by itself while it is paused.
+                if players::paused(session.user, session.id) == Some(true) {
+                    crate::http::playback::still_there(pool, session.id).await;
+                }
             }
             message = socket.recv() => match message {
                 Some(Ok(Message::Pong(_))) => last_pong = Instant::now(),

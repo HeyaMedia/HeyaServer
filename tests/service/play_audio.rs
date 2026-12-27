@@ -420,6 +420,32 @@ async fn music(
     api.request(Method::PUT, "/v1/players/current", Some(&player), 204)
         .await;
     assert_eq!(playing().await, [(json!(two), json!(61_000))]);
+    // A player that says nothing for 30 seconds is gone, whatever its ticket
+    // allows. It is there again with its next word.
+    let silence = async || {
+        sqlx::query("UPDATE playback_sessions SET heard_at=heard_at-interval '31 seconds'")
+            .execute(db)
+            .await
+            .unwrap();
+    };
+    silence().await;
+    assert!(playing().await.is_empty());
+    api.request(Method::PUT, "/v1/players/current", Some(&player), 204)
+        .await;
+    let entry = &api.get("/v1/admin/playback").await[0];
+    assert_eq!(
+        (&entry["entity_id"], &entry["paused"]),
+        (&json!(two), &json!(true))
+    );
+    // The next song of the same player takes the place of this one at once.
+    let next = start(api, one, json!({})).await;
+    assert_eq!(playing().await, [(json!(one), Value::Null)]);
+    finish(api, &next["playback"]).await;
+    assert_eq!(playing().await, [(json!(two), json!(61_000))]);
+    let idle = json!({"volume":1.0});
+    api.request(Method::PUT, "/v1/players/current", Some(&idle), 204)
+        .await;
+    assert!(playing().await.is_empty());
     other
         .request(Method::GET, text(&first["playback"]["url"]), None, 404)
         .await;

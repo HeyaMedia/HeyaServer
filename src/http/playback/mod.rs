@@ -15,6 +15,7 @@ mod progressive;
 mod render;
 mod saved;
 pub(in crate::http) use saved::recall;
+mod playing;
 mod steps;
 pub(crate) use saved::recall_all;
 mod tracks;
@@ -627,6 +628,7 @@ enum PlayScope<'a> {
         next: Option<Uuid>,
         /// The song asked for. None for a chapter.
         song: Option<Uuid>,
+        /// It is loaded while another song plays.
         ahead: bool,
     },
 }
@@ -810,12 +812,13 @@ impl Prepared {
         let (expires, ttl): (crate::Timestamp, i32) = sqlx::query_as(source_access!(
             "INSERT INTO playback_sessions (id,account_id,account_session_id,file_id,ticket_hash,file_stamp,expires_at,
                 mode,container,video_codec,audio_codec,subtitle_codec,quality,video_stream_id,audio_stream_id,
-                subtitle_stream_id,entity_id,part_start_ms,part_duration_ms,next_entity_id)
+                subtitle_stream_id,entity_id,part_start_ms,part_duration_ms,next_entity_id,heard_at)
              SELECT $5,s.account_id,s.id,f.id,$6,f.content_stamp,least(s.expires_at,now()+interval '4 hours'),
                 $7,$8,$9,$10,sub.codec,$11,v.id,au.id,sub.id,$12,$13,$14,
                 (SELECT e.id FROM entities e JOIN libraries next_library ON next_library.id=e.library_id
                  JOIN library_access next_grant ON next_grant.library_id=e.library_id AND next_grant.account_id=s.account_id
-                 WHERE e.id=$15 AND e.available AND next_library.removed_at IS NULL)",
+                 WHERE e.id=$15 AND e.available AND next_library.removed_at IS NULL),
+                CASE WHEN NOT $21 THEN clock_timestamp() END",
             "AND f.content_stamp=$4
                 AND ($16::integer IS NULL OR v.id IS NOT NULL)
                 AND ($17::integer IS NULL OR au.id IS NOT NULL)
@@ -840,15 +843,13 @@ impl Prepared {
             .bind(plan.quality_name()).bind(item).bind(part_start).bind(part_duration).bind(next)
             .bind(plan.video.map(|index| index as i32)).bind(plan.audio.map(|index| index as i32))
             .bind(plan.subtitle.map(|index| index as i32)).bind(external.map(|selection| selection.file_id))
-            .bind(external.map(|selection| selection.revision.as_str()))
+            .bind(external.map(|selection| selection.revision.as_str())).bind(ahead)
             .fetch_optional(&mut *tx).await?.ok_or_else(playback_changed)?;
         let issued = live::Issued {
-            account: session.user,
             session: session.id,
             copy_only,
             app,
             song,
-            ahead,
         };
         saved::write(&mut tx, playback, &plan, &boundaries, video, &issued).await?;
         tx.commit().await?;
@@ -965,12 +966,8 @@ pub(super) fn check_full_file(id: Uuid, subtitle_stamp: Option<&str>) -> Result<
     live::full_file(id)?.check_subtitle_stamp(subtitle_stamp)
 }
 
-/// How many streams play now.
-pub(super) fn active() -> u32 {
-    live::active()
-}
-
-pub(super) use live::{opened, started};
+pub(in crate::http) use playing::{heard, silent, still_there};
+pub(crate) use playing::{playing, runs};
 
 /// A subtitle file of a video, for the apps of a compatible API.
 pub(super) async fn subtitle_file(
@@ -1504,7 +1501,8 @@ struct Playback {
     decoder: Option<String>,
     encoder: Option<String>,
     error_code: Option<String>,
-    /// Null when the player is not connected or has nothing open.
+    paused: bool,
+    /// Null when the player takes no commands or has nothing open.
     player: Option<PlaybackPlayer>,
 }
 
@@ -1534,16 +1532,18 @@ async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<P
         created_at: crate::Timestamp,
         last_read_at: Option<crate::Timestamp>,
         expires_at: crate::Timestamp,
+        paused: bool,
     }
+    let running = playing::running(&pool).await?;
     let rows: Vec<Row> = sqlx::query_as(files::active_ticket!(
-        "SELECT p.id,p.account_id,p.account_session_id,p.file_id,a.username,s.device_name AS client_name,p.created_at,p.last_read_at,p.expires_at,
+        "SELECT p.id,p.account_id,p.account_session_id,p.file_id,a.username,s.device_name AS client_name,p.created_at,p.last_read_at,p.expires_at,p.paused,
             item.title,item.entity_id,item.entity_kind,item.parent_title,item.art_id,
             CASE WHEN item.entity_kind='track' THEN
                 (SELECT e.last_position_ms FROM play_events e WHERE e.account_id=p.account_id
                    AND e.entity_id=item.entity_id AND e.playback_id=p.id)
             ELSE (SELECT h.position FROM entity_progress h WHERE h.account_id=p.account_id
                AND h.entity_id=item.entity_id AND h.position_unit='ms') END AS position_ms",
-        "AND p.container IS NOT NULL AND ($1::uuid[] IS NULL OR l.id=ANY($1))
+        "AND p.container IS NOT NULL AND p.id=ANY($3) AND ($1::uuid[] IS NULL OR l.id=ANY($1))
            AND ($2::uuid IS NULL OR age_allows_file($2,f.id))
          ORDER BY p.created_at DESC LIMIT 200",
         "LEFT JOIN LATERAL (SELECT e.display_title AS title,e.id AS entity_id,e.kind AS entity_kind,
@@ -1560,16 +1560,13 @@ async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<P
     // Others see only what plays from libraries that they can open.
     .bind((!session.rights.admin).then_some(&session.rights.libraries))
     .bind(session.rights.age.max_age.map(|_| session.rights.account))
+    .bind(running)
     .fetch_all(&pool).await?;
     let entries = rows
         .into_iter()
         .filter_map(|row| {
             let runtime = live::get(row.id)?;
             let stats = runtime.stats();
-            // The client loaded this song ahead and still plays another one.
-            if stats.ahead {
-                return None;
-            }
             let mut plan = runtime.plan.clone();
             if stats.pipeline_failover {
                 plan.reasons.push("pipeline_failover".into());
@@ -1598,6 +1595,7 @@ async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<P
                 created_at: row.created_at,
                 last_read_at: row.last_read_at,
                 expires_at: row.expires_at,
+                paused: row.paused,
                 plan,
                 last_segment: stats.last_segment,
                 last_segment_kbps: stats.last_segment_kbps,

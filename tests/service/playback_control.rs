@@ -93,15 +93,16 @@ async fn administrator_playback_control() {
     let playing = json!({"item":feature,"position_ms":0,"paused":false,"volume":1.0});
     let session = play(&tv, &film).await;
     let commands = format!("{SESSIONS}/{session}/commands");
-    // Not connected yet, then connected with nothing open.
+    // Not connected yet.
     assert_eq!(row(&owner, &session).await["player"], Value::Null);
     let pause = json!({"command":"pause"});
     let refused = owner
         .request(Method::POST, &commands, Some(&pause), 409)
         .await;
     assert_eq!(refused["code"], "player_unreachable");
+    // With nothing open there is nothing to show, until the player says more.
     report(&tv, json!({"volume":1.0})).await;
-    assert_eq!(row(&owner, &session).await["player"], Value::Null);
+    assert_eq!(owner.get(SESSIONS).await, json!([]));
     report(&tv, playing.clone()).await;
     assert_eq!(
         row(&owner, &session).await["player"],

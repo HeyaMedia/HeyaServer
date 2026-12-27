@@ -48,7 +48,7 @@ pub(super) async fn save(
         reported = Some((playback, listened));
         count = deck.counted_at.is_none() && deck.delivered && listened >= threshold(duration);
         sqlx::query(
-            "UPDATE playback_sessions SET listened_ms=$2,last_observed_at=$3,
+            "UPDATE playback_sessions SET listened_ms=$2,last_observed_at=$3,heard_at=clock_timestamp(),
                 counted_at=CASE WHEN $4 THEN clock_timestamp() ELSE counted_at END WHERE id=$1",
         )
         .bind(playback)
@@ -101,9 +101,6 @@ pub(super) async fn save(
         crate::db::unsynced(&mut tx).await?;
     }
     tx.commit().await?;
-    if let Some(playback) = input.playback_id {
-        crate::http::playback::started(playback);
-    }
     if started {
         crate::scrobble::lastfm::now_playing(pool.clone(), session.user, item);
     }

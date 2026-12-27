@@ -219,16 +219,14 @@ pub(crate) async fn database_size(pool: &PgPool) -> sqlx::Result<i64> {
 
 /// Whether a scan runs or something plays now.
 pub(crate) async fn busy(pool: &PgPool) -> sqlx::Result<Option<&'static str>> {
-    let (scan, playback): (bool, bool) = sqlx::query_as(
-        "SELECT EXISTS(SELECT FROM river_job WHERE kind='library_scan' AND state='running'),
-                EXISTS(SELECT FROM playback_sessions WHERE expires_at>now()
-                    AND greatest(created_at,last_read_at,last_observed_at)>now()-interval '10 minutes')",
+    let scan: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM river_job WHERE kind='library_scan' AND state='running')",
     )
     .fetch_one(pool)
     .await?;
     Ok(if scan {
         Some("scan_active")
-    } else if playback {
+    } else if crate::http::playing(pool, true).await? > 0 {
         Some("playback_active")
     } else {
         None

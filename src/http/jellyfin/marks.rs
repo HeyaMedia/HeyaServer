@@ -16,7 +16,7 @@ use super::{
     params::Params,
     session::Caller,
 };
-use crate::http::{bulk, profile};
+use crate::http::{bulk, playback, profile};
 
 const TICKS_PER_MS: i64 = 10_000;
 
@@ -147,8 +147,9 @@ pub(super) async fn started(
     query: Params,
     body: Bytes,
 ) -> Answer<StatusCode> {
-    let (item, _) = report(&names, query, &body)?;
+    let (item, said) = report(&names, query, &body)?;
     exists(&pool, &caller, item).await?;
+    playback::heard(&pool, caller.session, item, said.is("ispaused")).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -163,15 +164,20 @@ pub(super) async fn moved(
 ) -> Answer<StatusCode> {
     let (item, said) = report(&names, query, &body)?;
     exists(&pool, &caller, item).await?;
+    playback::heard(&pool, caller.session, item, said.is("ispaused")).await;
+    save(&pool, &caller, item, &said).await
+}
+
+async fn save(pool: &PgPool, caller: &Caller, item: Uuid, said: &Params) -> Answer<StatusCode> {
     // A song counts when it stops. Heya keeps no place in one.
-    if music::kind_of(&pool, &caller, item).await?.is_some() {
+    if music::kind_of(pool, caller, item).await?.is_some() {
         return Ok(StatusCode::NO_CONTENT);
     }
-    let file = media::chosen(&pool, &caller, item, said.get("mediasourceid")).await?;
-    if let Some(position) = position(&said, "positionticks").filter(|_| !said.is("failed")) {
+    let file = media::chosen(pool, caller, item, said.get("mediasourceid")).await?;
+    if let Some(position) = position(said, "positionticks").filter(|_| !said.is("failed")) {
         caller
             .heya()
-            .save_position(&pool, item, file, position)
+            .save_position(pool, item, file, position)
             .await?;
     }
     Ok(StatusCode::NO_CONTENT)
@@ -180,13 +186,15 @@ pub(super) async fn moved(
 /// The same, and a stream that Heya makes for the player ends with it.
 pub(super) async fn stopped(
     caller: Caller,
-    state: State<PgPool>,
+    State(state): State<PgPool>,
     names: Names,
     query: Params,
     body: Bytes,
 ) -> Answer<StatusCode> {
     let said = Params::body(&body)?.or(query.clone());
-    let (item, _) = report(&names, query.clone(), &body)?;
+    let (item, _) = report(&names, query, &body)?;
+    exists(&state, &caller, item).await?;
+    playback::silent(&state, caller.session, Some(item)).await;
     if music::kind_of(&state, &caller, item).await? == Some("track") {
         // An app cannot do anything about a play that is too short to count.
         if let Some(position) = position(&said, "positionticks").filter(|_| !said.is("failed")) {
@@ -197,12 +205,13 @@ pub(super) async fn stopped(
     }
     let ended = conversion::stop(&state, &caller, &said).await;
     // The place is saved, whatever became of the stream.
-    let saved = moved(caller, state, names, query, body).await?;
+    let saved = save(&state, &caller, item, &said).await?;
     ended.map(|()| saved)
 }
 
 /// A paused player says that it is still there.
-pub(super) async fn still_there(_: Caller) -> StatusCode {
+pub(super) async fn still_there(caller: Caller, State(pool): State<PgPool>) -> StatusCode {
+    playback::still_there(&pool, caller.session).await;
     StatusCode::NO_CONTENT
 }
 

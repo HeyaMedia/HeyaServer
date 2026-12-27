@@ -35,13 +35,15 @@ Clients should also handle unrecognized codes.
 | `GET /resources` | Up to one hour of CPU, memory, and video job samples for online processes |
 | `GET /diagnostics` | A support report with aggregate health and local media tool checks |
 | `GET /hardware` | FFmpeg devices, measured times per workload, active operations, and cooldowns |
-| `GET /playback` | Sessions, chosen streams, conversion decisions, devices, bytes, seeks, and errors |
+| `GET /playback` | What plays now or is paused: chosen streams, conversion decisions, devices, bytes, seeks, and errors |
 | `POST /playback/{id}/commands` | [Pause, resume, or message](subtitles-and-events.md#administrator-commands) the player of a session |
 | `DELETE /playback/{id}` | Stop a [playback session](playback.md), revoke its ticket, and stop a player that has its title open |
 | `GET /sonic` | Music library coverage, processing time, and the last worker's measured inference providers |
 | `GET /activity?before=ID&limit=50` | Earlier actions, scans, and scheduled work. Show `subject_name` when present. Keep `subject` as the identifier. |
 | `GET /scans?active=true` | Current stage, file count, and processed count per running scan |
 | `GET /jobs?state=running` | Current River jobs, attempts, queue names, and related libraries or tasks |
+
+A playback is in `GET /playback` while its app was heard in the last 30 seconds. An app of ours reports every 10 to 15 seconds. When it is paused, its open WebSocket is enough. A paused Jellyfin app stays for 5 minutes, and an app that reports nothing counts while it reads. A device shows only the title that it opened last. The ticket stays valid after that, so an app that wakes up plays on and is in the list again.
 
 Poll the overview every five seconds while the dashboard is visible.
 Poll active scans once a second while the scan panel is visible.

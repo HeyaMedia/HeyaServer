@@ -118,7 +118,6 @@ pub(super) async fn copy(pool: &PgPool, id: Uuid, folder: &FsPath) -> sqlx::Resu
 #[derive(sqlx::FromRow)]
 struct Row {
     id: Uuid,
-    account_id: Uuid,
     account_session_id: Uuid,
     expires_at: crate::Timestamp,
     state: Value,
@@ -129,7 +128,7 @@ struct Row {
 /// Take this playback back into memory, or all of them.
 async fn restore(pool: &PgPool, id: Option<Uuid>) -> sqlx::Result<usize> {
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT p.id,p.account_id,p.account_session_id,p.expires_at,s.state,s.boundaries,s.song_copy
+        "SELECT p.id,p.account_session_id,p.expires_at,s.state,s.boundaries,s.song_copy
          FROM playback_plans s JOIN playback_sessions p ON p.id=s.playback_id
          WHERE p.expires_at>now()
            AND s.playback_id=ANY(CASE WHEN $1::uuid IS NULL
@@ -156,13 +155,10 @@ async fn restore(pool: &PgPool, id: Option<Uuid>) -> sqlx::Result<usize> {
             encoded::attach(row.id, encoded::folder_of(&name));
         }
         let issued = live::Issued {
-            account: row.account_id,
             session: row.account_session_id,
             copy_only: state.copy_only,
             app: state.app,
             song: state.song,
-            // Whether it has begun to play since is not saved.
-            ahead: false,
         };
         live::restore(
             row.id,

@@ -12,6 +12,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Changed
 
 - All background work runs at a lower priority than playback: skip marks, loudness, fingerprints, the reading of new files and previews. Before, only the FFmpeg programs of the music analysis did. It also gives way: two programs at most while somebody plays, and fewer while the disks or the processor are busy, also with the work of other programs.
+- `/v1/admin/playback` lists only what plays or is paused, and says `paused` for every app.
 - Background work no longer waits for the disk after everything that it saves. Thousands of such waits held up what people save and play. A crash of PostgreSQL can lose its last second, which the next run makes again. What people save, and the notes about files beside the media, still wait.
 
 ### Removed
@@ -21,6 +22,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Fixed
 
 - A video starts after 0.3 seconds when the online skip marks do not answer, not after 1.5. A later answer is kept for the next time.
+- The Dashboard shows only what really plays. A song or video whose app has said nothing for 30 seconds goes away by itself, and comes back when the app does. Before, it stayed for up to 4 hours. A device shows one title at a time, and songs that are loaded ahead do not show. The number of streams, the stream limit and the nightly clean-up go by the same rule. A paused app of ours stays while it is connected, and a paused Jellyfin app for 5 minutes.
+- An empty database reads back what a person changed in Heya from the NFO files that Heya wrote: title, year, date, overview, original title, tagline, age rating, genres and keywords of videos. The mark was in the files, but nothing read it.
 - A song or video starts at once while a scan, the music analysis or the search for skip marks writes. Each start waited for all of them, and for every other start, up to 10 seconds on a busy server. A start that still takes longer than a second is in the log with the time of its steps.
 - An answer to a question of the clean-up may take 55 seconds instead of 10. It looks for every file once more, which a large folder did not finish.
 

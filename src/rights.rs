@@ -683,20 +683,24 @@ pub(crate) async fn stream_free(
         .bind(rights.account)
         .execute(&mut *conn)
         .await?;
-    let others: i64 = sqlx::query_scalar(
+    let others: i64 = sqlx::query_scalar(concat!(
         "WITH signed_in AS (
              SELECT id,CASE WHEN app IS NULL OR device_name IS NULL THEN id::text
                  ELSE app||':'||device_name END AS device
              FROM account_sessions WHERE account_id=$1
-         ) SELECT count(DISTINCT own.device) FROM playback_sessions s
-         JOIN signed_in own ON own.id=s.account_session_id
-         JOIN library_files f ON f.id=s.file_id
-         JOIN library_paths p ON p.id=f.library_path_id JOIN libraries l ON l.id=p.library_id
-         WHERE s.account_id=$1 AND s.account_session_id<>$2 AND s.expires_at>clock_timestamp()
+         ) SELECT count(DISTINCT own.device) FROM playback_sessions p
+         JOIN account_sessions s ON s.id=p.account_session_id
+         JOIN signed_in own ON own.id=s.id
+         JOIN library_files f ON f.id=p.file_id
+         JOIN library_paths root ON root.id=f.library_path_id JOIN libraries l ON l.id=root.library_id
+         WHERE p.account_id=$1 AND s.id<>$2 AND p.expires_at>clock_timestamp()
            AND own.device IS DISTINCT FROM (SELECT device FROM signed_in WHERE id=$2)
-           AND coalesce(s.last_read_at,s.created_at)>clock_timestamp()-$3::interval
-           AND l.kind::text<>'books'",
-    )
+           -- One that reads and says nothing counts too, or silence would free it.
+           AND (coalesce(p.last_read_at,p.created_at)>clock_timestamp()-$3::interval OR ",
+        crate::http::runs!(),
+        ")
+           AND l.kind::text<>'books'"
+    ))
     .bind(rights.account)
     .bind(session)
     .bind(QUIET)

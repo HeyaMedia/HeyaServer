@@ -344,7 +344,10 @@ async fn report(
             .fetch_one(&pool)
             .await?
     };
-    let opened = playing.item;
+    match playing.item {
+        Some(title) => super::playback::heard(&pool, session.id, title, playing.paused).await,
+        None => super::playback::silent(&pool, session.id, None).await,
+    }
     let mut accounts = accounts();
     let players = &mut accounts.entry(session.user).or_default();
     let quiet = players.get(&session.id).is_some_and(|before| {
@@ -377,9 +380,6 @@ async fn report(
         },
     );
     drop(accounts);
-    if let Some(title) = opened {
-        super::playback::opened(session.id, title);
-    }
     for player in others {
         let _ = HUB.send.send(Signal::Command {
             player,

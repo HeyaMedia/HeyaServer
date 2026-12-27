@@ -134,13 +134,14 @@ fn samples() -> std::sync::MutexGuard<'static, VecDeque<LoadSample>> {
 /// Records the host's load until the server stops.
 pub(in crate::http) async fn record_load(pool: PgPool, stop: tokio_util::sync::CancellationToken) {
     LazyLock::force(&STARTED);
-    let mut recorder = super::history::Recorder::new(pool);
+    let mut recorder = super::history::Recorder::new(pool.clone());
     let Ok(mut system) = System::new() else {
         tracing::warn!("host load history is unavailable");
         return;
     };
     system.refresh_cpu_usage();
     let (mut requests, mut bytes) = crate::http::traffic::totals();
+    let mut streams = 0;
     let mut last = Instant::now();
     let mut timer = tokio::time::interval(EVERY);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -155,6 +156,11 @@ pub(in crate::http) async fn record_load(pool: PgPool, stop: tokio_util::sync::C
         let now = crate::http::traffic::totals();
         let seconds = last.elapsed().as_secs_f64().max(1.0);
         last = Instant::now();
+        // Without an answer it stays as it was.
+        streams = match crate::http::playback::playing(&pool, false).await {
+            Ok(count) => count as u32,
+            Err(_) => streams,
+        };
         let sample = LoadSample {
             at: chrono::Utc::now(),
             cpu_percent: system.global_cpu_usage().clamp(0.0, 100.0),
@@ -164,7 +170,7 @@ pub(in crate::http) async fn record_load(pool: PgPool, stop: tokio_util::sync::C
             memory_total_bytes: system.total_memory(),
             media_bytes_per_second: ((now.1 - bytes) as f64 / seconds) as u64,
             requests: now.0 - requests,
-            streams: crate::http::playback::active(),
+            streams,
             video_jobs: crate::accelerator::active_jobs(),
         };
         (requests, bytes) = now;

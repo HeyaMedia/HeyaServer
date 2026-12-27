@@ -225,11 +225,13 @@ pub(super) async fn session_save(
         )
         .await?;
     }
-    sqlx::query("UPDATE playback_sessions SET last_observed_at=$2 WHERE id=$1")
-        .bind(playback)
-        .bind(observed_at)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE playback_sessions SET last_observed_at=$2,heard_at=clock_timestamp() WHERE id=$1",
+    )
+    .bind(playback)
+    .bind(observed_at)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }

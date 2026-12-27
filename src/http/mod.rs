@@ -5,6 +5,7 @@ pub(crate) use admin::{latest_scans, queue_states};
 #[cfg(unix)]
 pub(crate) use client::shown_pictures;
 pub(crate) use client::{artwork_address, judge_covers, list_credits, rejudge_covers};
+pub(crate) use playback::{playing, runs};
 mod bulk;
 mod certificate;
 mod client;
