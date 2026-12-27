@@ -7,18 +7,19 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
-- Each voice of the radio host can be heard before the host is turned on. The server keeps every sample, so each is paid for once.
-- The radio host talks like a person. It tells one or two short stories in up to 20 seconds, such as how a band met, a new album that is coming or what two songs have in common, and does not repeat itself. Five characters to choose from, from late night to big energy.
-- The radio host can mention the weather of a town that the person picks. It comes from Open-Meteo, which gets only the rough place. No town is chosen at first.
-- **AI providers:** the radio host uses two models now, one that writes and one that speaks. A break costs about 3 cents.
-- Administration > AI lists the models that the key can use, with their prices, and says when the provider shuts one down. Each feature has a test that tells what it cost.
+- The radio host talks like a person. It tells a short story in up to 20 seconds, such as how a band met, a new album that is coming or what two songs have in common. It does not repeat itself within ten breaks. There are five characters: Easy-going, Cheeky, Late night, Big energy and Just the facts.
+- The radio host can mention the weather of a town that the person picks, at most once an hour. It comes from Open-Meteo, which gets only the rough place. No town is chosen at first.
+- Each voice of the radio host can be heard in each character, also before the host is turned on. The server keeps every sample, so each is paid for once.
+- The server lists the AI models that the key can use, with their prices, and says when the provider shuts one down. Each feature has a test that tells what it cost.
+
+### Changed
+
+- The radio host uses two models now, one that writes (`host_words`) and one that speaks (`host`). A break costs about 3 cents, and an hour of music about 6.
 
 ### Fixed
 
 - A radio plays a song once. The copy on a compilation and the other mixes of a song by the same artist no longer follow it in the same queue. This holds for every radio, mix, guest DJ and changing playlist, and for the songs that are added at the end of a queue. Of two copies the whole song in the better file is played. A thumbs down is still for one mix only.
-- Songs on compilations count for the artist who performs them, not for "Various Artists", when a radio spreads its artists.
-- Songs on compilations whose files say only "Various Artists" get their performers from the record that they are matched to. The names go away again when the match changes.
-- The play history, lyrics searches, exported playlists and loved songs on Last.fm name the performer of a song on a compilation.
+- Songs on compilations have their performers in place of "Various Artists", also when only the record that they are matched to names them. Radios, the radio host, the play history, lyrics searches, exported playlists and loved songs on Last.fm use them. The names go away again when the match changes.
 - The performers of a song stand in the credited order, and each song lists them with their IDs (`performers`).
 
 ## 0.1.15 - 2026-12-27
