@@ -195,6 +195,7 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminRemoveCertificate"
             | "adminDomain"
             | "adminRemoveDomain"
+            | "adminRemoveCloudflare"
     ) {
         op = errors::<400>(
             op,
@@ -207,7 +208,22 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             } else if id == "adminSetNetwork" {
                 &["invalid_input", "invalid_network", "too_many"]
             } else if id == "adminSetDomain" {
-                &["invalid_input", "invalid_domain", "terms_not_agreed"]
+                &[
+                    "invalid_input",
+                    "invalid_domain",
+                    "terms_not_agreed",
+                    "other_zone",
+                ]
+            } else if id == "adminSetCloudflare" {
+                &[
+                    "invalid_input",
+                    "invalid_home_address",
+                    "token_refused",
+                    "token_too_wide",
+                    "token_lost",
+                    "zone_not_found",
+                    "other_zone",
+                ]
             } else if id == "adminSetCertificate" {
                 &[
                     "invalid_input",
@@ -292,7 +308,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             "library_folder_empty",
         ],
         "adminVacuumDatabase" => &["vacuum_running"],
-        "adminTryPort" => &["check_running", "offline"],
+        "adminTryPort" => &["check_running", "offline", "no_domain"],
+        "adminSetCloudflare" => &["no_domain", "name_taken"],
         "adminSetNetwork" | "adminSetServerAddresses" => &["changed_meanwhile"],
         "adminSetSecureConnections" => &["https_missing", "you_use_http"],
         "adminSetRouterPort" => &["not_ready"],

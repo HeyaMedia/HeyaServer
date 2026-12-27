@@ -110,6 +110,14 @@ Trust only addresses that a client cannot use itself. Whoever sends from one can
 - After a failure the server tries again after 15 minutes, one hour, six hours, and then once a day.
 - Your own certificate goes before this one.
 
+`PUT /network/domain/cloudflare` lets the server look after the domain at Cloudflare. No port has to be open for the certificate then.
+
+- The token needs **Zone Read** and **DNS Edit** for one zone. The server refuses a token that opens more.
+- The domain follows your public address, which the server checks every five minutes.
+- The server changes only its own records. `name_taken` names the other ones, and `take_over` deletes them.
+- `home_address` makes `home.<domain>` lead to the server inside your home. Some routers drop such answers.
+- Leave `proxied` off for films and series: the terms of Cloudflare do not allow video through its free proxy.
+
 ### Restart
 
 `POST /v1/admin/restart` stops running work and starts the serving process again with the same arguments. It returns HTTP `202` before the process stops.

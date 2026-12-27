@@ -2,6 +2,7 @@
 //! as Let's Encrypt does, and signs what the server asks for. It does not check
 //! the signatures of the requests.
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -9,10 +10,10 @@ use std::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, State},
-    http::{HeaderName, StatusCode, header},
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderName, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, head, post},
+    routing::{get, head, patch, post},
 };
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as BASE64};
 use rcgen::{CertificateParams, CertificateSigningRequestParams, CertifiedIssuer, KeyPair};
@@ -46,7 +47,13 @@ struct Now {
     thumbprint: String,
     accounts: usize,
     issued: usize,
-    proven: Option<bool>,
+    /// The names of the order, and whether each is proven.
+    names: Vec<(String, Option<bool>)>,
+    /// The records at Cloudflare.
+    records: Vec<Value>,
+    next_record: usize,
+    /// What heya.media tells the server.
+    address: &'static str,
     chain: Option<String>,
     renew_now: bool,
 }
@@ -70,11 +77,18 @@ impl Authority {
             .route("/account", post(account))
             .route("/order", post(new_order))
             .route("/order/1", post(order))
-            .route("/part", post(part))
-            .route("/check", post(check))
+            .route("/part/{number}", post(part))
+            .route("/check/{number}/{kind}", post(check))
             .route("/finish", post(finish))
             .route("/chain", post(chain))
             .route("/renewal/{id}", get(renewal))
+            .route("/reach", post(reach))
+            .route("/zones", get(zones))
+            .route("/zones/zone-1/dns_records", get(records).post(add_record))
+            .route(
+                "/zones/zone-1/dns_records/{id}",
+                patch(change_record).delete(delete_record),
+            )
             .with_state(authority.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         authority
@@ -82,26 +96,30 @@ impl Authority {
 
     fn order(&self) -> Value {
         let now = self.now.lock().unwrap();
-        let status = match (&now.chain, now.proven) {
-            (Some(_), _) => "valid",
-            (None, None) => "pending",
-            (None, Some(true)) => "ready",
-            (None, Some(false)) => "invalid",
+        let any = |state| now.names.iter().any(|name| name.1 == state);
+        let status = match &now.chain {
+            Some(_) => "valid",
+            None if any(Some(false)) => "invalid",
+            None if any(None) => "pending",
+            None => "ready",
         };
-        json!({"status":status,"identifiers":[{"type":"dns","value":NAME}],
-            "authorizations":[format!("{}/part", self.root)],
+        let parts = 0..now.names.len();
+        let parts: Vec<_> = parts.map(|i| format!("{}/part/{i}", self.root)).collect();
+        let names = now.names.iter();
+        let names: Vec<_> = names.map(|n| json!({"type":"dns","value":n.0})).collect();
+        json!({"status":status,"identifiers":names,"authorizations":parts,
             "finalize":format!("{}/finish", self.root),
             "certificate":now.chain.as_ref().map(|_| format!("{}/chain", self.root))})
     }
 
-    fn check_state(&self) -> Value {
-        let proven = self.now.lock().unwrap().proven;
+    fn check_state(&self, number: usize, kind: &str) -> Value {
+        let proven = self.now.lock().unwrap().names[number].1;
         let status = match proven {
             None => "pending",
             Some(true) => "valid",
             Some(false) => "invalid",
         };
-        let mut check = json!({"type":"tls-alpn-01","url":format!("{}/check", self.root),
+        let mut check = json!({"type":kind,"url":format!("{}/check/{number}/{kind}", self.root),
             "token":TOKEN,"status":status});
         if proven == Some(false) {
             check["error"] = json!({"type":"urn:ietf:params:acme:error:connection",
@@ -155,10 +173,11 @@ async fn account(State(a): Shared, body: Bytes) -> Response {
 
 async fn new_order(State(a): Shared, body: Bytes) -> Response {
     let wish = part_of(&body, "payload");
-    assert_eq!(wish["identifiers"], json!([{"type":"dns","value":NAME}]));
+    let names = wish["identifiers"].as_array().unwrap().iter();
+    let names = names.map(|name| (name["value"].as_str().unwrap().to_owned(), None));
     {
         let mut now = a.now.lock().unwrap();
-        now.proven = None;
+        now.names = names.collect();
         now.chain = None;
     }
     let location = format!("{}/order/1", a.root);
@@ -169,31 +188,39 @@ async fn order(State(a): Shared) -> Response {
     with_nonce(StatusCode::OK, "", Json(a.order()))
 }
 
-async fn part(State(a): Shared) -> Response {
-    let check = a.check_state();
-    let part = json!({"status":check["status"],"challenges":[check],
-        "identifier":{"type":"dns","value":NAME}});
+async fn part(State(a): Shared, Path(number): Path<usize>) -> Response {
+    let checks = ["tls-alpn-01", "dns-01"].map(|kind| a.check_state(number, kind));
+    let name = a.now.lock().unwrap().names[number].0.clone();
+    let part = json!({"status":checks[0]["status"],"challenges":checks,
+        "identifier":{"type":"dns","value":name}});
     with_nonce(StatusCode::OK, "", Json(part))
 }
 
-async fn check(State(a): Shared) -> Response {
-    let (port, wanted) = {
+async fn check(State(a): Shared, Path((number, kind)): Path<(usize, String)>) -> Response {
+    let (port, wanted, record) = {
         let now = a.now.lock().unwrap();
-        (
-            now.port,
-            Sha256::digest(format!("{TOKEN}.{}", now.thumbprint)),
-        )
+        let wanted = Sha256::digest(format!("{TOKEN}.{}", now.thumbprint));
+        let name = format!("_acme-challenge.{}", now.names[number].0);
+        let text = format!("\"{}\"", BASE64.encode(wanted));
+        let mut records = now.records.iter();
+        let record =
+            records.any(|r| r["type"] == "TXT" && r["name"] == name && r["content"] == text);
+        (now.port, wanted, record)
     };
-    let found = match port {
-        Some(port) => proof_at(port).await,
-        None => None,
+    let proven = match (kind.as_str(), port) {
+        ("dns-01", _) => record,
+        (_, Some(port)) => proof_at(port)
+            .await
+            .is_some_and(|found| found == wanted[..]),
+        _ => false,
     };
-    a.now.lock().unwrap().proven = Some(found.is_some_and(|found| found == wanted[..]));
-    with_nonce(StatusCode::OK, "", Json(a.check_state()))
+    a.now.lock().unwrap().names[number].1 = Some(proven);
+    with_nonce(StatusCode::OK, "", Json(a.check_state(number, &kind)))
 }
 
 async fn finish(State(a): Shared, body: Bytes) -> Response {
-    assert_eq!(a.now.lock().unwrap().proven, Some(true));
+    let proven = |now: &Now| now.names.iter().all(|name| name.1 == Some(true));
+    assert!(proven(&a.now.lock().unwrap()));
     let wish = part_of(&body, "payload");
     let wish = BASE64.decode(wish["csr"].as_str().unwrap()).unwrap();
     let mut wish = CertificateSigningRequestParams::from_der(&wish.into()).unwrap();
@@ -224,6 +251,64 @@ async fn renewal(State(a): Shared, Path(_): Path<String>) -> Response {
         "end":format!("{year}-01-02T00:00:00Z")});
     let wait = [(header::RETRY_AFTER, "21600")];
     (wait, Json(json!({"suggestedWindow":window}))).into_response()
+}
+
+async fn reach(State(a): Shared, Json(ask): Json<Value>) -> Json<Value> {
+    let address = a.now.lock().unwrap().address;
+    let named = ask.get("name").map(|name| name == NAME);
+    Json(json!({"address":address,"open":named,"same_address":null,
+        "leads_here":named,"secure":named}))
+}
+
+fn fine(result: Value) -> Response {
+    Json(json!({"success":true,"errors":[],"messages":[],"result":result})).into_response()
+}
+
+async fn zones(headers: HeaderMap) -> Response {
+    let zone = |n: usize, name: &str| json!({"id":format!("zone-{n}"),"name":name});
+    match headers[header::AUTHORIZATION].to_str().unwrap() {
+        "Bearer one-zone" => fine(json!([zone(1, "example.com")])),
+        "Bearer two-zones" => fine(json!([zone(1, "example.com"), zone(2, "example.org")])),
+        _ => {
+            let no = json!({"success":false,"errors":[{"code":1000,"message":"no"}],"result":null});
+            (StatusCode::FORBIDDEN, Json(no)).into_response()
+        }
+    }
+}
+
+async fn records(State(a): Shared, Query(query): Query<HashMap<String, String>>) -> Response {
+    let now = a.now.lock().unwrap();
+    let named = now
+        .records
+        .iter()
+        .filter(|r| r["name"] == query["name.exact"]);
+    fine(named.cloned().collect())
+}
+
+async fn add_record(State(a): Shared, Json(mut record): Json<Value>) -> Response {
+    let mut now = a.now.lock().unwrap();
+    now.next_record += 1;
+    record["id"] = json!(format!("record-{}", now.next_record));
+    now.records.push(record.clone());
+    fine(record)
+}
+
+async fn change_record(
+    State(a): Shared,
+    Path(id): Path<String>,
+    Json(record): Json<Value>,
+) -> Response {
+    let mut now = a.now.lock().unwrap();
+    let own = now.records.iter_mut().find(|r| r["id"] == id).unwrap();
+    for (key, value) in record.as_object().unwrap() {
+        own[key] = value.clone();
+    }
+    fine(own.clone())
+}
+
+async fn delete_record(State(a): Shared, Path(id): Path<String>) -> Response {
+    a.now.lock().unwrap().records.retain(|r| r["id"] != id);
+    fine(json!({"id":id}))
 }
 
 /// Takes any certificate, since the one with the proof signs itself.
@@ -328,7 +413,10 @@ async fn a_domain_gets_its_certificate_and_a_new_one_in_time() {
         panic!("{what}: {}", owner.get(DOMAIN).await);
     };
 
-    assert_eq!(owner.get(DOMAIN).await, json!({"domain":null}));
+    assert_eq!(
+        owner.get(DOMAIN).await,
+        json!({"domain":null,"cloudflare":null,"left":[]})
+    );
     let set = json!({"name":"Heya.example.com","terms_agreed":true});
     viewer.request(Method::PUT, DOMAIN, Some(&set), 403).await;
     for (name, agreed, code) in [
@@ -412,6 +500,138 @@ async fn a_domain_gets_its_certificate_and_a_new_one_in_time() {
     assert!(!open);
 
     let none = owner.request(Method::DELETE, DOMAIN, None, 200).await;
-    assert_eq!(none, json!({"domain":null}));
+    assert_eq!(none, json!({"domain":null,"cloudflare":null,"left":[]}));
     assert!(client.get(&live).send().await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_domain_at_cloudflare_follows_the_server() {
+    const CLOUDFLARE: &str = "/v1/admin/network/domain/cloudflare";
+    let authority = Authority::start().await;
+    let other = json!({"id":"theirs","type":"CNAME","name":NAME,"content":"shop.example.net",
+        "proxied":true,"comment":null});
+    let mail = json!({"id":"mail","type":"MX","name":NAME,"content":"mail.example.net",
+        "proxied":false,"comment":null});
+    {
+        let mut now = authority.now.lock().unwrap();
+        now.records = vec![other, mail.clone()];
+        now.address = "8.8.8.8";
+    }
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.setting(
+        "HEYA_TEST_ACME_URL",
+        format!("{}/directory", authority.root),
+    );
+    service.setting("HEYA_TEST_CLOUDFLARE_URL", authority.root.clone());
+    service.setting("HEYA_TEST_REACH_URL", format!("{}/reach", authority.root));
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner).await;
+    let addresses = || {
+        let now = authority.now.lock().unwrap();
+        let own = now.records.iter().filter(|r| r["type"] == "A");
+        let mut own: Vec<_> = own
+            .map(|r| {
+                format!(
+                    "{} {}",
+                    r["name"].as_str().unwrap(),
+                    r["content"].as_str().unwrap()
+                )
+            })
+            .collect();
+        own.sort();
+        own
+    };
+    let wait = async |what: &str, done: &dyn Fn(&Value) -> bool| {
+        for _ in 0..120 {
+            let all = owner.get(DOMAIN).await;
+            if done(&all) {
+                return all;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        panic!("{what}: {}", owner.get(DOMAIN).await);
+    };
+
+    let refuse = async |body: Value, status: u16, code: &str| {
+        let problem = owner
+            .request(Method::PUT, CLOUDFLARE, Some(&body), status)
+            .await;
+        assert_eq!(problem["code"], code, "{problem}");
+        problem
+    };
+    refuse(json!({"token":"one-zone"}), 409, "no_domain").await;
+    let set = json!({"name":NAME,"terms_agreed":true});
+    owner.request(Method::PUT, DOMAIN, Some(&set), 200).await;
+    refuse(json!({"token":"wrong"}), 400, "token_refused").await;
+    refuse(json!({"token":"two-zones"}), 400, "token_too_wide").await;
+    let far = json!({"token":"one-zone","home_address":"8.8.4.4"});
+    refuse(far, 400, "invalid_home_address").await;
+    let taken = refuse(json!({"token":"one-zone"}), 409, "name_taken").await;
+    assert_eq!(taken["value"], format!("{NAME}: CNAME shop.example.net"));
+    assert_eq!(authority.now.lock().unwrap().records.len(), 2);
+
+    let mut body = json!({"token":"one-zone","take_over":true,"home_address":"192.168.1.5"});
+    owner
+        .request(Method::PUT, CLOUDFLARE, Some(&body), 200)
+        .await;
+    let ready = wait("records and a certificate", &|all| {
+        all["domain"]["ready"] == true && all["cloudflare"]["records"][1] != Value::Null
+    });
+    let ready = ready.await;
+    assert_eq!(ready["cloudflare"]["address"], "8.8.8.8");
+    assert_eq!(ready["cloudflare"]["problem"], Value::Null);
+    assert!(!ready.to_string().contains("one-zone"));
+    let home = format!("home.{NAME} 192.168.1.5");
+    assert_eq!(addresses(), [format!("{NAME} 8.8.8.8"), home.clone()]);
+    let certificate = owner.get("/v1/admin/network/certificate").await;
+    let names = &certificate["certificate"]["names"];
+    assert_eq!(names, &json!([NAME, format!("home.{NAME}")]));
+    let quiet = |now: &Now| now.records.iter().all(|r| r["type"] != "TXT");
+    assert!(quiet(&authority.now.lock().unwrap()), "a proof stayed");
+
+    let all = json!({"port":443,"domain":true});
+    let seen = owner
+        .request(Method::POST, "/v1/admin/network/reach", Some(&all), 200)
+        .await;
+    assert_eq!(
+        (&seen["leads_here"], &seen["secure"]),
+        (&json!(true), &json!(true))
+    );
+
+    // The home gets another address.
+    authority.now.lock().unwrap().address = "9.9.9.9";
+    sqlx::query("UPDATE server_cloudflare SET next_at=now()")
+        .execute(&db)
+        .await
+        .unwrap();
+    wait("the new address", &|all| {
+        all["cloudflare"]["address"] == "9.9.9.9"
+    })
+    .await;
+    wait("the new record", &|all| {
+        all["cloudflare"]["records"][0]["content"] == "9.9.9.9"
+    })
+    .await;
+    assert_eq!(addresses(), [format!("{NAME} 9.9.9.9"), home]);
+
+    // Without the token in the request, the stored one stays.
+    body = json!({});
+    owner
+        .request(Method::PUT, CLOUDFLARE, Some(&body), 200)
+        .await;
+    wait("one record", &|all| {
+        all["cloudflare"]["records"][1] == Value::Null
+    })
+    .await;
+    let gone = owner.request(Method::DELETE, CLOUDFLARE, None, 200).await;
+    assert_eq!(gone["cloudflare"], Value::Null);
+    assert_eq!(gone["left"], json!([]));
+    assert_eq!(authority.now.lock().unwrap().records, [mail]);
 }

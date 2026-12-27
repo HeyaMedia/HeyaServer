@@ -57,6 +57,14 @@ pub(super) struct Reach {
     /// heya.media asked from the same public address. Then `open` shows that
     /// the router forwards the port, and not that others get through.
     same_address: Option<bool>,
+    /// Whether the own domain has the public address. Null when it was not
+    /// asked for. Behind the proxy of Cloudflare it is false.
+    #[serde(default)]
+    leads_here: Option<bool>,
+    /// Whether this server answered over HTTPS with a valid certificate for the
+    /// own domain. Null when that was not asked for, or nobody can tell.
+    #[serde(default)]
+    secure: Option<bool>,
 }
 
 /// Ends the check when it goes, also when the request is given up.
@@ -87,8 +95,29 @@ fn may_try(port: u16) -> bool {
     matches!(port, 80 | 443 | 1024..)
 }
 
-/// Ask heya.media for the public address and to try `port` there.
-pub(super) async fn check(port: u16) -> Result<Reach, ApiError> {
+async fn ask(question: &serde_json::Value) -> reqwest::Result<reqwest::Response> {
+    let service = std::env::var("HEYA_TEST_REACH_URL").unwrap_or_else(|_| SERVICE.into());
+    // A proxy would show its own address, and routers forward IPv4 ports.
+    crate::outbound::direct()
+        .local_address(IpAddr::from(Ipv4Addr::UNSPECIFIED))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(WAIT)
+        .build()?
+        .post(service)
+        .json(question)
+        .send()
+        .await
+}
+
+/// The public IPv4 address of this server, as heya.media sees it.
+pub(super) async fn public_address() -> reqwest::Result<Option<IpAddr>> {
+    let answer = ask(&serde_json::json!({})).await?.error_for_status()?;
+    Ok(answer.json::<Reach>().await?.address)
+}
+
+/// Ask heya.media for the public address and to try `port` there, and the
+/// domain too when there is one.
+pub(super) async fn check(port: u16, domain: Option<String>) -> Result<Reach, ApiError> {
     if !may_try(port) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_port"));
     }
@@ -97,24 +126,16 @@ pub(super) async fn check(port: u16) -> Result<Reach, ApiError> {
     }
     let running = || ApiError::new(StatusCode::CONFLICT, "check_running");
     let check = Check::start(Instant::now()).ok_or_else(running)?;
-    let service = std::env::var("HEYA_TEST_REACH_URL").unwrap_or_else(|_| SERVICE.into());
     let failed = |error: reqwest::Error| {
         // Without the address of the service, which is in every message.
         tracing::warn!(error = %error.without_url(), "could not check a port from outside");
         ApiError::new(StatusCode::BAD_GATEWAY, "check_unavailable")
     };
-    // A proxy would show its own address, and routers forward IPv4 ports.
-    let answer = crate::outbound::direct()
-        .local_address(IpAddr::from(Ipv4Addr::UNSPECIFIED))
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(WAIT)
-        .build()
-        .map_err(failed)?
-        .post(service)
-        .json(&serde_json::json!({ "port": port, "secret": hex::encode(check.0) }))
-        .send()
-        .await
-        .map_err(failed)?;
+    let mut question = serde_json::json!({ "port": port, "secret": hex::encode(check.0) });
+    if let Some(domain) = domain {
+        question["name"] = domain.into();
+    }
+    let answer = ask(&question).await.map_err(failed)?;
     if answer.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,

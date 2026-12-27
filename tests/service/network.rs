@@ -351,7 +351,8 @@ async fn an_administrator_tries_a_port_from_outside() {
         .await;
     assert_eq!(
         seen,
-        json!({"address":"203.0.113.7","open":true,"same_address":false})
+        json!({"address":"203.0.113.7","open":true,"same_address":false,
+            "leads_here":null,"secure":null})
     );
     let free = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()

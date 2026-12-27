@@ -47,10 +47,13 @@ pub(crate) async fn follow(pool: &PgPool) -> sqlx::Result<()> {
 }
 
 pub(super) async fn load(pool: &PgPool) -> sqlx::Result<()> {
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT kind,range::text FROM network_ranges ORDER BY range")
-            .fetch_all(pool)
-            .await?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT kind,range::text FROM network_ranges
+         UNION SELECT 'proxy',unnest(proxy_ranges)::text FROM server_cloudflare WHERE proxied
+         ORDER BY 2",
+    )
+    .fetch_all(pool)
+    .await?;
     let named = |kind| {
         rows.iter()
             .filter(|row| row.0 == kind)

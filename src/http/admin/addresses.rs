@@ -14,7 +14,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             post_with(try_port, |op| {
                 admin(op, "adminTryPort")
                     .summary("Try from outside whether a port leads to this server")
-                    .description("heya.media tells the public IPv4 address and calls the port there, for up to 8 seconds. It learns the address and the port and stores neither. `open` null means that it cannot tell: it asked from the same home and got no answer, or the port is 443, where most servers speak TLS only.")
+                    .description("heya.media tells the public IPv4 address and calls the port there, for up to 8 seconds. It learns the address and the port and stores neither. `open` null means that it cannot tell: it asked from the same home and got no answer, or the port is 443, where most servers speak TLS only. With `domain` it also looks the own domain up and asks over HTTPS, where the certificate has to be valid.")
                     .response::<200, Json<Reach>>()
             }),
         )
@@ -59,10 +59,26 @@ struct SetServerAddresses {
 struct TryPort {
     /// The public port at the router: 80, 443, or from 1024.
     port: u16,
+    /// Try the own domain too: whether it leads here, and its certificate.
+    #[serde(default)]
+    domain: bool,
 }
 
-async fn try_port(_: Admin, Json(input): Json<TryPort>) -> Result<Json<Reach>> {
-    reach::check(input.port).await.map(Json)
+async fn try_port(
+    _: Admin,
+    State(pool): State<PgPool>,
+    Json(input): Json<TryPort>,
+) -> Result<Json<Reach>> {
+    let mut domain = None;
+    if input.domain {
+        domain = sqlx::query_scalar("SELECT name FROM server_domain")
+            .fetch_optional(&pool)
+            .await?;
+        if domain.is_none() {
+            return Err(ApiError::new(StatusCode::CONFLICT, "no_domain"));
+        }
+    }
+    reach::check(input.port, domain).await.map(Json)
 }
 
 fn number(own: &[Address]) -> u64 {

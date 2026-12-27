@@ -26,7 +26,10 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::PgPool;
 
-use super::certificate;
+use super::{
+    certificate,
+    cloudflare::{self, Proofs},
+};
 use crate::smb::secret;
 
 const PROTOCOL: &[u8] = b"acme-tls/1";
@@ -69,6 +72,12 @@ impl From<Error> for Trouble {
     }
 }
 
+impl From<cloudflare::Trouble> for Trouble {
+    fn from(cloudflare::Trouble(code, detail): cloudflare::Trouble) -> Self {
+        Self(code, detail)
+    }
+}
+
 impl From<anyhow::Error> for Trouble {
     fn from(error: anyhow::Error) -> Self {
         Self("failed", error.to_string())
@@ -88,8 +97,9 @@ pub(super) struct Domain {
     /// There is a valid certificate for the name.
     #[sqlx(skip)]
     ready: bool,
-    /// Why the last attempt failed. `refused` means that the authority did not
-    /// find this server at port 443 of the name, or does not accept the name.
+    /// Why the last attempt failed. `refused` means that the authority does not
+    /// accept the name, or did not find this server at port 443 of it. The
+    /// codes of Cloudflare are possible too.
     problem: Option<String>,
     /// What the authority said, in English.
     detail: Option<String>,
@@ -105,14 +115,17 @@ pub(super) async fn read(pool: &PgPool) -> sqlx::Result<Option<Domain>> {
     let Some(mut domain) = domain else {
         return Ok(None);
     };
-    domain.ready = current(pool, &domain.name).await?.is_some();
+    let names = [domain.name.clone()];
+    domain.ready = current(pool, &names).await?.is_some();
     Ok(Some(domain))
 }
 
-/// The certificate of the authority, when it is for this name and valid.
-async fn current(pool: &PgPool, name: &str) -> sqlx::Result<Option<certificate::Pair>> {
+/// The certificate of the authority, when it is for these names and valid.
+async fn current(pool: &PgPool, names: &[String]) -> sqlx::Result<Option<certificate::Pair>> {
     let pair = certificate::from_authority(pool).await?;
-    Ok(pair.filter(|pair| pair.about.covers(name) && pair.about.until > Utc::now()))
+    Ok(pair.filter(|pair| {
+        names.iter().all(|name| pair.about.covers(name)) && pair.about.until > Utc::now()
+    }))
 }
 
 /// The name in the form that the network uses, or nothing when no authority
@@ -182,8 +195,10 @@ pub(crate) fn follow(pool: &PgPool) {
     let pool = pool.clone();
     tokio::spawn(async move {
         loop {
-            if let Err(error) = turn(&pool).await {
-                tracing::warn!(%error, "could not look after the certificate");
+            // The certificate can take minutes, and the address must not wait.
+            let (address, certificate) = tokio::join!(cloudflare::turn(&pool), turn(&pool));
+            if let Err(error) = address.and(certificate) {
+                tracing::warn!(%error, "could not look after the domain");
             }
             tokio::time::sleep(LOOK).await;
         }
@@ -247,13 +262,21 @@ async fn turn(pool: &PgPool) -> sqlx::Result<()> {
 /// Order a certificate when it is time, and say when to look again.
 async fn look_after(pool: &PgPool, turn: &Turn) -> Done<DateTime<Utc>> {
     let account = account(pool, turn).await?;
-    if let Some(pair) = current(pool, &turn.name).await? {
+    let proofs = Proofs::new(pool).await?;
+    let mut names = vec![turn.name.clone()];
+    // Only a record can prove a name that leads into the home.
+    names.extend(proofs.as_ref().and_then(|proofs| proofs.home.clone()));
+    if let Some(pair) = current(pool, &names).await? {
         let next = renewal(&account, &pair).await;
         if next > Utc::now() {
             return Ok(next);
         }
     }
-    let (chain, key) = order(pool, turn, &account).await?;
+    let ordered = order(pool, turn, &account, &names, proofs.as_ref()).await;
+    if let Some(proofs) = &proofs {
+        proofs.remove(pool).await;
+    }
+    let (chain, key) = ordered?;
     let pair = certificate::read(&chain, &key).map_err(|code| Trouble(code, String::new()))?;
     let mut tx = pool.begin().await?;
     let same: Option<bool> =
@@ -327,9 +350,37 @@ async fn account(pool: &PgPool, turn: &Turn) -> Done<Account> {
 }
 
 /// The chain and the key of a new certificate.
-async fn order(pool: &PgPool, turn: &Turn, account: &Account) -> Done<(String, String)> {
-    let names = [Identifier::Dns(turn.name.clone())];
+async fn order(
+    pool: &PgPool,
+    turn: &Turn,
+    account: &Account,
+    names: &[String],
+    proofs: Option<&Proofs>,
+) -> Done<(String, String)> {
+    let names: Vec<_> = names.iter().cloned().map(Identifier::Dns).collect();
     let mut order = account.new_order(&NewOrder::new(&names)).await?;
+    if let Some(proofs) = proofs {
+        let mut parts = order.authorizations();
+        while let Some(part) = parts.next().await {
+            let mut part = part?;
+            if part.status == AuthorizationStatus::Valid {
+                continue;
+            }
+            let challenge = part
+                .challenge(ChallengeType::Dns01)
+                .ok_or_else(|| Trouble("refused", "no DNS-01".into()))?;
+            let Identifier::Dns(name) = challenge.identifier().identifier else {
+                continue;
+            };
+            let value = challenge.key_authorization().dns_value();
+            proofs.publish(pool, name, &value).await?;
+        }
+        proofs.spread().await;
+    }
+    let kind = || match proofs {
+        Some(_) => ChallengeType::Dns01,
+        None => ChallengeType::TlsAlpn01,
+    };
     let mut parts = order.authorizations();
     while let Some(part) = parts.next().await {
         let mut part = part?;
@@ -337,7 +388,7 @@ async fn order(pool: &PgPool, turn: &Turn, account: &Account) -> Done<(String, S
             continue;
         }
         let mut challenge = part
-            .challenge(ChallengeType::TlsAlpn01)
+            .challenge(kind())
             .ok_or_else(|| Trouble("refused", "no TLS-ALPN-01".into()))?;
         let proof = challenge.key_authorization().digest().as_ref().to_vec();
         sqlx::query("UPDATE server_domain SET proof=$2 WHERE changed_at=$1")

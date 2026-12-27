@@ -12,6 +12,7 @@ mod bulk;
 pub(crate) use acme::follow as follow_domain;
 mod certificate;
 mod client;
+mod cloudflare;
 mod compression;
 mod discovery;
 pub(crate) use certificate::follow as follow_certificate;
