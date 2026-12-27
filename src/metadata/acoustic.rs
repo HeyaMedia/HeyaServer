@@ -301,20 +301,21 @@ async fn may_submit(pool: &PgPool) -> sqlx::Result<bool> {
         .await
 }
 
-/// Fingerprint the unmatched files first, a few in each pass. A paused queue,
+/// Fingerprint the unmatched files first. The search reads every unmatched
+/// track, so it fills the queue again only once few jobs wait. A paused queue,
 /// for example outside work hours, gets no more jobs.
 async fn prepare(pool: &PgPool) -> Result<bool> {
     let free: i64 = sqlx::query_scalar(
         "SELECT CASE WHEN EXISTS (SELECT FROM river_queue
                 WHERE name='audio_preparation' AND paused_at IS NOT NULL) THEN 0::bigint
-            ELSE 16-(SELECT count(*) FROM (SELECT FROM river_job
+            ELSE 20-(SELECT count(*) FROM (SELECT FROM river_job
                 WHERE kind='track_fingerprint' AND priority=1
                   AND state IN ('available','running','scheduled','retryable','pending')
-                LIMIT 16) jobs) END",
+                LIMIT 20) jobs) END",
     )
     .fetch_one(pool)
     .await?;
-    if free <= 0 {
+    if free < 16 {
         return Ok(false);
     }
     let sql = format!(
@@ -336,7 +337,7 @@ async fn prepare(pool: &PgPool) -> Result<bool> {
          ORDER BY w.id,f.id LIMIT $1"
     );
     let files: Vec<(Uuid, Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(free.min(4))
+        .bind(free)
         .fetch_all(pool)
         .await?;
     if files.is_empty() {
