@@ -62,8 +62,9 @@ struct OwnedTrack {
 }
 
 #[derive(sqlx::FromRow)]
-struct OwnedAlbum {
+pub(super) struct OwnedAlbum {
     id: Uuid,
+    pub(super) artist: Uuid,
     title: String,
     release_type: Option<String>,
     provider: Option<Uuid>,
@@ -95,7 +96,7 @@ fn base(title: &str) -> &str {
     }
 }
 
-fn key(title: &str) -> String {
+pub(super) fn key(title: &str) -> String {
     let folded: String = title
         .replace('&', "and")
         .chars()
@@ -109,7 +110,7 @@ fn key(title: &str) -> String {
     }
 }
 
-fn release_key(title: &str) -> String {
+pub(super) fn release_key(title: &str) -> String {
     let title = title.trim();
     let title = title
         .strip_suffix(" - Single")
@@ -152,14 +153,31 @@ fn chart(links: &Value, tracks: &[OwnedTrack]) -> Vec<ChartTrack> {
         .collect()
 }
 
+/// The album of an artist that is this release, by its record or else by title
+/// and type.
+pub(super) fn owned_release(
+    albums: &[OwnedAlbum],
+    record: Option<Uuid>,
+    title: &str,
+    kind: &str,
+) -> Option<Uuid> {
+    let name = release_key(title);
+    albums
+        .iter()
+        .find(|a| record.is_some() && a.provider == record)
+        .or_else(|| {
+            // A title track single is not the album of the same name.
+            albums.iter().find(|a| {
+                a.release_type
+                    .as_deref()
+                    .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case(kind))
+                    && release_key(&a.title) == name
+            })
+        })
+        .map(|a| a.id)
+}
+
 fn discography(links: &Value, albums: &[OwnedAlbum]) -> Vec<ReleaseGroup> {
-    let mut titles: HashMap<String, Vec<&OwnedAlbum>> = HashMap::new();
-    for album in albums {
-        titles
-            .entry(release_key(&album.title))
-            .or_default()
-            .push(album);
-    }
     let mut groups = Vec::new();
     for group in links
         .get("discography")
@@ -184,22 +202,8 @@ fn discography(links: &Value, albums: &[OwnedAlbum]) -> Vec<ReleaseGroup> {
             else {
                 continue;
             };
-            let provider = Uuid::parse_str(id).ok();
             let name = release_key(title);
-            let album_id = albums
-                .iter()
-                .find(|a| provider.is_some() && a.provider == provider)
-                .or_else(|| {
-                    // A title track single is not the album of the same name.
-                    titles.get(&name).and_then(|found| {
-                        found.iter().copied().find(|a| {
-                            a.release_type
-                                .as_deref()
-                                .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case(kind))
-                        })
-                    })
-                })
-                .map(|a| a.id);
+            let album_id = owned_release(albums, Uuid::parse_str(id).ok(), title, kind);
             let release = ReleaseItem {
                 id: id.to_string(),
                 title: title.to_string(),
@@ -311,14 +315,15 @@ pub(super) async fn popular(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<U
     Ok(chart.into_iter().filter_map(|song| song.track_id).collect())
 }
 
-pub(super) async fn read(
-    session: Session,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-) -> Result<Json<ArtistCatalog>, ApiError> {
-    let (artists, tracks) = owned(&pool, session.user, id).await?;
-    let albums: Vec<OwnedAlbum> = sqlx::query_as(
-        "SELECT al.id,al.display_title AS title,ma.release_type,m.provider_entity_key AS provider
+/// The albums of these artists that the account can see.
+pub(super) async fn albums(
+    pool: &PgPool,
+    user: Uuid,
+    artists: &[Uuid],
+) -> sqlx::Result<Vec<OwnedAlbum>> {
+    sqlx::query_as(
+        "SELECT al.id,al.parent_id AS artist,al.display_title AS title,ma.release_type,
+                m.provider_entity_key AS provider
          FROM entities al
          JOIN libraries l ON l.id=al.library_id AND l.removed_at IS NULL
          JOIN library_access g ON g.library_id=al.library_id AND g.account_id=$1
@@ -327,10 +332,19 @@ pub(super) async fn read(
          WHERE al.parent_id=ANY($2) AND al.kind='album' AND al.available
          ORDER BY al.year NULLS LAST,al.id",
     )
-    .bind(session.user)
-    .bind(&artists)
-    .fetch_all(&pool)
-    .await?;
+    .bind(user)
+    .bind(artists)
+    .fetch_all(pool)
+    .await
+}
+
+pub(super) async fn read(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<Json<ArtistCatalog>, ApiError> {
+    let (artists, tracks) = owned(&pool, session.user, id).await?;
+    let albums = albums(&pool, session.user, &artists).await?;
     let links = links(&pool, &artists).await?;
     let played = tracks
         .iter()

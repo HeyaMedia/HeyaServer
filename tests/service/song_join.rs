@@ -357,6 +357,9 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
 const GOES: &[&str] = &[
     // Summed again from the progress of the songs.
     "account_album_plays.album_id",
+    // Hold artists only.
+    "artist_releases.artist_id",
+    "artist_releases_read.artist_id",
     // Read again from the tags of the files.
     "album_labels.album_id",
     "artist_credit_reads.entity_id",

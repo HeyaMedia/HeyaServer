@@ -14,6 +14,7 @@ mod upload;
 mod vector;
 
 pub(in crate::http) use extras::extra_pictures;
+pub(super) use pictures::release_cover;
 pub(in crate::http) use pictures::{
     PictureQuery, address_source, cover_address, credit_portraits, portrait, portrait_picture,
     poster_address, slot_address, still_address, still_text_address,

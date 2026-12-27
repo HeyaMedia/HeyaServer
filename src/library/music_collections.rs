@@ -70,14 +70,14 @@ async fn pass(pool: &PgPool) -> sqlx::Result<i64> {
     }
     let changed = refresh(&mut tx, &artists).await?;
     if changed {
-        tell(&mut tx).await?;
+        tell(&mut tx, ADDRESS).await?;
     }
     tx.commit().await?;
     Ok(changes)
 }
 
 /// Every account that has music hears of it; what it sees is up to the page.
-async fn tell(conn: &mut PgConnection) -> sqlx::Result<()> {
+pub(crate) async fn tell(conn: &mut PgConnection, address: &str) -> sqlx::Result<()> {
     let accounts: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT a.account_id FROM library_access a
          JOIN libraries l ON l.id=a.library_id AND l.removed_at IS NULL AND l.kind='music'",
@@ -85,7 +85,7 @@ async fn tell(conn: &mut PgConnection) -> sqlx::Result<()> {
     .fetch_all(&mut *conn)
     .await?;
     for account in accounts {
-        crate::http::note_change(conn, Some(account), ADDRESS).await?;
+        crate::http::note_change(conn, Some(account), address).await?;
     }
     Ok(())
 }

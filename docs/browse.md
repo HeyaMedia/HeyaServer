@@ -531,6 +531,18 @@ The metadata service sends up to 12 releases of each type, newest first. `total`
 An artist without a metadata match has an empty chart and discography.
 An unknown or inaccessible artist returns `404`.
 
+### New releases
+
+`GET /v1/music/releases` lists releases of the artists that the account plays or loves, whether the library has them or not.
+`recent` has those of the last 90 days, newest first. `coming` has those after today, the next one first. Each list has up to 200 entries.
+Send `singles=true` for singles too. Otherwise only albums and EPs are listed.
+
+An artist counts when the account has played five of its songs, or loves the artist, an album or a song. An artist that the account dislikes is left out.
+`album_id` is null when the account does not have the release. `cover` is an address of this server or null.
+A release without a full date is left out, because nobody can tell whether it is new.
+
+The server takes the releases from the metadata that it has saved for each artist, and looks once an hour for artists whose metadata changed. The live connection names `/v1/music/releases` in `changed`.
+
 ### Band members and music videos
 
 | Request | Result |

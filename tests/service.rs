@@ -89,6 +89,8 @@ mod missing_films;
 mod music_collections;
 #[path = "service/music_people.rs"]
 mod music_people;
+#[path = "service/music_releases.rs"]
+mod music_releases;
 #[path = "service/namesake_moves.rs"]
 mod namesake_moves;
 #[path = "service/network.rs"]

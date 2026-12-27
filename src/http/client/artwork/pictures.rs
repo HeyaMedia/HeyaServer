@@ -125,6 +125,14 @@ pub(crate) fn item_pictures(item: Uuid, details: &mut Value) {
     }
 }
 
+/// The address of the cover of a release that an artist has.
+pub(in crate::http::client) fn release_cover(artist: Uuid, source: &str) -> Option<String> {
+    if source.starts_with("/v1/") {
+        return Some(source.to_owned());
+    }
+    of_item(artist, Role::Cover, source)
+}
+
 /// The address of a credited person's portrait. Its route reads the portrait
 /// from the person, so nothing needs to be noted.
 pub(crate) fn person_portrait(person: Uuid, source: &str) -> Option<String> {

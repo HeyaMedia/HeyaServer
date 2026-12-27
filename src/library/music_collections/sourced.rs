@@ -234,7 +234,7 @@ pub(crate) async fn save(pool: &PgPool, series: Sourced) -> sqlx::Result<bool> {
     .rows_affected()
         > 0;
     if changed || headed {
-        tell(&mut tx).await?;
+        tell(&mut tx, super::ADDRESS).await?;
     }
     tx.commit().await?;
     Ok(changed || headed)

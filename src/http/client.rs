@@ -58,6 +58,7 @@ mod music_artist;
 mod music_detail;
 mod music_files;
 mod music_lookup;
+mod music_releases;
 mod waveform;
 pub(in crate::http) use music_detail::{preferred_file, preferred_files};
 pub(in crate::http) use music_files::{copy_files, picked_file, same_recording, with_pick};
@@ -271,6 +272,9 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/music/artists/{id}/catalog",get_with(music_artist::read,|op|protected(op).id("musicArtistCatalog").tag("Library")
             .summary("Match an artist's popular songs and releases to the library")
             .response::<200,Json<music_artist::ArtistCatalog>>()))
+        .api_route("/v1/music/releases",get_with(music_releases::read,|op|protected(op).id("musicReleases").tag("Library")
+            .summary("Read new and coming releases of the artists that this account plays or loves")
+            .response::<200,Json<music_releases::MusicReleases>>()))
         .api_route("/v1/music/artists/{id}/members",get_with(music_lookup::members,|op|protected(op).id("musicArtistMembers").tag("Library")
             .summary("Read an artist's band members and groups")
             .description("Asks the metadata service on first use and keeps the answer. Send the request again while `state` is `pending`.")

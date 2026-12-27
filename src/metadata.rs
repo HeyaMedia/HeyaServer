@@ -3,6 +3,7 @@ mod acoustic;
 mod ahead;
 mod album_editions;
 mod artist_names;
+mod artist_releases;
 mod barcode;
 pub(crate) mod checks;
 mod collections;
@@ -45,6 +46,7 @@ pub(crate) use acoustic::{
     summary as fingerprint_summary,
 };
 use anyhow::{Context, Result};
+pub use artist_releases::run as read_artist_releases;
 use clap::{Args, Subcommand};
 pub use display_links::display_links;
 pub(crate) use documents::{document, gc_documents};
