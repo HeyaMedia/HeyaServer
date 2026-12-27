@@ -33,6 +33,7 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["form", "rustls"] }
 rustfft = "6.4"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rusty-chromaprint = "0.3"
 # Signs for the server, and is in the build already because of rustls.
 ring = "0.17"
@@ -52,6 +53,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "r
 tempfile = "3"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "process", "fs", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["compression-br", "compression-gzip", "compression-zstd", "fs", "timeout"] }
@@ -59,6 +61,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
+x509-parser = "0.18"
 walkdir = "2"
 webp = { version = "0.3.1", default-features = false }
 zeroize = "1"
@@ -100,4 +103,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(heya_ort, values("cuda", "
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = "0.14"

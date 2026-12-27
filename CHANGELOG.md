@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- The server can speak HTTPS with your own certificate, at the same port as HTTP. An administrator sends the files under `/v1/admin/network/certificate`, and a new certificate counts without a restart.
+
 ## 0.1.13 - 2026-12-27
 
 ### Added

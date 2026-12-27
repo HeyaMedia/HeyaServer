@@ -365,3 +365,75 @@ async fn an_administrator_tries_a_port_from_outside() {
     // It answers nobody once the check is over.
     assert_eq!(silent().await, 404);
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_own_certificate_turns_on_https_at_the_same_port() {
+    const FILES: &str = "/v1/admin/network/certificate";
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let owner_account = service.create_account("owner", true).await;
+    let viewer = service.create_account("viewer", false).await;
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner_account).await;
+    let viewer = Api::login(&service, &server, &viewer).await;
+    let made = rcgen::generate_simple_self_signed(["heya.test".to_owned()]).unwrap();
+    let (chain, key) = (made.cert.pem(), made.signing_key.serialize_pem());
+    let other = rcgen::generate_simple_self_signed(["heya.test".to_owned()]).unwrap();
+    let secure = async |url: String| {
+        let at = reqwest::Url::parse(&url).unwrap().port().unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .tls_certs_only([reqwest::Certificate::from_pem(chain.as_bytes()).unwrap()])
+            .resolve("heya.test", ([127, 0, 0, 1], at).into())
+            .build()
+            .unwrap();
+        let ask = client.get(format!("https://heya.test:{at}/System/Info/Public"));
+        let answer = ask.send().await.ok()?.json::<Value>().await.unwrap();
+        Some((at, answer["LocalAddress"].clone()))
+    };
+
+    let nothing = json!({"certificate":null,"problem":null});
+    assert_eq!(owner.get(FILES).await, nothing);
+    viewer.request(Method::GET, FILES, None, 403).await;
+    assert!(secure(server.url("/")).await.is_none());
+    let wrong = json!({"chain":chain,"key":other.signing_key.serialize_pem()});
+    let problem = owner.request(Method::PUT, FILES, Some(&wrong), 400).await;
+    assert_eq!(problem["code"], "key_mismatch");
+    let files = json!({"chain":chain,"key":key});
+    let set = owner.request(Method::PUT, FILES, Some(&files), 200).await;
+    assert_eq!(set["certificate"]["names"], json!(["heya.test"]));
+    assert!(!set.to_string().contains("PRIVATE"));
+
+    owner
+        .request(
+            Method::PUT,
+            "/v1/admin/apps/jellyfin",
+            Some(&json!({"enabled":true})),
+            200,
+        )
+        .await;
+    // An app that comes over TLS is told an address with TLS.
+    let (port, told) = secure(server.url("/")).await.unwrap();
+    assert_eq!(told, format!("https://heya.test:{port}"));
+    assert_eq!(owner.get(FILES).await, set);
+    let sealed: String = sqlx::query_scalar("SELECT sealed_key FROM server_certificates")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!sealed.contains("PRIVATE"));
+
+    drop(server);
+    let server = service.start("serve").await;
+    assert!(secure(server.url("/")).await.is_some());
+    let owner = Api::login(&service, &server, &owner_account).await;
+    assert_eq!(
+        owner.request(Method::DELETE, FILES, None, 200).await,
+        nothing
+    );
+    assert!(secure(server.url("/")).await.is_none());
+}

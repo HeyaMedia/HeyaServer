@@ -31,7 +31,7 @@ impl Password {
         Self(Zeroizing::new(value))
     }
 
-    pub(super) fn expose(&self) -> &str {
+    pub(crate) fn expose(&self) -> &str {
         &self.0
     }
 

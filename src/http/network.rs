@@ -94,7 +94,7 @@ pub(super) fn client(parts: &Parts) -> Client {
     let peer = peer.map(|info| info.0.ip().to_canonical());
     let [addresses, scheme, host] = ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]
         .map(|name| joined(&parts.headers, name));
-    let client = networks().client(
+    let mut client = networks().client(
         peer,
         Forwarded {
             addresses: addresses.as_deref(),
@@ -105,6 +105,10 @@ pub(super) fn client(parts: &Parts) -> Client {
                 .any(|name| parts.headers.contains_key(*name)),
         },
     );
+    // What a trusted proxy says about the client's connection goes before.
+    if client.proxy.is_none() {
+        client.https = parts.extensions.get::<super::door::Tls>().is_some();
+    }
     if client.ignored
         && let Some(peer) = peer
     {

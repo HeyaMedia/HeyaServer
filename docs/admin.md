@@ -92,6 +92,15 @@ Trust only addresses that a client cannot use itself. Whoever sends from one can
 - `POST /network/reach` with a `port` asks heya.media whether that port of your public address leads to this server. heya.media learns the address and the port, and stores neither.
 - The ID and the key of the server come from `keys` in `HEYA_DATA_DIR`. Back it up. With a new key, clients see another server.
 
+### HTTPS
+
+`PUT /network/certificate` takes your certificate and its key as PEM text. The server then answers HTTPS and HTTP at the same port.
+
+- Send the whole chain, your own certificate first.
+- A new certificate counts from the next connection on. A restart is not needed.
+- The server does not renew this certificate. Send the new files before `until`.
+- The key is stored encrypted with the key in `HEYA_DATA_DIR`. `problem` is `key_lost` when that one is missing.
+
 ### Restart
 
 `POST /v1/admin/restart` stops running work and starts the serving process again with the same arguments. It returns HTTP `202` before the process stops.

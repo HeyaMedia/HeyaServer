@@ -4,6 +4,7 @@ mod accounts;
 mod addresses;
 mod apps;
 mod cards;
+mod certificate;
 mod clean_up;
 mod dashboard;
 mod database;
@@ -186,6 +187,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminJellyfin"
             | "adminNetwork"
             | "adminServerAddresses"
+            | "adminCertificate"
+            | "adminRemoveCertificate"
     ) {
         op = errors::<400>(
             op,
@@ -197,6 +200,15 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
                 &["invalid_input", "admin_limit"]
             } else if id == "adminSetNetwork" {
                 &["invalid_input", "invalid_network", "too_many"]
+            } else if id == "adminSetCertificate" {
+                &[
+                    "invalid_input",
+                    "invalid_certificate",
+                    "invalid_key",
+                    "key_encrypted",
+                    "key_mismatch",
+                    "certificate_expired",
+                ]
             } else if id == "adminTryPort" {
                 &["invalid_input", "invalid_port"]
             } else if id == "adminSetServerAddresses" {
@@ -335,6 +347,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(metadata::routes())
         .merge(network::routes())
         .merge(addresses::routes())
+        .merge(certificate::routes())
         .merge(system::routes())
         .merge(translation::routes());
     #[cfg(unix)]
