@@ -105,7 +105,9 @@ async fn run(real: bool) {
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     if real {
         let models = data.path().join("models/sonic/v1");
-        fs::create_dir_all(models.join("clap2")).unwrap();
+        for folder in ["clap2", "beat-this"] {
+            fs::create_dir_all(models.join(folder)).unwrap();
+        }
         if let Some(cache) = std::env::var_os("HEYA_TEST_MODELS_SOURCE")
             .map(PathBuf::from)
             .filter(|path| path.is_dir())
