@@ -27,8 +27,8 @@ use crate::{
 };
 
 pub(super) use assistant::{Event, events};
-pub(in crate::http) use provider::{Question, ask};
-use provider::{Shaped, ask_shaped, ask_whole};
+use provider::ask_whole;
+pub(in crate::http) use provider::{Question, Shaped, ask, ask_shaped};
 
 pub(super) fn routes() -> aide::axum::ApiRouter<PgPool> {
     account::routes()
@@ -65,6 +65,8 @@ pub(in crate::http) enum Task {
     Covers,
     /// What the host of the radio says between two songs.
     Host,
+    /// Suggestions for the matches that wait for a person.
+    Tidy,
 }
 
 /// What a model makes. One kind cannot take the place of another.
@@ -86,13 +88,14 @@ impl Makes {
 }
 
 impl Task {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Assistant,
         Self::Titles,
         Self::Tonight,
         Self::Recap,
         Self::Covers,
         Self::Host,
+        Self::Tidy,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -103,6 +106,7 @@ impl Task {
             Self::Recap => "recap",
             Self::Covers => "covers",
             Self::Host => "host",
+            Self::Tidy => "tidy",
         }
     }
 
@@ -115,6 +119,7 @@ impl Task {
             Self::Recap => "What happened in a show so far",
             Self::Covers => "Covers for playlists",
             Self::Host => "Radio host",
+            Self::Tidy => "Suggest matches for titles that wait",
         }
     }
 
@@ -130,6 +135,7 @@ impl Task {
             Self::Recap => "ai_model_recap",
             Self::Covers => "ai_model_covers",
             Self::Host => "ai_model_host",
+            Self::Tidy => "ai_model_tidy",
         }
     }
 
@@ -142,6 +148,7 @@ impl Task {
             Self::Recap => "ai_off_recap",
             Self::Covers => "ai_off_covers",
             Self::Host => "ai_off_host",
+            Self::Tidy => "ai_off_tidy",
         }
     }
 
@@ -163,7 +170,9 @@ impl Task {
 
     fn default_model(self) -> Model {
         match self {
-            Self::Assistant | Self::Titles | Self::Tonight | Self::Recap => MODELS[1].model(),
+            Self::Assistant | Self::Titles | Self::Tonight | Self::Recap | Self::Tidy => {
+                MODELS[1].model()
+            }
             Self::Covers => MODELS[4].model(),
             Self::Host => MODELS[7].model(),
         }

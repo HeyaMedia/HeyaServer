@@ -8,6 +8,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Added
 
 - A radio host can speak a few sentences between two songs, every 5 to 8 songs, in a voice made by AI. It is off until the person turns it on, and uses only what Heya knows about the songs.
+- **Fix matches** can ask the AI provider about the titles that its rules leave. It suggests matches, and an administrator takes them or not. It never renames a file.
 - The AI provider can paint a cover for a playlist from its name, its genres and a wish. The picture is seen first, and kept only when the person wants it.
 - "Previously on …" tells what happened in a show up to the last watched episode, and nothing of what comes later.
 - "What are we watching tonight?" suggests films and shows for one or two accounts, for the time that is left and a wish in own words. Only titles that both can open.

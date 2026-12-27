@@ -44,15 +44,15 @@ pub(in crate::http) struct Question<'a> {
 }
 
 /// One text, answered with one value of a fixed shape.
-pub(super) struct Shaped<'a> {
-    pub(super) task: Task,
-    pub(super) instructions: &'a str,
-    pub(super) text: &'a str,
-    pub(super) shape: &'a Value,
-    pub(super) most: i64,
+pub(in crate::http) struct Shaped<'a> {
+    pub(in crate::http) task: Task,
+    pub(in crate::http) instructions: &'a str,
+    pub(in crate::http) text: &'a str,
+    pub(in crate::http) shape: &'a Value,
+    pub(in crate::http) most: i64,
 }
 
-pub(super) async fn ask_shaped<T: DeserializeOwned>(
+pub(in crate::http) async fn ask_shaped<T: DeserializeOwned>(
     pool: &PgPool,
     settings: &Settings,
     shaped: Shaped<'_>,

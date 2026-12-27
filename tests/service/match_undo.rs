@@ -1235,6 +1235,83 @@ async fn a_run_fixes_what_the_songs_prove_and_is_taken_back_whole() {
         .await;
     assert_eq!(until("found").await["fixable"], 0);
 
+    // A model may look at a title that the rules left. It only suggests.
+    sqlx::query(
+        "UPDATE entity_metadata SET match_state='needs_review',provider_entity_key=NULL,
+             lookup_request_key=$2 WHERE entity_id=$1",
+    )
+    .bind(renamed)
+    .bind(receipt)
+    .execute(&db)
+    .await
+    .unwrap();
+    api.request(Method::POST, &path, Some(&json!({"dry_run":true})), 202)
+        .await;
+    let left = until("found").await;
+    assert_eq!(
+        (&left["to_ask"], &left["asked"]),
+        (&json!(1), &json!(0)),
+        "{left}"
+    );
+    let run = &left["run"];
+    let ask = json!({"run":run,"action":"ask"});
+    let refused = api.request(Method::PATCH, &path, Some(&ask), 409).await;
+    assert_eq!(refused["code"], "off", "{refused}");
+    let (told, address, _provider) = crate::ai::stand_in().await;
+    told.lock().unwrap().says = Some(
+        json!({"titles":[
+            {"n":1,"candidate":1,"sure":"sure","why":"The same artist and songs."},
+            {"n":7,"candidate":1,"sure":"sure","why":"No such title."}]})
+        .to_string(),
+    );
+    let on = json!({"on":true,"address":address,"cents_per_month":100});
+    api.request(Method::PUT, "/v1/admin/ai", Some(&on), 200)
+        .await;
+    let key = json!({"key": crate::ai::KEY});
+    api.request(Method::PUT, "/v1/admin/ai/key", Some(&key), 200)
+        .await;
+    let started = api.request(Method::PATCH, &path, Some(&ask), 200).await;
+    assert_eq!(started["fix"]["asking"], true, "{started}");
+    let answered = async || {
+        eventually("the model has answered", async || {
+            let now = api.request(Method::GET, &path, None, 200).await;
+            (now["fix"]["asking"] == false).then(|| now["fix"].clone())
+        })
+        .await
+    };
+    let suggested = answered().await;
+    assert_eq!(suggested["asked"], 1, "{suggested}");
+    assert_eq!(suggested["ai_trouble"], Value::Null, "{suggested}");
+    let part = &suggested["rules"][0];
+    assert_eq!(part["code"], "model", "{suggested}");
+    assert_eq!(part["examples"][0]["why"], "The same artist and songs.");
+    // Folders stay at home.
+    let sent = told.lock().unwrap().asked[0].1.to_string();
+    assert!(sent.contains("Renamed") && !sent.contains(folder.to_str().unwrap()));
+    // Approving the rest does not take what a model said.
+    let waiting = row(&db, renamed).await;
+    let go = json!({"dry_run":false,"run":run});
+    api.request(Method::POST, &path, Some(&go), 202).await;
+    assert_eq!(until("found").await["fixed"], 0);
+    assert_eq!(row(&db, renamed).await, waiting);
+    let go = json!({"dry_run":false,"run":run,"items":[renamed]});
+    api.request(Method::POST, &path, Some(&go), 202).await;
+    assert_eq!(until("done").await["fixed"], 1);
+    assert!(row(&db, renamed).await.unwrap().1.is_some());
+    api.request(Method::POST, &undo, Some(&json!({"undo":run})), 200)
+        .await;
+    assert_eq!(row(&db, renamed).await, waiting);
+    api.request(Method::PATCH, &path, Some(&ask), 409).await;
+    sqlx::query(
+        "UPDATE entity_metadata SET match_state='ready',provider_entity_key=gen_random_uuid(),
+             lookup_request_key=NULL,
+             review_choice_key=NULL,dismissed_fingerprint=NULL WHERE entity_id=$1",
+    )
+    .bind(renamed)
+    .execute(&db)
+    .await
+    .unwrap();
+
     // The title of its record and no more songs: that is no question.
     let asked = async || -> Vec<Value> {
         let page = format!("{base}/review?kind=album");

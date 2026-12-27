@@ -147,10 +147,10 @@ impl From<&cache::Nearest> for CandidateEdition {
 /// What the local item says about itself.
 pub(super) struct Wanted {
     pub(super) kind: String,
-    title: String,
-    artist: Option<String>,
+    pub(super) title: String,
+    pub(super) artist: Option<String>,
     pub(super) year: Option<i32>,
-    duration_ms: Option<i64>,
+    pub(super) duration_ms: Option<i64>,
     pub(super) song_ms: Option<i64>,
 }
 

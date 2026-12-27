@@ -3,6 +3,7 @@
 //! until an administrator starts the same run for good. Then it takes what it
 //! wrote down, and leaves out what changed since. What a person chose, refused
 //! or took back is never part of a run. One undo takes the whole run back.
+//! A model can look at the titles that are left. It only suggests.
 
 use std::{cmp::Reverse, collections::HashMap, time::Duration};
 
@@ -10,6 +11,8 @@ use aide::axum::routing::get_with;
 use heya_metadata_client::api::{Hit, versions::same_cut};
 use sqlx::postgres::PgAdvisoryLock;
 use tokio::time::Instant;
+
+mod ask;
 
 use super::{
     agree::{named, same_title},
@@ -19,7 +22,7 @@ use super::{
     settles::settles,
     *,
 };
-use crate::metadata::review_candidates;
+use crate::{http::ai, metadata::review_candidates};
 
 const ROUND: i64 = 20;
 const PAUSE: Duration = Duration::from_secs(1);
@@ -29,6 +32,10 @@ const WAIT: Duration = Duration::from_secs(20);
 /// A title whose candidates could not be read is tried this often.
 const TRIES: u32 = 3;
 const EXAMPLES: i64 = 20;
+/// Of what a model suggests, because a person looks at each.
+const SUGGESTIONS: i64 = 200;
+/// The most groups and titles that one approval names.
+const CHOSEN: usize = 1_000;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route(
@@ -46,7 +53,8 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .description(
                         "Start with `dry_run`. It changes nothing and goes on after the answer: \
                          read it again until its state is `found`. Then send its `run` without \
-                         `dry_run`. The library's undo takes the run as `undo`, for 30 days.",
+                         `dry_run`. The library's undo takes the run as `undo`, for 30 days. \
+                         What a model suggested is taken only when `rules` or `items` names it.",
                     )
                     .response::<202, Json<Fixes>>()
                     .response::<404, Json<Problem>>(),
@@ -56,10 +64,21 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .patch_with(steer, |op| {
             errors::<409>(
                 admin(op, "adminSteerFix")
-                    .summary("Pause, resume or end a run")
+                    .summary("Pause, resume or end a run, or let a model look at what it left")
                     .response::<200, Json<Fixes>>()
                     .response::<404, Json<Problem>>(),
-                &["fix_over"],
+                &[
+                    "fix_over",
+                    "off",
+                    "off_for_account",
+                    "no_key",
+                    "limit_reached",
+                    "key_refused",
+                    "no_credit",
+                    "model_unknown",
+                    "waiting",
+                    "unreachable",
+                ],
             )
         }),
     )
@@ -90,6 +109,13 @@ struct Fix {
     fixable: i64,
     fixed: i64,
     undone: i64,
+    /// A model looks at titles that the rules left, how many it has looked at,
+    /// and how many it still could.
+    asking: bool,
+    asked: i64,
+    to_ask: i64,
+    /// Why the model stopped before the end: a code of the AI errors.
+    ai_trouble: Option<String>,
     /// What speaks for the records, the best reason first.
     rules: Vec<Part>,
     /// Why the others are left alone.
@@ -99,14 +125,15 @@ struct Fix {
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "MatchFixPart")]
 struct Part {
-    /// Of `rules`: songs, most_songs, song_count, length, only or edition. Of
+    /// Of `rules`: songs, most_songs, song_count, length, only, edition,
+    /// model (it is sure) or model_likely. Of
     /// `left`: no_candidates, several_candidates, same_name, kind_mismatch,
     /// title_differs, artist_differs, year_differs, songs_differ,
     /// length_differs, namesake, changed or unread.
     code: String,
     kind: String,
     count: i64,
-    /// Up to 20.
+    /// Up to 20, or 200 of what a model suggests.
     examples: Vec<Example>,
 }
 
@@ -128,18 +155,22 @@ struct Example {
     record_title: Option<String>,
     record_artist: Option<String>,
     record_year: Option<i32>,
+    /// What the model says about it, in the language of the administrator.
+    why: Option<String>,
     /// fixed, changed or failed, once the run came to it.
     result: Option<String>,
 }
 
 /// The best reason first.
-const RULES: [&str; 6] = [
+const RULES: [&str; 8] = [
     "songs",
     "length",
     "most_songs",
     "song_count",
     "edition",
     "only",
+    "model",
+    "model_likely",
 ];
 
 async fn library_there(pool: &PgPool, id: Uuid) -> Result<()> {
@@ -157,11 +188,13 @@ async fn newest(pool: &PgPool, library: Uuid) -> Result<Fixes> {
         kind: Option<String>,
         state: String,
         paused: bool,
+        asking: bool,
+        ai_trouble: Option<String>,
         created_at: crate::Timestamp,
         finished_at: Option<crate::Timestamp>,
     }
     let run: Option<Run> = sqlx::query_as(
-        "SELECT id,kind,state,paused,created_at,finished_at FROM review_fixes
+        "SELECT id,kind,state,paused,asking,ai_trouble,created_at,finished_at FROM review_fixes
          WHERE library_id=$1 ORDER BY created_at DESC LIMIT 1",
     )
     .bind(library)
@@ -170,23 +203,28 @@ async fn newest(pool: &PgPool, library: Uuid) -> Result<Fixes> {
     let Some(run) = run else {
         return Ok(Fixes::default());
     };
-    let (total, examined, fixable, fixed, undone): (i64, i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT count(*),count(*) FILTER (WHERE rule IS NOT NULL OR reason IS NOT NULL),
+    let (total, examined, fixable, fixed, undone, asked, to_ask) =
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64, i64)>(
+            "SELECT count(*),count(*) FILTER (WHERE rule IS NOT NULL OR reason IS NOT NULL),
                 count(rule),count(*) FILTER (WHERE result='fixed'),
                 (SELECT count(*) FROM metadata_undo u
-                 WHERE u.batch_id=$1 AND u.entity_id=u.root_id AND u.undone_at IS NOT NULL)
+                 WHERE u.batch_id=$1 AND u.entity_id=u.root_id AND u.undone_at IS NOT NULL),
+                count(*) FILTER (WHERE asked),
+                count(*) FILTER (WHERE NOT asked AND reason=ANY($2) AND result IS NULL
+                    AND lookup_request_key IS NOT NULL)
          FROM review_fix_items WHERE fix_id=$1",
-    )
-    .bind(run.id)
-    .fetch_one(pool)
-    .await?;
+        )
+        .bind(run.id)
+        .bind(ask::REASONS.as_slice())
+        .fetch_one(pool)
+        .await?;
     let rows: Vec<Example> = sqlx::query_as(
         "SELECT x.code,x.fixes,x.kind,x.count,x.id,x.title,p.display_title AS artist,x.year,
-                x.record_title,x.record_artist,x.record_year,x.result
+                x.record_title,x.record_artist,x.record_year,x.result,x.why
          FROM (SELECT coalesce(i.rule,i.reason) AS code,i.rule IS NOT NULL AS fixes,e.kind,
                       count(*) OVER part AS count,
                       row_number() OVER (part ORDER BY i.entity_id) AS place,
-                      e.id,e.title,e.year,i.record_title,i.record_artist,i.record_year,i.result,
+                      e.id,e.title,e.year,i.record_title,i.record_artist,i.record_year,i.result,i.why,
                       CASE e.kind WHEN 'album' THEN e.parent_id
                           WHEN 'track' THEN (SELECT parent_id FROM entities a WHERE a.id=e.parent_id)
                       END AS artist_id
@@ -194,10 +232,11 @@ async fn newest(pool: &PgPool, library: Uuid) -> Result<Fixes> {
                WHERE i.fix_id=$1 AND (i.rule IS NOT NULL OR i.reason IS NOT NULL)
                WINDOW part AS (PARTITION BY coalesce(i.rule,i.reason),i.rule IS NOT NULL,e.kind)) x
          LEFT JOIN entities p ON p.id=x.artist_id
-         WHERE x.place<=$2 ORDER BY x.count DESC,x.kind,x.code,x.place",
+         WHERE x.place<=CASE WHEN x.code LIKE 'model%' THEN $3 ELSE $2 END ORDER BY x.count DESC,x.kind,x.code,x.place",
     )
     .bind(run.id)
     .bind(EXAMPLES)
+    .bind(SUGGESTIONS)
     .fetch_all(pool)
     .await?;
     let (mut rules, mut left) = (Vec::<Part>::new(), Vec::<Part>::new());
@@ -230,6 +269,10 @@ async fn newest(pool: &PgPool, library: Uuid) -> Result<Fixes> {
             fixable,
             fixed,
             undone,
+            asking: run.asking,
+            asked,
+            to_ask,
+            ai_trouble: run.ai_trouble,
             rules,
             left,
         }),
@@ -255,6 +298,10 @@ struct Start {
     kind: Option<String>,
     /// The run whose findings are carried out. Without `dry_run`.
     run: Option<Uuid>,
+    /// Codes of the groups to carry out, and single titles. With neither,
+    /// everything is carried out but what a model suggested.
+    rules: Option<Vec<String>>,
+    items: Option<Vec<Uuid>>,
 }
 
 async fn start(
@@ -266,6 +313,12 @@ async fn start(
     if input.kind.as_deref().is_some_and(|v| !KINDS.contains(&v))
         || input.dry_run == input.run.is_some()
         || (input.kind.is_some() && !input.dry_run)
+        || (input.dry_run && (input.rules.is_some() || input.items.is_some()))
+        || (input.rules.iter().flatten()).any(|rule| !RULES.contains(&rule.as_str()))
+        || input
+            .items
+            .as_ref()
+            .is_some_and(|items| items.len() > CHOSEN)
     {
         return Err(invalid());
     }
@@ -274,7 +327,7 @@ async fn start(
     if let Some(run) = input.run {
         // Who starts it can take it back.
         let begun = sqlx::query(
-            "UPDATE review_fixes f SET state='fixing',paused=false,account_id=$3
+            "UPDATE review_fixes f SET state='fixing',paused=false,asking=false,account_id=$3
              WHERE f.id=$1 AND f.library_id=$2 AND f.state='found'
                AND NOT EXISTS (SELECT FROM review_fixes o
                    WHERE o.library_id=$2 AND o.created_at>f.created_at)",
@@ -287,6 +340,17 @@ async fn start(
         if begun.rows_affected() == 0 {
             return Err(conflict("dry_run_first"));
         }
+        sqlx::query(
+            "UPDATE review_fix_items SET chosen=CASE WHEN $2::text[] IS NULL AND $3::uuid[] IS NULL
+                 THEN rule NOT LIKE 'model%'
+                 ELSE coalesce(rule=ANY($2),false) OR coalesce(entity_id=ANY($3),false) END
+             WHERE fix_id=$1 AND rule IS NOT NULL AND result IS NULL",
+        )
+        .bind(run)
+        .bind(&input.rules)
+        .bind(&input.items)
+        .execute(&mut *tx)
+        .await?;
         audit(&mut tx, &actor, "metadata.fix_started", id).await?;
     } else {
         look(&mut tx, &actor, id, input.kind.as_deref()).await?;
@@ -373,6 +437,9 @@ enum Action {
     Resume,
     /// What is fixed already stays, and the undo still works.
     Cancel,
+    /// Let a model look at the titles that the rules left. It only suggests.
+    Ask,
+    StopAsking,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -384,12 +451,34 @@ struct Steer {
 }
 
 async fn steer(
-    _: Admin,
+    actor: Admin,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
     Json(input): Json<Steer>,
 ) -> Result<Json<Fixes>> {
     library_there(&pool, id).await?;
+    if let Action::Ask | Action::StopAsking = input.action {
+        let ask = matches!(input.action, Action::Ask);
+        if ask {
+            may_ask(&pool, &actor).await?;
+        }
+        let changed = sqlx::query(
+            "UPDATE review_fixes f SET asking=$3,ai_trouble=NULL,
+                 account_id=CASE WHEN $3 THEN $4 ELSE account_id END
+             WHERE id=$1 AND library_id=$2 AND state='found' AND NOT EXISTS (
+                 SELECT FROM review_fixes o WHERE o.library_id=$2 AND o.created_at>f.created_at)",
+        )
+        .bind(input.run)
+        .bind(id)
+        .bind(ask)
+        .bind(actor.0.user)
+        .execute(&pool)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Err(conflict("fix_over"));
+        }
+        return Ok(Json(newest(&pool, id).await?));
+    }
     let changed = sqlx::query(
         "UPDATE review_fixes SET paused=($3='pause'),
              state=CASE WHEN $3='cancel' THEN 'cancelled' ELSE state END,
@@ -401,7 +490,7 @@ async fn steer(
     .bind(match input.action {
         Action::Pause => "pause",
         Action::Resume => "resume",
-        Action::Cancel => "cancel",
+        Action::Cancel | Action::Ask | Action::StopAsking => "cancel",
     })
     .execute(&pool)
     .await?;
@@ -409,6 +498,23 @@ async fn steer(
         return Err(conflict("fix_over"));
     }
     Ok(Json(newest(&pool, id).await?))
+}
+
+/// Whether the model can be asked now, and this administrator has not turned AI
+/// off for itself.
+async fn may_ask(pool: &PgPool, actor: &Admin) -> Result<()> {
+    let off: bool = sqlx::query_scalar("SELECT ai_off FROM accounts WHERE id=$1")
+        .bind(actor.0.user)
+        .fetch_one(pool)
+        .await?;
+    if off {
+        return Err(conflict("off_for_account"));
+    }
+    let settings = ai::Settings::read(pool).await?;
+    match settings.trouble(pool, ai::Task::Tidy).await? {
+        Some(trouble) => Err(conflict(trouble.code())),
+        None => Ok(()),
+    }
 }
 
 /// Carry on with the runs, a few titles at a time. Never ends.
@@ -439,7 +545,8 @@ async fn pass(pool: &PgPool, later: &mut Later) -> anyhow::Result<bool> {
     let open: Option<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
         "SELECT f.id,f.state,f.account_id FROM review_fixes f
          JOIN libraries l ON l.id=f.library_id AND l.removed_at IS NULL
-         WHERE f.state IN ('looking','fixing') AND NOT f.paused ORDER BY f.created_at LIMIT 1",
+         WHERE f.state IN ('looking','fixing') AND NOT f.paused OR f.state='found' AND f.asking
+         ORDER BY f.state='found',f.created_at LIMIT 1",
     )
     .fetch_optional(pool)
     .await?;
@@ -458,6 +565,10 @@ async fn pass(pool: &PgPool, later: &mut Later) -> anyhow::Result<bool> {
     let Some(_guard) = lock.try_acquire(pool.acquire().await?).await?.left() else {
         return Ok(false);
     };
+    if state == "found" {
+        ask::round(pool, run, later).await?;
+        return Ok(true);
+    }
     let (more, over) = if state == "looking" {
         (examine(pool, run, later).await?, "found")
     } else {
@@ -465,7 +576,11 @@ async fn pass(pool: &PgPool, later: &mut Later) -> anyhow::Result<bool> {
     };
     if !more {
         sqlx::query(
-            "UPDATE review_fixes SET state=$2,finished_at=CASE WHEN $2='done' THEN now() END
+            // What nobody has chosen yet can still be.
+            "UPDATE review_fixes SET state=CASE WHEN x.open THEN 'found' ELSE $2 END,
+                 finished_at=CASE WHEN $2='done' AND NOT x.open THEN now() END
+             FROM (SELECT $2='done' AND EXISTS (SELECT FROM review_fix_items
+                 WHERE fix_id=$1 AND rule IS NOT NULL AND result IS NULL) AS open) x
              WHERE id=$1 AND state=$3",
         )
         .bind(run)
@@ -813,7 +928,7 @@ async fn carry_out(pool: &PgPool, run: Uuid, account: Option<Uuid>) -> anyhow::R
     let due: Vec<Todo> = sqlx::query_as(
         "SELECT entity_id AS id,lookup_request_key AS receipt,record_id AS record
          FROM review_fix_items
-         WHERE fix_id=$1 AND result IS NULL AND reason IS NULL AND rule IS NOT NULL
+         WHERE fix_id=$1 AND result IS NULL AND reason IS NULL AND rule IS NOT NULL AND chosen
          ORDER BY entity_id LIMIT $2",
     )
     .bind(run)

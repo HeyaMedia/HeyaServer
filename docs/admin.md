@@ -618,7 +618,7 @@ An administrator allows it for each account with `may_use_ai`. The account has a
 
 `may_use_history` is off at first. Without it nothing that the account played or watched is sent.
 
-The tasks are `assistant`, `titles`, `tonight`, `recap`, `covers` and `host`. [Assistant](assistant.md) describes them. Each one can be turned off by itself.
+The tasks are `assistant`, `titles`, `tonight`, `recap`, `covers`, `host` and `tidy`. [Assistant](assistant.md) describes them, but `tidy`, which [suggests matches](#let-a-model-look-at-what-is-left) to administrators. Each one can be turned off by itself.
 `needs` of a task and `makes` of a listed model are `text`, `pictures` or `speech`. They have to be the same, or the server answers HTTP 400.
 
 ### Item editing
@@ -940,7 +940,7 @@ Each entry in `results` has `selected`, `review_changed` or `not_found`. One ite
 | --- | --- |
 | `POST /v1/admin/libraries/{id}/review/fix` | Look at what could be fixed, or fix it |
 | `GET /v1/admin/libraries/{id}/review/fix` | Read the newest run |
-| `PATCH /v1/admin/libraries/{id}/review/fix` | `pause`, `resume` or `cancel` a `run` |
+| `PATCH /v1/admin/libraries/{id}/review/fix` | `pause`, `resume` or `cancel` a `run`, or let a model look at what is left with `ask` and `stop_asking` |
 
 1. Send `{"dry_run":true}`, with a `kind` if you want only albums or songs. This changes nothing. The run goes on after the answer.
 2. Read the run until its `state` is `found`. `rules` and `left` have a count for each reason and kind, with up to 20 examples.
@@ -957,6 +957,23 @@ For an album or song, title and artist must agree, or no rule but `only` takes i
 | `song_count` | An edition has as many songs as the album here, and more than one |
 | `edition` | The album is matched already and has the title of the record. Only the lengths fit no edition. It keeps its record. |
 | `only` | It is the only candidate, and what is known agrees. `review/approve` accepts the same ones. |
+
+| `model` | The AI provider is sure, and the title or the artist agrees |
+| `model_likely` | The AI provider finds it likely, or is sure while neither title nor artist agrees |
+
+##### Let a model look at what is left
+
+This needs the [AI provider](#ai-provider) with its task `tidy` turned on. It suggests matches. It doesn't rename a file, and it makes up no titles.
+
+1. When the run is `found`, send `ask`. `to_ask` says how many titles are still to be looked at, and `asked` how many are done. `asking` is true until it ends.
+2. `stop_asking` ends it. What was suggested stays. When the provider can't go on, `asking` is false and `ai_trouble` has the [code](assistant.md#ask-a-question).
+3. Suggestions are in `rules` as `model` and `model_likely`, with up to 200 examples. `why` is what the model says about one.
+4. Send the start again with `"dry_run":false`, the `run`, and what to take: `rules` for whole groups, `items` for single titles. Without either, everything is taken except what a model suggested.
+
+A run with suggestions that nobody took goes back to `found`. `undo` takes them back like the others.
+
+The model picks one of the records that the search found, or none. It looks only at titles left with `title_differs`, `artist_differs`, `year_differs`, `several_candidates` or `songs_differ`. A song whose length doesn't fit is never suggested.
+The provider gets the title, artist, year, length and songs, the name of one file without its folders, and the candidates.
 
 A run never touches a title that a person chose, rejected or took back, or an album with a file that a person assigned. It doesn't look at titles that no provider knows. A title that changed while the run looked is left alone as `changed`.
 Only one run at a time goes on in a library. It gives way to the normal matching.

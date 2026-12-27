@@ -135,7 +135,8 @@ async fn read(session: Session, State(pool): State<PgPool>) -> Result<Json<View>
     Ok(Json(View {
         tasks: Task::ALL
             .into_iter()
-            .filter(|task| settings.has(*task))
+            // Only administrators have that one.
+            .filter(|task| *task != Task::Tidy && settings.has(*task))
             .map(Task::name)
             .collect(),
         on: chosen.on,

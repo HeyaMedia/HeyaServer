@@ -23,7 +23,7 @@ pub(super) struct Told {
     /// It ends without saying what it used.
     breaks: bool,
     /// The text of the answer in place of "yes".
-    says: Option<String>,
+    pub(super) says: Option<String>,
     /// It uses tools before it answers.
     looks_up: bool,
     /// It takes its time.
