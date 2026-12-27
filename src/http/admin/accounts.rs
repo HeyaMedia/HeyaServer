@@ -57,6 +57,10 @@ struct User {
     all_libraries: bool,
     #[sqlx(flatten)]
     streaming: crate::rights::Streaming,
+    /// The account's own limits outside the home networks. Null is what the
+    /// server has, and 0 is no limit.
+    #[sqlx(flatten)]
+    outside: crate::rights::Outside,
     #[sqlx(flatten)]
     permissions: crate::rights::Permissions,
     #[sqlx(flatten)]
@@ -70,6 +74,7 @@ struct User {
 async fn users(_: AccountAdmin, State(pool): State<PgPool>) -> Result<Json<Vec<User>>> {
     Ok(Json(sqlx::query_as("SELECT id,username,is_admin admin,NOT disabled AS enabled,all_libraries,
         max_video_height,max_video_kbps,max_music_kbps,may_convert_video,max_streams,
+        outside_max_streams,outside_max_video_height,outside_max_video_kbps,outside_max_music_kbps,
         may_download,max_age,show_unrated,(is_admin OR may_edit_metadata) AS may_edit_metadata,
         (is_admin OR may_see_activity) AS may_see_activity,
         (is_admin OR may_translate) AS may_translate,
@@ -145,6 +150,10 @@ struct Change {
     /// Replace all streaming limits. Omit to keep them. A stricter limit ends
     /// the account's running streams. An administrator cannot have any.
     streaming: Option<crate::rights::Streaming>,
+    /// Replace all limits outside the home networks. Omit to keep them. Null is
+    /// what the server has, and 0 is no limit. A stricter one ends what the
+    /// account plays outside.
+    outside: Option<crate::rights::Outside>,
     /// Replace all permissions. Omit to keep them. An administrator has
     /// them all.
     permissions: Option<crate::rights::SetPermissions>,
@@ -194,6 +203,14 @@ async fn change(
             return Err(invalid());
         }
         if admin_after && streaming.limited() {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "admin_limit"));
+        }
+    }
+    if let Some(outside) = &input.outside {
+        if !outside.valid(true) {
+            return Err(invalid());
+        }
+        if admin_after && *outside != crate::rights::Outside::default() {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, "admin_limit"));
         }
     }
@@ -254,6 +271,10 @@ async fn change(
     }
     if let Some(streaming) = input.streaming {
         crate::rights::set_streaming(&mut tx, id, streaming).await?;
+        audit(&mut tx, &actor, "user.limits", id).await?;
+    }
+    if let Some(outside) = input.outside {
+        crate::rights::set_outside(&mut tx, id, outside).await?;
         audit(&mut tx, &actor, "user.limits", id).await?;
     }
     // The limit first: lifting it frees the permission to edit, and the other

@@ -270,6 +270,35 @@ async fn ended_playbacks(owner: &Api<'_>, tv: &Api<'_>, db: &PgPool, files: [&st
             .unwrap();
     }
 
+    // A film that is paused for longer than the server allows. One that was
+    // paused for less goes on.
+    let long = play(tv, files[0]).await;
+    let short = play(tv, files[1]).await;
+    seen().await;
+    sqlx::query(
+        "UPDATE playback_sessions SET paused=true,heard_at=clock_timestamp(),
+             paused_at=now()-CASE WHEN id=$1::uuid THEN interval '6 minutes' ELSE interval '4 minutes' END
+         WHERE id IN ($1::uuid,$2::uuid)",
+    )
+    .bind(&long)
+    .bind(&short)
+    .execute(db)
+    .await
+    .unwrap();
+    let limits = json!({"outside":{"max_streams":null,"max_video_height":null,"max_video_kbps":null,
+        "max_music_kbps":null},"pause_minutes":5});
+    owner
+        .request(Method::PUT, "/v1/admin/stream-limits", Some(&limits), 200)
+        .await;
+    assert_eq!(
+        event(&mut events, "playback_ended").await,
+        ended(&long, "paused_too_long")
+    );
+    let check = |id: &str| format!("/v1/playback/{id}");
+    tv.request(Method::GET, &check(&long), None, 404).await;
+    tv.request(Method::GET, &check(&short), None, 204).await;
+    tv.request(Method::DELETE, &check(&short), None, 204).await;
+
     // The end of the sign-in is told before the socket closes.
     let last = play(tv, files[0]).await;
     seen().await;

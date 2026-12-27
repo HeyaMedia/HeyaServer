@@ -144,6 +144,8 @@ pub(super) fn full_file(id: Uuid) -> Result<Arc<Runtime>> {
 pub(in crate::http) enum Ended {
     /// An administrator stopped it.
     Stopped,
+    /// It was paused for longer than the server allows.
+    PausedTooLong,
     Expired,
     /// The sign-in is over, or the title is no longer the account's to play.
     Revoked,

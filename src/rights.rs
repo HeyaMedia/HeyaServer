@@ -22,6 +22,97 @@ pub(crate) struct Rights {
     pub age: Age,
     /// Devices that can play at once. None is no limit.
     pub max_streams: Option<i32>,
+    /// What also holds for players outside the home networks.
+    #[sqlx(flatten)]
+    outside: Outside,
+    /// The request came from there, and `limits` are those of `outside` too.
+    #[sqlx(skip)]
+    pub from_outside: bool,
+}
+
+impl Rights {
+    /// The rights for a request from outside the home networks, or from home.
+    pub(crate) fn seen_from(mut self, outside: bool) -> Self {
+        if outside && !self.from_outside {
+            self.from_outside = true;
+            self.limits = self.limits.within(&self.outside);
+        }
+        self
+    }
+}
+
+/// Limits for players outside the home networks. The limits that hold
+/// everywhere count there too. For the server null is no limit. For an account
+/// null is what the server has, and 0 is no limit.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    sqlx::FromRow,
+    serde::Deserialize,
+    serde::Serialize,
+    schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Outside {
+    /// Players of one account at the same time, 1 to 100.
+    #[sqlx(rename = "outside_max_streams")]
+    #[schemars(range(min = 0, max = 100))]
+    pub max_streams: Option<i32>,
+    /// 144 to 8640.
+    #[sqlx(rename = "outside_max_video_height")]
+    #[schemars(range(min = 0, max = 8640))]
+    pub max_video_height: Option<i32>,
+    /// 500 to 200000.
+    #[sqlx(rename = "outside_max_video_kbps")]
+    #[schemars(range(min = 0, max = 200000))]
+    pub max_video_kbps: Option<i32>,
+    /// 128 to 10000.
+    #[sqlx(rename = "outside_max_music_kbps")]
+    #[schemars(range(min = 0, max = 10000))]
+    pub max_music_kbps: Option<i32>,
+}
+
+impl Outside {
+    /// `zero` is whether 0 can stand for no limit.
+    pub(crate) fn valid(&self, zero: bool) -> bool {
+        let within = |value: Option<i32>, least, most| {
+            value.is_none_or(|value| zero && value == 0 || (least..=most).contains(&value))
+        };
+        within(self.max_streams, 1, 100)
+            && within(self.max_video_height, 144, 8640)
+            && within(self.max_video_kbps, 500, 200_000)
+            && within(self.max_music_kbps, 128, 10_000)
+    }
+
+    /// Whether anything that was allowed before is not allowed now. Both are
+    /// what counts in the end, without a 0.
+    fn stricter_than(&self, old: &Self) -> bool {
+        let lower = |new: Option<i32>, old: Option<i32>| {
+            new.is_some_and(|new| old.is_none_or(|old| new < old))
+        };
+        lower(self.max_streams, old.max_streams)
+            || lower(self.max_video_height, old.max_video_height)
+            || lower(self.max_video_kbps, old.max_video_kbps)
+            || lower(self.max_music_kbps, old.max_music_kbps)
+    }
+}
+
+tokio::task_local! {
+    static OUTSIDE: bool;
+}
+
+/// Answer a request that comes from outside the home networks, or from home.
+/// Every sign-in that is looked up meanwhile has the rights for that place.
+pub(crate) async fn asked_from<F: std::future::Future>(outside: bool, work: F) -> F::Output {
+    OUTSIDE.scope(outside, work).await
+}
+
+fn is_outside() -> bool {
+    OUTSIDE.try_with(|outside| *outside).unwrap_or(false)
 }
 
 /// The best that an account may receive. None is no limit.
@@ -41,6 +132,17 @@ impl Limits {
         max_music_kbps: None,
         may_convert_video: true,
     };
+
+    /// The stricter of these and the limits outside.
+    fn within(self, outside: &Outside) -> Self {
+        let lower = |a: Option<i32>, b: Option<i32>| a.into_iter().chain(b).min();
+        Self {
+            max_video_height: lower(self.max_video_height, outside.max_video_height),
+            max_video_kbps: lower(self.max_video_kbps, outside.max_video_kbps),
+            max_music_kbps: lower(self.max_music_kbps, outside.max_music_kbps),
+            may_convert_video: self.may_convert_video,
+        }
+    }
 
     /// The bitrate of the smaller copy of a song that fits the music limit.
     /// None without a limit, or when no copy is small enough.
@@ -105,8 +207,29 @@ impl Limits {
     }
 }
 
+/// The columns of [`Outside`] as they count for an account, for a query over
+/// `accounts a`. An administrator has none.
+macro_rules! outside_columns {
+    () => {
+        "CASE WHEN NOT a.is_admin THEN nullif(coalesce(a.outside_max_streams,
+             (SELECT o.max_streams FROM stream_limits o)),0) END AS outside_max_streams,
+         CASE WHEN NOT a.is_admin THEN nullif(coalesce(a.outside_max_video_height,
+             (SELECT o.max_video_height FROM stream_limits o)),0) END AS outside_max_video_height,
+         CASE WHEN NOT a.is_admin THEN nullif(coalesce(a.outside_max_video_kbps,
+             (SELECT o.max_video_kbps FROM stream_limits o)),0) END AS outside_max_video_kbps,
+         CASE WHEN NOT a.is_admin THEN nullif(coalesce(a.outside_max_music_kbps,
+             (SELECT o.max_music_kbps FROM stream_limits o)),0) END AS outside_max_music_kbps"
+    };
+}
+
 /// The columns of [`Rights`], for a query over `accounts a`.
 macro_rules! columns {
+    () => {
+        concat!(outside_columns!(), ",", account_columns!())
+    };
+}
+
+macro_rules! account_columns {
     () => {
         "a.id AS account,a.is_admin AS admin,a.max_video_height,a.max_video_kbps,a.max_music_kbps,
          a.may_convert_video,a.max_streams,a.may_download,a.max_age,a.show_unrated,
@@ -508,6 +631,14 @@ pub(crate) struct Bearer {
     pub rights: Rights,
 }
 
+impl Bearer {
+    /// With the rights for where the request comes from.
+    fn here(mut self) -> Self {
+        self.rights = self.rights.seen_from(is_outside());
+        self
+    }
+}
+
 macro_rules! living_sign_in {
     () => {
         concat!(
@@ -523,17 +654,18 @@ macro_rules! living_sign_in {
 /// The same answer as `bearer`, for a request that did not show the token
 /// itself. It does not count as use, so it never keeps a sign-in alive.
 pub(crate) async fn bearer_unused(pool: &PgPool, digest: &[u8]) -> sqlx::Result<Option<Bearer>> {
-    sqlx::query_as(living_sign_in!())
+    let found: Option<Bearer> = sqlx::query_as(living_sign_in!())
         .bind(digest)
         .fetch_optional(pool)
-        .await
+        .await?;
+    Ok(found.map(Bearer::here))
 }
 
 /// The sign-in behind a token digest, and record that it was used. None when
 /// it was revoked, has expired or its account is disabled. An API token never
 /// has more rights than its account.
 pub(crate) async fn bearer(pool: &PgPool, digest: &[u8]) -> sqlx::Result<Option<Bearer>> {
-    sqlx::query_as(concat!(
+    let found: Option<Bearer> = sqlx::query_as(concat!(
         "WITH active AS (
             ",
         living_sign_in!(),
@@ -558,7 +690,8 @@ pub(crate) async fn bearer(pool: &PgPool, digest: &[u8]) -> sqlx::Result<Option<
     ))
     .bind(digest)
     .fetch_optional(pool)
-    .await
+    .await?;
+    Ok(found.map(Bearer::here))
 }
 
 /// The enabled administrators, locked until the transaction ends. Whatever can
@@ -635,20 +768,21 @@ pub(crate) const QUIET_FOR: std::time::Duration = std::time::Duration::from_secs
 /// A ticket that reads again after it was quiet gave up its place, and takes one
 /// anew. A route asks this only for such a ticket.
 pub(crate) async fn resume_stream(pool: &PgPool, playback: Uuid) -> sqlx::Result<bool> {
-    let quiet: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
-        "SELECT account_id,account_session_id,file_id FROM playback_sessions
+    let quiet: Option<(Uuid, Uuid, Uuid, bool)> = sqlx::query_as(
+        "SELECT account_id,account_session_id,file_id,outside FROM playback_sessions
          WHERE id=$1 AND coalesce(last_read_at,created_at)<=clock_timestamp()-$2::interval",
     )
     .bind(playback)
     .bind(QUIET)
     .fetch_optional(pool)
     .await?;
-    let Some((account, session, file)) = quiet else {
+    let Some((account, session, file, outside)) = quiet else {
         return Ok(true);
     };
     let Some(rights) = of(pool, account).await? else {
         return Ok(false);
     };
+    let rights = rights.seen_from(outside);
     let mut tx = pool.begin().await?;
     if !stream_free(&mut tx, &rights, session, file).await? {
         return Ok(false);
@@ -666,16 +800,19 @@ pub(crate) async fn resume_stream(pool: &PgPool, playback: Uuid) -> sqlx::Result
 /// are read, not streamed: they are never refused and never counted. Holds a lock
 /// on the account until the transaction ends, so take it before any row. An app
 /// of a compatible API that signs in again stays one device, known by its name.
-/// The app chooses that name, so two devices called "iPhone" count as one.
+/// The app chooses that name, so two devices called "iPhone" count as one. A
+/// player outside the home networks also counts against those outside.
 pub(crate) async fn stream_free(
     conn: &mut PgConnection,
     rights: &Rights,
     session: Uuid,
     file: Uuid,
 ) -> sqlx::Result<bool> {
-    let Some(most) = rights.max_streams else {
+    let most = rights.max_streams;
+    let most_outside = rights.outside.max_streams.filter(|_| rights.from_outside);
+    if most.is_none() && most_outside.is_none() {
         return Ok(true);
-    };
+    }
     if is_book(conn, file).await? {
         return Ok(true);
     }
@@ -683,12 +820,13 @@ pub(crate) async fn stream_free(
         .bind(rights.account)
         .execute(&mut *conn)
         .await?;
-    let others: i64 = sqlx::query_scalar(concat!(
+    let (others, outside): (i64, i64) = sqlx::query_as(concat!(
         "WITH signed_in AS (
              SELECT id,CASE WHEN app IS NULL OR device_name IS NULL THEN id::text
                  ELSE app||':'||device_name END AS device
              FROM account_sessions WHERE account_id=$1
-         ) SELECT count(DISTINCT own.device) FROM playback_sessions p
+         ) SELECT count(DISTINCT own.device),count(DISTINCT own.device) FILTER (WHERE p.outside)
+         FROM playback_sessions p
          JOIN account_sessions s ON s.id=p.account_session_id
          JOIN signed_in own ON own.id=s.id
          JOIN library_files f ON f.id=p.file_id
@@ -706,7 +844,8 @@ pub(crate) async fn stream_free(
     .bind(QUIET)
     .fetch_one(conn)
     .await?;
-    Ok(others < i64::from(most))
+    let free = |playing: i64, most: Option<i32>| most.is_none_or(|most| playing < i64::from(most));
+    Ok(free(others, most) && free(outside, most_outside))
 }
 
 /// Whether the limits are still those the request was planned with. Locks the
@@ -722,7 +861,7 @@ pub(crate) async fn unchanged(conn: &mut PgConnection, rights: &Rights) -> sqlx:
     .await?;
     let age: Age = sqlx::query_as("SELECT max_age,show_unrated FROM accounts WHERE id=$1")
         .bind(rights.account)
-        .fetch_one(conn)
+        .fetch_one(&mut *conn)
         .await?;
     if age.max_age != rights.age.max_age || age.show_unrated != rights.age.show_unrated {
         return Ok(false);
@@ -733,7 +872,140 @@ pub(crate) async fn unchanged(conn: &mut PgConnection, rights: &Rights) -> sqlx:
         max_music_kbps: now.max_music_kbps,
         may_convert_video: now.may_convert_video,
     };
-    Ok(limits == rights.limits && now.max_streams == rights.max_streams)
+    if now.max_streams != rights.max_streams {
+        return Ok(false);
+    }
+    if !rights.from_outside {
+        return Ok(limits == rights.limits);
+    }
+    let outside = outside_of(conn, rights.account).await?;
+    Ok(outside == rights.outside && limits.within(&outside) == rights.limits)
+}
+
+/// The limits outside that count for an account, its own or the server's. A
+/// change of the server's waits until the transaction ends.
+async fn outside_of(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<Outside> {
+    sqlx::query("SELECT FROM stream_limits FOR SHARE")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query_as(concat!(
+        "SELECT ",
+        outside_columns!(),
+        " FROM accounts a WHERE a.id=$1"
+    ))
+    .bind(account)
+    .fetch_one(conn)
+    .await
+}
+
+/// Store an account's own limits outside. A stricter one ends what the account
+/// plays there.
+pub(crate) async fn set_outside(
+    conn: &mut PgConnection,
+    account: Uuid,
+    new: Outside,
+) -> sqlx::Result<()> {
+    sqlx::query("SELECT FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(account)
+        .execute(&mut *conn)
+        .await?;
+    let old = outside_of(conn, account).await?;
+    sqlx::query(
+        "UPDATE accounts SET outside_max_streams=$2,outside_max_video_height=$3,
+            outside_max_video_kbps=$4,outside_max_music_kbps=$5 WHERE id=$1",
+    )
+    .bind(account)
+    .bind(new.max_streams)
+    .bind(new.max_video_height)
+    .bind(new.max_video_kbps)
+    .bind(new.max_music_kbps)
+    .execute(&mut *conn)
+    .await?;
+    if outside_of(conn, account).await?.stricter_than(&old) {
+        sqlx::query("DELETE FROM playback_sessions WHERE account_id=$1 AND outside")
+            .bind(account)
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// What holds for the players of all accounts.
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ServerLimits {
+    /// Limits for players outside the home networks. Null is no limit. An account
+    /// can have its own.
+    outside: Outside,
+    /// End a video that has been paused for this long, 5 to 1440. Null never does.
+    #[schemars(range(min = 5, max = 1440))]
+    pause_minutes: Option<i32>,
+}
+
+impl ServerLimits {
+    pub(crate) fn valid(&self) -> bool {
+        self.outside.valid(false)
+            && self
+                .pause_minutes
+                .is_none_or(|minutes| (5..=1440).contains(&minutes))
+    }
+}
+
+/// The limits of the server. `lock` keeps them until the transaction ends.
+pub(crate) async fn server_limits(
+    conn: &mut PgConnection,
+    lock: bool,
+) -> sqlx::Result<ServerLimits> {
+    const READ: &str = "SELECT max_streams AS outside_max_streams,
+        max_video_height AS outside_max_video_height,max_video_kbps AS outside_max_video_kbps,
+        max_music_kbps AS outside_max_music_kbps FROM stream_limits";
+    let lock = if lock { " FOR UPDATE" } else { "" };
+    let outside = sqlx::query_as(sqlx::AssertSqlSafe(format!("{READ}{lock}")))
+        .fetch_one(&mut *conn)
+        .await?;
+    let pause_minutes = sqlx::query_scalar("SELECT pause_minutes FROM stream_limits")
+        .fetch_one(conn)
+        .await?;
+    Ok(ServerLimits {
+        outside,
+        pause_minutes,
+    })
+}
+
+/// Store the limits of the server. A stricter one ends what plays outside, but
+/// not of accounts that have an own value for all that became stricter.
+pub(crate) async fn set_server_limits(
+    conn: &mut PgConnection,
+    new: ServerLimits,
+) -> sqlx::Result<()> {
+    let old = server_limits(conn, true).await?.outside;
+    sqlx::query(
+        "UPDATE stream_limits SET max_streams=$1,max_video_height=$2,max_video_kbps=$3,
+            max_music_kbps=$4,pause_minutes=$5",
+    )
+    .bind(new.outside.max_streams)
+    .bind(new.outside.max_video_height)
+    .bind(new.outside.max_video_kbps)
+    .bind(new.outside.max_music_kbps)
+    .bind(new.pause_minutes)
+    .execute(&mut *conn)
+    .await?;
+    let lower =
+        |new: Option<i32>, old: Option<i32>| new.is_some_and(|new| old.is_none_or(|old| new < old));
+    sqlx::query(
+        "DELETE FROM playback_sessions p USING accounts a
+         WHERE a.id=p.account_id AND p.outside AND NOT a.is_admin AND (
+             ($1 AND a.outside_max_streams IS NULL) OR ($2 AND a.outside_max_video_height IS NULL)
+             OR ($3 AND a.outside_max_video_kbps IS NULL)
+             OR ($4 AND a.outside_max_music_kbps IS NULL))",
+    )
+    .bind(lower(new.outside.max_streams, old.max_streams))
+    .bind(lower(new.outside.max_video_height, old.max_video_height))
+    .bind(lower(new.outside.max_video_kbps, old.max_video_kbps))
+    .bind(lower(new.outside.max_music_kbps, old.max_music_kbps))
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// The streaming limits of an account, as an administrator sets them. A field
@@ -843,6 +1115,8 @@ pub(crate) async fn has_limits(conn: &mut PgConnection, account: Uuid) -> sqlx::
         "SELECT max_video_height IS NOT NULL OR max_video_kbps IS NOT NULL
             OR max_music_kbps IS NOT NULL OR NOT may_convert_video OR max_streams IS NOT NULL
             OR NOT may_download OR max_age IS NOT NULL
+            OR num_nonnulls(outside_max_streams,outside_max_video_height,
+                            outside_max_video_kbps,outside_max_music_kbps)>0
          FROM accounts WHERE id=$1",
     )
     .bind(account)
@@ -853,6 +1127,7 @@ pub(crate) async fn has_limits(conn: &mut PgConnection, account: Uuid) -> sqlx::
 /// Lift every limit, for an account that becomes an administrator.
 pub(crate) async fn clear_limits(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<()> {
     set_streaming(conn, account, Streaming::NONE).await?;
+    set_outside(conn, account, Outside::default()).await?;
     sqlx::query(
         "UPDATE accounts SET may_download=true,max_age=NULL,show_unrated=false WHERE id=$1",
     )
@@ -888,6 +1163,35 @@ mod tests {
         assert!(!limits(None, None, Some(320)).allows_original(&song));
         assert!(limits(None, None, Some(320)).allows_original(&film));
         assert!(!limits(Some(1080), None, None).allows_original(&Value::Null));
+    }
+
+    #[test]
+    fn outside_the_stricter_limit_counts() {
+        let outside = Outside {
+            max_streams: Some(1),
+            max_video_height: Some(720),
+            max_video_kbps: Some(8000),
+            max_music_kbps: None,
+        };
+        let limits = Limits {
+            max_video_height: Some(1080),
+            max_video_kbps: Some(4000),
+            max_music_kbps: Some(320),
+            may_convert_video: false,
+        };
+        let counts = limits.within(&outside);
+        assert_eq!(counts.max_video_height, Some(720));
+        assert_eq!(counts.max_video_kbps, Some(4000));
+        assert_eq!(counts.max_music_kbps, Some(320));
+        assert!(!counts.may_convert_video);
+        assert!(outside.stricter_than(&Outside::default()));
+        assert!(!Outside::default().stricter_than(&outside));
+        // Only an account can say that it has no limit.
+        let none = Outside {
+            max_streams: Some(0),
+            ..outside
+        };
+        assert!(outside.valid(false) && none.valid(true) && !none.valid(false));
     }
 
     #[test]

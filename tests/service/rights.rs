@@ -448,3 +448,135 @@ async fn sharing_what_plays_needs_a_word_with_an_age_limit() {
     assert!(!may().await);
     server.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn limits_from_outside_leave_home_alone() {
+    const LIMITS: &str = "/v1/admin/stream-limits";
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let viewer = service.create_account("viewer", false).await;
+    let folder = tempfile::tempdir().unwrap();
+    album(folder.path()).await;
+    let path = folder.path().to_str().unwrap().to_owned();
+    service
+        .cli(&["library", "add", "music", "music", &path])
+        .await;
+    service.cli(&["library", "scan", "music"]).await;
+    for name in ["owner", "viewer"] {
+        service.cli(&["user", "grant", name, "music"]).await;
+    }
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner).await;
+    let phone = Api::login(&service, &server, &viewer).await;
+    let desk = Api::login(&service, &server, &viewer).await;
+    let account = text(&phone.get("/v1/sessions/current").await["id"]).to_owned();
+    let user = format!("/v1/admin/users/{account}");
+    let file: Uuid = sqlx::query_scalar(
+        "UPDATE file_streams SET bitrate_bps=900000 WHERE kind='audio' AND file_id=(
+             SELECT f.id FROM library_files f JOIN entity_files l ON l.file_id=f.id
+             JOIN entities e ON e.id=l.entity_id AND e.kind='track'
+             WHERE f.status='ok' AND f.class='primary' ORDER BY f.path LIMIT 1) RETURNING file_id",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    // A trusted proxy tells where a request comes from.
+    let network = owner.get("/v1/admin/network").await;
+    let proxy = json!({"home":[],"proxies":["127.0.0.1"],"revision":network["revision"]});
+    owner
+        .request(Method::PUT, "/v1/admin/network", Some(&proxy), 200)
+        .await;
+    let http = reqwest::Client::new();
+    let ticket = async |device: &Api<'_>, from: &str| -> (u16, Value) {
+        let answer = http
+            .post(server.url(&format!("/v1/files/{file}/ticket")))
+            .bearer_auth(device.session_token())
+            .header("x-forwarded-for", from)
+            .send()
+            .await
+            .unwrap();
+        let status = answer.status().as_u16();
+        (status, answer.json::<Value>().await.unwrap()["code"].take())
+    };
+    let (home, away) = ("192.168.1.5", "8.8.8.8");
+    let open = async || -> Vec<bool> {
+        sqlx::query_scalar("SELECT outside FROM playback_sessions ORDER BY outside")
+            .fetch_all(&db)
+            .await
+            .unwrap()
+    };
+    let none = json!({"max_streams":null,"max_video_height":null,"max_video_kbps":null,"max_music_kbps":null});
+    let first = owner.get(LIMITS).await;
+    assert_eq!(first, json!({"outside":none,"pause_minutes":null}));
+    phone.request(Method::GET, LIMITS, None, 403).await;
+    assert_eq!(ticket(&phone, away).await.0, 200);
+    assert_eq!(ticket(&desk, home).await.0, 200);
+
+    // One player outside. What plays outside ends, and home goes on.
+    let set = |streams: Value, music: Value| {
+        json!({"outside":{"max_streams":streams,"max_video_height":null,"max_video_kbps":null,
+            "max_music_kbps":music},"pause_minutes":null})
+    };
+    for wrong in [set(json!(0), Value::Null), set(json!(1), json!(64))] {
+        owner.request(Method::PUT, LIMITS, Some(&wrong), 400).await;
+    }
+    let one = set(json!(1), Value::Null);
+    assert_eq!(
+        owner.request(Method::PUT, LIMITS, Some(&one), 200).await,
+        one
+    );
+    assert_eq!(open().await, [false]);
+    // The one at home does not count against it.
+    assert_eq!(ticket(&phone, away).await.0, 200);
+    let refused = ticket(&desk, away).await;
+    assert_eq!(refused, (409, json!("stream_limit")));
+    assert_eq!(ticket(&desk, home).await.0, 200);
+
+    // The original is over the quality for outside, and fine at home.
+    let low = set(json!(1), json!(320));
+    owner.request(Method::PUT, LIMITS, Some(&low), 200).await;
+    let refused = ticket(&phone, away).await;
+    assert_eq!(refused, (403, json!("quality_not_allowed")));
+    assert_eq!(ticket(&phone, home).await.0, 200);
+
+    // An account can have its own values, and 0 is no limit.
+    let own = json!({"outside":{"max_streams":0,"max_video_height":null,"max_video_kbps":null,
+        "max_music_kbps":0}});
+    owner.request(Method::PATCH, &user, Some(&own), 204).await;
+    let users = owner.get("/v1/admin/users").await;
+    let of = |name: &str| {
+        let mut users = users.as_array().unwrap().iter();
+        users.find(|user| user["username"] == name).unwrap()["outside"].clone()
+    };
+    assert_eq!(of("viewer"), own["outside"]);
+    assert_eq!(of("owner"), none);
+    assert_eq!(ticket(&phone, away).await.0, 200);
+    assert_eq!(ticket(&desk, away).await.0, 200);
+    // A stricter value of the server does not touch an account with its own.
+    let playing = open().await;
+    let lower = set(json!(1), json!(128));
+    owner.request(Method::PUT, LIMITS, Some(&lower), 200).await;
+    assert_eq!(open().await, playing);
+    let back = json!({ "outside": none });
+    owner.request(Method::PATCH, &user, Some(&back), 204).await;
+    assert!(!open().await.contains(&true));
+
+    // An administrator has no limits, and cannot get any.
+    assert_eq!(ticket(&owner, away).await.0, 200);
+    let me = text(&owner.get("/v1/sessions/current").await["id"]).to_owned();
+    let limited = json!({"outside":low["outside"]});
+    let refused = owner
+        .request(
+            Method::PATCH,
+            &format!("/v1/admin/users/{me}"),
+            Some(&limited),
+            400,
+        )
+        .await;
+    assert_eq!(refused["code"], "admin_limit");
+    server.stop().await;
+}

@@ -227,6 +227,11 @@ async fn run(
             tasks.spawn(async move {
                 runtime::guarded("rooms", || http::keep_rooms(own.clone(), end.clone())).await
             });
+            let pauses = http::end_long_pauses(pool.clone(), stop.clone());
+            tasks.spawn(async move {
+                pauses.await;
+                Ok(())
+            });
             let load = http::record_load(pool.clone(), stop.clone());
             tasks.spawn(async move {
                 load.await;

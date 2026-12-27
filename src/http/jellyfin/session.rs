@@ -72,7 +72,10 @@ impl Caller {
 
     /// The same sign-in with the rights that it has now, while it lives.
     pub(super) async fn again(&self, pool: &PgPool) -> Answer<Self> {
-        Self::with_digest(pool, self.digest.clone()).await
+        let mut caller = Self::with_digest(pool, self.digest.clone()).await?;
+        // A socket goes on after the request that opened it.
+        caller.rights = caller.rights.seen_from(self.rights.from_outside);
+        Ok(caller)
     }
 
     fn of(bearer: Option<rights::Bearer>, digest: Vec<u8>) -> Answer<Self> {

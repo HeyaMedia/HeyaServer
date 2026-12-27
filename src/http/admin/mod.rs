@@ -23,6 +23,7 @@ pub(crate) use operations::queue_states;
 mod sample;
 mod secure;
 mod short_songs;
+mod stream_limits;
 mod subtitles;
 mod support;
 mod system;
@@ -348,6 +349,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(sample::routes())
         .merge(clean_up::routes())
         .merge(short_songs::routes())
+        .merge(stream_limits::routes())
         .merge(subtitles::routes())
         .merge(support::routes())
         .merge(metadata::routes())

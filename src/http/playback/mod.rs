@@ -812,13 +812,13 @@ impl Prepared {
         let (expires, ttl): (crate::Timestamp, i32) = sqlx::query_as(source_access!(
             "INSERT INTO playback_sessions (id,account_id,account_session_id,file_id,ticket_hash,file_stamp,expires_at,
                 mode,container,video_codec,audio_codec,subtitle_codec,quality,video_stream_id,audio_stream_id,
-                subtitle_stream_id,entity_id,part_start_ms,part_duration_ms,next_entity_id,heard_at)
+                subtitle_stream_id,entity_id,part_start_ms,part_duration_ms,next_entity_id,heard_at,outside)
              SELECT $5,s.account_id,s.id,f.id,$6,f.content_stamp,least(s.expires_at,now()+interval '4 hours'),
                 $7,$8,$9,$10,sub.codec,$11,v.id,au.id,sub.id,$12,$13,$14,
                 (SELECT e.id FROM entities e JOIN libraries next_library ON next_library.id=e.library_id
                  JOIN library_access next_grant ON next_grant.library_id=e.library_id AND next_grant.account_id=s.account_id
                  WHERE e.id=$15 AND e.available AND next_library.removed_at IS NULL),
-                CASE WHEN NOT $21 THEN clock_timestamp() END",
+                CASE WHEN NOT $21 THEN clock_timestamp() END,$22",
             "AND f.content_stamp=$4
                 AND ($16::integer IS NULL OR v.id IS NOT NULL)
                 AND ($17::integer IS NULL OR au.id IS NOT NULL)
@@ -844,6 +844,7 @@ impl Prepared {
             .bind(plan.video.map(|index| index as i32)).bind(plan.audio.map(|index| index as i32))
             .bind(plan.subtitle.map(|index| index as i32)).bind(external.map(|selection| selection.file_id))
             .bind(external.map(|selection| selection.revision.as_str())).bind(ahead)
+            .bind(session.rights.from_outside)
             .fetch_optional(&mut *tx).await?.ok_or_else(playback_changed)?;
         let issued = live::Issued {
             session: session.id,
@@ -966,7 +967,7 @@ pub(super) fn check_full_file(id: Uuid, subtitle_stamp: Option<&str>) -> Result<
     live::full_file(id)?.check_subtitle_stamp(subtitle_stamp)
 }
 
-pub(in crate::http) use playing::{heard, silent, still_there};
+pub(in crate::http) use playing::{end_long_pauses, heard, silent, still_there};
 pub(crate) use playing::{playing, runs};
 
 /// A subtitle file of a video, for the apps of a compatible API.
@@ -1060,7 +1061,7 @@ async fn load(pool: &PgPool, id: Uuid, key: &Key) -> Result<Live> {
     }
     let delivery: Delivery = sqlx::query_as(files::active_ticket!(
         "SELECT p.account_id,p.file_id,f.library_path_id,f.path,f.content_stamp AS stamp,f.container,subtitle.stamp AS subtitle_stamp,
-         a.max_streams IS NOT NULL AND coalesce(p.last_read_at,p.created_at)<=clock_timestamp()-interval '60 seconds' AS quiet",
+         (a.max_streams IS NOT NULL OR p.outside) AND coalesce(p.last_read_at,p.created_at)<=clock_timestamp()-interval '60 seconds' AS quiet",
         "AND p.id=$1 AND p.ticket_hash=$2 AND p.container IS NOT NULL"
     ))
     .bind(id).bind(account::digest(&key.ticket)).fetch_one(pool).await?;

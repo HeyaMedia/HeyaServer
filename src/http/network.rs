@@ -119,6 +119,17 @@ pub(super) fn client(parts: &Parts) -> Client {
     client
 }
 
+/// Let the rights of the account know whether the request comes from outside.
+pub(super) async fn place(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let (parts, body) = request.into_parts();
+    let outside = !client(&parts).home;
+    let request = axum::extract::Request::from_parts(parts, body);
+    crate::rights::asked_from(outside, next.run(request)).await
+}
+
 /// The sender of a request, for a handler.
 pub(super) struct Asked(pub(super) Client);
 impl OperationInput for Asked {}

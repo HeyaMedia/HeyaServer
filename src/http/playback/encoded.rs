@@ -342,7 +342,7 @@ pub(super) async fn serve(
         return Err(super::unauthorized());
     }
     let quiet: Option<bool> = sqlx::query_scalar(files::active_ticket!(
-        "SELECT a.max_streams IS NOT NULL AND coalesce(p.last_read_at,p.created_at)<=clock_timestamp()-interval '60 seconds'",
+        "SELECT (a.max_streams IS NOT NULL OR p.outside) AND coalesce(p.last_read_at,p.created_at)<=clock_timestamp()-interval '60 seconds'",
         "AND p.id=$1 AND p.ticket_hash=$2 AND p.mode='direct'"
     ))
     .bind(id)
@@ -395,7 +395,7 @@ pub(super) async fn send(
     headers: &HeaderMap,
 ) -> Result<Response> {
     let found: Option<(Uuid, bool)> = sqlx::query_as(files::active_ticket!(
-        "SELECT p.id,a.max_streams IS NOT NULL AND coalesce(p.last_read_at,p.created_at)<=clock_timestamp()-interval '60 seconds'",
+        "SELECT p.id,(a.max_streams IS NOT NULL OR p.outside) AND coalesce(p.last_read_at,p.created_at)<=clock_timestamp()-interval '60 seconds'",
         "AND f.id=$1 AND p.ticket_hash=$2 AND p.mode='direct'"
     ))
     .bind(file)

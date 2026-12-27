@@ -64,7 +64,8 @@ async fn note(pool: &PgPool, query: sqlx::query::Query<'_, Postgres, sqlx::postg
 /// again while it plays.
 pub(in crate::http) async fn heard(pool: &PgPool, session: Uuid, title: Uuid, paused: bool) {
     let query = sqlx::query(concat!(
-        "UPDATE playback_sessions SET heard_at=clock_timestamp(),paused=$3 WHERE id=(
+        "UPDATE playback_sessions SET heard_at=clock_timestamp(),paused=$3,
+             paused_at=CASE WHEN $3 THEN coalesce(paused_at,clock_timestamp()) END WHERE id=(
              SELECT p.id FROM playback_sessions p
              WHERE p.account_session_id=$1 AND p.expires_at>clock_timestamp()
                AND (p.entity_id=$2 OR p.entity_id IS NULL AND EXISTS (SELECT FROM entity_files l
@@ -94,7 +95,7 @@ pub(in crate::http) async fn still_there(pool: &PgPool, session: Uuid) {
 /// The player of this sign-in stopped the title, or whatever it had open.
 pub(in crate::http) async fn silent(pool: &PgPool, session: Uuid, title: Option<Uuid>) {
     let query = sqlx::query(
-        "UPDATE playback_sessions p SET heard_at=NULL,paused=false
+        "UPDATE playback_sessions p SET heard_at=NULL,paused=false,paused_at=NULL
          WHERE account_session_id=$1 AND heard_at IS NOT NULL
            AND ($2::uuid IS NULL OR entity_id=$2 OR entity_id IS NULL AND EXISTS (
                SELECT FROM entity_files l WHERE l.file_id=p.file_id AND l.entity_id=$2))",
@@ -102,4 +103,59 @@ pub(in crate::http) async fn silent(pool: &PgPool, session: Uuid, title: Option<
     .bind(session)
     .bind(title);
     note(pool, query).await;
+}
+
+/// When every socket has told its client that a playback ended.
+const TOLD_BY: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// End the videos that have been paused for longer than an administrator allows.
+pub(in crate::http) async fn end_long_pauses(pool: &PgPool) -> anyhow::Result<()> {
+    let due: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT p.id FROM playback_sessions p CROSS JOIN stream_limits l
+         WHERE p.paused AND p.paused_at<=clock_timestamp()-l.pause_minutes*interval '1 minute'
+           AND p.expires_at>clock_timestamp()
+           AND EXISTS (SELECT FROM entities e WHERE e.kind IN ('movie','episode')
+               AND (e.id=p.entity_id OR p.entity_id IS NULL AND e.id IN (
+                   SELECT entity_id FROM entity_files WHERE file_id=p.file_id)))",
+    )
+    .fetch_all(pool)
+    .await?;
+    for id in due {
+        let mut tx = pool.begin().await?;
+        // Look before the row goes.
+        let player = player_on_title(&mut tx, id).await?;
+        // It can have gone on meanwhile.
+        let ended = sqlx::query(
+            "DELETE FROM playback_sessions p USING stream_limits l WHERE p.id=$1 AND p.paused
+               AND p.paused_at<=clock_timestamp()-l.pause_minutes*interval '1 minute'",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        tx.commit().await?;
+        if !ended {
+            continue;
+        }
+        live::ended(id, live::Ended::PausedTooLong);
+        clear(id);
+        let Some((account, session)) = player else {
+            continue;
+        };
+        let title = players::open_item(account, session);
+        // Its socket tells within a few seconds why the video ended. A player
+        // that is stopped before that can no longer say so. One that still has
+        // the title open after it does not know the reason.
+        tokio::spawn(async move {
+            tokio::time::sleep(TOLD_BY).await;
+            if players::open_item(account, session) == title
+                && players::paused(account, session) == Some(true)
+            {
+                let stop = players::Instruction::Control(players::Command::Stop {});
+                players::send_to(account, session, stop);
+            }
+        });
+    }
+    Ok(())
 }

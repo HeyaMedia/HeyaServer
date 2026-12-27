@@ -182,8 +182,8 @@ async fn issue(
         return Err(ApiError::new(StatusCode::CONFLICT, "playback_changed"));
     }
     let expires_in_seconds: i32 = sqlx::query_scalar(
-        "INSERT INTO playback_sessions (id,account_id,account_session_id,file_id,ticket_hash,file_stamp,expires_at,mode)
-         SELECT $1,s.account_id,s.id,f.id,$2,f.content_stamp,least(s.expires_at,now()+interval '4 hours'),'direct'
+        "INSERT INTO playback_sessions (id,account_id,account_session_id,file_id,ticket_hash,file_stamp,expires_at,mode,outside)
+         SELECT $1,s.account_id,s.id,f.id,$2,f.content_stamp,least(s.expires_at,now()+interval '4 hours'),'direct',$6
          FROM library_files f JOIN library_paths root ON root.id=f.library_path_id
          JOIN libraries l ON l.id=root.library_id
          JOIN library_access g ON g.library_id=l.id
@@ -200,6 +200,7 @@ async fn issue(
     .bind(id)
     .bind(session.id)
     .bind(&session.digest)
+    .bind(session.rights.from_outside)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(hidden)?;
@@ -414,7 +415,7 @@ pub(super) async fn send(
         active_ticket!(
             "SELECT f.library_path_id,f.path,f.content_stamp AS stamp,f.container,
                     p.id AS playback_id,subtitle.stamp AS subtitle_stamp,p.container IS NOT NULL AS planned,
-                    a.max_streams IS NOT NULL AND coalesce(p.last_read_at,p.created_at)<=clock_timestamp()-interval '60 seconds' AS quiet",
+                    (a.max_streams IS NOT NULL OR p.outside) AND coalesce(p.last_read_at,p.created_at)<=clock_timestamp()-interval '60 seconds' AS quiet",
             "AND f.id=$1 AND p.ticket_hash=$2 AND p.mode='direct'"
         )
     } else {
@@ -452,7 +453,7 @@ pub(super) async fn send(
         if !crate::rights::download_allowed(&pool, &bearer.rights, id).await? {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "download_not_allowed"));
         }
-        Some(bearer.rights.limits)
+        Some((bearer.rights.limits, bearer.rights.from_outside))
     };
     if let Some(playback) = playback_id.filter(|_| planned) {
         super::playback::recall(&pool, playback).await?;
@@ -588,11 +589,13 @@ pub(super) async fn send(
                         {
                             // A changed limit ends it only when the file is over it now.
                             Some(now) => {
-                                (Some(now.rights.limits) == limits
-                                    || crate::rights::original_allowed(&pool, &now.rights, id)
+                                let outside = limits.is_some_and(|(_, outside)| outside);
+                                let rights = now.rights.seen_from(outside);
+                                (limits.is_some_and(|(limits, _)| limits == rights.limits)
+                                    || crate::rights::original_allowed(&pool, &rights, id)
                                         .await
                                         .map_err(std::io::Error::other)?)
-                                    && crate::rights::download_allowed(&pool, &now.rights, id)
+                                    && crate::rights::download_allowed(&pool, &rights, id)
                                         .await
                                         .map_err(std::io::Error::other)?
                             }

@@ -512,6 +512,27 @@ The server picks a permitted version or converts the file. If neither is possibl
 - An administrator cannot have limits (`admin_limit`). To make an account with limits an administrator, send `clears_limits: true`. Without it, the request is refused with `clears_limits`.
 - On the command line, `heya user promote NAME --clear-limits` does the same.
 
+#### Limits outside the home networks
+
+`GET` and `PUT /v1/admin/stream-limits` hold the limits of the server for players outside the [home networks](#home-networks-and-trusted-proxies), and for long pauses.
+
+| Field | Content |
+| --- | --- |
+| `outside.max_streams` | Players of one account at the same time, 1 to 100 |
+| `outside.max_video_height`, `max_video_kbps`, `max_music_kbps` | The best quality, with the ranges of `streaming` |
+| `pause_minutes` | End a film or episode that has been paused for this long, 5 to 1440. Music never ends |
+
+Null is no limit, and that is the default of each.
+
+`outside` in the change of an account replaces its own four values. Null is what the server has, and 0 is no limit.
+The limits in `streaming` hold everywhere. Outside, the stricter one counts. Administrators have no limits (`admin_limit`).
+
+- A player at home does not count against the players outside, but against `max_streams` in `streaming`.
+- A stricter limit ends what plays outside, unless the account has its own value. What plays at home goes on.
+- A player that leaves home keeps its quality until its next title.
+- The refusals are the same as for the streaming limits.
+- A video that was paused too long ends with `playback_ended` and the reason `paused_too_long`.
+
 ### Last.fm API key
 
 Last.fm needs an API key and secret for each server. Create an API account at Last.fm and enter both values.

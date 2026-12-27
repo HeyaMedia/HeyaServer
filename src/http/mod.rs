@@ -177,6 +177,21 @@ pub async fn record_load(pool: PgPool, stop: tokio_util::sync::CancellationToken
     admin::record_load(pool, stop).await;
 }
 
+/// End videos that are paused for too long, until the server stops.
+pub async fn end_long_pauses(pool: PgPool, stop: tokio_util::sync::CancellationToken) {
+    let mut timer = tokio::time::interval(Duration::from_secs(10));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = timer.tick() => {}
+        }
+        if let Err(error) = playback::end_long_pauses(&pool).await {
+            tracing::warn!(%error, "could not end what is paused for long");
+        }
+    }
+}
+
 /// The API, and the browser client at every other address when `web` is set.
 pub fn router(pool: PgPool, web: Option<Web>) -> Router {
     let (api, spec) = documented();
@@ -201,6 +216,7 @@ pub fn router(pool: PgPool, web: Option<Web>) -> Router {
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             events::note_changes(told.clone(), request, next)
         }))
+        .layer(middleware::from_fn(network::place))
         .layer(middleware::from_fn(secure::guard))
         .layer(middleware::from_fn(access_log))
         .layer(compression::layer())
