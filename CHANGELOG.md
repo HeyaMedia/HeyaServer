@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.16 (2026-12-27)
+
 ### Added
 
 - The radio host talks like a person. It tells a short story in up to 20 seconds, such as how a band met, a new album that is coming or what two songs have in common. It does not repeat itself within ten breaks. There are five characters: Easy-going, Cheeky, Late night, Big energy and Just the facts.
