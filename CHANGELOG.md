@@ -37,6 +37,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - Lists know which titles have Dolby Vision, HDR10+ or Dolby Atmos without reading their files.
 - **More in** a genre, the start page of the search, the review of matches and the admin overview read less.
 - The database does less work while nobody uses the server.
+- **On this day** opens faster, and ranks an album by its plays on this date alone.
 - `/v1/admin/playback` lists only what plays or is paused, and says `paused` for every app.
 
 ### Removed
