@@ -1,22 +1,18 @@
 #!/bin/sh
-# Build what this checkout holds, run it on port 3070 with the database of the
-# server on the NAS, and build it again after each edit. `make
+# Build the last commit, run it on port 3070 with the database of the server on
+# the NAS, and build it again after each commit. Unfinished files in the checkout
+# never get there: they would run against the real database. `make
 # backend-production` calls it from the workspace root.
 #
 # It applies new migrations to that database when it starts. The server on the
-# NAS goes on with them, so they must leave its version working.
+# NAS goes on with them, so they must leave its version working. A migration that
+# is committed later waits for the next start.
 set -eu
 cd "$(dirname "$0")/../.."
 root=$PWD
 port=5471
 on_nas() { kubectl --context k0s-knas -n heya "$@"; }
 
-# A migration that has run is final, so one that is still being written must not.
-open=$(git -C backend status --porcelain -- migrations)
-if [ -n "$open" ]; then
-    printf 'Commit these migrations first. They would become final:\n%s\n' "$open" >&2
-    exit 1
-fi
 if nc -z 127.0.0.1 "$port" 2>/dev/null || nc -z 127.0.0.1 3070 2>/dev/null; then
     echo "Port $port or 3070 is taken: another development server runs." >&2
     exit 1
@@ -26,6 +22,51 @@ fi
 data=$root/.data-dev
 mkdir -p "$data/keys"
 ln -sfn "$root/.data/keys/smb.key" "$data/keys/smb.key"
+
+# The last commit of both repositories, as files. Those that did not change keep
+# their time, so Cargo builds only what a commit touched. The copy has a target
+# folder of its own: Cargo knows a package by its place in the workspace, which
+# is the same here and in the checkout, and would take one for the other.
+source=$data/source
+export CARGO_TARGET_DIR="$data/target"
+commits() { git -C backend rev-parse HEAD && git -C metadata rev-parse HEAD; }
+renew() {
+    for name in metadata backend; do
+        rm -rf "$data/source.next"
+        mkdir -p "$data/source.next" "$source/$name"
+        git -C "$name" archive HEAD | tar -C "$data/source.next" -xf -
+        rsync -rlpc --delete "$data/source.next/" "$source/$name/"
+    done
+    rsync -c "$root/Cargo.toml" "$source/"
+    # Cargo refuses a lock file that it would write in another order.
+    if ! cmp -s "$source/backend/Cargo.lock" "$source/Cargo.lock.taken"; then
+        cp "$source/backend/Cargo.lock" "$source/Cargo.lock"
+        cargo metadata --offline --format-version 1 --manifest-path "$source/Cargo.toml" >/dev/null
+        cp "$source/backend/Cargo.lock" "$source/Cargo.lock.taken"
+    fi
+    git -C backend log -1 --format='[dev] Commit %h: %s'
+}
+seen=$(commits)
+renew
+printf 'cleanup-auto:\n\t@env -u CARGO_TARGET_DIR $(MAKE) -s -C "%s" cleanup-auto\n' "$root" >"$source/Makefile"
+
+# A second build of the server beside this one needs room in memory. Without it,
+# and where the line for builds exists, this one waits in it.
+line=$HOME/.cache/heya/build.sh
+if [ -x "$line" ]; then
+    mkdir -p "$data/bin"
+    cat >"$data/bin/cargo" <<END
+#!/bin/sh
+free=\$(memory_pressure | awk '/free percentage/{print \$5+0}')
+if [ "\$1" = build ] && [ "\${free:-0}" -lt 35 ]; then
+    echo '[dev] Memory is short, so this build waits for the others.'
+    exec "$line" "$(command -v cargo)" "\$@"
+fi
+exec "$(command -v cargo)" "\$@"
+END
+    chmod +x "$data/bin/cargo"
+    PATH=$data/bin:$PATH
+fi
 
 # PostgreSQL listens inside its pod only and asks for no password there.
 forward() {
@@ -75,7 +116,15 @@ fi
 records || echo 'Some records of titles are missing. Their pages do not open yet.' >&2
 (while sleep 60; do records || true; done) &
 records=$!
-trap 'kill "$forward" "$records" 2>/dev/null || true' EXIT
+(
+    while sleep 2; do
+        now=$(commits) || continue
+        [ "$now" != "$seen" ] || continue
+        if renew; then seen=$now; else echo 'The copy of the last commit is not complete.' >&2; fi
+    done
+) &
+follow=$!
+trap 'kill "$forward" "$records" "$follow" 2>/dev/null || true' EXIT
 
 # Kept in the environment of the server only.
 HEYA_METADATA_TOKEN=$(on_nas get secret heya-server-secrets \
@@ -86,13 +135,12 @@ export HEYA_DATABASE_URL="postgres://heya@127.0.0.1:$port/heya"
 export HEYA_DATA_DIR="$data"
 export HEYA_DEVELOPMENT=true HEYA_WORKER=false HEYA_CRON=false
 export HEYA_DEVELOPMENT_RECORDS="$old"
-# One that is written after the check above stays out as well.
-HEYA_DEVELOPMENT_MIGRATIONS=$(git -C backend ls-tree --name-only HEAD migrations/ |
-    sed -nE 's#^migrations/0*([0-9]+)_.*#\1#p' | sort -n | tail -n 1)
+HEYA_DEVELOPMENT_MIGRATIONS=$(find "$source/backend/migrations" -name '*.sql' |
+    sed -nE 's#.*/0*([0-9]+)_[^/]*$#\1#p' | sort -n | tail -n 1)
 export HEYA_DEVELOPMENT_MIGRATIONS
 # The server on the NAS holds up to 80 of 200 connections, and two run while it
 # is updated.
 export HEYA_DB_MAX_CONNS=4 HEYA_DB_PAGE_CONNS=4
 export CARGO_BUILD_JOBS=4
-nice -n 10 sh metadata/scripts/dev "$root/metadata/Cargo.toml" "$root/target" \
-    --workspace "$root" --auto-cleanup backend
+nice -n 10 sh "$source/metadata/scripts/dev" "$source/metadata/Cargo.toml" "$CARGO_TARGET_DIR" \
+    --workspace "$source" --auto-cleanup backend
