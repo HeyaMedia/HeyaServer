@@ -595,7 +595,7 @@ Some features ask OpenAI, or another provider with the same Responses interface.
 | Request | Behavior |
 | --- | --- |
 | `GET /v1/admin/ai` | Returns the address, the state, the limit, what was used, and the model and prices of each task |
-| `PUT /v1/admin/ai` | Sets `on`, `address`, `cents_per_month` and `tasks` |
+| `PUT /v1/admin/ai` | Sets `on`, `address`, `cents_per_month` and `tasks`. A task has `name`, `model` and `on` |
 | `PUT /v1/admin/ai/key` | Stores `key` |
 | `DELETE /v1/admin/ai/key` | Forgets the key. Returns HTTP 204 |
 | `POST /v1/admin/ai/test` | Asks one short question. It costs a fraction of a cent |
@@ -606,16 +606,19 @@ The address needs HTTPS. A machine of the home network can use HTTP, and needs n
 `cents_per_month` is a limit for all accounts together, 500 at first. 0 allows nothing. A month begins on the first day in UTC.
 The server counts the most that a request can cost before it sends it, and takes off afterwards what it did not cost.
 A request that broke off stays counted in full, because the provider does not say what it charges.
+When a person stops an answer, the server reads it to its end without showing it, so that the real cost is counted.
 A model that is not listed needs its prices, in cents for a million tokens. Without them no limit holds.
 
 An administrator allows it for each account with `may_use_ai`. The account has a switch of its own:
 
 | Request | Behavior |
 | --- | --- |
-| `GET /v1/account/ai` | Returns `on`, `may_use_history`, and the state: `ready` or why not |
-| `PUT /v1/account/ai` | Sets `on` and `may_use_history` |
+| `GET /v1/account/ai` | Returns `on`, `may_use_history`, the state: `ready` or why not, and `tasks`: what the server can be asked for |
+| `PUT /v1/account/ai` | Sets `on` and `may_use_history`. A personal token cannot do that |
 
 `may_use_history` is off at first. Without it nothing that the account played or watched is sent.
+
+The tasks are `assistant` and `titles`. [Assistant](assistant.md) describes them. Each one can be turned off by itself.
 
 ### Item editing
 

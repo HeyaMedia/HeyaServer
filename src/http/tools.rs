@@ -56,10 +56,6 @@ pub(in crate::http) struct Tool {
 }
 
 #[derive(Debug, Default)]
-#[allow(
-    dead_code,
-    reason = "for the assistant in Heya, MCP reads the value alone"
-)]
 pub(in crate::http) struct Answer {
     /// For the model.
     pub(in crate::http) value: Value,
@@ -77,10 +73,6 @@ pub(in crate::http) struct Found {
 
 /// A playlist that nobody has saved yet.
 #[derive(Debug)]
-#[allow(
-    dead_code,
-    reason = "for the assistant in Heya, MCP reads the value alone"
-)]
 pub(in crate::http) struct Proposal {
     pub(in crate::http) name: String,
     pub(in crate::http) songs: Vec<Uuid>,
@@ -316,6 +308,10 @@ fn narrow(schema: &mut Value) {
             object.remove(word);
         }
     }
+    // Providers take a choice between shapes in this form only.
+    if let Some(choices) = object.remove("oneOf") {
+        object.insert("anyOf".into(), choices);
+    }
     if let Some(names) = object
         .get("properties")
         .and_then(Value::as_object)
@@ -349,9 +345,11 @@ mod tests {
     }
 
     /// Each object takes only what it names, and names all of it as required.
+    /// Strict providers know no `oneOf`.
     fn strict(schema: &Value) {
         if let Some(properties) = schema["properties"].as_object() {
             assert_eq!(schema["additionalProperties"], false, "{schema}");
+            assert!(!schema.to_string().contains("\"oneOf\""), "{schema}");
             let required = schema["required"].as_array().map_or(0, Vec::len);
             assert_eq!(required, properties.len(), "{schema}");
         }

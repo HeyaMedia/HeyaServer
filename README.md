@@ -81,6 +81,7 @@ Run `make backend-acceptance` from the Heya project root to check all three role
 - [Client API, sessions, and media delivery](docs/client.md)
 - [Music apps through the Subsonic API](docs/music-apps.md)
 - [AI apps through MCP](docs/ai-apps.md)
+- [Assistant](docs/assistant.md)
 - [Jellyfin apps](docs/jellyfin-apps.md)
 - [Subtitle lookup and live library events](docs/subtitles-and-events.md)
 - [Server-owned browsing and search](docs/browse.md)

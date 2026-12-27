@@ -7,6 +7,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- "What was that film with …?" finds films and shows from a vague description, first those in the library.
+- An assistant answers questions about the own library, such as "a calm playlist for half an hour". It shows titles that are really there and proposes playlists, which are saved only when the person wants it. It needs an AI provider.
 - Playlists come from a file: the account data of Spotify, a Google Takeout with YouTube Music, CSV and M3U. A preview shows what was found, and missing songs take their places when they arrive.
 - An administrator can enter the key of an AI provider, with a monthly limit in dollars and a model for each task. It is off at first, and each account needs a permission and has a switch of its own.
 - Music has collections: series of albums, such as "Vol. 1" to "Vol. 95" of one name. The server finds them by the titles of the albums. Editions of a volume take one place, and special editions have a shelf of their own. MusicBrainz adds the volumes that are missing and series by several artists. A collection plays as a radio, as a trip through its years or volume by volume.

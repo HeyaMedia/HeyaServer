@@ -114,11 +114,14 @@ impl<'name> Key<'name> {
             (Server, "secure_connections") => Choice(&["off", "preferred", "required"]),
             (
                 Server,
-                "online_markers" | "lan_announcement" | "lyrics_words_first" | "ai_enabled",
+                "online_markers" | "lan_announcement" | "lyrics_words_first" | "ai_enabled"
+                | "ai_off_assistant" | "ai_off_titles",
             ) => Bool,
-            (Server, "lyrics_sources" | "translators" | "ai_address" | "ai_model_assistant") => {
-                Text
-            }
+            (
+                Server,
+                "lyrics_sources" | "translators" | "ai_address" | "ai_model_assistant"
+                | "ai_model_titles",
+            ) => Text,
             (
                 Server,
                 "translation_month"

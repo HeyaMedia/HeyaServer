@@ -5,10 +5,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use super::{Settings, Task, Trouble};
+use super::{Settings, Task, Trouble, refused};
 use crate::http::{
     ApiError,
-    client::{Session, protected},
+    client::{Session, SignedIn, protected, signed_in},
 };
 
 pub(in crate::http) fn routes() -> ApiRouter<PgPool> {
@@ -22,7 +22,7 @@ pub(in crate::http) fn routes() -> ApiRouter<PgPool> {
                 .response::<200, Json<View>>()
         })
         .put_with(set, |op| {
-            protected(op)
+            signed_in(op)
                 .id("setAccountAi")
                 .tag("Account")
                 .summary("Turn AI on or off for this account")
@@ -50,6 +50,38 @@ struct View {
     /// `off_for_account`, `off`, `no_key`, `limit_reached`, `key_refused`,
     /// `no_credit` or `waiting`.
     state: &'static str,
+    /// What the server can be asked for while the state is `ready`:
+    /// `assistant` and `titles`. An administrator can turn off each one.
+    tasks: Vec<&'static str>,
+}
+
+/// The codes of [`may_ask`] and of the question after it, by their status.
+pub(super) const REFUSED: &[&str] = &["not_allowed", "off_for_account"];
+pub(super) const TROUBLES: &[&str] = &[
+    "off",
+    "no_key",
+    "limit_reached",
+    "key_refused",
+    "no_credit",
+    "model_unknown",
+    "waiting",
+    "unreachable",
+    "too_long",
+    "failed",
+];
+
+/// The settings to ask with, when the account may ask for this now.
+pub(super) async fn may_ask(
+    pool: &PgPool,
+    session: &Session,
+    task: Task,
+) -> Result<(Settings, Chosen), ApiError> {
+    let chosen = Chosen::read(pool, session).await?;
+    let settings = Settings::read(pool).await?;
+    match chosen.trouble(pool, session, &settings, task).await? {
+        Some(trouble) => Err(refused(trouble)),
+        None => Ok((settings, chosen)),
+    }
 }
 
 /// What an account chose.
@@ -77,31 +109,42 @@ impl Chosen {
         settings: &Settings,
         task: Task,
     ) -> sqlx::Result<Option<Trouble>> {
+        match self.closed(session) {
+            Some(trouble) => Ok(Some(trouble)),
+            None => settings.trouble(pool, task).await,
+        }
+    }
+
+    fn closed(self, session: &Session) -> Option<Trouble> {
         if !session.rights.permissions.may_use_ai {
-            return Ok(Some(Trouble::NotAllowed));
+            return Some(Trouble::NotAllowed);
         }
-        if !self.on {
-            return Ok(Some(Trouble::OffForAccount));
-        }
-        settings.trouble(pool, task).await
+        (!self.on).then_some(Trouble::OffForAccount)
     }
 }
 
 async fn read(session: Session, State(pool): State<PgPool>) -> Result<Json<View>, ApiError> {
     let chosen = Chosen::read(&pool, &session).await?;
     let settings = Settings::read(&pool).await?;
-    let trouble = chosen
-        .trouble(&pool, &session, &settings, Task::Assistant)
-        .await?;
+    let trouble = match chosen.closed(&session) {
+        Some(trouble) => Some(trouble),
+        None => settings.state(&pool, Task::Assistant).await?,
+    };
     Ok(Json(View {
+        tasks: Task::ALL
+            .into_iter()
+            .filter(|task| settings.has(*task))
+            .map(Task::name)
+            .collect(),
         on: chosen.on,
         may_use_history: chosen.history,
         state: trouble.map_or("ready", Trouble::code),
     }))
 }
 
+// Not for a personal token: an app must not let itself have more.
 async fn set(
-    session: Session,
+    SignedIn(session): SignedIn,
     State(pool): State<PgPool>,
     Json(data): Json<Change>,
 ) -> Result<Json<View>, ApiError> {

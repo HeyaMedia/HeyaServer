@@ -77,6 +77,7 @@ struct TaskView {
     name: &'static str,
     /// In English, for a client that does not know the name.
     title: &'static str,
+    on: bool,
     #[serde(flatten)]
     model: ModelView,
 }
@@ -147,6 +148,8 @@ struct Change {
 #[schemars(rename = "AiChoice")]
 struct Choice {
     name: String,
+    /// Left out, it stays as it is.
+    on: Option<bool>,
     model: String,
     /// Needed for a model that is not listed: without a price no limit holds.
     prices: Option<Cents>,
@@ -171,7 +174,7 @@ struct Tested {
 
 async fn read(_: Admin, State(pool): State<PgPool>) -> Result<Json<View>> {
     let settings = Settings::read(&pool).await?;
-    let trouble = settings.trouble(&pool, Task::Assistant).await?;
+    let trouble = settings.state(&pool, Task::Assistant).await?;
     let month_ends_at = sqlx::query_scalar(
         "SELECT (date_trunc('month',now() AT TIME ZONE 'utc')+interval '1 month') AT TIME ZONE 'utc'",
     )
@@ -193,6 +196,7 @@ async fn read(_: Admin, State(pool): State<PgPool>) -> Result<Json<View>> {
             .map(|task| TaskView {
                 name: task.name(),
                 title: task.title(),
+                on: settings.has(task),
                 model: model(settings.model(task)),
             })
             .collect(),
@@ -207,8 +211,9 @@ async fn read(_: Admin, State(pool): State<PgPool>) -> Result<Json<View>> {
     }))
 }
 
+// The limit is money, so a personal token cannot change it.
 async fn set(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Json(data): Json<Change>,
 ) -> Result<Json<View>> {
@@ -232,6 +237,9 @@ async fn set(
             return Err(invalid());
         }
         values.push((task.setting(), model.stored()));
+        if let Some(on) = choice.on {
+            values.push((task.off_setting(), (!on).to_string()));
+        }
     }
     let moved = Settings::read(&pool).await?.address != address;
     let mut tx = pool.begin().await?;
@@ -297,6 +305,7 @@ async fn test(_: Admin, State(pool): State<PgPool>) -> Result<Json<Tested>> {
         instructions: "Answer with the word yes.",
         input: &[serde_json::json!({"role": "user", "content": "Do you hear me?"})],
         tools: &[],
+        shape: None,
         most: 200,
     };
     // Shorter than the time that a change may take.

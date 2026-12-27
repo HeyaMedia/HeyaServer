@@ -1,7 +1,9 @@
 //! What Heya asks an AI provider, with which key, and for how much money. An
 //! administrator turns it on. Nothing is sent before that.
 mod account;
+mod assistant;
 mod provider;
+mod titles;
 
 use std::{
     net::IpAddr,
@@ -9,15 +11,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+use axum::http::StatusCode;
 use chrono::NaiveDate;
 use reqwest::Url;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 
-use crate::smb::{self, Password};
+use crate::{
+    http::ApiError,
+    smb::{self, Password},
+};
 
-pub(super) use account::routes;
+pub(super) use assistant::{Event, events};
 pub(in crate::http) use provider::{Question, ask};
+use provider::{Shaped, ask_shaped};
+
+pub(super) fn routes() -> aide::axum::ApiRouter<PgPool> {
+    account::routes()
+        .merge(assistant::routes())
+        .merge(titles::routes())
+}
 
 pub(super) const ON_SETTING: &str = "ai_enabled";
 pub(super) const ADDRESS_SETTING: &str = "ai_address";
@@ -34,14 +47,17 @@ const MICROS_PER_CENT: i64 = 10_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::http) enum Task {
     Assistant,
+    /// Films and shows from a description.
+    Titles,
 }
 
 impl Task {
-    pub(super) const ALL: [Self; 1] = [Self::Assistant];
+    pub(super) const ALL: [Self; 2] = [Self::Assistant, Self::Titles];
 
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Assistant => "assistant",
+            Self::Titles => "titles",
         }
     }
 
@@ -49,6 +65,7 @@ impl Task {
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::Assistant => "Assistant",
+            Self::Titles => "Find a film or show from a description",
         }
     }
 
@@ -59,12 +76,21 @@ impl Task {
     pub(super) fn setting(self) -> &'static str {
         match self {
             Self::Assistant => "ai_model_assistant",
+            Self::Titles => "ai_model_titles",
+        }
+    }
+
+    /// Holds true while an administrator has turned the task off.
+    pub(super) fn off_setting(self) -> &'static str {
+        match self {
+            Self::Assistant => "ai_off_assistant",
+            Self::Titles => "ai_off_titles",
         }
     }
 
     fn default_model(self) -> Model {
         match self {
-            Self::Assistant => MODELS[1].model(),
+            Self::Assistant | Self::Titles => MODELS[1].model(),
         }
     }
 }
@@ -239,6 +265,15 @@ impl Trouble {
     }
 }
 
+/// The answer of a request that needs the model.
+fn refused(trouble: Trouble) -> ApiError {
+    let status = match trouble {
+        Trouble::NotAllowed | Trouble::OffForAccount => StatusCode::FORBIDDEN,
+        _ => StatusCode::CONFLICT,
+    };
+    ApiError::new(status, trouble.code())
+}
+
 /// Where requests go: HTTPS, or a machine of the home network.
 pub(super) fn address(text: &str) -> Option<String> {
     let text = text.trim().trim_end_matches('/');
@@ -268,12 +303,14 @@ pub(super) fn sound(key: &Password) -> bool {
 }
 
 /// What an administrator chose.
+#[derive(Clone)]
 pub(in crate::http) struct Settings {
     pub(super) on: bool,
     pub(super) address: String,
     /// In cents.
     pub(super) month: i64,
     models: Vec<(Task, Model)>,
+    off: Vec<Task>,
     key: Option<Password>,
 }
 
@@ -287,6 +324,7 @@ impl Settings {
         let names: Vec<&str> = [ON_SETTING, ADDRESS_SETTING, MONTH_SETTING, KEY_SETTING]
             .into_iter()
             .chain(Task::ALL.map(Task::setting))
+            .chain(Task::ALL.map(Task::off_setting))
             .collect();
         let rows: Vec<(String, String)> =
             sqlx::query_as("SELECT key,value FROM config WHERE account_id IS NULL AND key=ANY($1)")
@@ -320,6 +358,10 @@ impl Settings {
                     (task, model.unwrap_or_else(|| task.default_model()))
                 })
                 .collect(),
+            off: Task::ALL
+                .into_iter()
+                .filter(|task| value(task.off_setting()) == Some("true"))
+                .collect(),
             address,
             key,
         })
@@ -350,12 +392,24 @@ impl Settings {
         }
     }
 
-    /// Why a question would not be answered now, or nothing.
+    pub(super) fn has(&self, task: Task) -> bool {
+        !self.off.contains(&task)
+    }
+
+    /// Why a question of this task would not be answered now, or nothing.
     pub(in crate::http) async fn trouble(
         &self,
         pool: &PgPool,
         task: Task,
     ) -> sqlx::Result<Option<Trouble>> {
+        if !self.has(task) {
+            return Ok(Some(Trouble::Off));
+        }
+        self.state(pool, task).await
+    }
+
+    /// The same, without the switch of the task.
+    pub(super) async fn state(&self, pool: &PgPool, task: Task) -> sqlx::Result<Option<Trouble>> {
         if let Err(trouble) = self.ready() {
             return Ok(Some(trouble));
         }

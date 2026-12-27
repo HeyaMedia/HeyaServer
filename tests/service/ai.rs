@@ -10,7 +10,8 @@ use axum::{
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::support::{Api, Postgres, Service};
+use super::profile::ops::{event, socket};
+use crate::support::{Api, Postgres, Service, eventually};
 
 const KEY: &str = "sk-test-0123456789abcdef";
 
@@ -21,6 +22,12 @@ struct Told {
     refuse: Option<(u16, &'static str)>,
     /// It ends without saying what it used.
     breaks: bool,
+    /// The text of the answer in place of "yes".
+    says: Option<String>,
+    /// It uses tools before it answers.
+    looks_up: bool,
+    /// It takes its time.
+    slow: bool,
 }
 type Provider = Arc<Mutex<Told>>;
 
@@ -29,17 +36,30 @@ async fn responses(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    let slow = told.lock().unwrap().slow;
+    if slow {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
     let mut told = told.lock().unwrap();
     let key = headers
         .get(header::AUTHORIZATION)
         .map(|value| value.to_str().unwrap().to_owned())
         .unwrap_or_default();
+    let call = told.looks_up.then(|| next_call(&body)).flatten();
     told.asked.push((key, body));
     if let Some((status, code)) = told.refuse {
         let status = StatusCode::from_u16(status).unwrap();
         return (status, Json(json!({"error": {"code": code}}))).into_response();
     }
-    let mut events = vec![json!({"type": "response.output_text.delta", "delta": "yes"})];
+    let text = told.says.as_deref().unwrap_or("yes");
+    let mut events = match call {
+        Some(call) => vec![json!({"type": "response.output_item.done", "item": call})],
+        None => vec![
+            json!({"type": "response.output_text.delta", "delta": text}),
+            json!({"type": "response.output_item.done", "item": {"type": "message",
+                "role": "assistant", "content": [{"type": "output_text", "text": text}]}}),
+        ],
+    };
     if !told.breaks {
         events.push(json!({"type": "response.completed", "response": {"usage": {
             "input_tokens": 1000, "input_tokens_details": {"cached_tokens": 0},
@@ -52,9 +72,43 @@ async fn responses(
     ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
 }
 
-#[tokio::test]
-#[ignore = "requires Docker and disposable PostgreSQL"]
-async fn an_ai_provider_gets_a_key_and_a_limit() {
+/// It finds two songs, shows one of them and one that it made up, and makes a
+/// playlist. Then it has no call left.
+fn next_call(body: &Value) -> Option<Value> {
+    let items = body["input"].as_array().unwrap();
+    let results: Vec<Value> = items
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .map(|item| serde_json::from_str(item["output"].as_str().unwrap()).unwrap())
+        .collect();
+    let (name, arguments) = match results.len() {
+        0 => ("find_songs", json!({"limit": 2})),
+        1 => {
+            let id = &results[0]["songs"][0]["id"];
+            let made_up = uuid::Uuid::new_v4();
+            (
+                "show_items",
+                json!({"items": [{"kind": "song", "id": id}, {"kind": "song", "id": made_up}]}),
+            )
+        }
+        2 => {
+            assert_eq!(results[1]["shown"], 1);
+            let id = &results[0]["songs"][1]["id"];
+            (
+                "create_playlist",
+                json!({"name": "Evening", "songs": [id], "description": "Calm"}),
+            )
+        }
+        _ => return None,
+    };
+    Some(
+        json!({"type": "function_call", "call_id": results.len().to_string(),
+        "name": name, "arguments": arguments.to_string()}),
+    )
+}
+
+/// Start a stand-in, and return its address.
+async fn stand_in() -> (Provider, String, tokio::task::JoinHandle<()>) {
     let told = Provider::default();
     let app = Router::new()
         .route("/v1/responses", post(responses))
@@ -62,6 +116,13 @@ async fn an_ai_provider_gets_a_key_and_a_limit() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (told, base, provider)
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_ai_provider_gets_a_key_and_a_limit() {
+    let (told, base, provider) = stand_in().await;
 
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
@@ -214,5 +275,229 @@ async fn an_ai_provider_gets_a_key_and_a_limit() {
         .request(Method::PUT, settings, Some(&moved), 200)
         .await;
     assert_eq!(moved["has_key"], false);
+    provider.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn the_assistant_answers_from_the_own_library() {
+    let (told, base, provider) = stand_in().await;
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let root = tempfile::tempdir().unwrap();
+    let music = root.path().join("music");
+    super::play_audio::album(&music).await;
+    service
+        .cli(&["library", "add", "music", "music", music.to_str().unwrap()])
+        .await;
+    service.cli(&["library", "scan", "music"]).await;
+    for name in ["films", "other"] {
+        let folder = root.path().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        service
+            .cli(&["library", "add", name, "movies", folder.to_str().unwrap()])
+            .await;
+    }
+    let owner = service.create_account("owner", true).await;
+    for name in ["music", "films", "other"] {
+        service.cli(&["user", "grant", "owner", name]).await;
+    }
+    let young = service.account("young", "films").await;
+    let running = service.start("serve").await;
+    let owner = Api::login(&service, &running, &owner).await;
+    let young = Api::login(&service, &running, &young).await;
+    sqlx::query(
+        "UPDATE accounts SET may_use_ai=true,max_age=12,show_unrated=true WHERE username='young'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let ask = "/v1/assistant/answers";
+    let hello = json!({"question": "Something calm, please"});
+    let refused = owner.request(Method::POST, ask, Some(&hello), 409).await;
+    assert_eq!(refused["code"], "off");
+    let settings =
+        |tasks: Value| json!({"on": true, "address": base, "cents_per_month": 100, "tasks": tasks});
+    owner
+        .request(Method::PUT, "/v1/admin/ai", Some(&settings(json!([]))), 200)
+        .await;
+
+    // Text, titles and a proposal come in parts to the client that asked.
+    told.lock().unwrap().looks_up = true;
+    let mut socket = socket(&owner).await;
+    event(&mut socket, "resync").await;
+    let begun = owner.request(Method::POST, ask, Some(&hello), 202).await;
+    let mut parts = Vec::new();
+    loop {
+        let one = event(&mut socket, "assistant").await;
+        assert_eq!(one["answer_id"], begun["answer_id"]);
+        parts.push(one["part"].clone());
+        assert_eq!(one["number"], parts.len());
+        if one["part"]["kind"] == "finished" {
+            break;
+        }
+    }
+    let kinds: Vec<_> = parts
+        .iter()
+        .map(|part| part["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "looking", "found", "looking", "proposal", "text", "finished"
+        ]
+    );
+    assert_eq!(parts[1]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (
+            &parts[3]["name"],
+            parts[3]["song_ids"].as_array().unwrap().len()
+        ),
+        (&json!("Evening"), 1)
+    );
+    let lists: i64 = sqlx::query_scalar("SELECT count(*) FROM lists WHERE name='Evening'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(lists, 0);
+
+    // It can be read again, by the same account only.
+    let answer = format!("{ask}/{}", begun["answer_id"].as_str().unwrap());
+    assert_eq!(owner.get(&answer).await["parts"], json!(parts));
+    young.request(Method::GET, &answer, None, 404).await;
+    young.request(Method::DELETE, &answer, None, 404).await;
+
+    // The next question carries the conversation, and one that is stopped ends.
+    told.lock().unwrap().slow = true;
+    let mut more = json!({"question": "And now?", "conversation_id": begun["conversation_id"]});
+    let gone = young.request(Method::POST, ask, Some(&more), 409).await;
+    assert_eq!(gone["code"], "conversation_gone");
+    let begun = owner.request(Method::POST, ask, Some(&more), 202).await;
+    let busy = owner.request(Method::POST, ask, Some(&hello), 409).await;
+    assert_eq!(busy["code"], "assistant_busy");
+    let answer = format!("{ask}/{}", begun["answer_id"].as_str().unwrap());
+    owner.request(Method::DELETE, &answer, None, 204).await;
+    let end = event(&mut socket, "assistant").await;
+    assert_eq!(end["part"], json!({"kind": "stopped"}));
+    told.lock().unwrap().slow = false;
+    more["question"] = json!("Still there?");
+    owner.request(Method::POST, ask, Some(&more), 202).await;
+    while event(&mut socket, "assistant").await["part"]["kind"] != "finished" {}
+    {
+        let told = told.lock().unwrap();
+        let items = told.asked.last().unwrap().1["input"].as_array().unwrap();
+        let said: Vec<_> = items
+            .iter()
+            .filter(|item| item["role"] == "user")
+            .map(|item| item["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(said, ["Something calm, please", "And now?", "Still there?"]);
+    }
+
+    // The answer that was stopped is counted with what it did cost.
+    eventually("the cost of a stopped answer", async || {
+        sqlx::query_scalar::<_, bool>("SELECT micros=requests*3000 FROM ai_use")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+            .then_some(())
+    })
+    .await;
+
+    // Films from a description: own ones first, and none above the age limit.
+    for (title, library, age) in [
+        ("Der Fluss", "films", Some(7_i16)),
+        ("Dark House", "films", Some(17)),
+        ("Hidden", "other", Some(17)),
+    ] {
+        sqlx::query(
+            "INSERT INTO entities(library_id,entity_key,title,sort_title,display_title,search_terms,kind,year)
+             SELECT id,$1,$1,lower($1),$1,lower($1)||' a long way down the river','movie',2001
+             FROM libraries WHERE name=$2",
+        )
+        .bind(title)
+        .bind(library)
+        .execute(&db)
+        .await
+        .unwrap();
+        // The insert works it out from the ratings, and there are none.
+        sqlx::query("UPDATE entities SET min_age=$2 WHERE title=$1")
+            .bind(title)
+            .bind(age)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    let guess = |title: &str, year: i32| json!({"film": true, "title": title, "original_title": title, "year": year, "why": "It fits."});
+    told.lock().unwrap().says = Some(
+        json!({"titles": [guess("Unknown", 1990), guess("Hidden", 2001),
+            guess("Dark House", 2002), guess("Down the River", 2001), guess("Der Fluß", 1950)]})
+        .to_string(),
+    );
+    told.lock().unwrap().looks_up = false;
+    let titles = "/v1/assistant/titles";
+    let wanted = json!({"description": "the one with the long river"});
+    let named = async |api: &Api<'_>| -> Vec<(String, bool)> {
+        let found = api.request(Method::POST, titles, Some(&wanted), 200).await;
+        found["titles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| (one["title"].as_str().unwrap().into(), !one["id"].is_null()))
+            .collect()
+    };
+    let one = |title: &str, own| (title.to_owned(), own);
+    assert_eq!(
+        named(&young).await,
+        [
+            one("Der Fluss", true),
+            one("Unknown", false),
+            one("Der Fluß", false)
+        ]
+    );
+    assert_eq!(
+        named(&owner).await[..3],
+        [
+            one("Hidden", true),
+            one("Dark House", true),
+            one("Der Fluss", true)
+        ]
+    );
+    {
+        let told = told.lock().unwrap();
+        let body = &told.asked.last().unwrap().1;
+        assert_eq!(body["text"]["format"]["type"], "json_schema");
+        assert_eq!(
+            body["input"],
+            json!([{"role": "user", "content": wanted["description"]}])
+        );
+    }
+    // One that is no JSON is a failure, not an empty list.
+    told.lock().unwrap().says = Some("I cannot".into());
+    let failed = young
+        .request(Method::POST, titles, Some(&wanted), 409)
+        .await;
+    assert_eq!(failed["code"], "failed");
+
+    // Each feature has a switch of its own.
+    let off = settings(json!([{"name": "titles", "on": false, "model": "gpt-6-luna"}]));
+    let off = owner
+        .request(Method::PUT, "/v1/admin/ai", Some(&off), 200)
+        .await;
+    assert_eq!(
+        (&off["state"], &off["tasks"][1]["on"]),
+        (&json!("ready"), &json!(false))
+    );
+    let closed = young
+        .request(Method::POST, titles, Some(&wanted), 409)
+        .await;
+    assert_eq!(closed["code"], "off");
+    let own = young.get("/v1/account/ai").await;
+    assert_eq!(
+        (&own["state"], &own["tasks"]),
+        (&json!("ready"), &json!(["assistant"]))
+    );
     provider.abort();
 }

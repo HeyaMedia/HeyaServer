@@ -86,6 +86,7 @@ Each text frame contains one JSON object. Use its `type` field to select the mes
 | `queue` | — | Read the profile's queue section again. |
 | `profile` | `sections` and `edit_revision` say [what changed](profile.md#change-feed). Sent after `connected`, then after each change. While something plays, a change of progress and history alone comes at most every 10 seconds. | Use `GET /v1/profile/changes` with the last accepted `since` cursor. |
 | `players` | `players` lists the account's players: `id`, `name`, `this`, `item`, `position_ms`, `duration_ms`, `paused` and `volume`. | Replace the list. Advance the position of a playing entry locally. |
+| `assistant` | One part of an [answer](assistant.md): `answer_id`, `conversation_id`, `number` and `part`. Sent to the sign-in that asked |
 | `playback_ended` | `playback_id`, and `reason`: `stopped` by an administrator, `paused_too_long`, `expired`, or `revoked` because the sign-in or the right to play ended. Sent to the sign-in that plays, within about five seconds. Not sent when the client itself ends or replaces a playback. | Stop this playback. |
 | `command` | `command` names the action, with its value. | Apply it to this session's player. |
 | `changed` | `of` lists the addresses under `/v1/admin` that an administrator changed. Only administrators receive these messages. | Read an open page again when its address starts with one of these, or one of these starts with its address. |

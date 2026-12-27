@@ -153,7 +153,10 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminRevokeSession"
             | "adminAddServiceServer"
             | "adminChangeServiceServer"
-            | "adminRemoveServiceServer" => &["admin_required", "sign_in_required"],
+            | "adminRemoveServiceServer"
+            | "adminSetAi"
+            | "adminSetAiKey"
+            | "adminRemoveAiKey" => &["admin_required", "sign_in_required"],
             _ => &["admin_required"],
         },
     );

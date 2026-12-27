@@ -1,0 +1,64 @@
+# Assistant
+
+Heya can answer questions about the library of an account with an AI provider. An administrator turns it on, see [AI provider](admin.md#ai-provider).
+`GET /v1/account/ai` says whether the account can use it: `state` is `ready`, and `tasks` lists what the server can be asked for.
+
+What the provider gets is the question, and what the tools below return for it. Statistics, and what the account watched or played, are sent only with `may_use_history`.
+
+## Ask a question
+
+| Request | Behavior |
+| --- | --- |
+| `POST /v1/assistant/answers` | Takes `question`, at most 2,000 characters, and an optional `conversation_id`. Returns HTTP 202 with `answer_id` and `conversation_id` |
+| `GET /v1/assistant/answers/{id}` | Returns the parts so far |
+| `DELETE /v1/assistant/answers/{id}` | Stops the answer. Returns HTTP 204. No further request is made, and the one under way still costs money |
+
+The answer comes over the [event socket](subtitles-and-events.md#websocket-events) of the session that asked, in messages of the type `assistant`:
+
+```json
+{"type":"assistant","answer_id":"…","conversation_id":"…","number":2,"part":{"kind":"text","text":"Here are"}}
+```
+
+`number` begins at 1. A client that misses one reads the answer again.
+
+| `kind` | Meaning |
+| --- | --- |
+| `text` | `text` to add to what came before. Plain text without Markdown |
+| `looking` | It uses the tool `tool` now, such as `find_songs`. The tools are those of [AI apps](ai-apps.md) |
+| `found` | `items` with `kind` and `id`, the best first. `kind` is `song`, `album`, `artist`, `playlist`, `film`, `show`, `season` or `episode` |
+| `proposal` | A playlist that is not saved: `name`, `song_ids` in order, and `why` or null. The client saves it when the person wants it |
+| `finished`, `stopped` | The last part |
+| `failed` | The last part, with `code` |
+
+Heya checks every item against what a tool returned, so the model cannot show a title that it made up. Its text can still be wrong.
+
+The server keeps conversations in memory only, for one hour after the last part. Nothing of them is stored in the database. A restart forgets them.
+An account has one answer at a time.
+
+| Error | Meaning |
+| --- | --- |
+| `not_allowed` | An administrator has not allowed AI for the account |
+| `off_for_account` | The account turned AI off |
+| `off` | AI or this feature is off |
+| `no_key`, `key_refused`, `model_unknown` | The administrator has to look at the settings |
+| `limit_reached` | The money of the month is used |
+| `no_credit` | The provider wants to be paid first |
+| `waiting` | The provider asked to wait |
+| `unreachable`, `failed` | The provider did not answer, or not in a way that Heya understands |
+| `too_long` | The conversation is too long. Begin a new one |
+| `assistant_busy` | The answer before is not finished |
+| `conversation_gone` | The server has forgotten the conversation. Begin a new one |
+
+## Find a film or show from a description
+
+`POST /v1/assistant/titles` takes `description`, such as "the one where a man lives the same day again and again". It can take some seconds. Ending the request stops it.
+
+`titles` has at most eight entries with `kind` (`film` or `show`), `id`, `title`, `year` and `why`.
+Those that the account can open come first. A title without `id` is not in the libraries of the account.
+The list is empty when nothing fits. The errors are those above.
+
+Only the description is sent, and no list of the library. An account with an [age limit](admin.md#age-limit) gets only what the limit lets through.
+
+## Source
+
+`src/http/ai/`, and the tools in `src/http/tools/`.

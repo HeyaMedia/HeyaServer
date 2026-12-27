@@ -3,6 +3,7 @@
 use std::{sync::LazyLock, time::Duration};
 
 use reqwest::{Client, StatusCode, header};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use zeroize::Zeroizing;
@@ -36,8 +37,38 @@ pub(in crate::http) struct Question<'a> {
     /// All items of the conversation. The provider keeps none of it.
     pub(in crate::http) input: &'a [Value],
     pub(in crate::http) tools: &'a [Value],
+    /// The JSON schema that the text has to keep to.
+    pub(in crate::http) shape: Option<&'a Value>,
     /// The most tokens of the answer, with the thinking.
     pub(in crate::http) most: i64,
+}
+
+/// One text, answered with one value of a fixed shape.
+pub(super) struct Shaped<'a> {
+    pub(super) task: Task,
+    pub(super) instructions: &'a str,
+    pub(super) text: &'a str,
+    pub(super) shape: &'a Value,
+    pub(super) most: i64,
+}
+
+pub(super) async fn ask_shaped<T: DeserializeOwned>(
+    pool: &PgPool,
+    settings: &Settings,
+    shaped: Shaped<'_>,
+) -> Result<T, Trouble> {
+    let question = Question {
+        task: shaped.task,
+        instructions: shaped.instructions,
+        input: &[json!({"role": "user", "content": shaped.text})],
+        tools: &[],
+        shape: Some(shaped.shape),
+        most: shaped.most,
+    };
+    let mut answer = String::new();
+    ask(pool, settings, question, |text: &str| answer.push_str(text)).await?;
+    // It is no JSON when the model declined, or when it was cut off.
+    serde_json::from_str(&answer).map_err(|_| Trouble::Failed)
 }
 
 /// What the model said: items to send again with the next question.
@@ -48,8 +79,8 @@ pub(in crate::http) struct Reply {
     pub(in crate::http) cut: bool,
 }
 
-/// Ask, and hand on each piece of text as it comes. Dropping the future ends
-/// the request. What it can have cost at most then stays counted.
+/// Ask, and hand on each piece of text as it comes. When the future is dropped,
+/// the answer is read to its end without it: only that says what it cost.
 pub(in crate::http) async fn ask(
     pool: &PgPool,
     settings: &Settings,
@@ -71,6 +102,10 @@ pub(in crate::http) async fn ask(
         body["tools"] = question.tools.into();
         body["parallel_tool_calls"] = false.into();
     }
+    if let Some(shape) = question.shape {
+        body["text"] = json!({"format": {
+            "type": "json_schema", "name": "answer", "strict": true, "schema": shape}});
+    }
     let body = serde_json::to_vec(&body).map_err(|_| Trouble::Failed)?;
     if body.len() > MAX_REQUEST {
         return Err(Trouble::TooLong);
@@ -90,13 +125,22 @@ pub(in crate::http) async fn ask(
         .await
         .map_err(failed)?
         .ok_or(Trouble::LimitReached)?;
-    let (reply, tokens) = send(settings, body, &mut text).await;
-    if let Some(tokens) = tokens {
-        settle(pool, &counted, &model, tokens)
-            .await
-            .map_err(failed)?;
+    let (pieces, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (pool, settings) = (pool.clone(), settings.clone());
+    let work = tokio::spawn(async move {
+        let mut hand_on = |piece: &str| _ = pieces.send(piece.to_owned());
+        let (reply, tokens) = send(&settings, body, &mut hand_on).await;
+        if let Some(tokens) = tokens {
+            settle(&pool, &counted, &model, tokens)
+                .await
+                .map_err(failed)?;
+        }
+        reply
+    });
+    while let Some(piece) = heard.recv().await {
+        text(&piece);
     }
-    reply
+    work.await.unwrap_or(Err(Trouble::Failed))
 }
 
 /// The answer, and what it used. None when nobody knows.
@@ -244,10 +288,14 @@ impl Said {
             }
             "response.failed" | "error" => {
                 self.tokens = tokens(&event["response"]["usage"]);
-                let error = match &event["response"]["error"] {
-                    Value::Null => &event,
-                    error => error,
-                };
+                let error = [&event["response"]["error"], &event["error"]]
+                    .into_iter()
+                    .find(|error| error.is_object())
+                    .unwrap_or(&event);
+                // It did not begin with a request that it does not accept.
+                if error["type"] == "invalid_request_error" {
+                    self.tokens.get_or_insert_default();
+                }
                 let code = error["code"].as_str().unwrap_or_default();
                 tracing::warn!(code, "the AI provider broke off");
                 Some(Err(match code {
@@ -343,6 +391,23 @@ mod tests {
                 (175, 100, 5, 36)
             );
         }
+    }
+
+    #[test]
+    fn a_request_that_is_not_accepted_costs_nothing() {
+        let hear = |event: Value| {
+            let mut said = Said::default();
+            let end = said.hear(event, &mut |_: &str| {});
+            (end, said.tokens.map(|used| used.input))
+        };
+        let refused = json!({"type": "error", "error": {
+            "type": "invalid_request_error", "code": "invalid_function_parameters"}});
+        assert_eq!(hear(refused), (Some(Err(Trouble::Failed)), Some(0)));
+        // Of one that broke off nobody knows it.
+        let busy = json!({"type": "error", "code": "rate_limit_exceeded"});
+        assert_eq!(hear(busy), (Some(Err(Trouble::Waiting)), None));
+        let empty = json!({"type": "response.failed", "response": {"error": {"code": "insufficient_quota"}}});
+        assert_eq!(hear(empty), (Some(Err(Trouble::NoCredit)), None));
     }
 
     #[test]

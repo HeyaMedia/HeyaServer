@@ -55,7 +55,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/events/ws", get_with(open, |op| {
             op.id("liveEvents").tag("Library").security_requirement("session")
                 .summary("Open the authenticated WebSocket event stream")
-                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, podcasts, queue, profile, players, command, room, room_member, room_items, room_message, room_message_removed, room_invitation, room_invitation_gone, room_ended, playback_ended, state, told, changed, marks, or admin-only activity). A client can send look and tell. Refresh authorized resources on connect and resync, except those whose part of the marks is the same as before.")
+                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, podcasts, queue, profile, players, command, room, room_member, room_items, room_message, room_message_removed, room_invitation, room_invitation_gone, room_ended, playback_ended, assistant, state, told, changed, marks, or admin-only activity). A client can send look and tell. Refresh authorized resources on connect and resync, except those whose part of the marks is the same as before.")
                 .response::<101, ()>()
                 .response::<401, Json<Problem>>()
                 .response::<429, Json<Problem>>()
@@ -253,6 +253,11 @@ enum Event<'a> {
     Import {
         #[serde(flatten)]
         progress: crate::services::runs::Event,
+    },
+    /// A part of the answer to a question of this sign-in.
+    Assistant {
+        #[serde(flatten)]
+        event: crate::http::ai::Event,
     },
     /// A playback of this sign-in ended, and not because its client ended it.
     PlaybackEnded {
@@ -596,6 +601,7 @@ async fn serve(
     let mut signals = players::subscribe();
     let mut parties = rooms::subscribe();
     let mut imports = crate::services::runs::events();
+    let mut answers = crate::http::ai::events();
     let players = || Event::Players {
         view: players::view(session.user, session.id),
     };
@@ -652,6 +658,15 @@ async fn serve(
                 let sent = match progress {
                     Ok(progress) if progress.account == session.user =>
                         send(socket, Event::Import { progress }).await,
+                    _ => true,
+                };
+                if !sent { break; }
+            }
+            answer = answers.recv(), if state.scope.is_some() => {
+                // A client that misses a number reads the answer again.
+                let sent = match answer {
+                    Ok(event) if event.session == session.id =>
+                        send(socket, Event::Assistant { event }).await,
                     _ => true,
                 };
                 if !sent { break; }
