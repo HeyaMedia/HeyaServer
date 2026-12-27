@@ -13,8 +13,8 @@ x-heya: &heya
   environment:
     HEYA_DATABASE_URL: postgres://heya@db:5432/heya
     PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the file .env}
-    # Titles, texts and pictures come from here. The token is in .env. Without
-    # one, Heya uses the names, pictures and NFO files beside your media.
+    # Titles, texts and pictures come from here. It is open to everybody. Set
+    # "off" to use only the names, pictures and NFO files beside your media.
     HEYA_METADATA_URL: ${HEYA_METADATA_URL:-https://heya.media}
     HEYA_METADATA_TOKEN:
     # One container serves, works through the queue and runs the schedule.
