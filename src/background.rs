@@ -222,12 +222,9 @@ async fn load() -> Load {
 
 /// One step at a time, so that Heya finds how much the machine carries. The
 /// processor counts little: low priority gives way there by itself.
-fn next(width: usize, most: usize, playing: bool, load: Load) -> usize {
-    let least = LEAST.min(most);
-    if playing {
-        least
-    } else if load.disk > 50.0 || load.processor > 85.0 {
-        width.saturating_sub(1).max(least)
+fn next(width: usize, most: usize, load: Load) -> usize {
+    if load.disk > 50.0 || load.processor > 85.0 {
+        width.saturating_sub(1).max(LEAST.min(most))
     } else if load.disk < 40.0 && load.processor < 75.0 {
         (width + 1).min(most)
     } else {
@@ -235,20 +232,27 @@ fn next(width: usize, most: usize, playing: bool, load: Load) -> usize {
     }
 }
 
-/// Give way to playback and to a busy machine, and take the room back later.
-/// Another program that plays shows only in the load.
+/// Give way to playback, to a person who browses and to a busy machine, and take
+/// the room back later. Another program that plays shows only in the load.
+/// Low priority alone does not do for a page: the threads of one core share it.
 pub(crate) async fn adapt(pool: &PgPool) -> Result<()> {
     let mut timer = tokio::time::interval(Duration::from_secs(3));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut before = false;
+    let mut width = most();
     loop {
         timer.tick().await;
         // Without an answer it stays as it was.
         let playing = crate::http::playing(pool, false)
             .await
             .map_or(before, |players| players > 0);
-        let width = GATE.width.load(Ordering::Relaxed);
-        GATE.widen(next(width, most(), playing, load().await));
+        if playing || crate::http::browsing() {
+            GATE.widen(LEAST.min(most()));
+        } else {
+            // From where it was: the load says little while the work is held.
+            width = next(width, most(), load().await);
+            GATE.widen(width);
+        }
         if playing != before {
             tracing::info!(playing, "background work gives way to playback");
             before = playing;
@@ -282,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn the_width_follows_playback_and_the_disks() {
+    fn the_width_follows_the_disks() {
         let calm = Load {
             disk: 5.0,
             processor: 20.0,
@@ -291,18 +295,17 @@ mod tests {
             disk: 70.0,
             processor: 20.0,
         };
-        assert_eq!(next(12, 12, true, calm), LEAST);
-        assert_eq!(next(12, 12, false, busy), 11);
-        assert_eq!(next(LEAST, 12, false, busy), LEAST);
-        assert_eq!(next(4, 12, false, calm), 5);
-        assert_eq!(next(12, 12, false, calm), 12);
+        assert_eq!(next(12, 12, busy), 11);
+        assert_eq!(next(LEAST, 12, busy), LEAST);
+        assert_eq!(next(4, 12, calm), 5);
+        assert_eq!(next(12, 12, calm), 12);
         // Between the two limits it stays, so that it does not swing.
         let between = Load {
             disk: 45.0,
             processor: 20.0,
         };
-        assert_eq!(next(7, 12, false, between), 7);
-        assert_eq!(next(1, 1, true, calm), 1);
+        assert_eq!(next(7, 12, between), 7);
+        assert_eq!(next(1, 1, busy), 1);
     }
 
     #[test]

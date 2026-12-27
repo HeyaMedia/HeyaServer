@@ -199,16 +199,41 @@ const QUIET: Duration = Duration::from_millis(100);
 /// seconds, reading thousands of changes took eight times as long.
 const LONGEST_WAIT: Duration = Duration::from_millis(250);
 
+/// How long after a page a person is still about to open the next one.
+const BROWSING: Duration = Duration::from_secs(15);
+
+/// Whether a page is asked for, or was answered less than `quiet` ago.
+fn page_within(quiet: Duration) -> bool {
+    PAGES.load(Relaxed) > 0
+        || ANSWERED_PAGE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < quiet)
+}
+
+/// Whether somebody looks through the libraries now.
+pub(crate) fn browsing() -> bool {
+    page_within(BROWSING)
+}
+
+/// Whether a path is a page of a person: a view, a search, or a list of a
+/// Jellyfin app. Pictures, reports of players and checks are not.
+pub(super) fn is_page(path: &str) -> bool {
+    path.starts_with("/v1/browse")
+        || path.starts_with("/v1/search")
+        || path.rsplit('/').next().is_some_and(|last| {
+            !path.starts_with("/v1/")
+                && ["items", "latest", "resume", "nextup"]
+                    .iter()
+                    .any(|list| last.eq_ignore_ascii_case(list))
+        })
+}
+
 /// Background work calls this before it takes its next piece: people go first.
 pub(crate) async fn give_way() {
     let until = Instant::now() + LONGEST_WAIT;
     loop {
-        let busy = PAGES.load(Relaxed) > 0
-            || ANSWERED_PAGE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some_and(|at| at.elapsed() < QUIET);
-        if !busy || Instant::now() >= until {
+        if !page_within(QUIET) || Instant::now() >= until {
             return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -370,6 +395,30 @@ mod tests {
         give_way().await;
         let waited = started.elapsed();
         assert!(waited >= QUIET - Duration::from_millis(25), "{waited:?}");
+        assert!(browsing());
+    }
+
+    #[test]
+    fn a_page_is_what_a_person_opens() {
+        for path in [
+            "/v1/browse",
+            "/v1/search",
+            "/Users/1/Items/Latest",
+            "/items",
+            "/Shows/NextUp",
+        ] {
+            assert!(is_page(path), "{path}");
+        }
+        for path in [
+            "/v1/players/current",
+            "/v1/items/1/artwork/poster",
+            "/v1/admin/items",
+            "/Items/1/Images/Primary",
+            "/Sessions/Playing/Progress",
+            "/System/Info/Public",
+        ] {
+            assert!(!is_page(path), "{path}");
+        }
     }
 
     #[test]

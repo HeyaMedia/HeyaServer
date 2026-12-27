@@ -383,9 +383,10 @@ Background work runs at a lower priority than playback. This applies to the prog
 The server also limits how many of these programs run at once. The limit starts at the number of processor cores.
 
 - While somebody plays, two programs run.
+- For 15 seconds after somebody opened a view, a list or a search, two programs run. Pictures and the reports of players do not count.
 - While the disks or the processor are busy, the limit falls by one every three seconds, to two at least. When they are calm, it rises again. Only Linux reports this load. It includes other programs, so the server also gives way to them.
 
-A program that already runs continues.
+A program that already runs continues. After playback or a visit, the limit returns to what it was.
 
 ### Work windows
 

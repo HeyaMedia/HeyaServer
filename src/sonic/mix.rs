@@ -88,6 +88,21 @@ impl Peak {
     }
 }
 
+/// Read all of the sound that a program writes.
+fn peak(mut sound: impl std::io::Read) -> Option<Peak> {
+    let mut peak = Peak::default();
+    // About a second of music.
+    let mut bytes = vec![0; 256 << 10];
+    loop {
+        match sound.read(&mut bytes) {
+            Ok(0) => return Some(peak),
+            Ok(n) => peak.add(&bytes[..n])?,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
 /// The momentary loudness every 100 ms, which is each gating block of EBU R128.
 fn momentary(printed: &[u8]) -> Vec<f64> {
     String::from_utf8_lossy(printed)
@@ -193,26 +208,22 @@ pub(super) async fn measure(
         .kill_on_drop(true)
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
+    #[cfg(unix)]
+    let stdout = std::fs::File::from(stdout.into_owned_fd().ok()?);
+    #[cfg(windows)]
+    let stdout = std::fs::File::from(stdout.into_owned_handle().ok()?);
     // Ten lines a second: 32 MiB holds more than ten hours.
     let mut stderr = child.stderr.take()?.take(32 << 20);
     // Long works get longer than the ninety seconds of a song.
     let seconds = (duration_ms.unwrap_or_default().max(0) as u64 / 20_000).clamp(90, 600);
     timeout(Duration::from_secs(seconds), async {
         let mut log = Vec::new();
-        let sound = async {
-            let mut peak = Peak::default();
-            // About a second of music, a millisecond of work at a time.
-            let mut bytes = vec![0; 256 << 10];
-            loop {
-                match stdout.read(&mut bytes).await.ok()? {
-                    0 => return Some(peak),
-                    n => peak.add(&bytes[..n])?,
-                }
-            }
-        };
+        // All of the decoded song, so not on the threads that answer requests.
+        // It ends with the program, also when nobody waits for it any more.
+        let sound = crate::background::compute(move || peak(stdout));
         let (peak, err) = tokio::join!(sound, stderr.read_to_end(&mut log));
-        let peak = peak?;
+        let peak = peak.ok()??;
         err.ok()?;
         if stderr.limit() == 0 || !child.wait().await.ok()?.success() {
             return None;

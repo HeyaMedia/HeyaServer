@@ -55,7 +55,7 @@ mod sign_in;
 mod sonic;
 mod subsonic;
 mod traffic;
-pub(crate) use traffic::give_way;
+pub(crate) use traffic::{browsing, give_way};
 mod upcoming;
 mod web;
 
@@ -293,10 +293,8 @@ async fn access_log(request: Request, next: Next) -> Response {
     let path = request.extensions().get::<MatchedPath>().cloned();
     let private = request.uri().path().starts_with("/v1/");
     let waiting = traffic::Waiting::new();
-    let path_asked = request.uri().path();
-    let page = (method == axum::http::Method::GET
-        && (path_asked.starts_with("/v1/browse") || path_asked.starts_with("/v1/search")))
-    .then(traffic::Page::new);
+    let page = (method == axum::http::Method::GET && traffic::is_page(request.uri().path()))
+        .then(traffic::Page::new);
     let mut response = next.run(request).await;
     drop((waiting, page));
     // Give native clients a stable JSON error for invalid path, query and body extractors.
