@@ -21,6 +21,9 @@ use std::{
 };
 
 const PAUSE: Duration = Duration::from_secs(60);
+/// The rest after a run that left nothing. Each run reads every match, so an idle
+/// server does not do it each minute.
+const IDLE: Duration = Duration::from_secs(300);
 /// Between two runs while names are left.
 const REST: Duration = Duration::from_secs(40);
 /// Matching and tags can add evidence later.
@@ -842,7 +845,7 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
     let pause = if full || now.elapsed() > BUDGET {
         REST
     } else {
-        PAUSE
+        IDLE
     };
     state.next = Some(Instant::now() + pause);
     Ok(())

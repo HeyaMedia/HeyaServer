@@ -47,6 +47,9 @@ use std::{
 };
 
 const PAUSE: Duration = Duration::from_secs(60);
+/// The rest after a run that left nothing. Each run reads every match, so an idle
+/// server does not do it each minute.
+const IDLE: Duration = Duration::from_secs(300);
 /// Each pass reads every artist and album, so leave some time between two.
 const REST: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(60 * 60);
@@ -601,6 +604,10 @@ pub(super) async fn pass(
         state.next = Some(Instant::now() + PAUSE);
     }
     let spent = now.elapsed();
+    // Below the time of one check, none was cut off.
+    if !state.down && spent < BUDGET {
+        state.next = Some(Instant::now() + IDLE);
+    }
     if spent > Duration::from_millis(500) {
         tracing::info!(
             ms = spent.as_millis(),

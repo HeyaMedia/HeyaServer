@@ -49,6 +49,9 @@ const REASON: &str = "album_list_reason";
 /// Songs of an edition that say which album it is, when all are there.
 const WHOLE: usize = 5;
 const PAUSE: Duration = Duration::from_secs(60);
+/// The rest after a run that left nothing. Each run reads every match, so an idle
+/// server does not do it each minute.
+const IDLE: Duration = Duration::from_secs(300);
 const SOON: Duration = Duration::from_secs(5);
 /// The longest wait of a song or album that gives no answer.
 const LONGEST: Duration = Duration::from_secs(3_600);
@@ -1213,7 +1216,7 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
         }
         .await;
         let pause = match found {
-            Ok(true) => PAUSE,
+            Ok(true) => IDLE,
             Ok(false) => SOON,
             Err(error) => {
                 tracing::warn!(%error, "could not compare songs with their albums");
