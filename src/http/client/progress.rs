@@ -147,7 +147,7 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
             CASE WHEN NOT m.done AND m.ms>=",resume_floor!("m.duration")," THEN m.ms ELSE 0 END AS position
         FROM (SELECT * FROM episode_summary UNION ALL SELECT * FROM fresh) g
         JOIN entities i ON i.id=g.next_id
-        -- Not from `members` or `episodes_seen`: that compares every show with every episode.
+        -- Not from `show_places`: that compares every show with every episode.
         CROSS JOIN LATERAL (
             SELECT ts.season_number AS season,te.episode_number AS number,i.duration_ms AS duration,
                    coalesce(p.finished,false) AS done,coalesce(p.position,0) AS ms

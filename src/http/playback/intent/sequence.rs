@@ -215,6 +215,8 @@ pub(super) async fn select(
             crate::rights::age_open!("e", "$1"),
             "), ",
             include_str!("../../client/episode_progress.sql"),
+            ", ",
+            include_str!("../../client/episode_order.sql"),
             ", linked AS MATERIALIZED (
              SELECT m.root,m.id,m.season,m.number,f.file_id,f.library_id,f.playable
              FROM ordered_members m

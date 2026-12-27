@@ -979,6 +979,8 @@ async fn video_neighbors(pool: &PgPool, account: Uuid, item: &mut Item) -> sqlx:
             WHERE a.account_id=$1 AND s.id=$2 AND s.kind='season' AND s.available AND r.kind='series'
          ), ",
         include_str!("client/episode_progress.sql"),
+        ", ",
+        include_str!("client/episode_order.sql"),
         " SELECT (SELECT id FROM ordered_members WHERE following=$3), following FROM ordered_members WHERE id=$3"
     ))
     .bind(account).bind(item.parent_id).bind(item.id).fetch_optional(pool).await?;

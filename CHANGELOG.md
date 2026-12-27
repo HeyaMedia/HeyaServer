@@ -12,6 +12,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Changed
 
 - The upcoming episodes find the shows that the account began from its watched seasons, not from every episode.
+- The cards of shows read only the season that holds the next episode, and count the others from what is kept.
 
 ## 0.1.14 - 2026-12-27
 
