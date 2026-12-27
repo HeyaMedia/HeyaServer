@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.23 (2026-12-27)
+
 ### Added
 
 - Play on a Chromecast: the queue, movies and episodes, with pause, seek, volume, next and previous. The server steers the device, so it plays on when you close the app. The app has to find the device first and needs a version that can do that.
