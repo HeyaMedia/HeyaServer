@@ -1,28 +1,28 @@
 //! Ask for the MusicBrainz series of the albums, such as all volumes of a
 //! compilation. `library::music_collections` keeps those that the library has
 //! enough of.
-use super::work::ACTIVE_LIBRARIES;
+use super::{checks, work::ACTIVE_LIBRARIES};
 use crate::library::music_collections::{Sourced, Volume, save_sourced};
 use anyhow::Result;
 use heya_metadata_client::{Client, Uuid};
 use sqlx::PgPool;
 use std::{
     collections::{HashMap, HashSet},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+const JOB: &str = "album_series:1";
 /// Records in one request, and the pause between two.
 const BATCH: usize = 500;
 const PAUSE: Duration = Duration::from_secs(1);
 /// How long after a round the albums are looked through for new records.
 const REST: Duration = Duration::from_secs(3600);
-/// A new volume can come out at any time. A restart asks again too.
+/// A new volume can come out at any time.
 const AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub(crate) async fn run(pool: &PgPool, client: &Client) {
-    let mut asked: HashMap<Uuid, Instant> = HashMap::new();
     loop {
-        match round(pool, client, &mut asked).await {
+        match round(pool, client).await {
             Ok(0) => {}
             Ok(changed) => tracing::info!(changed, "series of albums from MusicBrainz"),
             // The service can be busy, or older than this request.
@@ -32,14 +32,9 @@ pub(crate) async fn run(pool: &PgPool, client: &Client) {
     }
 }
 
-/// Ask for all records that were not asked for lately, those of the series that
-/// the names have found first. Gives how many series
-/// changed.
-async fn round(
-    pool: &PgPool,
-    client: &Client,
-    asked: &mut HashMap<Uuid, Instant>,
-) -> Result<usize> {
+/// Ask for the records of all albums that were not asked for lately, those of the
+/// series that the names have found first. Gives how many series changed.
+async fn round(pool: &PgPool, client: &Client) -> Result<usize> {
     let rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT e.id,d.value FROM {ACTIVE_LIBRARIES}
          JOIN entities e ON e.library_id=l.id AND e.kind='album' AND e.available
@@ -50,24 +45,47 @@ async fn round(
     .fetch_all(pool)
     .await?;
     let mut albums: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-    let mut due = Vec::new();
+    let mut records: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
     for (album, value) in rows {
         let Some(record) = super::tag_mbid(&value) else {
             continue;
         };
-        let holders = albums.entry(record).or_default();
-        if holders.is_empty() && asked.get(&record).is_none_or(|at| at.elapsed() >= AGE) {
-            due.push(record);
+        if records.last().is_none_or(|(last, _)| *last != album) {
+            records.push((album, Vec::new()));
         }
-        if !holders.contains(&album) {
-            holders.push(album);
+        if let Some((_, own)) = records.last_mut()
+            && !own.contains(&record)
+        {
+            own.push(record);
+            albums.entry(record).or_default().push(album);
         }
     }
+    // An album is due again when its records are others.
+    let known = checks::load(pool, JOB).await?;
+    let state = |own: &[Uuid]| {
+        let mut own = own.to_vec();
+        own.sort_unstable();
+        checks::stamp(own).to_string()
+    };
+    records.retain(|(album, own)| known.get(album).is_none_or(|(kept, _)| *kept != state(own)));
+    drop(known);
     let mut changed = 0;
     // One series comes with each of its albums, always the same.
     let mut done = HashSet::new();
-    for batch in due.chunks(BATCH) {
-        let request = client.album_series(batch.to_vec());
+    let mut due = records.as_slice();
+    while !due.is_empty() {
+        let mut batch: Vec<Uuid> = Vec::new();
+        let mut taken = 0;
+        for (_, own) in due {
+            if taken > 0 && batch.len() + own.len() > BATCH {
+                break;
+            }
+            batch.extend(own.iter().take(BATCH));
+            taken += 1;
+        }
+        let (now, later) = due.split_at(taken);
+        due = later;
+        let request = client.album_series(batch);
         for series in tokio::time::timeout(Duration::from_secs(30), request).await?? {
             if !done.insert(series.id) {
                 continue;
@@ -86,8 +104,8 @@ async fn round(
             };
             changed += usize::from(save_sourced(pool, sourced).await?);
         }
-        let now = Instant::now();
-        asked.extend(batch.iter().map(|record| (*record, now)));
+        let asked: Vec<_> = now.iter().map(|(id, own)| (*id, state(own))).collect();
+        checks::save(pool, JOB, &asked, AGE).await?;
         tokio::time::sleep(PAUSE).await;
     }
     Ok(changed)

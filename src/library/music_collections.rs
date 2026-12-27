@@ -180,7 +180,7 @@ async fn refresh(conn: &mut PgConnection, artists: &[Uuid]) -> sqlx::Result<bool
     .fetch_all(&mut *conn)
     .await?;
     for id in known {
-        let places = sourced::merge(sourced::frame(conn, id).await?, &[]);
+        let places = sourced::merge(sourced::frame(conn, id).await?, &[], &HashMap::new());
         write(conn, id, &places).await?;
         kept.push(id);
     }
@@ -219,7 +219,8 @@ async fn save(
     .fetch_one(&mut *conn)
     .await?;
     if sourced {
-        let places = sourced::merge(sourced::frame(conn, id).await?, &series.places);
+        let titles = sourced::titles(conn, &series.places).await?;
+        let places = sourced::merge(sourced::frame(conn, id).await?, &series.places, &titles);
         write(conn, id, &places).await?;
     } else {
         write(conn, id, &series.places).await?;

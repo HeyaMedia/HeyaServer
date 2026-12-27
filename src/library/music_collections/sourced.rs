@@ -78,7 +78,13 @@ pub(super) async fn frame(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Vec
 
 /// Put the volumes that were found by name into the places of the source. The
 /// number in a title counts more than the record that an album was matched to.
-pub(super) fn merge(mut places: Vec<Place>, named: &[Place]) -> Vec<Place> {
+///
+/// An album without a number belongs to the special edition of its title.
+pub(super) fn merge(
+    mut places: Vec<Place>,
+    named: &[Place],
+    titles: &HashMap<Uuid, String>,
+) -> Vec<Place> {
     let by_number: HashSet<Uuid> = named
         .iter()
         .filter(|place| !place.special)
@@ -96,9 +102,18 @@ pub(super) fn merge(mut places: Vec<Place>, named: &[Place]) -> Vec<Place> {
         if volume.albums.is_empty() {
             continue;
         }
-        let same = places
-            .iter_mut()
-            .find(|place| !volume.special && !place.special && place.position == volume.position);
+        let folded = volume
+            .albums
+            .iter()
+            .find_map(|album| titles.get(album))
+            .map(|title| names::fold(title));
+        let same = places.iter_mut().find(|place| {
+            if volume.special {
+                let title = place.title.as_deref().map(names::fold);
+                return place.special && title.is_some() && title == folded;
+            }
+            !place.special && place.position == volume.position
+        });
         match same {
             Some(place) => place.albums.append(&mut volume.albums),
             None => {
@@ -118,6 +133,22 @@ pub(super) fn merge(mut places: Vec<Place>, named: &[Place]) -> Vec<Place> {
         place.albums.sort_unstable();
     }
     places
+}
+
+/// The titles of the albums in these places.
+pub(super) async fn titles(
+    conn: &mut PgConnection,
+    places: &[Place],
+) -> sqlx::Result<HashMap<Uuid, String>> {
+    let albums: Vec<Uuid> = places
+        .iter()
+        .flat_map(|place| place.albums.iter().copied())
+        .collect();
+    let titles = sqlx::query_as("SELECT id,display_title FROM entities WHERE id=ANY($1)")
+        .bind(albums)
+        .fetch_all(conn)
+        .await?;
+    Ok(titles.into_iter().collect())
 }
 
 /// Keep a series of a source, when the library has enough of it. One that the
@@ -172,15 +203,7 @@ pub(crate) async fn save(pool: &PgPool, series: Sourced) -> sqlx::Result<bool> {
     // What only the names tell of. In a place that the source gave earlier, an
     // album stays for the number in its title, not for a record it once had.
     let mut named: Vec<Place> = kept_places(&mut tx, id).await?;
-    let titles: HashMap<Uuid, String> = sqlx::query_as(
-        "SELECT b.id,b.display_title FROM music_collection_albums a JOIN entities b ON b.id=a.album_id
-         WHERE a.collection_id=$1",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?
-    .into_iter()
-    .collect();
+    let titles = titles(&mut tx, &named).await?;
     for place in named.iter_mut().filter(|place| place.record.is_some()) {
         let position = place.position;
         place.albums.retain(|album| {
@@ -188,7 +211,7 @@ pub(crate) async fn save(pool: &PgPool, series: Sourced) -> sqlx::Result<bool> {
             position.is_some() && title.map(|(_, number)| number) == position
         });
     }
-    let places = merge(places, &named);
+    let places = merge(places, &named, &titles);
     let changed = write(&mut tx, id, &places).await?;
     // One artist for all of them is the artist of the series. A name for
     // several artists is none.
@@ -274,7 +297,14 @@ mod tests {
             ]
         );
         // Album 1 says that it is the second. The third is new to the source.
-        let all = merge(source, &[named(2, &[1, 2]), named(3, &[3]), named(5, &[5])]);
+        let best = Place {
+            special: true,
+            albums: vec![album(8)],
+            ..Place::default()
+        };
+        let titles = HashMap::from([(album(8), "Best Of: Night Trains".to_owned())]);
+        let named = [named(2, &[1, 2]), named(3, &[3]), named(5, &[5]), best];
+        let all = merge(source, &named, &titles);
         assert_eq!(
             shown(&all),
             [
@@ -283,7 +313,7 @@ mod tests {
                 (Some("Vol. 3"), vec![3]),
                 (Some("Vol. 4"), vec![]),
                 (Some("Vol. 5"), vec![5]),
-                (None, vec![9])
+                (None, vec![8, 9])
             ]
         );
     }
