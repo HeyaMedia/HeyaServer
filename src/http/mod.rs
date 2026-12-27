@@ -149,14 +149,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(ai::routes())
         .merge(mcp::routes())
         .layer(middleware::from_fn(|request: Request, next: Next| {
-            // An answer to the clean-up looks for each file once more, which takes
-            // longer than other changes on a slow share. A link of a list talks
-            // to another service, one request at a time.
-            let path = request.uri().path();
-            let slow = path.starts_with("/v1/admin/clean-up/questions/")
-                || (path.starts_with("/v1/lists/") && path.contains("/link/"));
-            let limit = Duration::from_secs(if slow { 55 } else { 10 });
-            limit_changes(limit, request, next)
+            limit_changes(Duration::from_secs(10), request, next)
         }))
         .merge(playback::routes())
         .finish_api_with(&mut spec, |mut api| {
@@ -258,13 +251,36 @@ fn description(spec: &OpenApi) -> axum::routing::MethodRouter {
     })
 }
 
+/// How long a change may take whose work cannot go on in the background.
+fn patience(path: &str) -> Option<Duration> {
+    // A model can think or paint for a minute, and what it did is paid by then.
+    // This is longer than the provider may take, so that the person reads its reason.
+    if path.starts_with("/v1/assistant/")
+        || path == "/v1/admin/ai/test"
+        || (path.starts_with("/v1/playlists/") && path.ends_with("/cover/suggestion"))
+    {
+        return Some(Duration::from_secs(330));
+    }
+    // An answer to the clean-up looks for each file once more, which takes long
+    // on a slow share. A link of a list talks to another service, one request at
+    // a time. A file from outside the home travels for a while.
+    let slow = path.starts_with("/v1/admin/clean-up/questions/")
+        || (path.starts_with("/v1/lists/") && path.contains("/link/"))
+        || path == "/v1/services/file/runs"
+        || (path.starts_with("/v1/playlists/") && path.ends_with("/cover"))
+        || (path.starts_with("/v1/admin/metadata/") && path.ends_with("/upload"));
+    slow.then_some(Duration::from_secs(55))
+}
+
 /// Loading data has no time limit: the log names slow queries, and a late answer
 /// is better than none. Only requests that change something are cut off.
 async fn limit_changes(limit: Duration, request: Request, next: Next) -> Response {
-    let reads = request.method().is_safe() || request.uri().path() == "/v1/browse/resolve";
+    let path = request.uri().path();
+    let reads = request.method().is_safe() || path == "/v1/browse/resolve";
     if reads {
         return next.run(request).await;
     }
+    let limit = patience(path).map_or(limit, |more| more.max(limit));
     // These can change the music credits or what they count.
     let edits = [
         "/v1/admin/metadata/",
@@ -393,6 +409,42 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
             "method_not_allowed"
         );
+    }
+
+    #[tokio::test]
+    async fn only_changes_that_need_it_may_take_long() {
+        for (path, seconds) in [
+            ("/v1/assistant/answers", 330),
+            ("/v1/assistant/titles", 330),
+            ("/v1/assistant/tonight", 330),
+            ("/v1/assistant/people", 330),
+            ("/v1/assistant/recaps", 330),
+            ("/v1/assistant/breaks", 330),
+            ("/v1/admin/ai/test", 330),
+            ("/v1/playlists/playlist-1/cover/suggestion", 330),
+            ("/v1/playlists/playlist-1/cover", 55),
+            ("/v1/services/file/runs", 55),
+            ("/v1/admin/metadata/1/artwork/poster/upload", 55),
+            ("/v1/admin/clean-up/questions/1", 55),
+            ("/v1/lists/1/link/write", 55),
+        ] {
+            let wanted = Some(Duration::from_secs(seconds));
+            assert_eq!(patience(path), wanted, "{path}");
+        }
+        let slow = || async { tokio::time::sleep(Duration::from_millis(60)).await };
+        let app = Router::new().fallback(slow).layer(middleware::from_fn(
+            |request: Request<Body>, next: Next| {
+                limit_changes(Duration::from_millis(5), request, next)
+            },
+        ));
+        for (path, wanted) in [
+            ("/v1/assistant/breaks", 200),
+            ("/v1/account/radio-host", 408),
+        ] {
+            let request = Request::post(path).body(Body::empty()).unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), wanted, "{path}");
+        }
     }
 
     #[tokio::test]
