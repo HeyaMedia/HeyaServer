@@ -644,6 +644,7 @@ async fn run(pg: Postgres, count: i64) {
     membership(&db, &service, &viewer, &tracks).await;
     unheard(&db, &viewer, visible, &tracks).await;
     collection(&db, &viewer, &outsider, &tracks).await;
+    one_song_once(&db, &viewer, visible, &tracks).await;
     distractors(&db, visible, count).await;
     let radio = queue(&viewer, "radio", Some(seed.item)).await;
     assert!(radio.contains(&nearest.item) && radio.contains(&tracks["next"].item));
@@ -844,6 +845,116 @@ async fn collection(
     ask(viewer, json!({}), json!(501), 400).await;
     ask(viewer, json!({"id":Uuid::now_v7()}), Value::Null, 404).await;
     ask(outsider, json!({}), Value::Null, 404).await;
+}
+
+/// A compilation has a copy of one song and another mix of a second. A radio
+/// plays each song once, whatever album it is on.
+async fn one_song_once(
+    db: &PgPool,
+    viewer: &Api<'_>,
+    library: Uuid,
+    tracks: &BTreeMap<&'static str, Track>,
+) {
+    let nobody = item(db, "Various Artists", "artist", library, None).await;
+    let album = item(db, "Compilation", "album", library, Some(nobody)).await;
+    let mut added = Vec::new();
+    for (key, title, performer, phase) in [
+        ("copy of next", "Next", Some("c"), 0.2),
+        ("mix of nearest", "nearest (Extended Mix)", Some("b"), 0.011),
+        // Its title is all that is known.
+        ("no performer", "Nearest - Radio Edit", None, 0.012),
+        // Somebody else's song of the same name.
+        ("cover", "Next (Live)", Some("somebody else"), 0.21),
+    ] {
+        let song = item(db, key, "track", library, Some(album)).await;
+        sqlx::query("UPDATE entities SET title=$2,duration_ms=240000 WHERE id=$1")
+            .bind(song)
+            .bind(title)
+            .execute(db)
+            .await
+            .unwrap();
+        let file: Uuid = sqlx::query_scalar(
+            "WITH inserted AS (
+                INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,duration_ms,probed_at,inspection_pending,library_id)
+                SELECT gen_random_uuid(),id,$2||'.flac','primary',1,now(),$2,240000,now(),false,library_id FROM library_paths WHERE library_id=$1 RETURNING id
+            ), stream AS (INSERT INTO file_streams(file_id,kind,codec) SELECT id,'audio','flac' FROM inserted)
+            SELECT id FROM inserted",
+        )
+        .bind(library)
+        .bind(key)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO entity_files(entity_id,file_id,part_number,library_id) VALUES($1,$2,1,$3)",
+        )
+        .bind(song)
+        .bind(file)
+        .bind(library)
+        .execute(db)
+        .await
+        .unwrap();
+        publish(db, file, phase, 0.07).await;
+        if let Some(name) = performer {
+            sqlx::query(
+                "INSERT INTO music_person_credits(entity_id,n,album_id,library_id,role,name,folded)
+                 VALUES($1,1,$2,$3,'performer',$4,$4)",
+            )
+            .bind(song)
+            .bind(album)
+            .bind(library)
+            .bind(name)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        added.push((song, file));
+    }
+    // The own album has only an excerpt of this one.
+    let next = tracks["next"].item;
+    let length = async |ms: Option<i64>| {
+        sqlx::query("UPDATE entities SET duration_ms=$2 WHERE id=$1")
+            .bind(next)
+            .bind(ms)
+            .execute(db)
+            .await
+            .unwrap();
+    };
+    length(Some(30_000)).await;
+    let [copy, mix, unknown, cover] = [0, 1, 2, 3].map(|n: usize| added[n].0);
+    let nearest = tracks["nearest"].item;
+    let radio = queue(viewer, "radio", Some(tracks["seed"].item)).await;
+    let count = |of: &[Uuid]| radio.iter().filter(|id| of.contains(id)).count();
+    assert_eq!(
+        count(&[nearest, mix, unknown]),
+        1,
+        "one song in three mixes"
+    );
+    assert!(
+        radio.contains(&copy) && !radio.contains(&next),
+        "the whole song"
+    );
+    assert!(radio.contains(&cover), "a cover is another song");
+    // The seed itself does not come back from another album either.
+    let radio = queue(viewer, "radio", Some(mix)).await;
+    assert!(!radio.is_empty() && !radio.contains(&nearest) && !radio.contains(&unknown));
+
+    length(None).await;
+    for (song, file) in added {
+        for (sql, id) in [
+            ("DELETE FROM entities WHERE id=$1", song),
+            ("DELETE FROM library_files WHERE id=$1", file),
+        ] {
+            sqlx::query(sql).bind(id).execute(db).await.unwrap();
+        }
+    }
+    for id in [album, nobody] {
+        sqlx::query("DELETE FROM entities WHERE id=$1")
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap();
+    }
 }
 
 /// Songs whose artist has no analysis at all, and the queues of a label.

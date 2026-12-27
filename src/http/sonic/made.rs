@@ -23,6 +23,7 @@ use uuid::Uuid;
 use super::{
     ApiError, VERSION, lists, mixes,
     reasons::{Heard, Reason},
+    same_song::nobody,
     search, snapshot,
 };
 use crate::http::say::{Say, SayValue};
@@ -562,7 +563,6 @@ struct Row {
     album: Uuid,
     artist: Uuid,
     artist_name: String,
-    title: String,
     year: Option<i32>,
     added_days: f32,
     plays: i32,
@@ -642,59 +642,30 @@ fn genre_key(name: &str) -> String {
         .join(" ")
 }
 
-/// Titles of the same song on another release compare equal.
-fn title_key(title: &str) -> String {
-    const VARIANT: [&str; 12] = [
-        "remaster",
-        "version",
-        "edit",
-        "mix",
-        "live",
-        "mono",
-        "stereo",
-        "anniversary",
-        "deluxe",
-        "feat",
-        "ft.",
-        "bonus",
-    ];
-    let lower = title.to_lowercase();
-    let mut kept = String::new();
-    let mut rest = lower.as_str();
-    while let Some(open) = rest.find(['(', '[']) {
-        let close = rest[open..]
-            .find([')', ']'])
-            .map_or(rest.len(), |at| open + at + 1);
-        kept.push_str(&rest[..open]);
-        if !VARIANT.iter().any(|word| rest[open..close].contains(word)) {
-            kept.push_str(&rest[open..close]);
-        }
-        rest = &rest[close..];
-    }
-    kept.push_str(rest);
-    if let Some((name, suffix)) = kept.rsplit_once(" - ")
-        && VARIANT.iter().any(|word| suffix.contains(word))
-    {
-        kept = name.to_owned();
-    }
-    kept.chars().filter(|c| c.is_alphanumeric()).collect()
-}
-
 async fn load(
     conn: &mut PgConnection,
     user: Uuid,
     libraries: &[Uuid],
 ) -> Result<Library, ApiError> {
     let rows: Vec<Row> = sqlx::query_as(concat!(
-        "WITH reaction AS MATERIALIZED (
+        "WITH nobody AS MATERIALIZED (
+             SELECT r.id FROM entities r WHERE r.library_id = ANY($2) AND r.kind = 'artist' AND ",
+        nobody!("r", "NULL::text"),
+        "
+         ), reaction AS MATERIALIZED (
              SELECT li.entity_id AS id, bool_or(l.type = 'loved') AS loved,
                     bool_or(l.type = 'liked') AS liked, bool_or(l.type = 'disliked') AS disliked
              FROM lists l JOIN list_items li ON li.list_id = l.id
              WHERE l.account_id = $1 AND l.type IN ('loved', 'liked', 'disliked')
              GROUP BY li.entity_id
          )
-         SELECT i.id, a.id AS album, r.id AS artist, r.display_title AS artist_name,
-                i.display_title AS title, coalesce(i.year, a.year)::int4 AS year,
+         SELECT i.id, a.id AS album,
+                -- The songs of a compilation belong to who performs them, and
+                -- else to nobody.
+                CASE WHEN va.id IS NULL THEN r.id ELSE coalesce(own.id, i.id) END AS artist,
+                CASE WHEN va.id IS NULL THEN r.display_title
+                     ELSE coalesce(own.name, r.display_title) END AS artist_name,
+                coalesce(i.year, a.year)::int4 AS year,
                 (extract(epoch FROM now() - a.added_at) / 86400)::real AS added_days,
                 coalesce(p.play_count, 0)::int4 AS plays,
                 CASE WHEN p.last_played_at IS NOT NULL THEN
@@ -708,6 +679,14 @@ async fn load(
          FROM entities i
          JOIN entities a ON a.id = i.parent_id AND a.available AND a.kind = 'album'
          JOIN entities r ON r.id = a.parent_id AND r.available AND r.kind = 'artist'
+         LEFT JOIN nobody va ON va.id = r.id
+         LEFT JOIN LATERAL (
+             SELECT e.id, e.display_title AS name FROM music_person_credits c
+             JOIN entities e ON e.id = c.artist_id AND e.kind = 'artist'
+             WHERE va.id IS NOT NULL AND c.entity_id = i.id AND c.role = 'performer'
+               AND c.folded NOT IN ('various artists', 'various', '[unknown]')
+             ORDER BY c.n LIMIT 1
+         ) own ON true
          LEFT JOIN entity_progress p ON p.account_id = $1 AND p.entity_id = i.id
              AND p.position_unit = 'ms'
          LEFT JOIN reaction x ON x.id = i.id
@@ -1582,7 +1561,6 @@ async fn build(
     let mut made: Vec<Made> = kept;
     for draft in drafts {
         let mut recordings = mixes::Recordings::default();
-        let mut titles = HashSet::new();
         let mut artists = HashMap::<Uuid, usize>::new();
         let mut albums = HashMap::<Uuid, usize>::new();
         let mut songs = Vec::new();
@@ -1599,7 +1577,6 @@ async fn build(
             let on_album = albums.entry(row.album).or_default();
             if *by_artist >= draft.per_artist
                 || (*on_album >= 4 && draft.kind != MixKind::Artist)
-                || !titles.insert((track.artist, title_key(&row.title)))
                 || !recordings.reserve(track)
             {
                 continue;
@@ -1667,16 +1644,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn releases_of_one_song_share_a_title() {
-        let key = title_key("Teardrop");
-        for title in [
-            "Teardrop (Remastered 2019)",
-            "Teardrop - Radio Edit",
-            "Teardrop [Live]",
-        ] {
-            assert_eq!(title_key(title), key);
-        }
-        assert_ne!(title_key("Suite (Part 1)"), title_key("Suite (Part 2)"));
+    fn spellings_of_one_genre_share_a_key() {
         assert_eq!(genre_key("Drum & Bass"), genre_key("drum-n-bass"));
     }
 

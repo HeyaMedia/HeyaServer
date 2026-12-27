@@ -10,6 +10,7 @@ use super::{
     ApiError, VERSION,
     made::{self, Made, MixKind},
     reasons::{self, Heard, Reason},
+    same_song::{Song, Songs, nobody, performers},
     search,
 };
 use crate::http::say::Say;
@@ -107,7 +108,18 @@ enum CoverRole {
 pub(super) struct Track {
     pub(super) id: Uuid,
     pub(super) album: Uuid,
+    /// The main performer. On a compilation that is not the artist of the
+    /// album, and a song whose performer is not known is by nobody else.
     pub(super) artist: Uuid,
+    title: String,
+    performers: Vec<String>,
+    /// Filled from the two above once, for all comparisons.
+    #[sqlx(skip)]
+    pub(super) song: Song,
+    /// On an album of its performer, not on a compilation.
+    own_album: bool,
+    lossless: bool,
+    duration_ms: i64,
     pub(super) file_id: Uuid,
     stamp: String,
     recording: Option<String>,
@@ -121,7 +133,21 @@ pub(super) struct Track {
     backed: bool,
 }
 
+/// Copies of one mix whose lengths differ by less are both whole.
+const EXCERPT_MS: i64 = 10_000;
+
 impl Track {
+    /// Whether this copy of a song is the better one: the whole song before an
+    /// excerpt of a continuous mix, then the better file, then the album of
+    /// the performer.
+    fn better_than(&self, other: &Self) -> bool {
+        let longer = self.duration_ms - other.duration_ms;
+        if longer.abs() > EXCERPT_MS && self.duration_ms > 0 && other.duration_ms > 0 {
+            return longer > 0;
+        }
+        (self.lossless, self.own_album) > (other.lossless, other.own_album)
+    }
+
     fn positive(&self) -> bool {
         self.loved || self.liked || self.backed
     }
@@ -153,9 +179,11 @@ macro_rules! tracks_with {
     ($candidates:expr, $version:literal) => {
         concat!($candidates, "
      SELECT i.id, a.id AS album,
-        CASE WHEN artist.value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-             AND artist.value <> '00000000-0000-0000-0000-000000000000'
-             THEN artist.value::uuid ELSE r.id END AS artist,
+        CASE WHEN by.own_album THEN owner.id
+             ELSE coalesce(first.mbid, first.artist_id, md5(first.folded)::uuid, i.id) END AS artist,
+        i.title, coalesce(by.names, CASE WHEN by.own_album THEN ARRAY[r.title] END, '{}') AS performers,
+        by.own_album, coalesce(i.lossless, false) AS lossless,
+        coalesce(i.duration_ms, 0) AS duration_ms,
         active.file_id, active.stamp,
         nullif(lower(recording.value), '00000000-0000-0000-0000-000000000000') AS recording,
         sha256(nullif(sp.fingerprint, ''::bytea)) AS fingerprint,
@@ -177,6 +205,27 @@ macro_rules! tracks_with {
          AND key = 'musicbrainz' ORDER BY ordinal DESC LIMIT 1) artist ON true
      LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id = i.id
          AND key = 'musicbrainz' ORDER BY ordinal DESC LIMIT 1) recording ON true
+     CROSS JOIN LATERAL (SELECT
+         CASE WHEN artist.value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+              AND artist.value <> '00000000-0000-0000-0000-000000000000'
+              THEN artist.value::uuid ELSE r.id END AS id) owner
+     -- Who performs it, the main one first. An ID of the credit, or of the
+     -- artist that it links to, is the same on every album.
+     LEFT JOIN LATERAL (
+         SELECT c.folded, c.artist_id, coalesce(c.mbid, (
+             SELECT d.value::uuid FROM entities_details d
+             WHERE d.entity_id = c.artist_id AND d.key = 'musicbrainz'
+               AND d.value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+             ORDER BY d.ordinal DESC LIMIT 1)) AS mbid
+         FROM music_person_credits c WHERE c.entity_id = i.id AND c.role = 'performer'
+           AND c.folded NOT IN ('various artists', 'various', '[unknown]')
+         ORDER BY c.n LIMIT 1
+     ) first ON true
+     CROSS JOIN LATERAL (SELECT ", performers!("i.id"), " AS names) named
+     -- An album of somebody who mixed the songs of others is a compilation too.
+     CROSS JOIN LATERAL (SELECT named.names, NOT ", nobody!("r", "artist.value"), "
+         AND (named.names IS NULL OR lower(btrim(r.title)) = ANY(named.names)
+              OR first.artist_id = r.id OR first.mbid = owner.id) AS own_album) by
      LEFT JOIN entity_progress p ON p.account_id = $1 AND p.entity_id = i.id AND p.position_unit = 'ms'
      CROSS JOIN LATERAL (
          SELECT f.id AS file_id, f.content_stamp AS stamp FROM entity_files s
@@ -200,6 +249,13 @@ macro_rules! tracks_with {
        AND NOT coalesce(reaction.disliked, false)
        AND i.id NOT IN ", marked!("disliked"))
     };
+}
+
+fn known(mut tracks: Vec<Track>) -> Vec<Track> {
+    for track in &mut tracks {
+        track.song = Song::new(&track.title, &track.performers);
+    }
+    tracks
 }
 
 async fn evidence(conn: &mut PgConnection, user: Uuid, mix: Mix) -> Result<Vec<Track>, ApiError> {
@@ -230,13 +286,15 @@ async fn evidence(conn: &mut PgConnection, user: Uuid, mix: Mix) -> Result<Vec<T
              )
          ), candidates AS (SELECT id FROM played UNION SELECT id FROM positive)"), "$4"
     );
-    Ok(sqlx::query_as(query)
-        .bind(user)
-        .bind(mix.id())
-        .bind(RECENT_SAMPLES)
-        .bind(VERSION)
-        .fetch_all(conn)
-        .await?)
+    Ok(known(
+        sqlx::query_as(query)
+            .bind(user)
+            .bind(mix.id())
+            .bind(RECENT_SAMPLES)
+            .bind(VERSION)
+            .fetch_all(conn)
+            .await?,
+    ))
 }
 
 pub(super) async fn tracks(
@@ -245,12 +303,14 @@ pub(super) async fn tracks(
     ids: &[Uuid],
 ) -> Result<Vec<Track>, ApiError> {
     let query = tracks_with!("WITH candidates AS (SELECT unnest($2::uuid[]) AS id)", "$3");
-    Ok(sqlx::query_as(query)
-        .bind(user)
-        .bind(ids)
-        .bind(VERSION)
-        .fetch_all(conn)
-        .await?)
+    Ok(known(
+        sqlx::query_as(query)
+            .bind(user)
+            .bind(ids)
+            .bind(VERSION)
+            .fetch_all(conn)
+            .await?,
+    ))
 }
 
 fn taste_files(evidence: &[Track]) -> HashMap<Uuid, f32> {
@@ -910,15 +970,12 @@ pub(super) fn sample_queue(mut candidates: Vec<Track>, limit: usize, deep_cuts: 
     });
     let mut seen = Recordings::default();
     candidates
-        .into_iter()
+        .iter()
         .filter_map(|track| {
-            if seen.contains(&track) {
+            if !seen.reserve(track) {
                 return None;
             }
-            seen.stamps.insert(track.stamp);
-            seen.recordings.extend(track.recording);
-            seen.fingerprints.extend(track.fingerprint);
-            Some(track.id)
+            Some(best_copy(track, candidates.iter()).id)
         })
         .take(limit)
         .collect()
@@ -971,13 +1028,7 @@ pub(super) async fn unique_neighbors(
         let Some(track) = eligible.remove(&item.id) else {
             return false;
         };
-        if blocked.contains(&track) {
-            return false;
-        }
-        blocked.stamps.insert(track.stamp);
-        blocked.recordings.extend(track.recording);
-        blocked.fingerprints.extend(track.fingerprint);
-        true
+        blocked.reserve(&track)
     });
     Ok(())
 }
@@ -1000,11 +1051,26 @@ pub(super) async fn feature_matches(
     Ok(select(ranked, 30, blocked, None))
 }
 
+/// The best of the copies of this mix, or the song itself.
+fn best_copy<'a>(track: &'a Track, others: impl Iterator<Item = &'a Track>) -> &'a Track {
+    others.fold(track, |best, other| {
+        if other.song.copy(&track.song) && other.better_than(best) {
+            other
+        } else {
+            best
+        }
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Recordings {
     stamps: HashSet<String>,
     recordings: HashSet<String>,
     fingerprints: HashSet<Vec<u8>>,
+    /// Songs that are not wanted in another mix either.
+    songs: Songs,
+    /// Only these mixes are not wanted.
+    mixes: Songs,
 }
 
 impl Recordings {
@@ -1015,11 +1081,19 @@ impl Recordings {
         self.stamps.insert(track.stamp.clone());
         self.recordings.extend(track.recording.clone());
         self.fingerprints.extend(track.fingerprint.clone());
+        self.songs.insert(&track.song);
         true
     }
 
     fn contains(&self, track: &Track) -> bool {
-        self.stamps.contains(&track.stamp)
+        self.songs.has(&track.song) || self.has_copy(track)
+    }
+
+    /// Whether it has this recording. Another mix of the song is another one.
+    pub(super) fn has_copy(&self, track: &Track) -> bool {
+        self.mixes.has_copy(&track.song)
+            || self.songs.has_copy(&track.song)
+            || self.stamps.contains(&track.stamp)
             || track
                 .recording
                 .as_ref()
@@ -1037,15 +1111,31 @@ pub(super) async fn blocked_recordings(
     excluded: &[Uuid],
     recent: bool,
 ) -> Result<Recordings, ApiError> {
-    let rows: Vec<(String, Option<String>, Option<Vec<u8>>)> = sqlx::query_as(
-        "WITH blocked AS (
-            SELECT unnest($2::uuid[]) AS id
-            UNION SELECT li.entity_id FROM lists l JOIN list_items li ON li.list_id = l.id
+    #[derive(sqlx::FromRow)]
+    struct Blocked {
+        stamp: String,
+        recording: Option<String>,
+        fingerprint: Option<Vec<u8>>,
+        title: String,
+        performers: Vec<String>,
+        whole: bool,
+    }
+    // A thumbs down is for one mix. What the queue has or what was just heard
+    // does not come back in another one.
+    let rows: Vec<Blocked> = sqlx::query_as(concat!(
+        "WITH wanted AS (
+            SELECT unnest($2::uuid[]) AS id, true AS whole
+            UNION ALL SELECT li.entity_id, false FROM lists l JOIN list_items li ON li.list_id = l.id
                 WHERE l.account_id = $1 AND l.type = 'disliked'
-            UNION SELECT entity_id FROM entity_progress WHERE account_id = $1 AND $3
+            UNION ALL SELECT entity_id, true FROM entity_progress WHERE account_id = $1 AND $3
                 AND position_unit = 'ms' AND last_played_at > now() - interval '1 day'
-         ) SELECT f.content_stamp, nullif(lower(recording.value), '00000000-0000-0000-0000-000000000000'),
-                  sha256(nullif(p.fingerprint, ''::bytea))
+         ), blocked AS (SELECT id, bool_or(whole) AS whole FROM wanted GROUP BY id)
+           SELECT f.content_stamp AS stamp,
+                  nullif(lower(recording.value), '00000000-0000-0000-0000-000000000000') AS recording,
+                  sha256(nullif(p.fingerprint, ''::bytea)) AS fingerprint, t.title, b.whole,
+                  coalesce(", performers!("t.id"), ", (
+                      SELECT ARRAY[r.title] FROM entities a JOIN entities r ON r.id = a.parent_id
+                      WHERE a.id = t.parent_id AND NOT ", nobody!("r", "NULL::text"), "), '{}') AS performers
            FROM blocked b JOIN entities t ON t.id = b.id AND t.kind = 'track'
            JOIN library_access g ON g.library_id = t.library_id AND g.account_id = $1
            JOIN libraries l ON l.id = t.library_id AND l.removed_at IS NULL
@@ -1054,13 +1144,19 @@ pub(super) async fn blocked_recordings(
            JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = t.library_id
            LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id = t.id
          AND key = 'musicbrainz' ORDER BY ordinal DESC LIMIT 1) recording ON true
-           LEFT JOIN sonic_analysis p ON p.file_id = f.id AND p.model_version = $4",
-    ).bind(user).bind(excluded).bind(recent).bind(VERSION).fetch_all(conn).await?;
+           LEFT JOIN sonic_analysis p ON p.file_id = f.id AND p.model_version = $4"
+    )).bind(user).bind(excluded).bind(recent).bind(VERSION).fetch_all(conn).await?;
     let mut blocked = Recordings::default();
-    for (stamp, recording, fingerprint) in rows {
-        blocked.stamps.insert(stamp);
-        blocked.recordings.extend(recording);
-        blocked.fingerprints.extend(fingerprint);
+    for row in rows {
+        blocked.stamps.insert(row.stamp);
+        blocked.recordings.extend(row.recording);
+        blocked.fingerprints.extend(row.fingerprint);
+        let song = Song::new(&row.title, &row.performers);
+        if row.whole {
+            blocked.songs.insert(&song);
+        } else {
+            blocked.mixes.insert(&song);
+        }
     }
     Ok(blocked)
 }
@@ -1084,7 +1180,7 @@ pub(super) fn select_steps(
     let mut selected = Vec::new();
     let mut artists = HashMap::<Uuid, u32>::new();
     let mut albums = HashMap::<Uuid, u32>::new();
-    let mut previous = tail.map(|track| track.artist);
+    let mut previous = tail.map(|track| track.song.clone());
     if let Some(track) = tail {
         albums.insert(track.album, 1);
         artists.insert(track.artist, 1);
@@ -1102,19 +1198,40 @@ pub(super) fn select_steps(
                         - artists.get(&track.artist).copied().unwrap_or_default() as f32 * 0.28
                         - albums.get(&track.album).copied().unwrap_or_default() as f32 * 0.4
                 };
-                (Some(a.artist) != previous)
-                    .cmp(&(Some(b.artist) != previous))
+                // Neither the same people twice in a row, nor a cover beside
+                // the original.
+                let fresh = |track: &Track| {
+                    previous.as_ref().is_none_or(|song| {
+                        !song.shares_people(&track.song) && !song.same_title(&track.song)
+                    })
+                };
+                fresh(a)
+                    .cmp(&fresh(b))
                     .then_with(|| rank(a, *score_a).total_cmp(&rank(b, *score_b)))
                     .then(b.id.cmp(&a.id))
             });
         let Some((index, _, _)) = best else { break };
+        // Of the copies of this mix, take the best one that may play here.
+        let index = ranked
+            .iter()
+            .enumerate()
+            .filter(|(_, (track, score))| {
+                track.song.copy(&ranked[index].0.song)
+                    && !blocked.contains(track)
+                    && score_at(selected.len(), track, *score).is_finite()
+            })
+            .fold(index, |best, (at, (track, _))| {
+                if track.better_than(&ranked[best].0) {
+                    at
+                } else {
+                    best
+                }
+            });
         let (track, _) = ranked.swap_remove(index);
-        previous = Some(track.artist);
+        previous = Some(track.song.clone());
         *artists.entry(track.artist).or_default() += 1;
         *albums.entry(track.album).or_default() += 1;
-        blocked.stamps.insert(track.stamp);
-        blocked.recordings.extend(track.recording);
-        blocked.fingerprints.extend(track.fingerprint);
+        blocked.reserve(&track);
         selected.push(track.id);
     }
     selected
@@ -1130,6 +1247,12 @@ mod tests {
             id: Uuid::from_u128(id),
             album: Uuid::nil(),
             artist: Uuid::nil(),
+            title: id.to_string(),
+            performers: Vec::new(),
+            song: Song::new(&id.to_string(), &[]),
+            own_album: true,
+            lossless: false,
+            duration_ms: 0,
             file_id: Uuid::nil(),
             stamp: id.to_string(),
             recording: None,

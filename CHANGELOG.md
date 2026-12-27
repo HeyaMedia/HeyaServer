@@ -13,6 +13,11 @@ A release moves them under its version, and its GitHub release shows that sectio
 - **AI providers:** the radio host uses two models now, one that writes and one that speaks. A break costs about 3 cents.
 - Administration > AI lists the models that the key can use, with their prices, and says when the provider shuts one down. Each feature has a test that tells what it cost.
 
+### Fixed
+
+- A radio plays a song once. The copy on a compilation and the other mixes of a song by the same artist no longer follow it in the same queue. This holds for every radio, mix, guest DJ and changing playlist, and for the songs that are added at the end of a queue. Of two copies the whole song in the better file is played. A thumbs down is still for one mix only.
+- Songs on compilations count for the artist who performs them, not for "Various Artists", when a radio spreads its artists.
+
 ## 0.1.15 - 2026-12-27
 
 ### Added

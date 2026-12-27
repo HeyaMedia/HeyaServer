@@ -142,10 +142,7 @@ async fn rank(
     let around = draw::around(conn, user, seed).await?;
     let center = around.center;
     if dj == GuestDj::Echo {
-        let artist = mixes::tracks(conn, user, &[seed.id])
-            .await?
-            .first()
-            .map(|track| track.artist);
+        let own = mixes::tracks(conn, user, &[seed.id]).await?;
         let (mut scores, _) =
             mixes::neighbor_scores(conn, user, center.as_deref(), excluded).await?;
         for (track, score) in around.kin {
@@ -155,7 +152,10 @@ async fn rank(
         return Ok(mixes::tracks(conn, user, &ids)
             .await?
             .into_iter()
-            .filter(|track| Some(track.artist) != artist)
+            .filter(|track| {
+                own.first()
+                    .is_none_or(|own| !own.song.shares_people(&track.song))
+            })
             .map(|track| {
                 let score = scores[&track.id] + jitter();
                 (track, score)
@@ -258,7 +258,12 @@ pub(super) async fn journey(
     let last = track(conn, user, to).await?;
     let ends = mixes::tracks(conn, user, &[from, to]).await?;
     let mut blocked = mixes::blocked_recordings(conn, user, &[], false).await?;
-    if ends.len() != 2 || !ends.iter().all(|song| blocked.reserve(song)) {
+    // Two mixes of one song were chosen on purpose. Two copies lead nowhere.
+    if ends.len() != 2 || ends.iter().any(|song| blocked.has_copy(song)) {
+        return Ok(Vec::new());
+    }
+    blocked.reserve(&ends[0]);
+    if blocked.has_copy(&ends[1]) {
         return Ok(Vec::new());
     }
     let start = search::seed_center(conn, &first).await?;

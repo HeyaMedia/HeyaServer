@@ -6,7 +6,10 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Datelike, Days, NaiveTime, Utc};
 
 use super::{smart::Pick, *};
-use crate::http::sonic;
+use crate::http::sonic::{
+    self,
+    same_song::{Song, Songs, nobody, performers},
+};
 
 /// Songs one artist may hold, while there are enough others.
 const PER_ARTIST: usize = 3;
@@ -152,7 +155,10 @@ impl Refreshing {
             Source::New,
         ];
         let wanted = places(shares, most);
-        let mut drawn = Drawn::default();
+        let mut drawn = Drawn {
+            every_mix: rules.asks_for_mixes(),
+            ..Drawn::default()
+        };
         // The songs of the last round take part only when there are too few
         // others.
         for (turn, without) in [round.last.as_slice(), &[]].into_iter().enumerate() {
@@ -177,7 +183,7 @@ impl Refreshing {
                 .iter()
                 .flat_map(|(_, songs)| songs.iter().map(|(id, _)| *id))
                 .collect();
-            let artists = artists(pool, &ids).await?;
+            let artists = performed(pool, &ids).await?;
             if drawn.songs.is_empty() {
                 for (wanted, songs) in &found {
                     drawn.take(songs, &artists, *wanted, PER_ARTIST);
@@ -228,14 +234,18 @@ fn places(shares: [u8; 5], most: usize) -> [usize; 5] {
 struct Drawn {
     songs: Vec<(Uuid, Option<i64>)>,
     has: HashSet<Uuid>,
-    artists: HashMap<Uuid, usize>,
+    /// The same songs, to know them again in another mix.
+    same: Songs,
+    /// The rules ask for remixes or versions, so only copies are left out.
+    every_mix: bool,
+    artists: HashMap<String, usize>,
 }
 
 impl Drawn {
     fn take(
         &mut self,
         songs: &[(Uuid, Option<i64>)],
-        artists: &HashMap<Uuid, Uuid>,
+        known: &HashMap<Uuid, Song>,
         mut wanted: usize,
         held: usize,
     ) {
@@ -243,10 +253,27 @@ impl Drawn {
             if wanted == 0 {
                 return;
             }
-            let artist = artists.get(id).copied().unwrap_or(*id);
+            if self.has.contains(id) {
+                continue;
+            }
+            let song = known.get(id);
+            if song.is_some_and(|song| match self.every_mix {
+                true => self.same.has_copy(song),
+                false => self.same.has(song),
+            }) {
+                continue;
+            }
+            // A song whose performer is not known is by nobody else.
+            let artist = song
+                .and_then(|song| song.artist())
+                .map_or_else(|| id.to_string(), str::to_owned);
             let count = self.artists.entry(artist).or_default();
-            if *count < held && self.has.insert(*id) {
+            if *count < held {
                 *count += 1;
+                self.has.insert(*id);
+                if let Some(song) = song {
+                    self.same.insert(song);
+                }
                 wanted -= 1;
                 self.songs.push((*id, *length));
             }
@@ -254,15 +281,22 @@ impl Drawn {
     }
 }
 
-async fn artists(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uuid, Uuid>> {
-    Ok(sqlx::query_as::<_, (Uuid, Uuid)>(
-        "SELECT t.id,a.parent_id FROM entities t JOIN entities a ON a.id=t.parent_id
-         WHERE t.id=ANY($1) AND a.parent_id IS NOT NULL",
-    )
+/// Each song by its title and who performs it.
+async fn performed(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uuid, Song>> {
+    Ok(sqlx::query_as::<_, (Uuid, String, Vec<String>)>(concat!(
+        "SELECT t.id,t.title,coalesce(",
+        performers!("t.id"),
+        ",CASE WHEN NOT ",
+        nobody!("r", "NULL::text"),
+        " THEN ARRAY[r.title] END,'{}')
+         FROM entities t JOIN entities a ON a.id=t.parent_id JOIN entities r ON r.id=a.parent_id
+         WHERE t.id=ANY($1)"
+    ))
     .bind(ids)
     .fetch_all(pool)
     .await?
     .into_iter()
+    .map(|(id, title, people)| (id, Song::new(&title, &people)))
     .collect())
 }
 
@@ -415,11 +449,31 @@ mod tests {
     #[test]
     fn a_full_artist_waits_for_the_others() {
         let songs: Vec<(Uuid, Option<i64>)> = (1..=5).map(|n| (Uuid::from_u128(n), None)).collect();
-        let artists: HashMap<Uuid, Uuid> = songs.iter().map(|(id, _)| (*id, Uuid::nil())).collect();
+        let by = |id: &Uuid| Song::new(&id.to_string(), &["one".to_owned()]);
+        let artists: HashMap<Uuid, Song> = songs.iter().map(|(id, _)| (*id, by(id))).collect();
         let mut drawn = Drawn::default();
         drawn.take(&songs, &artists, 5, PER_ARTIST);
         assert_eq!(drawn.songs.len(), 3);
         drawn.take(&songs, &artists, 1, usize::MAX);
         assert_eq!(drawn.songs.len(), 4);
+    }
+
+    #[test]
+    fn another_mix_comes_only_when_asked_for() {
+        let songs: Vec<(Uuid, Option<i64>)> = (1..=3).map(|n| (Uuid::from_u128(n), None)).collect();
+        let titles = ["Alone", "Alone (Extended Mix)", "Alone (extended mix)"];
+        let known: HashMap<Uuid, Song> = songs
+            .iter()
+            .zip(titles)
+            .map(|((id, _), title)| (*id, Song::new(title, &["one".to_owned()])))
+            .collect();
+        for (every_mix, wanted) in [(false, 1), (true, 2)] {
+            let mut drawn = Drawn {
+                every_mix,
+                ..Drawn::default()
+            };
+            drawn.take(&songs, &known, 9, usize::MAX);
+            assert_eq!(drawn.songs.len(), wanted);
+        }
     }
 }

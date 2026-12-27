@@ -855,6 +855,18 @@ impl SmartRules {
         self.limit.unwrap_or(DEFAULT_SONGS) as usize
     }
 
+    /// Whether a rule looks for remixes, live versions or the like by name.
+    pub(super) fn asks_for_mixes(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.field == SmartField::Text
+                && !rule.not
+                && rule
+                    .text
+                    .as_deref()
+                    .is_some_and(crate::http::sonic::same_song::asks_for_mixes)
+        })
+    }
+
     /// Songs of one source by chance, among those that the rules let through.
     pub(super) async fn pick(
         &self,

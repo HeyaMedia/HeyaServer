@@ -193,6 +193,9 @@ To play a tempo band, shuffle `view=shuffle&group=songs&bpm_from=120&bpm_to=139`
 
 ### Mix builder
 
+A generated queue has each song once. The server knows a song by its performer and its title without the name of the mix, so a remix or the copy on a compilation counts as the same song.
+A smart playlist that draws its songs keeps other mixes when a `text` rule names them, such as `remix` or `live`.
+
 Send `POST /v1/music/mix/preview` to get an ordered list of songs from one to ten seeds. The server stores nothing.
 
 ```json
