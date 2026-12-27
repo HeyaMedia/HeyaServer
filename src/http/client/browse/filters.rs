@@ -415,6 +415,28 @@ impl LibraryFilters {
         }
     }
 
+    /// Adds ` OR` conditions that are true when fewer than `limit` items have the
+    /// genre or the format. Gives whether there was one to add.
+    pub(super) fn push_few(&self, sql: &mut QueryBuilder<Postgres>, limit: i64) -> bool {
+        if !self.audio_codec.is_empty() {
+            sql.push(" OR (SELECT count(*) FROM (SELECT FROM item_audio_codecs WHERE codec=ANY(")
+                .push_bind(self.audio_codec.clone())
+                .push(") LIMIT ")
+                .push_bind(limit)
+                .push(") few)<")
+                .push_bind(limit);
+        }
+        if !self.genre.is_empty() {
+            sql.push(" OR (SELECT count(*) FROM (");
+            tagged(sql, &self.genre);
+            sql.push(" LIMIT ")
+                .push_bind(limit)
+                .push(") few)<")
+                .push_bind(limit);
+        }
+        !(self.audio_codec.is_empty() && self.genre.is_empty())
+    }
+
     /// Whether the years asked for are at most twenty or so.
     fn few_years(&self) -> bool {
         !self.year.is_empty()

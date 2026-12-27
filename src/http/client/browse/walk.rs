@@ -12,6 +12,9 @@ use std::collections::HashMap;
 const WINDOW: i64 = 5_000;
 /// Rows read past the page, for the copies that fall out of it.
 const SPARE: usize = 100;
+/// With fewer songs, albums and artists of a genre or a format than this, a
+/// window of a large library does not fill a page.
+const FEW: i64 = 500;
 /// Pages that end after this many songs are read with the whole list.
 const DEEPEST: usize = 1_000;
 
@@ -37,6 +40,9 @@ impl Walk<'_> {
     ) -> Result<Option<Vec<Uuid>>, ApiError> {
         let end = offset.saturating_add(limit) + 1;
         if end > DEEPEST || self.libs.is_empty() {
+            return Ok(None);
+        }
+        if self.rare(pool, filters).await? {
             return Ok(None);
         }
         let want = end + SPARE;
@@ -158,5 +164,21 @@ impl Walk<'_> {
                 .map(|(_, id)| id)
                 .collect(),
         ))
+    }
+
+    /// Whether a genre or a format is so rare that the walk would be for nothing.
+    async fn rare(&self, pool: &PgPool, filters: &filters::LibraryFilters) -> sqlx::Result<bool> {
+        let mut sql = QueryBuilder::new("SELECT (false");
+        if !filters.push_few(&mut sql, FEW) {
+            return Ok(false);
+        }
+        sql.push(
+            ") AND (SELECT coalesce(sum(items),0) FROM library_counts
+                WHERE kind='track' AND library_id=ANY(",
+        )
+        .push_bind(self.libs)
+        .push("))>")
+        .push_bind(WINDOW);
+        sql.build_query_scalar().fetch_one(pool).await
     }
 }
