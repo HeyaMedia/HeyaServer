@@ -158,14 +158,43 @@ pub(in crate::http) struct Song {
     mix: String,
     /// Who performs it. Empty when nobody knows, as on some compilations.
     people: Vec<String>,
+    /// Whose album it is on, unless that is a compilation. Credits sometimes
+    /// name only the guest.
+    owner: Option<String>,
+}
+
+/// A name, and the names that it joins: "One & Two feat. Three" is also the
+/// work of each of them.
+fn names(name: &str) -> impl Iterator<Item = String> {
+    const JOINS: [&str; 11] = [
+        "&", "and", "x", "vs", "vs.", "feat", "feat.", "ft", "ft.", "with", "pres.",
+    ];
+    let lower = name.to_lowercase().replace(',', " & ");
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let parts: Vec<String> = words
+        .split(|word| JOINS.contains(word))
+        .map(|part| plain(&part.concat()))
+        .collect();
+    std::iter::once(plain(name)).chain(parts)
 }
 
 impl Song {
-    pub(in crate::http) fn new(title: &str, people: &[String]) -> Self {
-        let mut people: Vec<_> = people.iter().map(|name| plain(name)).collect();
-        people.retain(|name| !name.is_empty());
-        people.dedup();
+    /// `people` perform it, the main one first. `owner` is the artist of its
+    /// album, if that is no compilation of several.
+    pub(in crate::http) fn new(title: &str, people: &[String], owner: Option<&str>) -> Self {
+        let mut known: Vec<String> = Vec::new();
+        for name in people.iter().flat_map(|name| names(name)) {
+            if !name.is_empty() && !known.contains(&name) {
+                known.push(name);
+            }
+        }
+        let owner = owner.map(plain).filter(|name| !name.is_empty());
+        if known.is_empty() {
+            known.extend(owner.clone());
+        }
+        let people = known;
         Self {
+            owner,
             title: title_key(title),
             mix: whole(title),
             people,
@@ -182,6 +211,14 @@ impl Song {
         self.people.iter().any(|name| other.people.contains(name))
     }
 
+    /// Whether the other one is on an album of somebody who performs this one.
+    fn performs_for(&self, other: &Self) -> bool {
+        other
+            .owner
+            .as_ref()
+            .is_some_and(|name| self.people.contains(name))
+    }
+
     /// Whether both have one title, whoever performs them.
     pub(super) fn same_title(&self, other: &Self) -> bool {
         self.title == other.title
@@ -192,7 +229,11 @@ impl Song {
     /// songs of one style.
     pub(super) fn same(&self, other: &Self) -> bool {
         self.same_title(other)
-            && (self.people.is_empty() || other.people.is_empty() || self.shares_people(other))
+            && (self.people.is_empty()
+                || other.people.is_empty()
+                || self.shares_people(other)
+                || self.performs_for(other)
+                || other.performs_for(self))
     }
 
     /// The same mix of the same song.
@@ -264,7 +305,7 @@ mod tests {
 
     fn song(title: &str, people: &[&str]) -> Song {
         let people: Vec<String> = people.iter().map(|name| name.to_string()).collect();
-        Song::new(title, &people)
+        Song::new(title, &people, None)
     }
 
     #[test]
@@ -314,6 +355,13 @@ mod tests {
         assert!(own.copy(&compiled) && own.same(&remix) && !own.copy(&remix));
         assert!(!own.same(&cover) && own.same_title(&cover));
         assert!(own.same(&unknown) && unknown.same(&cover));
+
+        let joined = song("Planet Love", &["Somebody & DJ Quicksilver feat. Guest"]);
+        assert!(joined.same(&own) && joined.shares_people(&own));
+        // The credits name only the guest, and the album its artist.
+        let guest = Song::new("Planet Love", &["Guest".into()], Some("DJ Quicksilver"));
+        assert!(guest.same(&own) && own.same(&guest) && !guest.shares_people(&own));
+        assert!(!guest.same(&song("Planet Love", &["Third"])));
 
         let mut queue = Songs::default();
         queue.insert(&own);

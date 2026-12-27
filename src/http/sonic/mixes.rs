@@ -113,7 +113,9 @@ pub(super) struct Track {
     pub(super) artist: Uuid,
     title: String,
     performers: Vec<String>,
-    /// Filled from the two above once, for all comparisons.
+    /// The artist of the album. None on a compilation of several.
+    owner: Option<String>,
+    /// Filled from the three above once, for all comparisons.
     #[sqlx(skip)]
     pub(super) song: Song,
     /// On an album of its performer, not on a compilation.
@@ -181,7 +183,8 @@ macro_rules! tracks_with {
      SELECT i.id, a.id AS album,
         CASE WHEN by.own_album THEN owner.id
              ELSE coalesce(first.mbid, first.artist_id, md5(first.folded)::uuid, i.id) END AS artist,
-        i.title, coalesce(by.names, CASE WHEN by.own_album THEN ARRAY[r.title] END, '{}') AS performers,
+        i.title, coalesce(by.names, '{}') AS performers,
+        CASE WHEN NOT by.nobody THEN r.title END AS owner,
         by.own_album, coalesce(i.lossless, false) AS lossless,
         coalesce(i.duration_ms, 0) AS duration_ms,
         active.file_id, active.stamp,
@@ -223,7 +226,8 @@ macro_rules! tracks_with {
      ) first ON true
      CROSS JOIN LATERAL (SELECT ", performers!("i.id"), " AS names) named
      -- An album of somebody who mixed the songs of others is a compilation too.
-     CROSS JOIN LATERAL (SELECT named.names, NOT ", nobody!("r", "artist.value"), "
+     CROSS JOIN LATERAL (SELECT ", nobody!("r", "artist.value"), " AS nobody) va
+     CROSS JOIN LATERAL (SELECT named.names, va.nobody, NOT va.nobody
          AND (named.names IS NULL OR lower(btrim(r.title)) = ANY(named.names)
               OR coalesce(first.artist_id = r.id, false)
               OR coalesce(first.mbid = owner.id, false)) AS own_album) by
@@ -254,7 +258,7 @@ macro_rules! tracks_with {
 
 fn known(mut tracks: Vec<Track>) -> Vec<Track> {
     for track in &mut tracks {
-        track.song = Song::new(&track.title, &track.performers);
+        track.song = Song::new(&track.title, &track.performers, track.owner.as_deref());
     }
     tracks
 }
@@ -1119,6 +1123,7 @@ pub(super) async fn blocked_recordings(
         fingerprint: Option<Vec<u8>>,
         title: String,
         performers: Vec<String>,
+        owner: Option<String>,
         whole: bool,
     }
     // A thumbs down is for one mix. What the queue has or what was just heard
@@ -1134,9 +1139,9 @@ pub(super) async fn blocked_recordings(
            SELECT f.content_stamp AS stamp,
                   nullif(lower(recording.value), '00000000-0000-0000-0000-000000000000') AS recording,
                   sha256(nullif(p.fingerprint, ''::bytea)) AS fingerprint, t.title, b.whole,
-                  coalesce(", performers!("t.id"), ", (
-                      SELECT ARRAY[r.title] FROM entities a JOIN entities r ON r.id = a.parent_id
-                      WHERE a.id = t.parent_id AND NOT ", nobody!("r", "NULL::text"), "), '{}') AS performers
+                  coalesce(", performers!("t.id"), ", '{}') AS performers,
+                  (SELECT r.title FROM entities a JOIN entities r ON r.id = a.parent_id
+                   WHERE a.id = t.parent_id AND NOT ", nobody!("r", "NULL::text"), ") AS owner
            FROM blocked b JOIN entities t ON t.id = b.id AND t.kind = 'track'
            JOIN library_access g ON g.library_id = t.library_id AND g.account_id = $1
            JOIN libraries l ON l.id = t.library_id AND l.removed_at IS NULL
@@ -1152,7 +1157,7 @@ pub(super) async fn blocked_recordings(
         blocked.stamps.insert(row.stamp);
         blocked.recordings.extend(row.recording);
         blocked.fingerprints.extend(row.fingerprint);
-        let song = Song::new(&row.title, &row.performers);
+        let song = Song::new(&row.title, &row.performers, row.owner.as_deref());
         if row.whole {
             blocked.songs.insert(&song);
         } else {
@@ -1193,25 +1198,24 @@ pub(super) fn select_steps(
             .filter(|(_, (track, _))| !blocked.contains(track))
             .map(|(index, (track, score))| (index, track, score_at(selected.len(), track, *score)))
             .filter(|(_, _, score)| score.is_finite())
-            .max_by(|(_, a, score_a), (_, b, score_b)| {
-                let rank = |track: &Track, score: f32| {
-                    score
-                        - artists.get(&track.artist).copied().unwrap_or_default() as f32 * 0.28
-                        - albums.get(&track.album).copied().unwrap_or_default() as f32 * 0.4
-                };
+            .map(|(index, track, score)| {
                 // Neither the same people twice in a row, nor a cover beside
                 // the original.
-                let fresh = |track: &Track| {
-                    previous.as_ref().is_none_or(|song| {
-                        !song.shares_people(&track.song) && !song.same_title(&track.song)
-                    })
-                };
-                fresh(a)
-                    .cmp(&fresh(b))
-                    .then_with(|| rank(a, *score_a).total_cmp(&rank(b, *score_b)))
+                let fresh = previous.as_ref().is_none_or(|song| {
+                    !song.same_title(&track.song) && !song.shares_people(&track.song)
+                });
+                let score = score
+                    - artists.get(&track.artist).copied().unwrap_or_default() as f32 * 0.28
+                    - albums.get(&track.album).copied().unwrap_or_default() as f32 * 0.4;
+                (index, track, fresh, score)
+            })
+            .max_by(|(_, a, fresh_a, score_a), (_, b, fresh_b, score_b)| {
+                fresh_a
+                    .cmp(fresh_b)
+                    .then_with(|| score_a.total_cmp(score_b))
                     .then(b.id.cmp(&a.id))
             });
-        let Some((index, _, _)) = best else { break };
+        let Some((index, ..)) = best else { break };
         // Of the copies of this mix, take the best one that may play here.
         let index = ranked
             .iter()
@@ -1250,7 +1254,8 @@ mod tests {
             artist: Uuid::nil(),
             title: id.to_string(),
             performers: Vec::new(),
-            song: Song::new(&id.to_string(), &[]),
+            owner: None,
+            song: Song::new(&id.to_string(), &[], None),
             own_album: true,
             lossless: false,
             duration_ms: 0,

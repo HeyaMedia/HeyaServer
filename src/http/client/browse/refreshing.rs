@@ -283,21 +283,23 @@ impl Drawn {
 
 /// Each song by its title and who performs it.
 async fn performed(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uuid, Song>> {
-    Ok(sqlx::query_as::<_, (Uuid, String, Vec<String>)>(concat!(
-        "SELECT t.id,t.title,coalesce(",
-        performers!("t.id"),
-        ",CASE WHEN NOT ",
-        nobody!("r", "NULL::text"),
-        " THEN ARRAY[r.title] END,'{}')
+    Ok(
+        sqlx::query_as::<_, (Uuid, String, Vec<String>, Option<String>)>(concat!(
+            "SELECT t.id,t.title,coalesce(",
+            performers!("t.id"),
+            ",'{}'),CASE WHEN NOT ",
+            nobody!("r", "NULL::text"),
+            " THEN r.title END
          FROM entities t JOIN entities a ON a.id=t.parent_id JOIN entities r ON r.id=a.parent_id
          WHERE t.id=ANY($1)"
-    ))
-    .bind(ids)
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .map(|(id, title, people)| (id, Song::new(&title, &people)))
-    .collect())
+        ))
+        .bind(ids)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|(id, title, people, owner)| (id, Song::new(&title, &people, owner.as_deref())))
+        .collect(),
+    )
 }
 
 /// What a draw needs besides the rules.
@@ -449,7 +451,7 @@ mod tests {
     #[test]
     fn a_full_artist_waits_for_the_others() {
         let songs: Vec<(Uuid, Option<i64>)> = (1..=5).map(|n| (Uuid::from_u128(n), None)).collect();
-        let by = |id: &Uuid| Song::new(&id.to_string(), &["one".to_owned()]);
+        let by = |id: &Uuid| Song::new(&id.to_string(), &["one".to_owned()], None);
         let artists: HashMap<Uuid, Song> = songs.iter().map(|(id, _)| (*id, by(id))).collect();
         let mut drawn = Drawn::default();
         drawn.take(&songs, &artists, 5, PER_ARTIST);
@@ -465,7 +467,7 @@ mod tests {
         let known: HashMap<Uuid, Song> = songs
             .iter()
             .zip(titles)
-            .map(|((id, _), title)| (*id, Song::new(title, &["one".to_owned()])))
+            .map(|((id, _), title)| (*id, Song::new(title, &["one".to_owned()], None)))
             .collect();
         for (every_mix, wanted) in [(false, 1), (true, 2)] {
             let mut drawn = Drawn {
