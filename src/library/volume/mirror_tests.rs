@@ -584,7 +584,7 @@ async fn the_ends_of_a_song_are_read_from_a_share() {
         };
         let found = crate::sonic::ends::read(&input, Some(seconds * 1000), Some(container));
         let found = found.await.unwrap().expect("the edges of the song");
-        let (_, end) = found.sound_ms.unwrap();
+        let (_, end) = found.edges.sound_ms.unwrap();
         assert!(
             (i64::from(end) - seconds * 1000).abs() < 300,
             "{name} {end}"

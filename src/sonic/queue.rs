@@ -890,7 +890,7 @@ async fn process(
             let dir = if inference::audio_loaded() {
                 super::models::directory()?
             } else {
-                super::models::prepare_for(false)
+                super::models::prepare_clap()
                     .await
                     .context("model_setup_failed")?
             };

@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- The server finds the beats at the start and end of each song, so that a player can lay the next one over it as a DJ does. It works through the library by itself, once an hour for up to 55 minutes: loved and often played songs first, then all others. It waits while music analysis has work, and does less while something plays. The model that finds beats is a download of 11 MB.
+
 ### Changed
 
 - Ask Heya and AI apps see the tempo and the key of most songs. The tempo comes from the tags of the file, or from the music analysis where the tags have none.

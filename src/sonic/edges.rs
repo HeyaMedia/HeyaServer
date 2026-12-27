@@ -32,7 +32,7 @@ pub(super) struct Follower {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Edges {
-    length_ms: i32,
+    pub(super) length_ms: i32,
     pub(crate) sound_ms: Option<(i32, i32)>,
     fade_in_end_ms: Option<i32>,
     fade_out_start_ms: Option<i32>,
@@ -159,6 +159,11 @@ impl Edges {
             ending: last.ending,
             ending_start_ms: from_ms + last.ending_start_ms,
         })
+    }
+
+    /// The first and the last moment that is loud enough for a mix.
+    pub(super) fn loud(&self) -> Option<(i32, i32)> {
+        super::beats::loud(&self.opening, &self.ending, self.ending_start_ms)
     }
 
     pub(super) async fn save(&self, conn: &mut PgConnection, file_id: Uuid) -> sqlx::Result<()> {

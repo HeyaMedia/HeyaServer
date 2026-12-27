@@ -21,7 +21,7 @@ fmt:
 
 acceptance:
 	@cargo test --locked -p heya --test service -- --ignored --test-threads=1 \
-		--skip hardware:: --skip inventory_scale:: --skip share:: --skip ranked_music_scale --skip real_sonic_models \
+		--skip hardware:: --skip inventory_scale:: --skip share:: --skip ranked_music_scale --skip real_sonic_models --skip real_beats \
 		--skip admin:: --skip playback:: --skip library:: --skip scanner:: --skip artwork:: \
 		--skip profile:: --skip browse:: --skip hierarchy::
 

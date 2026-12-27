@@ -79,7 +79,7 @@ Use a placeholder when no cover is listed or the artwork request fails.
 
 ### Order of the songs
 
-The songs of a listed mix, a radio, a [station](#library-stations) and a [guest DJ](#guest-djs) come in an order that a player can mix. First the tempos are at most 7 % apart, also as half or double tempo. Then the keys are the same or neighbors on the circle of fifths. The tempo comes from the file's tag, or else from the [sonic analysis](sonic.md), as the key does. A song without a known tempo or key counts as one that does not fit.
+The songs of a listed mix, a radio, a [station](#library-stations) and a [guest DJ](#guest-djs) come in an order that a player can mix. First the tempos are at most 7 % apart, also as half or double tempo. Then the keys are the same or neighbors on the circle of fifths. The tempo comes from the [beats of the song](music-playback.md#the-beats-of-a-song) where they are steady, then from the file's tag, and then from the [sonic analysis](sonic.md). Half and double count as the same tempo. The key comes from the analysis. A song without a known tempo or key counts as one that does not fit.
 Where no song fits, the nearest tempo comes next. Songs that fit nowhere are spread, and the same artist does not play twice in a row for a better order.
 
 A listed mix begins with its strongest song. Two thirds of it are chosen by taste alone. For the last third the server looks at half as many songs again as a mix holds, and prefers those that go with songs that few others go with. So a mix does not become one of a single tempo. The page shows the order that plays, and it stays until the mix ends. Shared mixes and radios get an order only: it changes nothing about which songs they have.

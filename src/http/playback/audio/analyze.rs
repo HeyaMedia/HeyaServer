@@ -37,9 +37,8 @@ pub(super) struct AnalyzedSong {
     /// As in the answer of `POST /v1/play/audio`, with what is known now.
     loudness: loudness::Loudness,
     audible: Audible,
-    /// How the song begins and ends, where that is measured.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    edges: Option<crate::sonic::edges::Known>,
+    #[serde(flatten)]
+    ends: crate::sonic::ends::Ends,
     /// Loudness or the audible part is still to come. The event
     /// `song_measured` says when.
     pending: bool,
@@ -121,7 +120,7 @@ pub(super) async fn analyze_songs(
         found = read(&pool, &session, &req.items).await?;
     }
     for song in &found {
-        if song.one_mix && song.answer.edges.is_none() {
+        if song.one_mix && song.answer.ends.missing() {
             crate::sonic::ends::soon(&pool, song.answer.file_id, &song.stamp);
         }
     }
@@ -243,7 +242,7 @@ async fn read(pool: &PgPool, session: &Session, songs: &[Song]) -> Result<Vec<Fo
         .map_err(ApiError::unavailable)?;
     drop(conn);
     let albums = crate::sonic::album::level_for_files(pool, &files).await?;
-    let mut edges = crate::sonic::edges::known(pool, &files).await?;
+    let mut ends = crate::sonic::ends::known(pool, &files).await?;
     let mut found = Vec::with_capacity(chosen.len());
     for (id, file_id) in chosen {
         let (Some(row), Some(facts)) = (stored.get(&file_id), facts.get(&file_id)) else {
@@ -294,10 +293,10 @@ async fn read(pool: &PgPool, session: &Session, songs: &[Song]) -> Result<Vec<Fo
                 file_id,
                 loudness,
                 audible,
-                edges: if one_mix {
-                    edges.remove(&file_id)
+                ends: if one_mix {
+                    ends.remove(&file_id).unwrap_or_default()
                 } else {
-                    None
+                    Default::default()
                 },
                 pending: false,
             },

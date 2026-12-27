@@ -25,5 +25,10 @@ The two model files are changed from the original: they are converted to ONNX wi
 [HeyaModels](https://github.com/HeyaMedia/HeyaModels) publishes them, with the script that converts them.
 They are not in the images.
 
+To find the beats of songs, the server uses the small model of [Beat This!](https://github.com/CPJKU/beat_this) by the Institute of Computational Perception, JKU Linz,
+as ONNX files of [beat-this-rs](https://github.com/danigb/beat-this-rs) 1.1.0. Code and models are under the [MIT license](https://github.com/danigb/beat-this-rs/blob/v1.1.0/LICENSE).
+Its authors add that some of the recordings it learned from are under copyright or limited Creative Commons licenses.
+The files are not in the images.
+
 The images carry the license files of the Debian, NVIDIA and OpenVINO packages.
 The browser client has [its own list](https://github.com/HeyaMedia/HeyaClient/blob/main/LICENSES.md).

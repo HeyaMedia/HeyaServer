@@ -1,5 +1,6 @@
 pub(crate) mod album;
 pub(crate) mod basics;
+pub(crate) mod beats;
 mod dsp;
 pub(crate) mod edges;
 pub(crate) mod ends;

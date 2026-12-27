@@ -33,6 +33,24 @@ fn curve(row: &Value, name: &str) -> Vec<i32> {
         .collect()
 }
 
+/// Pause the queues with models: they would download them.
+async fn without_analysis(service: &Service, api: &Api<'_>) {
+    let worker = service.start("worker").await;
+    for queue in ["sonic", "sonic_now"] {
+        eventually("analysis queue registration", async || {
+            let rows = api.get("/v1/admin/queues").await;
+            let mut rows = rows.as_array().unwrap().iter();
+            rows.any(|row| row["name"] == queue && row["registered"] == true)
+                .then_some(())
+        })
+        .await;
+        let path = format!("/v1/admin/queues/{queue}");
+        api.request(Method::PUT, &path, Some(&json!({"paused": true})), 204)
+            .await;
+    }
+    worker.stop().await;
+}
+
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL, and FFmpeg"]
 async fn two_minutes_of_a_song_show_its_ends() {
@@ -41,6 +59,8 @@ async fn two_minutes_of_a_song_show_its_ends() {
     let mut service = Service::new(url);
     let data = tempfile::tempdir().unwrap();
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    // Nothing finds beats here, and the ends of songs are measured all the same.
+    service.setting("HEYA_OFFLINE", "true");
     service.cli(&["migrate"]).await;
     let folder = tempfile::tempdir().unwrap();
     let album = folder.path().join("Alpha/2024 - Demo");
@@ -59,21 +79,7 @@ async fn two_minutes_of_a_song_show_its_ends() {
     let owner = service.create_account("owner", true).await;
     let server = service.start("serve").await;
     let api = Api::login(&service, &server, &owner).await;
-    // The queues with models would download them.
-    let worker = service.start("worker").await;
-    for queue in ["sonic", "sonic_now"] {
-        eventually("analysis queue registration", async || {
-            let rows = api.get("/v1/admin/queues").await;
-            let mut rows = rows.as_array().unwrap().iter();
-            rows.any(|row| row["name"] == queue && row["registered"] == true)
-                .then_some(())
-        })
-        .await;
-        let path = format!("/v1/admin/queues/{queue}");
-        api.request(Method::PUT, &path, Some(&json!({"paused": true})), 204)
-            .await;
-    }
-    worker.stop().await;
+    without_analysis(&service, &api).await;
     let root = folder.path().to_str().unwrap();
     service
         .json(&["library", "add", "music", "music", root])
@@ -155,6 +161,120 @@ async fn two_minutes_of_a_song_show_its_ends() {
     let edges = &answer["songs"][0]["edges"];
     assert_eq!(edges["opening"].as_array().unwrap().len(), 600);
     assert_eq!(edges["opening"][0], 0);
+    worker.stop().await;
+    server.stop().await;
+}
+
+/// Drums in one channel, 124 beats a minute from a quarter of a second on, as
+/// samples of 16 bits.
+fn drums(seconds: usize) -> Vec<u8> {
+    const HZ: usize = 44_100;
+    let mut sound = vec![0.0_f32; HZ * seconds];
+    let mut noise = 1_u32;
+    for n in 0.. {
+        let from = ((0.25 + n as f64 * 60.0 / 124.0) * HZ as f64) as usize;
+        if from + 6000 > sound.len() {
+            break;
+        }
+        for (i, sample) in sound[from..from + 6000].iter_mut().enumerate() {
+            let t = i as f32 / HZ as f32;
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let hiss = noise as f32 / u32::MAX as f32 - 0.5;
+            let turn = std::f32::consts::TAU * (50.0 * t + 6.0 * (1.0 - (-t * 40.0).exp()));
+            let snare = f32::from(n % 2 == 1) * (-t * 25.0).exp();
+            let crash = f32::from(n % 4 == 0) * (-t * 8.0).exp() * 0.4;
+            *sample = turn.sin() * (-t * 18.0).exp() * 0.4 + hiss * (snare * 0.4 + crash);
+        }
+    }
+    let whole = |sample: &f32| ((sample * 32_000.0) as i16).to_le_bytes();
+    sound.iter().flat_map(whole).collect()
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg, and the models"]
+async fn real_beats_of_a_song() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    if let Some(cache) = std::env::var_os("HEYA_TEST_MODELS_SOURCE") {
+        let folder = data.path().join("models/sonic/v1/beat-this");
+        fs::create_dir_all(&folder).unwrap();
+        for name in ["beats.onnx", "mel.onnx"] {
+            let source = std::path::Path::new(&cache).join("sonic/v1/beat-this");
+            fs::copy(source.join(name), folder.join(name)).unwrap();
+        }
+    }
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    without_analysis(&service, &api).await;
+    let folder = tempfile::tempdir().unwrap();
+    let album = folder.path().join("Alpha/2024 - Demo");
+    fs::create_dir_all(&album).unwrap();
+    let raw = data.path().join("drums.raw");
+    fs::write(&raw, drums(170)).unwrap();
+    for (n, kind) in KINDS.iter().enumerate() {
+        let raw = raw.to_str().unwrap();
+        ffmpeg(
+            &[
+                "-f", "s16le", "-ar", "44100", "-ac", "1", "-i", raw, "-ac", "2", "-y",
+            ],
+            &album.join(format!("0{} Song {kind}.{kind}", n + 1)),
+        )
+        .await;
+    }
+    let root = folder.path().to_str().unwrap();
+    service
+        .json(&["library", "add", "music", "music", root])
+        .await;
+    service.cli(&["library", "scan", "music"]).await;
+    let worker = service.start("worker").await;
+    eventually("the files are read", async || {
+        let left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM library_files
+             WHERE duration_ms IS NULL OR inspection_pending OR rescan_needed",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        (left == 0).then_some(())
+    })
+    .await;
+    // As if the analysis had been here before the beats were measured.
+    for wish in [
+        "DELETE FROM river_job WHERE queue IN ('sonic','sonic_now')",
+        "INSERT INTO sonic_analysis(file_id,model_version,loudness_blocks)
+         SELECT id,'before','{}' FROM library_files",
+    ] {
+        sqlx::query(wish).execute(&db).await.unwrap();
+    }
+    service.cli(&["cron", "run", "song_edges"]).await;
+    let rows: Vec<(String, f32, f64, f64, i32, i32, i32)> =
+        eventually("the beats of all songs", async || {
+            let rows = sqlx::query_as(
+                "SELECT f.container,b.tempo_bpm,b.start_bar_ms,b.end_bar_ms,b.start_from_ms,
+                        b.end_to_ms,octet_length(b.end_low)
+                 FROM song_beats b JOIN library_files f ON f.id=b.file_id",
+            )
+            .fetch_all(&db)
+            .await
+            .unwrap();
+            (rows.len() == KINDS.len()).then_some(rows)
+        })
+        .await;
+    let bar = 4.0 * 60_000.0 / 124.0;
+    for row in &rows {
+        assert!((row.1 - 124.0).abs() < 0.05, "{rows:?}");
+        for place in [row.2, row.3] {
+            // On the same bars, however the song was read.
+            let off = (place - 250.0 + bar / 2.0).rem_euclid(bar) - bar / 2.0;
+            assert!(off.abs() < 8.0, "{off} {rows:?}");
+        }
+        assert!(row.4 < 1000 && row.5 > 168_000 && row.6 > 30, "{rows:?}");
+    }
     worker.stop().await;
     server.stop().await;
 }

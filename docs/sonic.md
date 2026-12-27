@@ -126,6 +126,7 @@ Each vector is stored with the name of its model in `clap_version`.
 The limits for a search by words were set with 200 songs and 18 genre words, so they are estimates.
 Search by words reads only vectors of the present model, and a song with an older one counts as not analyzed.
 The next run then makes its CLAP vector again, and nothing else.
+The task `song_edges` finds beats with the small model of [Beat This!](https://github.com/CPJKU/beat_this).
 The tokenizer adds special tokens. The encoder reads up to 256 tokens.
 The worker checks SHA-256 digests before loading the versioned model set.
 The manifest pins the downloaded files.

@@ -871,6 +871,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-channel"
+version = "0.5.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1672,6 +1681,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "heya-audio",
  "heya-metadata-client",
  "hmac",
  "hyper",
@@ -1727,6 +1737,16 @@ dependencies = [
  "x509-parser",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "heya-audio"
+version = "0.2.0"
+source = "git+https://github.com/HeyaMedia/heya-audio?rev=8c84fa49f9e8425e0935038c47bb068e62e8231a#8c84fa49f9e8425e0935038c47bb068e62e8231a"
+dependencies = [
+ "anyhow",
+ "crossbeam-channel",
+ "realfft",
 ]
 
 [[package]]

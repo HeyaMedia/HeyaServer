@@ -1,8 +1,9 @@
-//! Only pinned Essentia and CLAP2 files are loaded. Model files stay out of the repository.
+//! Only pinned Essentia, CLAP2 and Beat This! files are loaded. Model files stay out of the repository.
 use anyhow::Result;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 pub const BASE: &str = "discogs-effnet-bsdynamic-1";
@@ -10,6 +11,9 @@ pub const VERSION: &str = "discogs-1-mel96-v1";
 pub const AUDIO: &str = "clap2/audio";
 pub const TEXT: &str = "clap2/text";
 pub const TOKENIZER: &str = "clap2/text_words.json";
+/// Finds beats, and what it reads: 128 bands of a sound at 22,050 Hz.
+pub const BEATS: &str = "beat-this/beats";
+pub const MEL: &str = "beat-this/mel";
 /// Stored with each CLAP vector. A new model gets a new name, and then only
 /// the CLAP vectors are made again.
 pub const CLAP_VERSION: &str = "clap2-small-audioxl-v1";
@@ -17,6 +21,15 @@ const WORDS: &str = "https://huggingface.co/laion/clap2-small-audioxl-s1B/resolv
 /// The two encoders, converted to ONNX. The repository also holds the script
 /// that converts them.
 const CONVERTED: &str = "https://github.com/HeyaMedia/HeyaModels/releases/download/clap2-small-1";
+
+const BEAT_THIS: &str = "https://raw.githubusercontent.com/danigb/beat-this-rs/1ae768e78f1ad83b0ed3886241dc29ffde853c40/models";
+/// The license wants to lie beside the files.
+const NOTICE: &str = include_str!("beat-this-license.txt");
+
+/// The classifiers that read what the Essentia encoder writes.
+pub fn is_head(name: &str) -> bool {
+    name != BASE && !name.contains('/')
+}
 
 pub fn manifest() -> BTreeMap<String, String> {
     serde_json::from_str(include_str!("manifest.json")).expect("model manifest")
@@ -38,6 +51,8 @@ fn source(name: &str) -> (String, usize) {
         AUDIO => (format!("{CONVERTED}/clap2-small-audio.onnx"), 85_122_070),
         TEXT => (format!("{CONVERTED}/clap2-small-text.onnx"), 124_377_570),
         TOKENIZER => (format!("{WORDS}/tokenizer.json"), 3_559_421),
+        BEATS => (format!("{BEAT_THIS}/beat_this_small.onnx"), 10_555_592),
+        MEL => (format!("{BEAT_THIS}/mel_spectrogram.onnx"), 270_742),
         BASE => (
             format!("{essentia}/feature-extractors/discogs-effnet/{name}.onnx"),
             24 << 20,
@@ -74,6 +89,8 @@ fn purpose(name: &str) -> &'static str {
         AUDIO => "Describes how a track sounds, for search by description",
         TEXT => "Reads search descriptions",
         TOKENIZER => "Splits search descriptions into words",
+        BEATS => "Finds the beats of songs, for mixing",
+        MEL => "Prepares songs for the beat finder",
         BASE => "Finds music styles and similar tracks",
         "danceability" => "Scores how danceable a track is",
         "voice_instrumental" => "Tells vocal tracks from instrumentals",
@@ -120,7 +137,7 @@ fn list(dir: &Path) -> Vec<Model> {
                 purpose: purpose(&name),
                 installed: found.is_some(),
                 size_bytes: found.unwrap_or(source(&name).1 as u64),
-                size_exact: found.is_some() || name.starts_with("clap"),
+                size_exact: found.is_some() || name.contains('/'),
                 name,
             }
         })
@@ -133,17 +150,49 @@ pub async fn inventory() -> Result<Vec<Model>> {
 }
 
 pub async fn prepare() -> Result<PathBuf> {
-    prepare_for(true).await
+    fetch(|_| true).await
 }
 
-pub async fn prepare_for(discogs: bool) -> Result<PathBuf> {
+/// The CLAP2 files, for a song that has the rest.
+pub async fn prepare_clap() -> Result<PathBuf> {
+    fetch(|name| name.starts_with("clap2/")).await
+}
+
+/// The files of the beat finder. None while they cannot be had, as on a server
+/// that is offline: then it asks again after an hour.
+pub async fn beats() -> Option<PathBuf> {
+    static KNOWN: tokio::sync::Mutex<Option<(Instant, Option<PathBuf>)>> =
+        tokio::sync::Mutex::const_new(None);
+    let mut known = KNOWN.lock().await;
+    if let Some((at, dir)) = known.as_ref()
+        && (dir.is_some() || at.elapsed() < Duration::from_secs(3600))
+    {
+        return dir.clone();
+    }
+    let dir = match fetch(|name| name.starts_with("beat-this/")).await {
+        Ok(dir) => Some(dir),
+        Err(error) => {
+            tracing::warn!(error=%format!("{error:#}"), "no model to find beats with");
+            None
+        }
+    };
+    *known = Some((Instant::now(), dir.clone()));
+    dir
+}
+
+async fn fetch(wanted: impl Fn(&str) -> bool) -> Result<PathBuf> {
     static FETCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = FETCH.lock().await;
     let dir = directory()?;
-    tokio::fs::create_dir_all(dir.join("clap2")).await?;
+    for folder in ["clap2", "beat-this"] {
+        tokio::fs::create_dir_all(dir.join(folder)).await?;
+    }
+    if wanted(BEATS) {
+        tokio::fs::write(dir.join("beat-this/LICENSE.txt"), NOTICE).await?;
+    }
     let client = crate::pinned::client()?;
     for (name, expected) in manifest() {
-        if !discogs && !name.starts_with("clap") {
+        if !wanted(&name) {
             continue;
         }
         let (url, most) = source(&name);

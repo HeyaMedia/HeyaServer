@@ -1,10 +1,11 @@
 //! Measure the complete source mix. The mono signal used by the embedding
 //! model can have a different peak and even cancel out in antiphase.
+use super::beats::{Sound, WINDOW};
 use crate::library::{probe, volume::MediaInput};
 use ebur128::{EbuR128, Mode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{collections::VecDeque, path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, time::timeout};
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug)]
@@ -46,6 +47,10 @@ struct Peak {
     rate: u32,
     /// Only the curve. The true peak costs more than all else.
     light: bool,
+    /// The sound of both ends in one channel, only for the light way.
+    first: Vec<f32>,
+    last: VecDeque<f32>,
+    frames: usize,
 }
 
 impl Peak {
@@ -89,6 +94,20 @@ impl Peak {
                 .map(|&bytes| f32::from_be_bytes(bytes)),
         );
         self.rest.drain(..whole);
+        if self.light {
+            let most = (WINDOW * self.rate) as usize;
+            for frame in self.samples.chunks_exact(*channels) {
+                let mono = frame.iter().sum::<f32>() / *channels as f32;
+                if self.first.len() < most {
+                    self.first.push(mono);
+                }
+                if self.last.len() == most {
+                    self.last.pop_front();
+                }
+                self.last.push_back(mono);
+            }
+            self.frames += whole / (4 * *channels);
+        }
         // The meter knows only the latest sound, so it stops at each tenth of a
         // second for the curve.
         let mut rest = &self.samples[..];
@@ -267,13 +286,16 @@ pub(super) async fn measure(
     .flatten()
 }
 
+/// A part of a song: its curve, and the sound of its first and its last part.
+pub(crate) struct Part {
+    pub edges: super::edges::Edges,
+    pub first: Sound,
+    pub last: Sound,
+}
+
 /// How a part of a song begins and ends, by its curve alone. `from` is a whole
 /// tenth of a second, `most` the seconds to read.
-pub(super) async fn follow(
-    input: &MediaInput,
-    from_ms: i32,
-    most: Option<u32>,
-) -> Option<super::edges::Edges> {
+pub(super) async fn follow(input: &MediaInput, from_ms: i32, most: Option<u32>) -> Option<Part> {
     let mut ffmpeg = crate::background::tool("ffmpeg");
     // Old files have a name tag behind the music that reads as a broken packet.
     ffmpeg.args(["-max_error_rate", super::DAMAGED, "-nostdin", "-v", "error"]);
@@ -305,7 +327,22 @@ pub(super) async fn follow(
         let sound = crate::background::compute(move || peak(stdout, true));
         let peak = sound.await.ok()??;
         child.wait().await.ok()?.success().then_some(())?;
-        peak.meter.is_some().then(|| peak.edges.edges(peak.rate))
+        peak.meter.as_ref()?;
+        let rate = peak.rate;
+        let ms = |frames: usize| f64::from(from_ms) + frames as f64 * 1000.0 / f64::from(rate);
+        Some(Part {
+            edges: peak.edges.edges(rate),
+            last: Sound {
+                from_ms: ms(peak.frames - peak.last.len()),
+                mono: peak.last.into(),
+                rate,
+            },
+            first: Sound {
+                from_ms: ms(0),
+                mono: peak.first,
+                rate,
+            },
+        })
     })
     .await
     .ok()

@@ -440,7 +440,7 @@ async fn analysis_controls(check: &Check<'_>) {
     assert_eq!(found["memory_gb"], found["default_memory_gb"]);
     assert!((1..=4).contains(&found["memory_gb"].as_u64().unwrap()));
     let models = rows(&found["models"]);
-    assert_eq!(models.len(), 13);
+    assert_eq!(models.len(), 15);
     assert!(models.iter().all(|model| model["installed"] == false));
     let libraries = rows(&found["libraries"]);
     assert_eq!(libraries.len(), 2);

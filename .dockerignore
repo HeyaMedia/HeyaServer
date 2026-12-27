@@ -8,6 +8,7 @@
 !src/**/*.sql
 !src/sonic/manifest.json
 !src/sonic/genres.json
+!src/sonic/beat-this-license.txt
 !migrations/*.sql
 !vendor/metadata/SHA256SUMS
 !vendor/metadata/*/Cargo.toml

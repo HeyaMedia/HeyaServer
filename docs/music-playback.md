@@ -48,8 +48,26 @@ All times are milliseconds from the first sample.
 | `ending` | The same for the last minute |
 | `ending_start_ms` | Where `ending` begins |
 
-The analysis measures new songs. The task `song_edges` reads only the two minutes of songs from before, except for MP3 files, which it reads whole.
+The analysis measures new songs. The task `song_edges` reads only the two ends of songs from before, except for MP3 files, which it reads whole.
 It waits while music analysis has work. It measures two songs at once, or one while something plays.
+
+## The beats of a song
+
+`beats` stands beside `edges`. It lets a player lay the next song over this one on the beat, as a DJ does.
+`start` and `end` describe the first and the last 75 seconds. A side without a steady beat is left out, and so is `beats` when neither has one.
+Songs under 90 seconds have no beats.
+
+| Field | Value |
+| --- | --- |
+| `beat_ms` | Time between two beats |
+| `bar_ms` | Where the first whole bar of this side begins. The others follow every four beats |
+| `low` | Loudness of the bass in each bar, at most 64 numbers from 0 to 255. Half of a number, less 70, is the level in dB |
+| `all` | The same for all of the sound |
+| `loud_ms` | First moment of the start that is loud enough for a mix, or last moment of the end |
+
+The task `song_edges` measures the beats too, from the same reading: loved and often played songs first, then all others.
+A song that a client prepares is measured at once, for the next answer.
+The server downloads the [model](sonic.md#models) that finds beats before its first use. Without it, only `edges` is measured.
 
 ## Music streaming quality
 

@@ -1304,10 +1304,12 @@ async fn write_changes(
             .bind(&reset)
             .execute(&mut *conn)
             .await?;
-        sqlx::query("DELETE FROM song_edges WHERE file_id=ANY($1)")
-            .bind(&reset)
-            .execute(&mut *conn)
-            .await?;
+        for query in [
+            "DELETE FROM song_edges WHERE file_id=ANY($1)",
+            "DELETE FROM song_beats WHERE file_id=ANY($1)",
+        ] {
+            sqlx::query(query).bind(&reset).execute(&mut *conn).await?;
+        }
         // A choice made by hand stays with the file.
         sqlx::query("DELETE FROM library_files_details WHERE file_id=ANY($1) AND key<>'assigned'")
             .bind(&reset)

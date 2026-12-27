@@ -4,7 +4,7 @@ use ort::{ep, session::Session, value::TensorRef};
 use serde_json::{Value, json};
 use std::{
     path::Path,
-    sync::{LazyLock, Mutex},
+    sync::{LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -240,8 +240,9 @@ impl Engine {
         let mut timings = json!({"cpu":{"us":best,"verified":true}});
         let mut winner = None;
         // Core ML needs minutes to build the CLAP2 audio encoder, at every
-        // start, to save half a second a window. The processor serves it.
-        let accelerators = if cfg!(target_os = "macos") && model == models::AUDIO {
+        // start, to save half a second a window. The processor serves it, and
+        // the beat finder, which the same kind of network is.
+        let accelerators = if cfg!(target_os = "macos") && model != models::BASE {
             Vec::new()
         } else {
             providers()
@@ -276,7 +277,7 @@ impl Engine {
         let mut heads = Vec::new();
         for name in models::manifest()
             .into_keys()
-            .filter(|s| model == models::BASE && s != models::BASE && !s.starts_with("clap"))
+            .filter(|name| model == models::BASE && models::is_head(name))
         {
             heads.push((name.clone(), session(env, &models::path(dir, &name), None)?));
         }
@@ -372,7 +373,70 @@ pub fn loaded() -> bool {
 pub fn audio_loaded() -> bool {
     AUDIO.try_lock().is_ok_and(|s| s.is_some())
 }
+/// The two networks of the beat finder.
+pub(super) struct Beats {
+    mel: Session,
+    net: Engine,
+}
+static BEATS: LazyLock<Mutex<Option<Beats>>> = LazyLock::new(Default::default);
+
+/// Bands and frames of one piece: 15 seconds at 50 frames.
+const BANDS: usize = 128;
+const FRAMES: usize = 750;
+
+fn predict_beats(session: &mut Session, input: &[f32]) -> Result<Output> {
+    let tensor = TensorRef::from_array_view(([1, FRAMES, BANDS], input))?;
+    let out = session.run(ort::inputs![tensor])?;
+    let read = |name: &str| -> Result<Vec<f32>> {
+        let found = out.get(name).context("missing beats")?;
+        let found = found.try_extract_tensor::<f32>()?.1;
+        ensure!(
+            found.len() == FRAMES && found.iter().all(|n| n.is_finite()),
+            "invalid beats"
+        );
+        Ok(found.to_vec())
+    };
+    Ok((read("beat")?, read("downbeat")?))
+}
+
+impl heya_audio::beats::Networks for Beats {
+    fn mel(&mut self, wave: &[f32]) -> Result<Vec<f32>> {
+        let tensor = TensorRef::from_array_view(([1, wave.len()], wave))?;
+        let out = self.mel.run(ort::inputs![tensor])?;
+        Ok(out[0].try_extract_tensor::<f32>()?.1.to_vec())
+    }
+
+    fn beats(&mut self, piece: &[f32]) -> Result<Output> {
+        self.net.run(piece, predict_beats)
+    }
+}
+
+/// Let `work` use the beat finder, one song at a time.
+pub(super) fn beats<T>(dir: &Path, work: impl FnOnce(&mut Beats) -> Result<T>) -> Result<T> {
+    let mut slot = BEATS.lock().unwrap_or_else(PoisonError::into_inner);
+    if slot.is_none() {
+        let mel = session(environment()?, &models::path(dir, models::MEL), None)?;
+        let net = Engine::select(
+            dir,
+            &heya_audio::beats::sample(),
+            models::BEATS,
+            FRAMES,
+            predict_beats,
+        )?;
+        tracing::info!(provider = net.selected, timings = %net.timings, "beat finder");
+        *slot = Some(Beats { mel, net });
+    }
+    work(slot.as_mut().expect("just loaded"))
+}
+
 pub fn unload() {
+    if let Ok(mut beats) = BEATS.try_lock()
+        && beats
+            .as_ref()
+            .is_some_and(|b| b.net.last_used.elapsed() > Duration::from_secs(900))
+    {
+        *beats = None;
+    }
     for model in [&MODEL, &AUDIO] {
         if let Ok(mut engine) = model.try_lock()
             && engine
