@@ -481,7 +481,7 @@ impl LibraryFilters {
         .any(|list| !list.is_empty())
     }
 
-    /// The `media_flags` evidence this filter reads.
+    /// The marks of `entities` that this filter reads.
     fn flags(&self) -> (Vec<&'static str>, bool) {
         let mut picture = Vec::new();
         if self.hdr.iter().any(|v| v == "dolby_vision" || v == "hdr") {
@@ -491,11 +491,6 @@ impl LibraryFilters {
             picture.push("hdr10_plus");
         }
         (picture, self.audio_codec.iter().any(|v| v == "atmos"))
-    }
-
-    pub(super) fn needs_flags(&self) -> bool {
-        let (picture, atmos) = self.flags();
-        atmos || !picture.is_empty()
     }
 
     /// The titles whose streams satisfy every stream field. Each field can be
@@ -571,8 +566,8 @@ impl LibraryFilters {
                     .push(")");
             }
             if !picture.is_empty() {
-                sql.push(" OR t.title IN (SELECT entity_id FROM media_flags WHERE flag=ANY(")
-                    .push_bind(picture)
+                sql.push(" OR EXISTS (SELECT FROM entities e WHERE e.id=t.title AND (")
+                    .push(picture.join(" OR "))
                     .push("))");
             }
             sql.push(")");
@@ -591,7 +586,7 @@ impl LibraryFilters {
                 }
             }
             if atmos {
-                sql.push(" OR t.title IN (SELECT entity_id FROM media_flags WHERE flag='atmos')");
+                sql.push(" OR EXISTS (SELECT FROM entities e WHERE e.id=t.title AND e.atmos)");
             }
             sql.push(")");
         }
@@ -806,12 +801,7 @@ pub(super) async fn stream_facets(
         field,
         FacetField::AudioLanguage | FacetField::SubtitleLanguage
     );
-    let flags = matches!(field, FacetField::Hdr | FacetField::AudioCodec);
     let mut sql = QueryBuilder::new("WITH ");
-    if flags {
-        media_flags(&mut sql, libs, false);
-        sql.push(", ");
-    }
     title_files(&mut sql, libs, kinds, &f.copies);
     sql.push(
         "found AS (SELECT t.title,v.id FROM title_files t JOIN file_streams s ON s.file_id=t.file_id",
@@ -842,10 +832,12 @@ pub(super) async fn stream_facets(
             .push(DOLBY_VISION_STREAM)
             .push(
                 " THEN 'sdr' END)) v(id)
-                  UNION ALL SELECT r.id,x.id FROM scoped r JOIN media_flags m ON m.entity_id=r.id
-                  CROSS JOIN LATERAL (VALUES (m.flag),
-                    (CASE WHEN m.flag='dolby_vision' THEN 'hdr' END)) x(id)
-                  WHERE m.flag IN ('dolby_vision','hdr10_plus')",
+                  UNION ALL SELECT r.id,x.id FROM scoped r
+                  JOIN entities m ON m.id=r.id AND (m.dolby_vision OR m.hdr10_plus)
+                  CROSS JOIN LATERAL (VALUES (CASE WHEN m.dolby_vision THEN 'dolby_vision' END),
+                    (CASE WHEN m.dolby_vision THEN 'hdr' END),
+                    (CASE WHEN m.hdr10_plus THEN 'hdr10_plus' END)) x(id)
+                  WHERE x.id IS NOT NULL",
             );
         }
         FacetField::AudioCodec => {
@@ -858,8 +850,8 @@ pub(super) async fn stream_facets(
                 sql.push(" THEN ").push_bind(*id).push(" END)");
             }
             sql.push(
-                ") v(id) UNION ALL SELECT r.id,m.flag FROM scoped r
-                   JOIN media_flags m ON m.entity_id=r.id WHERE m.flag='atmos'",
+                ") v(id) UNION ALL SELECT r.id,'atmos' FROM scoped r
+                   JOIN entities m ON m.id=r.id AND m.atmos",
             );
         }
         _ => {

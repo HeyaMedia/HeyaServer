@@ -27,7 +27,7 @@ async fn fixtures(db: &PgPool, films: Uuid, private: Uuid, shows: Uuid, count: i
         INSERT INTO tv_seasons(id,season_number) VALUES(md5('season')::uuid,1);
         INSERT INTO tv_episodes(id,episode_number) VALUES(md5('episode1')::uuid,1),(md5('episode2')::uuid,2);
         INSERT INTO entity_metadata(entity_id,match_state) VALUES (md5('zoo')::uuid,'no_match');
-        UPDATE entities SET release_date='1999-03-31',rating=87,critic_rating=73,duration_ms=8160125,uhd=true,hdr=true,several_files=true WHERE entity_key='matrix';
+        UPDATE entities SET release_date='1999-03-31',rating=87,critic_rating=73,duration_ms=8160125,uhd=true,hdr=true,dolby_vision=true,hdr10_plus=true,atmos=true,several_files=true WHERE entity_key='matrix';
         UPDATE entities SET release_date='2001-02-04' WHERE entity_key='eclair';
         INSERT INTO entities_details(entity_id,key,ordinal,value) SELECT md5(film)::uuid,key,n,value FROM (VALUES
            ('matrix','genre',0,'Action'),('matrix','genre',1,'Science Fiction'),('matrix','country',0,'US'),('matrix','country',1,'AU'),
@@ -549,22 +549,18 @@ async fn details(
         films.library(json!({"filter":"duplicates"})).await["total"],
         0
     );
-    sqlx::query("UPDATE library_files SET status='missing' WHERE id=md5('matrixmain')::uuid")
-        .execute(db)
-        .await
-        .unwrap();
-    assert_eq!(
-        films.library(json!({"filter":"hdr10_plus"})).await["total"],
-        0
-    );
-    sqlx::query("UPDATE library_files SET status='ok' WHERE id=md5('matrixmain')::uuid")
-        .execute(db)
-        .await
-        .unwrap();
-    assert_eq!(
-        films.library(json!({"filter":"hdr10_plus"})).await["total"],
-        1
-    );
+    // The scanner keeps this one as well.
+    for (marked, total) in [(false, 0), (true, 1)] {
+        sqlx::query("UPDATE entities SET hdr10_plus=$1 WHERE id=md5('matrix')::uuid")
+            .bind(marked)
+            .execute(db)
+            .await
+            .unwrap();
+        assert_eq!(
+            films.library(json!({"filter":"hdr10_plus"})).await["total"],
+            total
+        );
+    }
     assert_eq!(
         films.library(json!({"sort":"critic_rating"})).await["shelves"]["results"][0],
         *matrix

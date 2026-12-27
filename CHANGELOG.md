@@ -16,6 +16,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- Each title knows whether it has Dolby Vision, HDR10+ or Dolby Atmos, as it does for 4K and HDR. Every list asked all files for it when it opened.
 - The question for skip marks on the internet no longer comes before the other steps of a start. It runs beside them, and a start waits for it at most 0.3 seconds from the moment when it was asked.
 - The search for seasons that still need skip marks asks the database about an eighth as often. It waits until half of the 16 places are free, not one.
 - Lists of songs, albums and artists by plays start from what was played, not from the whole library. With 374,000 songs, a page takes about 20 ms, not 540. The albums of a decade are found by an index in 10 ms, not 170.

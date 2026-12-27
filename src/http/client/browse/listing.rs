@@ -516,14 +516,6 @@ impl Page {
         } else {
             sql.push("WITH ");
         }
-        if matches!(
-            f.filter.as_deref(),
-            Some("dolby_vision" | "hdr10_plus" | "atmos")
-        ) || music.is_none() && combined.needs_flags()
-        {
-            media_flags(&mut sql, libs, false);
-            sql.push(", ");
-        }
         if music.is_none() && combined.needs_streams() {
             combined.stream_matches(&mut sql, libs, roots, &f.copies);
         }

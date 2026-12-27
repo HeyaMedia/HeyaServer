@@ -430,56 +430,6 @@ pub(super) fn kept_genres(
     sql.push(") parts GROUP BY id HAVING sum(n)>0) facet_counts");
 }
 
-// The partial indexes in 0002 identify the few streams that can contribute a
-// flag. Resolve those once, then use membership for both counts and filtering.
-// Only the title key can sit on a stream of another kind, so titles come from
-// the audio streams.
-pub(super) fn media_flags(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid], atmos_only: bool) {
-    sql.push(
-        concat!(
-            "media_evidence AS MATERIALIZED (
-            SELECT file_id,
-                CASE key WHEN 'probe_stream_hdr10plus' THEN 'hdr10_plus'
-                         WHEN 'probe_stream_profile' THEN 'atmos'
-                         ELSE 'dolby_vision' END AS flag
-            FROM library_files_details
-            WHERE (key='probe_stream_dv_profile'
-               OR (key='probe_stream_codec_tag_string' AND value IN ",
-            crate::library::probe::dolby_vision_tags!(),
-            ")
-               OR (key='probe_stream_hdr10plus' AND value='true')
-               OR (key IN ('probe_stream_profile','probe_stream_tag_title') AND value ILIKE '%atmos%'))
-              AND key<>'probe_stream_tag_title'
-            UNION
-            SELECT file_id,'atmos' FROM file_streams
-            WHERE source='embedded' AND kind='audio' AND title ILIKE '%atmos%'
-        ), media_flags AS MATERIALIZED (
-            SELECT h.flag, unnest(CASE
-                WHEN e.kind='episode' AND p.available THEN ARRAY[e.id,p.id,p.parent_id]
-                WHEN e.kind='season' AND NOT EXISTS (
-                    SELECT FROM entities child WHERE child.parent_id=e.id AND child.available
-                ) THEN ARRAY[e.id,e.parent_id]
-                ELSE ARRAY[e.id] END) AS entity_id
-            FROM media_evidence h
-            -- One file at a time: the planner expected many and read every link.
-            CROSS JOIN LATERAL (SELECT m.entity_id FROM library_files f
-                JOIN entity_files m ON m.file_id=f.id
-                WHERE f.id=h.file_id AND f.status='ok' AND f.library_id=ANY("
-        ),
-    )
-    .push_bind(libs)
-    .push(
-        ") OFFSET 0) m
-            JOIN entities e ON e.id=m.entity_id AND e.available
-            LEFT JOIN entities p ON p.id=e.parent_id AND p.kind='season'",
-    )
-    .push(if atmos_only {
-        " WHERE h.flag='atmos')"
-    } else {
-        ")"
-    });
-}
-
 pub(super) const UNWATCHED: &str = "h.state IS NULL AND b.kind IN ('movie','series','season','episode','book','audiobook','track')";
 pub(super) const QUICK_FILTERS: &[(&str, &str)] = &[
     ("unwatched", UNWATCHED),
@@ -487,18 +437,9 @@ pub(super) const QUICK_FILTERS: &[(&str, &str)] = &[
     ("watched", "h.state='watched'"),
     ("uhd", "b.uhd"),
     ("hdr", "b.hdr"),
-    (
-        "dolby_vision",
-        "b.id IN (SELECT entity_id FROM media_flags WHERE flag='dolby_vision')",
-    ),
-    (
-        "hdr10_plus",
-        "b.id IN (SELECT entity_id FROM media_flags WHERE flag='hdr10_plus')",
-    ),
-    (
-        "atmos",
-        "b.id IN (SELECT entity_id FROM media_flags WHERE flag='atmos')",
-    ),
+    ("dolby_vision", "b.dolby_vision"),
+    ("hdr10_plus", "b.hdr10_plus"),
+    ("atmos", "b.atmos"),
     (
         "unmatched",
         "b.id IN (SELECT entity_id FROM entity_metadata
@@ -597,9 +538,6 @@ pub(super) async fn library_options(
     } else {
         start_history(&mut sql, user, libs, kinds);
     }
-    sql.push(", ");
-    // Only songs hold files in music, and Atmos is all they can have of these.
-    media_flags(&mut sql, libs, music);
     // Each question has a query of its own. A count starts from the few items
     // that can match, and whether there is any item stops at the first.
     sql.push(
