@@ -319,7 +319,8 @@ pub(super) fn device_is(
         device: Some(device.clone()),
     });
     if let Some(known) = &mut player.device {
-        (known.state, known.repeat, known.tracks) = (state, device.repeat, device.tracks);
+        (known.state, known.repeat) = (state, device.repeat);
+        (known.dj, known.tracks) = (device.dj, device.tracks);
     }
     if let Some((item, position_ms)) = opens {
         player.at = Instant::now();
@@ -384,6 +385,9 @@ struct PlayerView {
     /// What follows in the queue on a device. Absent for an app.
     #[serde(skip_serializing_if = "Option::is_none")]
     repeat: Option<cast::Repeat>,
+    /// Whether a device mixes songs by their beats. Absent for an app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dj_mixing: Option<bool>,
     /// Only while a device plays a film or an episode.
     #[serde(flatten)]
     tracks: Option<cast::Tracks>,
@@ -419,6 +423,7 @@ pub(super) fn view(account: Uuid, session: Uuid) -> Players {
             state: player.device.as_ref().map(|device| device.state),
             playing: player.now(),
             repeat: player.device.as_ref().map(|device| device.repeat),
+            dj_mixing: player.device.as_ref().map(|device| device.dj),
             tracks: player.device.as_ref().and_then(|device| device.tracks),
         })
         .collect();
@@ -451,6 +456,9 @@ pub(super) enum Command {
         /// Only for a device. Without it nothing changes.
         #[serde(skip_serializing_if = "Option::is_none")]
         repeat: Option<cast::Repeat>,
+        /// Only for a device, as `mixing`. Without it nothing changes.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dj_mixing: Option<bool>,
     },
     /// Play a movie or an episode. Only for a device that shows films. Without
     /// a position it goes on where the account stopped.
@@ -472,6 +480,11 @@ pub(super) enum Command {
     /// Only for a device.
     Repeat {
         repeat: cast::Repeat,
+    },
+    /// Lay the beats of two songs over each other where they fit, when the
+    /// account has no fixed crossfade. Only for a device.
+    Mixing {
+        dj_mixing: bool,
     },
 }
 
@@ -618,8 +631,12 @@ async fn command(
     let fits = match command {
         Command::Open { .. } | Command::Tracks { .. } => device.is_some_and(|d| d.video),
         Command::Repeat { .. }
+        | Command::Mixing { .. }
         | Command::Start {
             repeat: Some(_), ..
+        }
+        | Command::Start {
+            dj_mixing: Some(_), ..
         } => device.is_some(),
         _ => true,
     };

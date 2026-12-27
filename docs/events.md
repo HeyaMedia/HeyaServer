@@ -90,10 +90,11 @@ A player that starts to play pauses the others. Send a command to another player
 | `seek` | `position_ms` |
 | `volume` | `level`, from 0 to 1 |
 | `select` | `item`, a song of the account's queue |
-| `start` | Optional `position_ms`. Plays the account's queue on that player. For a Chromecast also optional `repeat` |
+| `start` | Optional `position_ms`. Plays the account's queue on that player. For a Chromecast also optional `repeat` and `dj_mixing` |
 | `open` | `item`, a movie or an episode, and optional `position_ms`, `file_id`, `audio_track` and `subtitle_track`. Only for a Chromecast with `video` |
 | `tracks` | `audio_track`, `subtitle_track` or both. `-1` turns subtitles off. Only for a Chromecast with `video` |
 | `repeat` | `repeat`: `off`, `one` or `all`. Only for a Chromecast |
+| `mixing` | `dj_mixing`: `true` or `false`. Only for a Chromecast |
 
 The server delivers commands to open WebSockets only and does not store them. It carries out the commands for a Chromecast itself.
 
@@ -126,10 +127,16 @@ A reported device is a player of that account with `kind` set to `cast`. `video`
 `start` and `open` make a sign-in for the device with its name. The rights, limits and history are those of the account. If someone ends the sign-in, playback stops.
 `stop` saves the place and closes the page on the device. Heya also lets go when somebody opens another app there.
 
-The entry also has `repeat`. While a film plays, it has `file_id`, `audio_track` and `subtitle_track`, which is `null` without subtitles. `GET /v1/items/{id}/tracks` gives the names for these IDs.
+The entry also has `repeat` and `dj_mixing`. While a film plays, it has `file_id`, `audio_track` and `subtitle_track`, which is `null` without subtitles. `GET /v1/items/{id}/tracks` gives the names for these IDs.
 `tracks` loads the film again at its place, because the page on the device cannot change them. The choice is kept as in the app.
 
-Songs follow `normalize`, `loudnessMode` and `loudnessTarget` of the account. A Chromecast can play a song quieter but never louder than it is.
+The server mixes the songs itself and sends them as one FLAC stream, by the rules of the app: an album in its order has no gap, and other songs follow the account's `crossfade`, or MixRamp when that is 0.
+With `dj_mixing` the server lays the beats of two songs over each other where they fit. The app keeps this setting on each computer, so send it with `start` and when it changes.
+Songs follow `normalize`, `loudnessMode` and `loudnessTarget` of the account.
+The stream is made about 20 seconds ahead. After a seek, a skip or a change of the queue that concerns those seconds, the device gets a new one.
+The page on the device cannot change its text within a stream. It shows the album, or only “Heya” for other queues.
+
+A device that does not take the stream gets one address for each song, with a short gap. So does an account with a limit for music. The device can then play a song quieter, but never louder than it is.
 A speaker group is a device of its own with another port. An administrator can set [the address it fetches from](admin.md#address-for-chromecasts).
 
 ### Administrator commands

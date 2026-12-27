@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-use super::Tracks;
+use super::{Tracks, stream::Song};
 
 /// The formats of the audio devices, which all of them read.
 pub(super) fn song_profile() -> Value {
@@ -15,6 +15,11 @@ pub(super) fn song_profile() -> Value {
         "containers": ["mp4", "mp3", "flac", "ogg", "wav"],
         "audio_codecs": ["aac", "mp3", "flac", "vorbis", "opus", "pcm_s16le", "pcm_s24le"],
     })
+}
+
+/// What the server reads for a stream of its own: every file as it is.
+pub(super) fn stream_profile() -> Value {
+    json!({"preset": "native", "hls": false, "max_channels": 32})
 }
 
 /// Every model with a screen shows H.264 up to 1080p. Those for 4K show HEVC
@@ -72,6 +77,18 @@ pub(super) struct Title {
     pub(super) tracks: Option<Tracks>,
     /// It failed once and was loaded again.
     pub(super) again: bool,
+    /// What opens its playback.
+    pub(super) ticket: String,
+    /// The queue ends soon after it.
+    pub(super) near_end: bool,
+    /// What a stream says about itself, to load it again.
+    pub(super) shown: Value,
+    /// As the mixer needs it, for a song in a stream.
+    pub(super) song: Option<Song>,
+    /// Its key in the stream, or 0.
+    pub(super) key: u64,
+    /// Where in the stream it began.
+    pub(super) stream_ms: Option<i64>,
 }
 
 fn id(value: &Value) -> Option<Uuid> {
@@ -102,13 +119,15 @@ pub(super) struct Leveling {
 /// The level of the server's own gain, in LUFS.
 const SERVER_LUFS: f64 = -18.0;
 
-/// How loud a song plays, as part of full volume. The rules are those of the
-/// app, but a Chromecast cannot make a song louder than it is.
-pub(super) fn level(loudness: &Value, leveling: &Leveling) -> f64 {
-    let Some(own) = loudness["gain_db"].as_f64() else {
-        return 1.0;
-    };
-    let gain = |level: &Value| {
+/// The gain of a song in dB, as in the app: `loudnessGain` in its `api/music.ts`.
+/// A known peak limits it.
+pub(super) fn gain(loudness: &Value, leveling: &Leveling) -> Option<f64> {
+    let own = loudness["gain_db"].as_f64()?;
+    // The server's choice is already the automatic one at its own level.
+    if leveling.mode == "auto" && leveling.target == SERVER_LUFS {
+        return Some(own);
+    }
+    let tagged = |level: &Value| {
         let r128 = || level["r128_gain_db"].as_f64().map(|gain| gain + 5.0);
         level["replay_gain_db"].as_f64().or_else(r128)
     };
@@ -118,26 +137,40 @@ pub(super) fn level(loudness: &Value, leveling: &Leveling) -> f64 {
         "track" => false,
         _ => loudness["mode"] == "album",
     };
-    let measured = &loudness["measured"]["integrated_lufs"];
-    let db = if let Some(gain) = gain(album).filter(|_| by_album).or_else(|| gain(track)) {
-        gain + leveling.target - SERVER_LUFS
-    } else if let Some(lufs) = measured.as_f64() {
-        leveling.target - lufs
+    let by_album = tagged(album).filter(|_| by_album);
+    let measured = &loudness["measured"];
+    let (db, limit) = if let Some(gain) = by_album.or_else(|| tagged(track)) {
+        let of_track = track["peak"].as_f64();
+        let peak = match by_album {
+            Some(_) => album["peak"].as_f64().or(of_track),
+            None => of_track,
+        };
+        let limit = peak.filter(|peak| *peak > 0.0);
+        let limit = limit.map_or(gain.max(0.0), |peak| -20.0 * peak.log10());
+        (gain + leveling.target - SERVER_LUFS, limit)
+    } else if let Some(lufs) = measured["integrated_lufs"].as_f64() {
+        let peak = measured["true_peak_dbtp"].as_f64().unwrap_or_default();
+        (leveling.target - lufs, -peak)
     } else {
-        own
+        return Some(own);
     };
-    10_f64.powf(db.clamp(-96.0, 0.0) / 20.0)
+    Some(db.min(limit).clamp(-96.0, 60.0))
+}
+
+/// How loud the page plays a song, as part of full volume. It cannot make one
+/// louder than it is.
+pub(super) fn level(loudness: &Value, leveling: &Leveling) -> f64 {
+    gain(loudness, leveling).map_or(1.0, |db| 10_f64.powf(db.min(0.0) / 20.0))
 }
 
 impl Title {
     fn new(film: bool, item: Uuid, answer: &Value) -> Option<Self> {
         let file = id(&answer["file_id"])?;
-        Some(Self::known(
-            film,
-            item,
-            file,
-            id(&answer["playback"]["id"])?,
-        ))
+        let mut title = Self::known(film, item, file, id(&answer["playback"]["id"])?);
+        let url = answer["playback"]["url"].as_str().unwrap_or_default();
+        let ticket = url.split_once("ticket=").unwrap_or_default().1;
+        title.ticket = ticket.split('&').next().unwrap_or_default().to_owned();
+        Some(title)
     }
 
     pub(super) fn known(film: bool, item: Uuid, file: Uuid, playback: Uuid) -> Self {
@@ -161,6 +194,12 @@ impl Title {
             level: 1.0,
             tracks: None,
             again: false,
+            ticket: String::new(),
+            near_end: false,
+            shown: Value::Null,
+            song: None,
+            key: 0,
+            stream_ms: None,
         }
     }
 
@@ -171,6 +210,8 @@ impl Title {
         title.position_ms = answer["position_ms"].as_u64().unwrap_or_default();
         title.next = id(&answer["next_id"]);
         title.previous = id(&answer["previous_id"]);
+        let (index, total) = (answer["index"].as_u64(), answer["total"].as_u64());
+        title.near_end = index.zip(total).is_some_and(|(i, n)| i + 3 >= n);
         Some(title)
     }
 
@@ -271,6 +312,29 @@ pub(super) fn load(title: &Title, answer: &Value, base: &str, picture: Option<St
     load
 }
 
+/// The message that loads a stream of songs. The page shows one text for all of
+/// it, so that is the album or nothing in particular.
+pub(super) fn load_stream(
+    title: &Title,
+    answer: &Value,
+    address: &str,
+    picture: Option<String>,
+) -> Value {
+    let item = &answer["item"];
+    let about = if item["album_playback"] == true {
+        json!({"metadataType": 3, "title": item["parent_title"], "artist": item["creator"],
+            "albumName": item["parent_title"],
+            "images": picture.map(|url| json!({ "url": url })).as_slice()})
+    } else {
+        json!({"metadataType": 3, "title": "Heya"})
+    };
+    json!({
+        "type": "LOAD", "autoplay": !title.paused, "currentTime": 0,
+        "media": {"contentId": address, "contentType": "audio/flac",
+            "streamType": "BUFFERED", "metadata": about},
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +355,11 @@ mod tests {
         let measured = json!({"mode": "track", "gain_db": -9.0, "track": {}, "album": {},
             "measured": {"integrated_lufs": -9.0, "true_peak_dbtp": -0.5}});
         assert!(near(level(&measured, &like("auto", -20.0)), -11.0));
+        // In a stream a quiet song grows, up to its peak.
+        let quiet = json!({"mode": "track", "gain_db": 4.0,
+            "track": {"replay_gain_db": 4.0, "peak": 0.5}, "album": {}});
+        assert_eq!(gain(&quiet, &like("track", -17.0)), Some(5.0));
+        assert!((gain(&quiet, &like("track", -11.0)).unwrap() - 6.02).abs() < 0.01);
         assert_eq!(level(&json!({"gain_db": null}), &like("auto", -18.0)), 1.0);
     }
 }

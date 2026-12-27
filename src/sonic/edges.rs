@@ -219,6 +219,24 @@ pub(crate) struct Known {
     ending_start_ms: i32,
 }
 
+impl Known {
+    pub(super) fn for_mixing(&self) -> heya_audio::ramp::Edges {
+        let time = |ms: i32| u32::try_from(ms).unwrap_or_default();
+        let levels = |curve: &[u8]| {
+            let curve: Vec<u32> = curve.iter().map(|&level| level.into()).collect();
+            heya_audio::ramp::Edges::levels(&curve)
+        };
+        heya_audio::ramp::Edges {
+            opening: levels(&self.opening),
+            ending: levels(&self.ending),
+            ending_start_ms: time(self.ending_start_ms),
+            sound_start_ms: self.sound_start_ms.map(time),
+            sound_end_ms: self.sound_end_ms.map(time),
+            fade_out_start_ms: self.fade_out_start_ms.map(time),
+        }
+    }
+}
+
 /// What is known of these files. The caller has checked who may play them.
 pub(crate) async fn known(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid, Known>> {
     let rows: Vec<Known> = sqlx::query_as(

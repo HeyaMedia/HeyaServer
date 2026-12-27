@@ -1027,6 +1027,13 @@ pub(super) fn record_direct_bytes(id: Uuid, bytes: i64) {
     }
 }
 
+/// The server itself reads the file of this playback, for a device. False when its
+/// ticket opens it no longer.
+pub(in crate::http) async fn still_read(pool: &PgPool, id: Uuid, ticket: &str) -> Result<bool> {
+    recall(pool, id).await?;
+    Ok(touch(pool, id, &account::digest(ticket)).await?)
+}
+
 async fn touch(pool: &PgPool, id: Uuid, digest: &[u8]) -> sqlx::Result<bool> {
     let Some(runtime) = live::get(id) else {
         return Ok(false);

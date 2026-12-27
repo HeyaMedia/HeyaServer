@@ -284,6 +284,17 @@ pub(super) async fn open(pool: &PgPool, file: &LocalFile) -> Result<volume::File
     })
 }
 
+/// A file that the account of a playback may read, as that answer said.
+pub(super) async fn known(pool: &PgPool, id: Uuid) -> sqlx::Result<LocalFile> {
+    sqlx::query_as(
+        "SELECT library_path_id,path,content_stamp AS stamp,container FROM library_files
+         WHERE id=$1 AND status='ok'",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
 /// The FFmpeg input for a checked file.
 pub(super) async fn input(pool: &PgPool, file: &LocalFile) -> Result<MediaInput, ApiError> {
     open(pool, file)

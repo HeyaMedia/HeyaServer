@@ -6,6 +6,7 @@ mod driver;
 mod inside;
 mod known;
 mod link;
+mod stream;
 mod title;
 
 use std::{
@@ -114,6 +115,8 @@ pub(super) struct Device {
     pub(super) video: bool,
     pub(super) state: State,
     pub(super) repeat: Repeat,
+    /// Whether songs are mixed by their beats.
+    pub(super) dj: bool,
     pub(super) tracks: Option<Tracks>,
     address: SocketAddr,
     /// The address of this server as the app that saw it uses it.
@@ -169,6 +172,7 @@ impl Device {
             state,
             seen,
             repeat: self.repeat,
+            dj: self.dj,
             tracks: self.tracks,
             ..new
         };
@@ -195,6 +199,10 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .route(
             "/v1/players/pictures/{key}",
             axum::routing::get(picture),
+        )
+        .route(
+            "/v1/players/streams/{name}",
+            axum::routing::get(stream::send),
         )
 }
 
@@ -265,6 +273,7 @@ async fn nearby(
             video: device.video,
             state: State::Ready,
             repeat: Repeat::Off,
+            dj: false,
             tracks: None,
             address: SocketAddr::new(device.address.to_canonical(), device.port),
             server: server.clone(),
@@ -414,6 +423,7 @@ pub(super) async fn open_to_devices(request: Request, next: Next) -> Response {
     let uri = request.uri();
     let ticket = |query: &str| query.split('&').any(|part| part.starts_with("ticket="));
     let open = uri.path().starts_with("/v1/players/pictures/")
+        || uri.path().starts_with(stream::PATH)
         || uri.path().starts_with("/v1/") && uri.query().is_some_and(ticket);
     if !open || !request.headers().contains_key(header::ORIGIN) {
         return next.run(request).await;
@@ -453,6 +463,7 @@ mod tests {
             video: true,
             state: State::Unreachable,
             repeat: Repeat::Off,
+            dj: false,
             tracks: None,
             address: "192.168.1.9:8009".parse().unwrap(),
             server: "http://192.168.1.2:3070".into(),

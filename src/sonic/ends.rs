@@ -258,6 +258,17 @@ pub(crate) struct Ends {
 }
 
 impl Ends {
+    /// How the song begins and ends, as the shared mixer reads it.
+    pub(crate) fn ramp(&self) -> Option<heya_audio::ramp::Ramp> {
+        heya_audio::ramp::Ramp::new(&self.edges.as_ref()?.for_mixing())
+    }
+
+    /// Its beats, as the shared mixer reads them.
+    pub(crate) fn mixing_beats(&self) -> Option<heya_audio::mix::Ends> {
+        let beats = self.beats.as_ref()?.for_mixing();
+        Some(heya_audio::mix::Ends::new(&beats))
+    }
+
     /// Also true for a song without a beat. [`soon`] looks once more.
     pub(crate) fn missing(&self) -> bool {
         self.edges.is_none() || self.beats.is_none()

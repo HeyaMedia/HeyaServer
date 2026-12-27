@@ -3,7 +3,7 @@
 use std::{
     panic::Location,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use reqwest::Method;
@@ -37,6 +37,16 @@ struct State {
     player: String,
     reason: Option<&'static str>,
     place: f64,
+    /// Since when it plays from there, while it reads a stream.
+    since: Option<Instant>,
+    /// It takes one address for each song only.
+    old: bool,
+    refused: u32,
+    /// Where the server is after a new start, when it has another port. Empty
+    /// until the test knows it.
+    moved: Option<String>,
+    /// What came of each stream, and whether it came to its end.
+    streams: Vec<(Vec<u8>, Option<bool>)>,
     media: i64,
     volume: f64,
     /// How loud the page plays the titles, each time that somebody said so.
@@ -46,6 +56,13 @@ struct State {
 }
 
 impl State {
+    fn now(&self) -> f64 {
+        let moved = self
+            .since
+            .map_or(0.0, |since| since.elapsed().as_secs_f64());
+        self.place + moved
+    }
+
     fn receiver(&self, request: &Value) -> Value {
         let page = json!({"appId": "CC1AD845", "sessionId": "session-1", "transportId": PAGE});
         let apps = if self.open { vec![page] } else { vec![] };
@@ -57,7 +74,7 @@ impl State {
         let status = match self.loaded.last() {
             Some((load, ..)) if self.media > 0 => vec![json!({
                 "mediaSessionId": self.media, "playerState": self.player,
-                "idleReason": self.reason, "currentTime": self.place, "media": load["media"],
+                "idleReason": self.reason, "currentTime": self.now(), "media": load["media"],
             })],
             _ => vec![],
         };
@@ -81,6 +98,11 @@ struct Device {
     port: u16,
     state: Arc<Mutex<State>>,
     events: broadcast::Sender<Event>,
+}
+
+fn is_stream(load: &Value) -> bool {
+    let address = load["media"]["contentId"].as_str();
+    address.unwrap().contains("/v1/players/streams/")
 }
 
 fn text(out: &mut Vec<u8>, tag: u8, text: &str) {
@@ -194,6 +216,11 @@ impl Device {
             tokio::select! {
                 read = stream.read_buf(&mut bytes) => if read.unwrap_or(0) == 0 { return },
                 Some(request) = fetched.recv() => {
+                    if let Some(request) = request.get("refused") {
+                        let no = json!({"type": "LOAD_FAILED", "requestId": request});
+                        write(&mut stream, PAGE, MEDIA, &no).await;
+                        continue;
+                    }
                     let status = self.state.lock().unwrap().media(&request);
                     write(&mut stream, PAGE, MEDIA, &status).await;
                 }
@@ -247,8 +274,15 @@ impl Device {
             }
             (MEDIA, kind) => {
                 match kind {
-                    "PLAY" => state.player = "PLAYING".into(),
-                    "PAUSE" => state.player = "PAUSED".into(),
+                    "PLAY" => {
+                        state.player = "PLAYING".into();
+                        let stream = state.loaded.last().is_some_and(|l| is_stream(&l.0));
+                        state.since = stream.then(Instant::now);
+                    }
+                    "PAUSE" => {
+                        (state.place, state.since) = (state.now(), None);
+                        state.player = "PAUSED".into();
+                    }
                     "SET_VOLUME" => {
                         let level = body["volume"]["level"].as_f64().unwrap();
                         state.levels.push(level);
@@ -277,14 +311,36 @@ impl Device {
         let origin = |request: reqwest::RequestBuilder| {
             request.header("origin", "https://www.gstatic.com").send()
         };
-        let url = load["media"]["contentId"].as_str().unwrap().to_owned();
+        let mut url = load["media"]["contentId"].as_str().unwrap().to_owned();
+        let moved = loop {
+            let moved = self.with(|state| state.moved.clone());
+            if moved.as_deref() != Some("") {
+                break moved;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        if let Some(server) = moved {
+            url = server + &url[url.find("/v1/").unwrap()..];
+        }
+        if is_stream(&load) {
+            let mut state = self.state.lock().unwrap();
+            if state.old {
+                state.refused += 1;
+                let _ = loads.send(json!({"refused": load["requestId"]}));
+                return;
+            }
+        }
         let asked = client.request(Method::OPTIONS, &url);
         assert_eq!(origin(asked).await.unwrap().status(), 204);
         let answer = origin(client.get(&url).header("range", "bytes=0-6")).await;
         let answer = answer.unwrap();
         assert_eq!(answer.headers()["access-control-allow-origin"], "*");
         let status = answer.status().as_u16();
-        let bytes = answer.bytes().await.unwrap().to_vec();
+        let bytes = if is_stream(&load) {
+            self.listen(answer).await
+        } else {
+            answer.bytes().await.unwrap().to_vec()
+        };
         let mut picture = None;
         if let Some(url) = load["media"]["metadata"]["images"][0]["url"].as_str() {
             picture = Some(origin(client.get(url)).await.unwrap().status().as_u16());
@@ -305,11 +361,36 @@ impl Device {
             let begins = load["autoplay"] == true;
             let player = if begins { "PLAYING" } else { "PAUSED" };
             (state.player, state.reason) = (player.into(), None);
+            state.since = (begins && is_stream(&load)).then(Instant::now);
             state.subtitles = subtitles;
             (state.media, state.picture) = (state.media + 1, picture);
             state.loaded.push((load, status, bytes));
         }
         let _ = loads.send(request);
+    }
+
+    /// Read a stream as it comes. Its first bytes.
+    async fn listen(&self, mut answer: reqwest::Response) -> Vec<u8> {
+        let first = answer.chunk().await.unwrap().unwrap().to_vec();
+        let (own, number) = {
+            let mut state = self.state.lock().unwrap();
+            state.streams.push((first.clone(), None));
+            (self.clone(), state.streams.len() - 1)
+        };
+        tokio::spawn(async move {
+            loop {
+                let part = answer.chunk().await;
+                let mut state = own.state.lock().unwrap();
+                match part {
+                    Ok(Some(part)) => state.streams[number].0.extend(part),
+                    end => {
+                        state.streams[number].1 = Some(end.is_ok());
+                        return;
+                    }
+                }
+            }
+        });
+        first
     }
 
     fn report(&self, server: &str, address: &str) -> Value {
@@ -389,8 +470,10 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
     let api = Api::login(&service, &server, &owner).await;
     let other = Api::login(&service, &server, &guest).await;
 
-    // An app reports what it sees. Only its account gets the device.
+    // An app reports what it sees. Only its account gets the device. This one
+    // refuses a stream of several songs, so it gets each one by itself.
     let device = Device::start().await;
+    device.state.lock().unwrap().old = true;
     let here = server.url("");
     let nearby = "/v1/players/nearby";
     let away = device.report(&here, "8.8.8.8");
@@ -429,6 +512,7 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
         assert_eq!(load["media"]["contentType"], "audio/flac");
         assert_eq!(load["media"]["metadata"]["artist"], "Sine");
         assert_ne!(state.picture, Some(404));
+        assert_eq!(state.refused, 1);
     });
 
     // Its commands.
@@ -702,5 +786,172 @@ async fn an_administrator_adds_a_device_and_chooses_who_may_use_it() {
     assert_eq!(other.get("/v1/players").await["players"], json!([]));
     assert_eq!(sees(&other, &none).await, 0);
     assert_eq!(sees(&other, &found).await, 1);
+    server.stop().await;
+}
+
+/// The sound that a device got: its seconds, and the quietest twentieth of a
+/// second with its number, but for the short fade at the start and the very end.
+async fn sound(flac: &[u8]) -> (f64, (usize, f32)) {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), flac).unwrap();
+    let mut read = tokio::process::Command::new("ffmpeg");
+    read.args(["-v", "error", "-i"]).arg(file.path());
+    read.args(["-ac", "1", "-ar", "8000", "-f", "f32le", "pipe:1"]);
+    let pcm = read.output().await.unwrap().stdout;
+    let pcm: Vec<f32> = (pcm.as_chunks::<4>().0.iter())
+        .map(|&sample| f32::from_le_bytes(sample))
+        .collect();
+    let end = pcm.len().saturating_sub(800);
+    let loud = |part: &[f32]| (part.iter().map(|s| s * s).sum::<f32>() / 400.0).sqrt();
+    let parts = pcm[..end].chunks_exact(400).map(loud).enumerate().skip(2);
+    let quietest = parts.min_by(|a, b| a.1.total_cmp(&b.1));
+    (pcm.len() as f64 / 8000.0, quietest.unwrap_or_default())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn songs_reach_a_chromecast_as_one_stream() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let (music, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    album(music.path()).await;
+    service.cli(&["migrate"]).await;
+    let root = music.path().to_str().unwrap();
+    service
+        .cli(&["library", "add", "songs", "music", root])
+        .await;
+    service.cli(&["library", "scan", "songs"]).await;
+    let songs = titles(&db, "track").await;
+    let owner = service.create_account("owner", true).await;
+    service.cli(&["user", "grant", "owner", "songs"]).await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    let device = Device::start().await;
+    let nearby = "/v1/players/nearby";
+    let near = device.report(&server.url(""), "127.0.0.1");
+    api.request(Method::PUT, nearby, Some(&near), 204).await;
+    let id = player(&api, |_| true).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let line_up = async |api: &Api<'_>, items: &[Uuid], purpose: Option<&str>| {
+        let queue = json!({"op_id": Uuid::now_v7(), "op": "replace", "items": items, "index": 0,
+            "purpose": purpose, "expected_revision":
+                api.get("/v1/profile/queue?format=operations").await["revision"]});
+        api.request(Method::POST, "/v1/profile/queue/ops", Some(&queue), 200)
+            .await;
+    };
+    let start = json!({"command": "start", "position_ms": 0, "dj_mixing": true});
+    let sounds = |song: Uuid| {
+        move |p: &Value| p["item"] == json!(song) && p["paused"] == false && p["state"] == "ready"
+    };
+
+    // An album without a gap: three songs of six seconds, in one address.
+    line_up(&api, &songs, Some("album_playback")).await;
+    command(&api, &id, start.clone()).await;
+    let first = player(&api, sounds(songs[0])).await;
+    assert_eq!(first["dj_mixing"], true);
+    device.with(|state| {
+        let (load, status, bytes) = &state.loaded[0];
+        assert_eq!((*status, &bytes[..4]), (200, &b"fLaC"[..]));
+        let about = &load["media"]["metadata"];
+        assert_eq!(
+            (&about["title"], &about["artist"]),
+            (&json!("Waves"), &json!("Sine"))
+        );
+    });
+    for song in &songs[1..] {
+        player(&api, sounds(*song)).await;
+    }
+    let (flac, loads) = eventually("the whole album was sent", async || {
+        device.with(|state| {
+            let (flac, end) = state.streams.last().unwrap();
+            (*end == Some(true)).then(|| (flac.clone(), state.loaded.len()))
+        })
+    })
+    .await;
+    assert_eq!(loads, 1);
+    let (seconds, quietest) = sound(&flac).await;
+    assert!((17.95..18.1).contains(&seconds), "{seconds}");
+    assert!(quietest.1 > 0.03, "{quietest:?}");
+    eventually("the device played all of it", async || {
+        device.with(|state| (state.now() >= seconds).then_some(()))
+    })
+    .await;
+    device.events.send(Event::Finish).ok().unwrap();
+    player(&api, |p| p["item"].is_null()).await;
+    let (plays, whole): (i64, i64) =
+        sqlx::query_as("SELECT count(*),count(*) FILTER (WHERE completed) FROM play_events")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!((plays, whole), (3, 3));
+    let open = "SELECT count(*) FROM playback_sessions";
+    let left: i64 = sqlx::query_scalar(open).fetch_one(&db).await.unwrap();
+    assert_eq!(left, 0);
+
+    // The chosen overlap counts between songs that somebody put together. A song
+    // that leaves the queue is not heard, though the device may have it already.
+    let wish = "INSERT INTO config(account_id,key,value)
+        SELECT id,'crossfade','2' FROM accounts WHERE username='owner'";
+    sqlx::query(wish).execute(&db).await.unwrap();
+    line_up(&api, &songs, None).await;
+    command(&api, &id, start).await;
+    player(&api, sounds(songs[0])).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let queue = api.get("/v1/profile/queue?format=operations").await;
+    let next = json!({"op_id": Uuid::now_v7(), "op": "replace", "items": [songs[0], songs[2]],
+        "index": 0, "expected_revision": queue["revision"]});
+    api.request(Method::POST, "/v1/profile/queue/ops", Some(&next), 200)
+        .await;
+    player(&api, sounds(songs[2])).await;
+    let flac = eventually("the mixed songs were sent", async || {
+        device.with(|state| {
+            let (flac, end) = state.streams.last().unwrap();
+            (*end == Some(true)).then(|| flac.clone())
+        })
+    })
+    .await;
+    // The first song began anew after about a second, and two overlap.
+    let (seconds, _) = sound(&flac).await;
+    assert!((7.5..9.5).contains(&seconds), "{seconds}");
+
+    // A seek and a pause.
+    command(&api, &id, json!({"command": "pause"})).await;
+    player(&api, |p| p["paused"] == true && p["state"] == "ready").await;
+    let loads = device.with(|state| state.loaded.len());
+    command(&api, &id, json!({"command": "seek", "position_ms": 1500})).await;
+    player(&api, |p| {
+        p["paused"] == true && p["state"] == "ready" && p["position_ms"] == 1500
+    })
+    .await;
+    device.with(|state| {
+        assert_eq!(state.loaded.len(), loads + 1);
+        assert_eq!(state.loaded.last().unwrap().0["autoplay"], false);
+    });
+
+    // A server that starts makes a new stream from the place of the device.
+    device.state.lock().unwrap().moved = Some(String::new());
+    server.stop().await;
+    let server = service.start("serve").await;
+    device.state.lock().unwrap().moved = Some(server.url(""));
+    let api = Api::login(&service, &server, &owner).await;
+    eventually("the new server took the device up", async || {
+        device.with(|state| (state.connections >= 3).then_some(()))
+    })
+    .await;
+    let again = player(&api, |p| p["state"] == "ready" && !p["item"].is_null()).await;
+    assert_eq!(
+        (&again["item"], &again["paused"]),
+        (&json!(songs[2]), &json!(true))
+    );
+    assert_eq!(again["position_ms"], 1500);
+    assert!(
+        !server.log().contains("could not change the queue"),
+        "{}",
+        server.log()
+    );
     server.stop().await;
 }

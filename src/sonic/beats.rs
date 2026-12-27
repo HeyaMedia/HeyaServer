@@ -6,7 +6,7 @@ use sqlx::{PgConnection, PgPool, Row};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-pub(crate) use heya_audio::beats::{Beats, SHORTEST_MS, Sound, VERSION, WINDOW, loud, read};
+pub(crate) use heya_audio::beats::{Beats, End, SHORTEST_MS, Sound, VERSION, WINDOW, loud, read};
 
 /// The tempo of a song, from its rows in `song_beats`, `file_tempo` and
 /// `sonic_analysis`, which may all be missing. Steady beats are right more often
@@ -92,6 +92,25 @@ struct Side {
     all: Vec<u8>,
     /// The first moment that is loud enough for a mix, or the last one.
     loud_ms: i32,
+}
+
+impl Known {
+    pub(super) fn for_mixing(&self) -> Beats {
+        let end = |side: &Option<Side>| {
+            side.as_ref().map(|side| End {
+                beat_ms: side.beat_ms,
+                bar_ms: side.bar_ms,
+                low: side.low.clone(),
+                all: side.all.clone(),
+                loud_ms: side.loud_ms,
+            })
+        };
+        Beats {
+            tempo_bpm: None,
+            start: end(&self.start),
+            end: end(&self.end),
+        }
+    }
 }
 
 /// What is known of these files. The caller has checked who may play them.

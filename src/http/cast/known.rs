@@ -89,6 +89,7 @@ pub(super) async fn allowed(
                     video: row.shows_video,
                     state: State::Ready,
                     repeat: Repeat::Off,
+                    dj: false,
                     tracks: None,
                     address,
                     server: server.to_owned(),

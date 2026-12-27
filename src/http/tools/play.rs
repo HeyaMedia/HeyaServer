@@ -119,6 +119,7 @@ pub(super) async fn songs(pool: &PgPool, caller: &Caller, asked: PlaySongs) -> O
         let start = Command::Start {
             position_ms: Some(0),
             repeat: None,
+            dj_mixing: None,
         };
         if !players::send_to(user, *id, Instruction::Control(start)) {
             return Err(Refusal::missing(
