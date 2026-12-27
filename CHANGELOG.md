@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.19 (2026-12-27)
+
 ### Changed
 
 - Radios and guest DJs put songs that a player can mix behind each other: first by tempo, then by key. The choice of songs stays the same. Albums, playlists, journeys and trips through the years keep their order.
