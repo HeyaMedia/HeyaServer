@@ -2,7 +2,7 @@
 
 Heya Server plays the films, shows, anime, music and books that you keep at home. These pages explain how to install it, run it, and build something for it.
 
-Do you want to use the client? Its guide is in the [client repository](https://github.com/HeyaMedia/Heya).
+Do you want to use the client? Its guide is in the [client repository](https://github.com/HeyaMedia/HeyaClient).
 
 ## Install
 

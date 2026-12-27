@@ -1,104 +1,108 @@
+<p align="center">
+  <img src="docs/images/home.webp" alt="The home page of Heya in dark colors: a large picture of a featured film, and rows of films, series and albums below it" width="100%">
+</p>
+
 # Heya Server
 
-Heya Server scans local media libraries and runs the HTTP API, River worker, and scheduler.
-The worker can also submit metadata requests and update cached records.
+Heya is a media server for your home. It brings your films, series, anime, music and books together, and plays them on your computers and in your browser.
 
-## Contract
+[Install](#run-it-in-five-minutes) · [Apps](#get-an-app) · [Documentation](docs/README.md) · [Changes](CHANGELOG.md) · [Contribute](#help-us)
 
-Use stable Rust, Python 3.10 or later, Make, and Docker Compose.
-Install FFmpeg with `ffprobe` on the HTTP and worker hosts.
-Install `bsdtar` for RAR, 7z, or tar comic archives.
-A standalone checkout includes its own Cargo lockfile and the metadata client source. It needs no metadata service checkout.
-Use [first-run setup](docs/operations.md) for a new installation. Run `make backend` inside the server repository only after migration and setup.
-Use `make image` to prepare a local Linux AMD64 image. See [repository safeguards](docs/repository.md) for dependency updates.
+## What it does
 
-The following commands use the combined development workspace. Run them from the Heya project root.
+**Films, series and anime**
 
-| Command | Result |
+- Plays a file as it is where the app can. Otherwise it converts the file, with NVIDIA, Intel, AMD or Apple graphics when they are there.
+- Skips intros, recaps and credits.
+- Knows the next episode of every series that you started, and which episodes are missing.
+- Tells you who is on screen.
+
+**Music**
+
+- Plays albums without gaps, songs at an equal loudness, and lyrics that follow the song.
+- Listens to your songs and finds others that sound alike. From that it makes mixes and radio stations.
+- Plays internet radio and podcasts.
+- Takes over playlists and history from Plex, Spotify, YouTube Music, ListenBrainz and Last.fm.
+
+**Books**
+
+- Reads EPUB and CBZ comics, and plays audiobooks. Every device keeps your place.
+
+**For everybody at home**
+
+- Each person has an account, with their own history, lists and libraries, and an age limit if you want one.
+- You can watch or listen together, share playlists, and move what plays to another device.
+
+**Yours**
+
+- Your files and your history stay at home. Heya does not change a media file on its own.
+- It reads local folders, and network shares without mounting them.
+- Many apps for Jellyfin and Subsonic work with it, when you turn that on.
+- AI features are optional, off at first, and use a provider of your choice.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/film.webp" alt="The page of a film, with its poster, description, cast and a Play button"></td>
+    <td width="50%"><img src="docs/images/series.webp" alt="The page of a series, with its seasons and a list of episodes with pictures"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/music.webp" alt="The music page, with mixes in bright colors and rows of album covers"></td>
+    <td><img src="docs/images/player.webp" alt="The player with a large album cover, the song's controls and the songs that come next"></td>
+  </tr>
+</table>
+
+The films in these pictures are open films by the [Blender Foundation](https://studio.blender.org/films/) and inventions. [Pictures](docs/images/SOURCES.md) names every source.
+
+## Run it in five minutes
+
+You need a computer with [Docker](https://docs.docker.com/engine/install/) and a folder with media.
+
+1. Download two files into an empty folder:
+
+   ```sh
+   curl -O https://raw.githubusercontent.com/HeyaMedia/HeyaServer/main/compose.yaml
+   curl -o .env https://raw.githubusercontent.com/HeyaMedia/HeyaServer/main/.env.example
+   ```
+
+2. In `.env`, set `POSTGRES_PASSWORD` to a new long password, and `MEDIA` to your media folder.
+3. Start Heya, and read the one-time code for the first sign-in:
+
+   ```sh
+   docker compose up -d
+   docker compose logs heya
+   ```
+
+4. Open `http://localhost:3070`, enter the code and add your first library.
+
+Titles, texts and pictures come from [heya.media](https://heya.media). It is open to everybody and needs no account.
+
+The [install guide](docs/install.md) explains graphics cards, updates and access from outside.
+
+## Get an app
+
+The server brings the browser version along. The native app for macOS, Windows and Linux plays more formats and sounds better: [download it here](https://github.com/HeyaMedia/HeyaClient/releases).
+
+There is no app for phones, tablets or TVs yet. Apps for Jellyfin and Subsonic can fill that gap for now. See [which of them work](docs/jellyfin-apps.md).
+
+## How the parts fit together
+
+| Part | What it does |
 | --- | --- |
-| `make backend` | Starts local PostgreSQL, applies server migrations, and runs all three roles with automatic reload |
-| `make cli ARGS='--help'` | Lists server commands |
-| `make backend-test` | Checks formatting, runs Clippy, and tests the backend with disposable PostgreSQL |
-| `make backend-scale` | Exercises browsing, lookup limits, and sonic retrieval with 400,000 synthetic tracks |
-| `make backend-enrichment` | Tests the media server and metadata service together against local providers |
-| `make backend-native` | Signs in through the native client and tests scans, relocation, schedules, and account deletion against a disposable server |
-| `make backend-native-video` | Tests direct playback and HTTP Live Streaming (HLS) in the native macOS client with libmpv and a disposable server |
-| `make backend-native-music` | Checks native album playback, seek, resume, reading progress, and offline mode on macOS |
-| `make backend-sonic` | Tests local model inference with generated music samples |
-| `make cli ARGS=doctor` | Prints a support report with service, media tool, queue, and resource checks |
-| `make cli ARGS=hardware` | Lists local FFmpeg devices without a database connection |
-| `make cli ARGS='sonic status'` | Reports sonic analysis coverage and processing times |
-| `make backend-fixtures` | Registers and scans the eight bundled libraries in local PostgreSQL |
-| `make cli ARGS='library list'` | Lists library roots and the last successful scans |
-| `make cli ARGS='library items movies'` | Lists local films and their item IDs |
-| `make cli ARGS='user add reader'` | Prompts for a password and creates an account |
-| `make cli ARGS='user add owner --admin'` | Creates the first administrator with a password prompt |
-| `make cli ARGS='user grant reader books'` | Gives the account access to the books library |
-| `make cli ARGS=stats` | Shows library totals, queue counts and schedules |
-| `make cli ARGS=queue-ping` | Sends a probe to the worker |
-| `make cli ARGS='cron list'` | Shows each schedule and its latest result |
-| `make cli ARGS='cron history'` | Shows the last 50 dispatches |
-| `make cli ARGS='cron run cleanup'` | Queues one cleanup without changing the schedule |
+| **Heya Server** (here) | Runs in your home. Knows your files, accounts and history, and plays your media. |
+| [Heya Client](https://github.com/HeyaMedia/HeyaClient) | The app that you see, on the desktop and in the browser. |
+| [Heya Metadata](https://github.com/HeyaMedia/HeyaMetadata) | The service behind heya.media. Knows films, series, artists and books, but not your files. |
+| [Heya Models](https://github.com/HeyaMedia/HeyaModels) | The models with which the server listens to music. |
 
-Open the [API reference](http://127.0.0.1:3070/docs) or check [readiness](http://127.0.0.1:3070/health/ready). `GET /stats` needs an administrator's token.
-The command `make cli ARGS=openapi` exports the same contract as [openapi.json](http://127.0.0.1:3070/openapi.json).
+## Where it stands
 
-## Defaults
+Heya is young. One developer builds it, together with AI agents, and it changes quickly. Back up the database before you update, and expect rough edges.
 
-The development server listens on `127.0.0.1:3070`.
-It uses the local `heya` database on port 5470.
-The scheduler queues `cleanup` at startup if due, then at minute 17 of each hour in Coordinated Universal Time (UTC).
-Each run removes up to 5,000 history records for jobs that ended more than 30 days ago.
-After downtime, the scheduler queues at most one job per task.
+## Help us
 
-For separate processes, run `make backend-setup` from the Heya project root.
-Start `make dev-backend`, `make dev-backend-worker`, and `make backend-cron` in separate terminals.
-The standalone scheduler runs without a watcher.
+- Something is wrong or missing? [Open an issue](https://github.com/HeyaMedia/HeyaServer/issues).
+- You want to change the code? Start with [Develop](docs/develop.md) and the [rules for contributors](AGENTS.md).
+- You speak one of its languages well? The [client](https://github.com/HeyaMedia/HeyaClient/blob/main/docs/translations.md) has 22 of them, translated by machine.
 
-For direct binary use, set `HEYA_DATABASE_URL` and run `heya migrate`.
-Use `heya serve --worker --cron` for all roles or run `heya serve`, `heya worker`, and `heya cron` separately.
-To enable metadata synchronization, set `HEYA_METADATA_TOKEN` in the worker environment.
-The client uses `HEYA_METADATA_URL` or `http://127.0.0.1:3071` by default.
-The development watcher can read the installation token from `~/.config/heya/metadata-local.token` with permissions `0600`.
-It only reads this file for the local `heya` database on `127.0.0.1:5470` and the default metadata address.
-An explicit environment token takes precedence.
-[Enable lookups](docs/library.md#metadata) for each library you want to enrich. The local metadata service can use production data.
+## License
 
-## Failure modes
-
-A failed build leaves the current process running.
-If the watcher reports pending migrations, run `make cli ARGS=migrate` in another terminal.
-The watcher retries the database check every five seconds.
-Press Ctrl-C to stop the watcher and drain active requests and jobs.
-
-Run `make backend-acceptance` from the Heya project root to check all three roles against a disposable PostgreSQL database.
-
-## Source
-
-- [Install with containers](docs/install.md)
-- [Server commands](src/cli.rs)
-- [Library scanning and backend checklist](docs/library.md)
-- [Client API, sessions, and media delivery](docs/client.md)
-- [Music apps through the Subsonic API](docs/music-apps.md)
-- [AI apps through MCP](docs/ai-apps.md)
-- [Assistant](docs/assistant.md)
-- [Jellyfin apps](docs/jellyfin-apps.md)
-- [Subtitle lookup and live library events](docs/subtitles-and-events.md)
-- [Server-owned browsing and search](docs/browse.md)
-- [Artwork previews and cache limits](docs/artwork.md)
-- [User preferences and playback across devices](docs/profile.md)
-- [Rooms: playing together](docs/rooms.md)
-- [Internet radio and podcasts](docs/listen.md)
-- [Library storage and resumable network inventory](docs/library.md#storage)
-- [SMB libraries](docs/smb.md)
-- [Series and music metadata matching](docs/enrichment.md)
-- [Playback and hardware selection](docs/playback.md)
-- [Sonic analysis and music similarity](docs/sonic.md)
-- [Server administration](docs/admin.md)
-- [Backend roadmap](docs/roadmap.md)
-- [Schedule commands](src/scheduler/mod.rs)
-- [First-run setup, operations and database recovery](docs/operations.md)
-- [Release readiness and device requirements](docs/readiness.md)
-- [Repository setup and Git safeguards](docs/repository.md)
-- [Contribution instructions](AGENTS.md)
-- [Documentation style](docs/STYLE.md)
+[MIT](LICENSE). The container images carry [other programs](LICENSES.md) with their own licenses.
