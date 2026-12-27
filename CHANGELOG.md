@@ -17,7 +17,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Added
 
 - The server speaks HTTPS with your own certificate, at the same port as HTTP. A new certificate counts without a restart. See [HTTPS](docs/admin.md#https).
-- The server gets a certificate from Let's Encrypt for your own domain, and renews it.
+- The server gets a certificate from Let's Encrypt for your own domain, and renews it. A valid certificate of your own goes first.
+- From 14 days before the certificate in use ends, the dashboard says that it was not renewed.
 - The server can look after your domain at Cloudflare. It follows your public address and changes only its own records, unless you let it replace others. `home.<domain>` can lead to the server inside your home.
 - You can require HTTPS from everybody outside. At home, HTTP always works.
 - The server can ask the router to open a port, with PCP, NAT-PMP or UPnP. It does so only when HTTPS is required outside and no administrator has a password that anybody would guess. When the server is gone, the router closes the port within an hour.
@@ -38,6 +39,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - **More in** a genre, the start page of the search, the review of matches and the admin overview read less.
 - The database does less work while nobody uses the server.
 - **On this day** opens faster, and ranks an album by its plays on this date alone.
+- A connection without a complete request ends after 75 seconds. A request whose body stands still for 30 seconds is refused. Slow uploads and long answers go on.
 - `/v1/admin/playback` lists only what plays or is paused, and says `paused` for every app.
 
 ### Removed
