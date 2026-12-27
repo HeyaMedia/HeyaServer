@@ -21,6 +21,7 @@ pub(crate) use scan::{
 };
 pub(crate) use scan_summary::SummaryCounts;
 pub(crate) mod short_songs;
+pub(crate) mod title_streams;
 pub(crate) mod trickplay;
 pub(crate) mod unused;
 pub(crate) use catalog::{

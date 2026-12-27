@@ -400,6 +400,8 @@ const GOES: &[&str] = &[
     "saved_titles.entity_id",
     // Holds seasons only.
     "season_counts.season_id",
+    // Holds films and series only.
+    "title_streams.title_id",
     "music_works.entity_id",
     "tv_episodes.id,kind",
     "tv_seasons.id,kind",

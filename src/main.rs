@@ -260,6 +260,13 @@ async fn run(
         });
         let (own, end) = (pool.clone(), stop.clone());
         tasks.spawn(async move {
+            runtime::guarded("streams of a title", || {
+                library::title_streams::follow(own.clone(), end.clone())
+            })
+            .await
+        });
+        let (own, end) = (pool.clone(), stop.clone());
+        tasks.spawn(async move {
             runtime::guarded("credits page", || {
                 http::list_credits(own.clone(), end.clone())
             })

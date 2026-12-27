@@ -506,6 +506,13 @@ impl Page {
 
         let mut sql = QueryBuilder::new("");
         let roots = if saved { &visible } else { &selected };
+        // What the files of films and shows have is kept for each title.
+        let streams = music.is_none() && combined.needs_streams();
+        let stale = if streams && filters::kept(roots) {
+            Some(crate::library::title_streams::stale(pool).await?)
+        } else {
+            None
+        };
         if history {
             start_history(&mut sql, user, libs, roots);
             sql.push(", ");
@@ -516,7 +523,9 @@ impl Page {
         } else {
             sql.push("WITH ");
         }
-        if music.is_none() && combined.needs_streams() {
+        if let Some(stale) = &stale {
+            filters::live(&mut sql, libs, roots, &f.copies, stale);
+        } else if streams {
             combined.stream_matches(&mut sql, libs, roots, &f.copies);
         }
         if sort == "plays" {
@@ -635,9 +644,10 @@ impl Page {
                 .push(")");
         }
         library_filters(&mut sql, f, quick)?;
-        match music {
-            Some(kind) => combined.apply_music(&mut sql, user, libs, kind),
-            None => combined.apply(&mut sql),
+        match (music, &stale) {
+            (Some(kind), _) => combined.apply_music(&mut sql, user, libs, kind, totals_only),
+            (None, Some(stale)) => combined.apply_kept(&mut sql, stale),
+            (None, None) => combined.apply(&mut sql),
         }
         if !merge_hits && !f.copies.hidden().is_empty() {
             sql.push(" AND b.id NOT IN (SELECT unnest(")
@@ -760,6 +770,9 @@ impl Page {
             }
             let rows: LibraryRows = if f.filters.is_some() {
                 let mut tx = filters::transaction(pool).await?;
+                if totals_only && music == Some("track") {
+                    filters::together(&mut tx).await?;
+                }
                 let rows = sql.build_query_as().fetch_one(&mut *tx).await?;
                 tx.commit().await?;
                 rows

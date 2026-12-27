@@ -1,14 +1,15 @@
 //! Combined library filters. A title must satisfy every field, and any one
 //! value within a field. A client saves the same JSON object that it sends.
 use super::*;
+use crate::library::title_streams::{
+    self, AUDIO_CODEC, DOLBY_VISION_STREAM, DTS_PROFILES, LANGUAGE_KEY, PICTURES, RESOLUTION,
+    dts_profile, not_picture,
+};
 
 /// Characters in one `filters` parameter.
 const MAX_LENGTH: usize = 8192;
 /// Values in one field.
 const MAX_VALUES: usize = 50;
-/// Codecs that also hold the cover art of a video file.
-const PICTURES: &str = "('mjpeg','png','bmp','gif')";
-const LANGUAGE_KEY: &str = "split_part(replace(lower(s.language),'_','-'),'-',1)";
 
 const RESOLUTIONS: &[(&str, &str)] = &[
     ("2160p", "4K"),
@@ -16,10 +17,6 @@ const RESOLUTIONS: &[(&str, &str)] = &[
     ("720p", "720p"),
     ("sd", "SD"),
 ];
-const RESOLUTION: &str = "CASE WHEN s.width>=3840 OR s.height>=2160 THEN '2160p'
-    WHEN s.width>=1800 OR s.height>=1000 THEN '1080p'
-    WHEN s.width>=1200 OR s.height>=700 THEN '720p'
-    WHEN s.width IS NOT NULL OR s.height IS NOT NULL THEN 'sd' END";
 const HDR: &[(&str, &str)] = &[
     ("dolby_vision", "Dolby Vision"),
     ("hdr", "HDR"),
@@ -28,14 +25,6 @@ const HDR: &[(&str, &str)] = &[
     ("hlg", "HLG"),
     ("sdr", "SDR"),
 ];
-const DOLBY_VISION_STREAM: &str = concat!(
-    "EXISTS(SELECT FROM library_files_details dv
-    WHERE dv.file_id=s.file_id AND dv.ordinal=s.stream_index
-      AND (dv.key='probe_stream_dv_profile'
-        OR (dv.key='probe_stream_codec_tag_string' AND dv.value IN ",
-    crate::library::probe::dolby_vision_tags!(),
-    ")))"
-);
 const VIDEO_CODECS: &[(&str, &str)] = &[
     ("av1", "AV1"),
     ("h264", "H.264"),
@@ -62,11 +51,6 @@ const AUDIO_CODECS: &[(&str, &str)] = &[
     ("truehd", "TrueHD"),
     ("vorbis", "Vorbis"),
 ];
-/// As `item_audio_codecs` names them.
-const AUDIO_CODEC: &str = "heya_audio_codec(s.codec)";
-/// The DTS extensions are probe profiles of the `dts` codec.
-const DTS_PROFILES: &[(&str, &str)] = &[("dts_hd", "DTS-HD%"), ("dts_x", "%DTS:X%")];
-
 // ISO 639-2 code, label, and the other spellings that files carry. Playback
 // track selection has the same mapping in `playback/tracks.rs`.
 const LANGUAGES: &[(&str, &str, &[&str])] = &[
@@ -296,7 +280,8 @@ impl LibraryFilters {
         self.played.is_some()
     }
 
-    /// The conditions on a row `b` of music of one kind. One of them leads: it
+    /// The conditions on a row `b` of music of one kind, for a page or, with
+    /// `count`, for the totals alone. One of them leads: it
     /// names its titles as a list, which the index follows. The others are asked
     /// of each title, because PostgreSQL compares a title with a second list one
     /// by one, and that took seconds for a genre or a codec with many songs.
@@ -306,6 +291,7 @@ impl LibraryFilters {
         user: Uuid,
         libs: &[Uuid],
         kind: &str,
+        count: bool,
     ) {
         let years = !self.year.is_empty()
             || !self.decade.is_empty()
@@ -326,13 +312,16 @@ impl LibraryFilters {
         }
         if !self.audio_codec.is_empty() {
             let leads = self.genre.is_empty() && !years && self.played != Some(true);
-            sql.push(if leads {
+            // A count reads a common format as a whole, and compares it once.
+            sql.push(if leads && count {
+                " AND b.id IN (SELECT entity_id FROM item_audio_codecs WHERE codec=ANY("
+            } else if leads {
                 " AND b.id=ANY(ARRAY(SELECT entity_id FROM item_audio_codecs WHERE codec=ANY("
             } else {
                 " AND EXISTS(SELECT FROM item_audio_codecs v WHERE v.entity_id=b.id AND v.codec=ANY("
             })
             .push_bind(self.audio_codec.clone())
-            .push(if leads { ")))" } else { "))" });
+            .push(if leads && !count { ")))" } else { "))" });
         }
         if years && kind == "track" {
             // A song has the year of its album, which is `b` in here.
@@ -536,16 +525,16 @@ impl LibraryFilters {
                 .push(RESOLUTION)
                 .push(")=ANY(")
                 .push_bind(self.resolution.clone())
-                .push(") AND ");
-            not_picture(sql);
-            sql.push(")");
+                .push(") AND ")
+                .push(not_picture())
+                .push(")");
         }
         if !self.video_codec.is_empty() {
             sql.push(" AND bool_or(s.kind='video' AND s.source='embedded' AND s.codec=ANY(")
                 .push_bind(self.video_codec.clone())
-                .push(") AND ");
-            not_picture(sql);
-            sql.push(")");
+                .push(") AND ")
+                .push(not_picture())
+                .push(")");
         }
         let (picture, atmos) = self.flags();
         if !self.hdr.is_empty() {
@@ -580,9 +569,9 @@ impl LibraryFilters {
                 .push("))");
             for (id, pattern) in DTS_PROFILES {
                 if self.audio_codec.iter().any(|v| v == id) {
-                    sql.push(" OR bool_or(s.kind='audio' AND s.codec='dts' AND ");
-                    dts_profile(sql, pattern);
-                    sql.push(")");
+                    sql.push(" OR bool_or(s.kind='audio' AND s.codec='dts' AND ")
+                        .push(dts_profile(pattern))
+                        .push(")");
                 }
             }
             if atmos {
@@ -613,6 +602,44 @@ impl LibraryFilters {
         self.apply_with(sql, "stream_matches");
     }
 
+    /// `apply` for films and shows, after `live` with the same `stale`.
+    pub(super) fn apply_kept(&self, sql: &mut QueryBuilder<Postgres>, stale: &[Uuid]) {
+        for (field, values) in [
+            ("resolution", self.resolution.clone()),
+            ("hdr", self.hdr.clone()),
+            ("video_codec", self.video_codec.clone()),
+            ("audio_codec", self.audio_codec.clone()),
+            ("audio_language", spellings(&self.audio_language)),
+            ("subtitle_language", spellings(&self.subtitle_language)),
+        ] {
+            if values.is_empty() {
+                continue;
+            }
+            let ask = |sql: &mut QueryBuilder<Postgres>, table: &str| {
+                sql.push("EXISTS(SELECT FROM ")
+                    .push(table)
+                    .push("=b.id AND k.field=")
+                    .push_bind(field)
+                    .push(" AND k.value=ANY(")
+                    .push_bind(values.clone())
+                    .push("))");
+            };
+            sql.push(" AND ");
+            if stale.is_empty() {
+                ask(sql, "title_streams k WHERE k.title_id");
+            } else {
+                sql.push("CASE WHEN b.id IN (SELECT unnest(")
+                    .push_bind(stale.to_vec())
+                    .push(")) THEN ");
+                ask(sql, "live k WHERE k.title");
+                sql.push(" ELSE ");
+                ask(sql, "title_streams k WHERE k.title_id");
+                sql.push(" END");
+            }
+        }
+        self.apply_facts(sql);
+    }
+
     /// `apply` with the stream CTE of another name.
     pub(super) fn apply_with(&self, sql: &mut QueryBuilder<Postgres>, streams: &str) {
         if self.needs_streams() {
@@ -620,6 +647,11 @@ impl LibraryFilters {
                 .push(streams)
                 .push(")");
         }
+        self.apply_facts(sql);
+    }
+
+    /// The fields that do not read streams.
+    fn apply_facts(&self, sql: &mut QueryBuilder<Postgres>) {
         for (key, values) in [
             ("genre", &self.genre),
             ("country", &self.country),
@@ -695,6 +727,18 @@ impl LibraryFilters {
     }
 }
 
+/// Let several processes count a long list. PostgreSQL expects them to cost more
+/// than they do, and reads some hundred thousand songs alone.
+pub(super) async fn together(tx: &mut sqlx::Transaction<'_, Postgres>) -> sqlx::Result<()> {
+    for setting in [
+        "SET LOCAL parallel_setup_cost = 10",
+        "SET LOCAL parallel_tuple_cost = 0.001",
+    ] {
+        sqlx::query(setting).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
 /// Stream filters and their counts join every stream in scope. Compiling such a
 /// query costs more than running it, and the default sort memory spills to disk.
 pub(super) async fn transaction(pool: &PgPool) -> sqlx::Result<sqlx::Transaction<'_, Postgres>> {
@@ -704,25 +748,6 @@ pub(super) async fn transaction(pool: &PgPool) -> sqlx::Result<sqlx::Transaction
         .execute(&mut *tx)
         .await?;
     Ok(tx)
-}
-
-fn not_picture(sql: &mut QueryBuilder<Postgres>) {
-    sql.push("(s.codec IS NULL OR s.codec NOT IN ")
-        .push(PICTURES)
-        .push(
-            " OR NOT EXISTS(SELECT FROM library_files_details pic WHERE pic.file_id=s.file_id
-                AND pic.key='probe_stream_attached_pic' AND pic.ordinal=s.stream_index
-                AND pic.value='true'))",
-        );
-}
-
-fn dts_profile(sql: &mut QueryBuilder<Postgres>, pattern: &'static str) {
-    sql.push(
-        "EXISTS(SELECT FROM library_files_details p WHERE p.file_id=s.file_id
-            AND p.key='probe_stream_profile' AND p.ordinal=s.stream_index AND p.value LIKE ",
-    )
-    .push_bind(pattern)
-    .push(")");
 }
 
 /// Each scoped title with its playable files. A series has those of its episodes.
@@ -741,24 +766,35 @@ fn title_files(
 
 /// The playable files of the titles in a CTE `scoped` of `id` and `kind`.
 pub(super) fn scoped_files(sql: &mut QueryBuilder<Postgres>) {
-    sql.push(
-        "title_files AS MATERIALIZED (
-            SELECT sources.title,sources.file_id FROM (
-                SELECT r.id AS title,m.file_id FROM scoped r JOIN entity_files m ON m.entity_id=r.id
-                UNION ALL
-                SELECT r.id,m.file_id FROM scoped r
-                JOIN entities season ON season.parent_id=r.id AND season.available
-                LEFT JOIN entities episode ON episode.parent_id=season.id AND episode.available
-                JOIN entity_files m ON m.entity_id=coalesce(episode.id,season.id)
-                WHERE r.kind='series'
-                UNION ALL
-                SELECT r.id,m.file_id FROM scoped r
-                JOIN entities episode ON episode.parent_id=r.id AND episode.available
-                JOIN entity_files m ON m.entity_id=episode.id
-                WHERE r.kind='season'
-            ) sources JOIN library_files f ON f.id=sources.file_id AND f.status='ok'
-        ), ",
-    );
+    sql.push(title_streams::FILES).push(", ");
+}
+
+/// Whether `title_streams` knows all titles of these kinds.
+pub(super) fn kept(kinds: &[&str]) -> bool {
+    kinds
+        .iter()
+        .all(|kind| matches!(*kind, "movie" | "tv" | "anime"))
+}
+
+/// The CTE `live`: the streams of the titles that `title_streams` may be wrong
+/// about. Without such titles it is not needed.
+pub(super) fn live(
+    sql: &mut QueryBuilder<Postgres>,
+    libs: &[Uuid],
+    kinds: &[&str],
+    copies: &copies::Copies,
+    stale: &[Uuid],
+) {
+    if stale.is_empty() {
+        return;
+    }
+    sql.push("scoped AS MATERIALIZED (SELECT b.id,b.kind FROM entities b");
+    scope(sql, libs, kinds, copies);
+    sql.push(" AND b.id=ANY(")
+        .push_bind(stale.to_vec())
+        .push(")), ")
+        .push(title_streams::live())
+        .push(", ");
 }
 
 /// The label of an audio codec in `column`.
@@ -790,10 +826,7 @@ pub(super) async fn stream_facets(
     field: FacetField,
     f: &Browse,
 ) -> Result<FacetPage, ApiError> {
-    if !kinds
-        .iter()
-        .all(|kind| matches!(*kind, "movie" | "tv" | "anime"))
-    {
+    if !kept(kinds) {
         return Err(invalid());
     }
     let limit = f.limit.unwrap_or(60).clamp(1, 100);
@@ -801,70 +834,29 @@ pub(super) async fn stream_facets(
         field,
         FacetField::AudioLanguage | FacetField::SubtitleLanguage
     );
+    let name = match field {
+        FacetField::Resolution => "resolution",
+        FacetField::Hdr => "hdr",
+        FacetField::VideoCodec => "video_codec",
+        FacetField::AudioCodec => "audio_codec",
+        FacetField::AudioLanguage => "audio_language",
+        FacetField::SubtitleLanguage => "subtitle_language",
+        _ => return Err(invalid()),
+    };
+    let stale = title_streams::stale(pool).await?;
     let mut sql = QueryBuilder::new("WITH ");
-    title_files(&mut sql, libs, kinds, &f.copies);
+    live(&mut sql, libs, kinds, &f.copies, &stale);
     sql.push(
-        "found AS (SELECT t.title,v.id FROM title_files t JOIN file_streams s ON s.file_id=t.file_id",
-    );
-    match field {
-        FacetField::Resolution | FacetField::VideoCodec => {
-            sql.push(" AND s.kind='video' AND s.source='embedded' AND ");
-            not_picture(&mut sql);
-            sql.push(" CROSS JOIN LATERAL (SELECT ")
-                .push(if matches!(field, FacetField::Resolution) {
-                    RESOLUTION
-                } else {
-                    "s.codec"
-                })
-                .push(" AS id) v");
-        }
-        FacetField::Hdr => {
-            sql.push(
-                " AND s.kind='video' AND s.source='embedded'
-                  CROSS JOIN LATERAL (VALUES
-                    (CASE WHEN s.hdr THEN 'hdr' END),
-                    (CASE WHEN s.color_transfer='smpte2084' THEN 'hdr10' END),
-                    (CASE WHEN s.color_transfer='arib-std-b67' THEN 'hlg' END),
-                    (CASE WHEN NOT s.hdr AND s.width IS NOT NULL AND s.codec NOT IN ",
-            )
-            .push(PICTURES)
-            .push(" AND NOT ")
-            .push(DOLBY_VISION_STREAM)
-            .push(
-                " THEN 'sdr' END)) v(id)
-                  UNION ALL SELECT r.id,x.id FROM scoped r
-                  JOIN entities m ON m.id=r.id AND (m.dolby_vision OR m.hdr10_plus)
-                  CROSS JOIN LATERAL (VALUES (CASE WHEN m.dolby_vision THEN 'dolby_vision' END),
-                    (CASE WHEN m.dolby_vision THEN 'hdr' END),
-                    (CASE WHEN m.hdr10_plus THEN 'hdr10_plus' END)) x(id)
-                  WHERE x.id IS NOT NULL",
-            );
-        }
-        FacetField::AudioCodec => {
-            sql.push(" AND s.kind='audio' AND s.source='embedded' CROSS JOIN LATERAL (VALUES (")
-                .push(AUDIO_CODEC)
-                .push(")");
-            for (id, pattern) in DTS_PROFILES {
-                sql.push(",(CASE WHEN s.codec='dts' AND ");
-                dts_profile(&mut sql, pattern);
-                sql.push(" THEN ").push_bind(*id).push(" END)");
-            }
-            sql.push(
-                ") v(id) UNION ALL SELECT r.id,'atmos' FROM scoped r
-                   JOIN entities m ON m.id=r.id AND m.atmos",
-            );
-        }
-        _ => {
-            sql.push(" AND s.kind=")
-                .push_bind(if matches!(field, FacetField::AudioLanguage) {
-                    "audio"
-                } else {
-                    "subtitle"
-                })
-                .push(" CROSS JOIN LATERAL (SELECT ")
-                .push(LANGUAGE_KEY)
-                .push(" AS id) v");
-        }
+        "found AS (SELECT k.title_id AS title,k.value AS id FROM entities b
+             JOIN title_streams k ON k.title_id=b.id AND k.field=",
+    )
+    .push_bind(name);
+    scope(&mut sql, libs, kinds, &f.copies);
+    if !stale.is_empty() {
+        sql.push(" AND b.id NOT IN (SELECT unnest(")
+            .push_bind(stale)
+            .push(")) UNION ALL SELECT title,value FROM live WHERE field=")
+            .push_bind(name);
     }
     let (ids, labels): (Vec<String>, Vec<String>) = match field {
         FacetField::Resolution => names(RESOLUTIONS),

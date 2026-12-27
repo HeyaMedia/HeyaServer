@@ -244,8 +244,87 @@ async fn run(pg: Postgres, count: i32) {
         let second = Api::login(&service, &server, &other).await;
         details(&db, &browse, &second, &ids, private).await;
         sections(&service, &db, &browse, &ids).await;
+        // The worker keeps the streams of the titles.
+        let worker = service.start("worker").await;
+        streams(&db, &api).await;
+        worker.stop().await;
     }
     server.stop().await;
+}
+
+/// The filters that ask what the files of a title have. The answers are kept,
+/// and those of a title whose files just changed come from the files.
+async fn streams(db: &PgPool, api: &Api<'_>) {
+    let titles = async |group: &str, filters: Value| -> Vec<String> {
+        let query = json!({"view":"library","group":group,"filters":filters.to_string()});
+        let found = page(api, &more(&query)).await;
+        let names: Vec<String> = rows(&found["items"])
+            .iter()
+            .map(|item| text(&item["title"]).to_owned())
+            .collect();
+        assert_eq!(found["total"], names.len(), "{filters}");
+        names
+    };
+    let idle = async || {
+        crate::support::eventually("the kept streams follow", async || {
+            sqlx::query_scalar::<_, bool>("SELECT NOT EXISTS(SELECT FROM title_streams_due)")
+                .fetch_one(db)
+                .await
+                .unwrap()
+                .then_some(())
+        })
+        .await;
+    };
+    let check = async || {
+        for (group, filters, expected) in [
+            ("movies", json!({"resolution":["2160p"]}), "The Matrix"),
+            ("movies", json!({"resolution":["720p"]}), ""),
+            ("movies", json!({"hdr":["dolby_vision"]}), "The Matrix"),
+            ("movies", json!({"hdr":["sdr"]}), ""),
+            (
+                "movies",
+                json!({"audio_codec":["atmos","mp3"],"video_codec":["hevc"]}),
+                "The Matrix",
+            ),
+            (
+                "movies",
+                json!({"audio_codec":["truehd"],"video_codec":["h264"]}),
+                "",
+            ),
+            ("tv", json!({"resolution":["720p"]}), "The Show"),
+            ("tv", json!({"audio_language":["Danish"]}), "The Show"),
+            ("tv", json!({"audio_language":["eng"]}), ""),
+        ] {
+            assert_eq!(
+                titles(group, filters.clone()).await.join(","),
+                expected,
+                "{group} {filters}"
+            );
+        }
+        let languages = page(api, "?view=facets&group=tv&field=audio_language").await;
+        assert_eq!(
+            languages["values"],
+            json!([{"id":"dan","label":"Danish","count":1}])
+        );
+    };
+    idle().await;
+    // As long as this holds the lock, the kept rows stay as they are.
+    let mut hold = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('title_streams'))")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO file_streams(file_id,kind,codec,stream_index,language)
+         VALUES (md5('episode2')::uuid,'audio','aac',1,'da')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    check().await;
+    hold.rollback().await.unwrap();
+    idle().await;
+    check().await;
 }
 
 /// What Home says is new in a show: all of it, a season, or an episode.

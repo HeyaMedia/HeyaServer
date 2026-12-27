@@ -36,6 +36,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 - Home, the TV page and the lists of shows by watch state read much less.
 - Lists of songs, albums and artists by plays open faster: about 20 ms for a page with 374,000 songs, not 540. The albums of a decade take 10 ms, not 170.
 - Lists know which titles have Dolby Vision, HDR10+ or Dolby Atmos without reading their files.
+- Lists of shows with a filter for resolution, HDR, format or language no longer read the files of every episode. That took 1.4 seconds with 73,000 episodes.
+- The count of songs in a common sound format takes about half the time.
 - **More in** a genre, the start page of the search, the review of matches and the admin overview read less.
 - The database does less work while nobody uses the server.
 - **On this day** opens faster, and ranks an album by its plays on this date alone.
