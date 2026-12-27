@@ -259,6 +259,16 @@ async fn run(
             .await
         });
     }
+    if development {
+        let own = pool.clone();
+        let end = stop.clone();
+        tasks.spawn(async move {
+            tokio::select! {
+                () = end.cancelled() => Ok(()),
+                read = metadata::read_album_series(&own) => read,
+            }
+        });
+    }
     if worker {
         tasks.spawn(jobs::work(pool.clone(), stop.clone()));
         let (own, end) = (pool.clone(), stop.clone());

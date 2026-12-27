@@ -2,7 +2,7 @@
 //! note an artist in `music_collections_due` when its albums change, and this
 //! task looks at the albums of all artists of that name.
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     time::Duration,
 };
 
@@ -12,8 +12,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod names;
+mod sourced;
 
-use names::{Album, Series};
+use names::{Album, Place};
+pub(crate) use sourced::{Sourced, Volume, save as save_sourced};
 
 const PAUSE: Duration = Duration::from_secs(5);
 /// Changes taken at once.
@@ -163,6 +165,25 @@ async fn refresh(conn: &mut PgConnection, artists: &[Uuid]) -> sqlx::Result<bool
             kept.push(save(conn, &key, artist.as_deref(), &series).await?);
         }
     }
+    // A series that a source knows keeps its places. The names give only what
+    // the source lacks.
+    let known: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM music_collections
+         WHERE musicbrainz_id IS NOT NULL AND artist_key=ANY($1) AND id<>ALL($2)
+         UNION SELECT c.id FROM entities b JOIN music_collection_albums a ON a.album_id=b.id
+            JOIN music_collections c ON c.id=a.collection_id
+            WHERE b.parent_id=ANY($3) AND b.kind='album' AND c.artist_key IS NULL",
+    )
+    .bind(&keys)
+    .bind(&kept)
+    .bind(artists)
+    .fetch_all(&mut *conn)
+    .await?;
+    for id in known {
+        let places = sourced::merge(sourced::frame(conn, id).await?, &[]);
+        write(conn, id, &places).await?;
+        kept.push(id);
+    }
     // Their own rows stay for the ID.
     let gone = sqlx::query(
         "DELETE FROM music_collection_places p USING music_collections c
@@ -178,19 +199,18 @@ async fn refresh(conn: &mut PgConnection, artists: &[Uuid]) -> sqlx::Result<bool
     Ok(gone.rows_affected() > 0 || !kept.is_empty())
 }
 
-type Row = (i32, bool, Option<i32>, Option<String>, Vec<Uuid>);
-
-/// Write a series that is not there as it should be. Gives its ID.
+/// Write a series that was found by its names. Gives its ID.
 async fn save(
     conn: &mut PgConnection,
     artist_key: &str,
     artist: Option<&str>,
-    series: &Series,
+    series: &names::Series,
 ) -> sqlx::Result<Uuid> {
-    let id: Uuid = sqlx::query_scalar(
+    let (id, sourced): (Uuid, bool) = sqlx::query_as(
         "INSERT INTO music_collections AS c (title,artist,artist_key,title_key) VALUES ($1,$2,$3,$4)
-         ON CONFLICT (artist_key,title_key) DO UPDATE SET title=excluded.title,artist=excluded.artist
-         RETURNING id",
+         ON CONFLICT (artist_key,title_key) DO UPDATE SET artist=excluded.artist,
+             title=CASE WHEN c.musicbrainz_id IS NULL THEN excluded.title ELSE c.title END
+         RETURNING id,musicbrainz_id IS NOT NULL",
     )
     .bind(&series.title)
     .bind(artist)
@@ -198,53 +218,80 @@ async fn save(
     .bind(&series.key)
     .fetch_one(&mut *conn)
     .await?;
-    let before: Vec<Row> = sqlx::query_as(
-        "SELECT p.place,p.special,p.position,p.label,
+    if sourced {
+        let places = sourced::merge(sourced::frame(conn, id).await?, &series.places);
+        write(conn, id, &places).await?;
+    } else {
+        write(conn, id, &series.places).await?;
+    }
+    Ok(id)
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    special: bool,
+    position: Option<i32>,
+    label: Option<String>,
+    title: Option<String>,
+    year: Option<i32>,
+    record: Option<Uuid>,
+    albums: Vec<Uuid>,
+}
+
+/// The places of a series as they are kept, in order.
+async fn kept_places(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Vec<Place>> {
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT p.special,p.position,p.label,p.title,p.year,p.musicbrainz_id AS record,
                 ARRAY(SELECT a.album_id FROM music_collection_albums a
-                      WHERE a.collection_id=p.collection_id AND a.place=p.place ORDER BY a.album_id)
+                      WHERE a.collection_id=p.collection_id AND a.place=p.place ORDER BY a.album_id) AS albums
          FROM music_collection_places p WHERE p.collection_id=$1 ORDER BY p.place",
     )
     .bind(id)
-    .fetch_all(&mut *conn)
+    .fetch_all(conn)
     .await?;
-    let mut seen = HashSet::new();
-    let now: Vec<Row> = series
-        .places
-        .iter()
-        .zip(1..)
-        .map(|(p, place)| {
-            let albums = p.albums.iter().copied().filter(|id| seen.insert(*id));
-            (
-                place,
-                p.special,
-                p.position,
-                p.label.clone(),
-                albums.collect(),
-            )
+    Ok(rows
+        .into_iter()
+        .map(|row| Place {
+            special: row.special,
+            position: row.position,
+            label: row.label,
+            title: row.title,
+            year: row.year,
+            record: row.record,
+            albums: row.albums,
         })
-        .collect();
-    if before == now {
-        return Ok(id);
+        .collect())
+}
+
+/// Write the places of a series that are not there as they should be. Gives
+/// whether anything changed.
+async fn write(conn: &mut PgConnection, id: Uuid, places: &[Place]) -> sqlx::Result<bool> {
+    if kept_places(conn, id).await? == places {
+        return Ok(false);
     }
     sqlx::query("DELETE FROM music_collection_places WHERE collection_id=$1")
         .bind(id)
         .execute(&mut *conn)
         .await?;
-    for (place, special, position, label, albums) in now {
+    for (place, number) in places.iter().zip(1..) {
         sqlx::query(
-            "WITH p AS (INSERT INTO music_collection_places(collection_id,place,special,position,label)
-                 VALUES ($1,$2,$3,$4,$5))
+            "WITH p AS (INSERT INTO music_collection_places
+                 (collection_id,place,special,position,label,title,year,musicbrainz_id)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8))
              INSERT INTO music_collection_albums(collection_id,place,album_id)
-             SELECT $1,$2,unnest($6::uuid[])",
+             SELECT $1,$2,id FROM entities WHERE id=ANY($9)",
         )
         .bind(id)
-        .bind(place)
-        .bind(special)
-        .bind(position)
-        .bind(label)
-        .bind(albums)
+        .bind(number)
+        .bind(place.special)
+        .bind(place.position)
+        .bind(&place.label)
+        .bind(&place.title)
+        .bind(place.year)
+        .bind(place.record)
+        .bind(&place.albums)
         .execute(&mut *conn)
         .await?;
     }
-    Ok(id)
+    Ok(true)
 }

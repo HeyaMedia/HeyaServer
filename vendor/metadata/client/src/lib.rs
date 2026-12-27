@@ -547,6 +547,16 @@ impl Client {
     async fn bulk_direct(&self, request: &CatalogBulk) -> Result<CatalogBulkPage> {
         get(self, self.http.post(self.url("catalog/bulk")).json(request)).await
     }
+    /// The series that release groups and releases are part of, by MusicBrainz ID.
+    pub async fn album_series(&self, albums: Vec<Uuid>) -> Result<Vec<AlbumSeries>> {
+        get(
+            self,
+            self.http
+                .post(self.url("catalog/album-series"))
+                .json(&SeriesRequest { albums }),
+        )
+        .await
+    }
     /// Credits of recordings and releases, by MusicBrainz ID.
     pub async fn credits(&self, request: &CreditRequest) -> Result<CreditPage> {
         get(

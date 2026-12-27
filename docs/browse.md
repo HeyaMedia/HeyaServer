@@ -371,6 +371,8 @@ The live connection names `/v1/music/collections` in `changed` when an album of 
 
 The server finds a series by the titles: at least three volumes with more than one song, by one artist or by several, with the same words before a number. Years are not numbers of a volume. A number without a word such as "Vol." counts when two follow each other or when there are five.
 
+MusicBrainz tells the full series for albums with a MusicBrainz ID. It gives `total`, the volumes that are missing and series by several artists. The number in the title of an album counts more than its record at MusicBrainz. The server asks for new albums once an hour and for all of them once a week.
+
 ### Coming episodes
 
 `GET /v1/upcoming` lists the episodes that the [calendar](#episode-calendar) knows, of series that have not ended.

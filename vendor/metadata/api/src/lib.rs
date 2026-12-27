@@ -563,6 +563,39 @@ pub struct GenreIds {
     pub ids: Vec<Uuid>,
 }
 
+/// Albums whose series are asked for.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SeriesRequest {
+    /// 1 to 500 MusicBrainz IDs of release groups and releases.
+    pub albums: Vec<Uuid>,
+}
+
+/// A series of albums, such as the volumes of one compilation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AlbumSeries {
+    /// The MusicBrainz ID of the series.
+    pub id: Uuid,
+    pub title: String,
+    /// All albums of the series, in its order.
+    pub albums: Vec<SeriesAlbum>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SeriesAlbum {
+    /// The MusicBrainz ID of a release group, or of a release when `release` is
+    /// true.
+    pub id: Uuid,
+    #[serde(default)]
+    pub release: bool,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<i32>,
+    /// The place in the series as MusicBrainz writes it, such as `12`. Special
+    /// editions mostly have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
+}
+
 /// Songs and albums whose other names are asked for.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NameIds {

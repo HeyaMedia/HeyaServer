@@ -290,6 +290,8 @@ async fn collections(
     collections.sort_by_cached_key(|c| {
         (
             std::cmp::Reverse(c.owned),
+            // Whole albums before the singles of one record.
+            std::cmp::Reverse(c.songs),
             c.title.to_lowercase(),
             c.artist.clone(),
             c.id,

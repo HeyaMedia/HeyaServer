@@ -21,11 +21,16 @@ pub(super) struct Album {
     pub songs: i64,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Place {
     pub special: bool,
     pub position: Option<i32>,
     pub label: Option<String>,
+    /// What a source calls it, and its record there. None for a place that only
+    /// the names of the albums tell of.
+    pub title: Option<String>,
+    pub year: Option<i32>,
+    pub record: Option<Uuid>,
     pub albums: Vec<Uuid>,
 }
 
@@ -47,11 +52,21 @@ struct Volume<'a> {
 static MARKED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)^(?P<stem>.*?[^\s.,:;\#_\-–—(\[/|])[\s.,:;_\-–—(\[/|]*
-          (?:\b(?P<word>volumes?|vols?|parts?|pts?|chapter|no|nr|number|episode|ep|edition|teil|folge|act)
+          (?:\b(?P<word>volumes?|vols?|parts?|pts?|chapter|n[°º]|no|nr|number|episode|ep|edition|teil|folge|act)
              \.?\s*\#?\s*|(?P<sign>\#|№)\s*)
           (?P<number>\d{1,4}|[ivxl]{1,6})(?P<rest>$|[^\p{L}\p{N}_].*$)",
     )
     .expect("valid volume pattern")
+});
+/// Words that are a part of many names, such as "Summer Season 3". After a
+/// comma, a dash or a bracket they count the volumes.
+static SET_OFF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)^(?P<stem>.*?[^\s.,:;\#_\-–—(\[/|])\s*[,:;(\[\-–—/|]+\s*
+          (?P<word>season|day|level|session|round|opus|phase|book)\s*\#?\s*
+          (?P<number>\d{1,4})(?P<rest>$|[^\p{L}\p{N}_].*$)",
+    )
+    .expect("valid word pattern")
 });
 /// A number at the end, or before a subtitle.
 static PLAIN: LazyLock<Regex> = LazyLock::new(|| {
@@ -108,16 +123,24 @@ fn label_word(word: &str) -> &'static str {
         "episode" => "Episode",
         "ep" => "EP",
         "act" => "Act",
+        "season" => "Season",
+        "day" => "Day",
+        "level" => "Level",
+        "session" => "Session",
+        "round" => "Round",
+        "opus" => "Opus",
+        "phase" => "Phase",
+        "book" => "Book",
         "teil" => "Teil",
         "folge" => "Folge",
-        "no" | "nr" | "number" | "edition" => "No.",
+        "no" | "n°" | "nº" | "nr" | "number" | "edition" => "No.",
         _ => "Vol.",
     }
 }
 
 fn volume(title: &str) -> Option<Volume<'_>> {
     let stem = |found: &Captures<'_>| found.name("stem").map(|part| &title[part.range()]);
-    if let Some(found) = MARKED.captures(title) {
+    if let Some(found) = SET_OFF.captures(title).or_else(|| MARKED.captures(title)) {
         if DECIMAL.is_match(&found["rest"]) {
             return None;
         }
@@ -178,7 +201,7 @@ fn tidy(stem: &str) -> String {
 }
 
 /// What most of them say; the first in the order of the alphabet among equals.
-fn most_common<T: Ord + Clone>(all: impl Iterator<Item = T>) -> Option<T> {
+pub(super) fn most_common<T: Ord + Clone>(all: impl Iterator<Item = T>) -> Option<T> {
     let mut counts = BTreeMap::<T, usize>::new();
     for one in all {
         *counts.entry(one).or_default() += 1;
@@ -195,6 +218,11 @@ fn belongs(title: &[String], series: &[String]) -> bool {
         _ => title,
     };
     series.len() > 1 && (title.starts_with(series) || rest.starts_with(series))
+}
+
+/// The word before the number, such as `Vol.`, and the number.
+pub(super) fn numbering(title: &str) -> Option<(Option<&'static str>, i32)> {
+    volume(title).map(|volume| (volume.word, volume.number))
 }
 
 /// Whether a title may be a volume, so that its songs are worth a count.
@@ -279,15 +307,15 @@ fn one(
             position: Some(number),
             label,
             albums,
+            ..Place::default()
         })
         .collect();
     special.sort();
     for editions in special.chunk_by(|a, b| a.0 == b.0) {
         places.push(Place {
             special: true,
-            position: None,
-            label: None,
             albums: editions.iter().map(|(_, id)| *id).collect(),
+            ..Place::default()
         });
     }
     for place in &mut places {
@@ -357,6 +385,26 @@ mod tests {
         );
         assert_eq!(roman("xiv"), 14);
         assert_eq!(roman("IX"), 9);
+    }
+
+    #[test]
+    fn a_word_that_is_set_off_is_no_part_of_the_name() {
+        let titles = [
+            "Iron Coast (Music from the Series, Season 1)",
+            "Iron Coast: Music from the Series, Season 2",
+            "Iron Coast – Music from the Series – Season 3",
+        ];
+        let places = ["Season 1×1", "Season 2×1", "Season 3×1"];
+        let [(title, found_places)] = &found("Someone", &titles)[..] else {
+            panic!("no series");
+        };
+        assert!(
+            title.starts_with("Iron Coast") && title.ends_with("Series"),
+            "{title}"
+        );
+        assert_eq!(*found_places, places);
+        let summers = ["Summer Season 1", "Summer Season 2", "Summer Season 3"];
+        assert_eq!(found("Someone", &summers)[0].0, "Summer Season");
     }
 
     #[test]

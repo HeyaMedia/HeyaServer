@@ -1,5 +1,6 @@
 //! A series of albums is found by its names, follows the library and shows an
 //! account only what is open to it.
+use axum::{Json, Router, routing::post};
 use reqwest::Method;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -147,4 +148,150 @@ async fn a_series_follows_the_library_and_the_rights() {
     );
     running.stop().await;
     worker.stop().await;
+}
+
+/// Two series: the volumes of one, and three albums by several artists whose
+/// titles have no number.
+async fn known_series(Json(query): Json<Value>) -> Json<Value> {
+    let record = |n: u128| Uuid::from_u128(0x1234_5678_9abc_4def_8123_4567_89ab_cd00 + n);
+    if !query["albums"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(record(11)))
+    {
+        return Json(json!([]));
+    }
+    Json(json!([
+        {"id":record(1),"title":"Night Trains","albums":[
+            {"id":record(20),"title":"Night Trains: The Lost Ones","year":2003},
+            {"id":record(11),"title":"Night Trains, Vol. 1","year":1996,"number":"1"},
+            {"id":record(12),"title":"Night Trains, Vol. 2","year":1998,"number":"2"},
+            {"id":record(13),"title":"Night Trains, Vol. 3","year":1999,"number":"3"},
+            {"id":record(14),"title":"Night Trains, Vol. 4","year":2000,"number":"4"}]},
+        {"id":record(2),"title":"Sea Air","albums":[
+            {"id":record(31),"title":"Sea Air: Dawn","number":"1"},
+            {"id":record(32),"title":"Sea Air: Noon","number":"2"},
+            {"id":record(33),"title":"Sea Air: Dusk","number":"3"}]},
+        {"id":record(3),"title":"Too Few","albums":[
+            {"id":record(31),"title":"Too Few 1","number":"1"},
+            {"id":record(40),"title":"Too Few 2","number":"2"}]}
+    ]))
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn musicbrainz_adds_the_missing_volumes_and_keeps_the_id() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let data = tempfile::tempdir().unwrap();
+    let app = Router::new().route("/v1/catalog/album-series", post(known_series));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut service = Service::new(url);
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let folder = data.path().join("Music");
+    std::fs::create_dir_all(&folder).unwrap();
+    service
+        .json(&["library", "add", "Music", "music", folder.to_str().unwrap()])
+        .await;
+    let viewer = service.account("viewer", "Music").await;
+    // Volume 3 was matched to the record of volume 1.
+    sqlx::raw_sql(
+        "INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id,year)
+         SELECT md5(k)::uuid,l.id,k,t,lower(t),t,v.kind,CASE WHEN p<>'' THEN md5(p)::uuid END,2020
+         FROM libraries l CROSS JOIN (VALUES
+             (1,'various','Various Artists','artist',''),(2,'ann','Ann','artist',''),(3,'bo','Bo','artist',''),
+             (4,'one','Night Trains, Vol. 1','album','various'),(5,'two','Night Trains 2','album','various'),
+             (6,'three','Night Trains Vol. 3','album','various'),
+             (7,'dawn','Sea Air: Dawn','album','ann'),(8,'noon','Sea Air: Noon','album','bo'),
+             (9,'dusk','Sea Air: Dusk','album','ann')) v(n,k,t,kind,p) ORDER BY n;
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+         SELECT md5(a.entity_key||n)::uuid,a.library_id,a.entity_key||n,'s','s','s','track',a.id
+         FROM entities a CROSS JOIN generate_series(1,2) n WHERE a.kind='album';
+         INSERT INTO entities_details(entity_id,key,ordinal,value)
+         SELECT md5(k)::uuid,'musicbrainz',0,'12345678-9abc-4def-8123-456789abcd'||r FROM (VALUES
+             ('one','0b'),('two','0c'),('three','0b'),('dawn','1f'),('noon','20'),('dusk','21')) v(k,r)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    // First by the names alone.
+    let worker = service.start("worker").await;
+    settled(&db).await;
+    worker.stop().await;
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM music_collections")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+
+    service.setting("HEYA_METADATA_URL", origin);
+    service.setting("HEYA_METADATA_TOKEN", "series-fixture");
+    sqlx::raw_sql(
+        "DELETE FROM libraries_config WHERE key='metadata_lookups';
+         INSERT INTO libraries_config(library_id,key,value) SELECT id,'metadata_lookups','true' FROM libraries",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let worker = service.start("worker").await;
+    eventually("both series are known", async || {
+        let known: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM music_collections WHERE musicbrainz_id IS NOT NULL",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        (known == 2).then_some(())
+    })
+    .await;
+    let running = service.start("serve").await;
+    let api = Api::login(&service, &running, &viewer).await;
+    let list = api.get("/v1/music/collections").await;
+    let list = list["collections"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    let trains = list.iter().find(|c| c["id"] == json!(id)).unwrap();
+    assert_eq!((&trains["owned"], &trains["total"]), (&json!(3), &json!(4)));
+    assert_eq!(trains["first_year"], 1996);
+    let sea = list.iter().find(|c| c["id"] != json!(id)).unwrap();
+    assert_eq!(sea["title"], "Sea Air");
+    assert_eq!(sea["artist"], Value::Null);
+    assert_eq!((&sea["owned"], &sea["total"]), (&json!(3), &json!(3)));
+
+    let path = format!("/v1/music/collections/{id}");
+    let volumes = async || -> Vec<(Value, Value)> {
+        let page = api.get(&path).await;
+        let shelves = page["shelves"].as_array().unwrap();
+        shelves
+            .iter()
+            .flat_map(|shelf| shelf["entries"].as_array().unwrap())
+            .map(|entry| (entry["title"].clone(), entry["album_id"].clone()))
+            .collect()
+    };
+    let expected = [
+        (json!("Night Trains, Vol. 1"), album("one")),
+        (json!("Night Trains 2"), album("two")),
+        (json!("Night Trains Vol. 3"), album("three")),
+        (json!("Night Trains, Vol. 4"), Value::Null),
+        (json!("Night Trains: The Lost Ones"), Value::Null),
+    ];
+    assert_eq!(volumes().await, expected);
+    // The volumes of the source stay when an album goes, also below three.
+    let show = async |shown: bool| {
+        sqlx::query("UPDATE entities SET available=$1 WHERE id=md5('two')::uuid")
+            .bind(shown)
+            .execute(&db)
+            .await
+            .unwrap();
+        settled(&db).await;
+    };
+    show(false).await;
+    let left = volumes().await;
+    assert_eq!(left[1], (json!("Night Trains, Vol. 2"), Value::Null));
+    show(true).await;
+    assert_eq!(volumes().await, expected);
+    running.stop().await;
+    worker.stop().await;
+    upstream.abort();
 }

@@ -1,8 +1,8 @@
 //! Ordered, replayable metadata feeds and one local consumer per database.
 use super::{
     Tx, acoustic, ahead, album_editions, artist_names, barcode, episodes, genres, hierarchy, items,
-    joint_artists, listed, music_credits, other_names, person_join, ratings, second_try, snapshots,
-    song_version, viewing_orders, wrong_artists,
+    joint_artists, listed, music_credits, music_series, other_names, person_join, ratings,
+    second_try, snapshots, song_version, viewing_orders, wrong_artists,
 };
 use anyhow::{Context, Result, ensure};
 use heya_metadata_client::{Client, Error, api::Cursor};
@@ -402,6 +402,18 @@ pub async fn merged_artists(pool: &PgPool, apply: bool) -> Result<()> {
     Ok(())
 }
 
+/// Only the series of albums, for the development server, which has no worker.
+pub async fn read_album_series(pool: &PgPool) -> Result<()> {
+    let Ok(token) = std::env::var("HEYA_METADATA_TOKEN") else {
+        return std::future::pending().await;
+    };
+    let root =
+        std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
+    let client = crate::outbound::metadata(&root, &token)?.background();
+    music_series::run(pool, &client).await;
+    Ok(())
+}
+
 pub async fn consume(pool: &PgPool) -> Result<()> {
     use crate::runtime::{after_start, guarded};
     let Ok(token) = std::env::var("HEYA_METADATA_TOKEN") else {
@@ -473,6 +485,10 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
         guarded("genres again", || async {
             after_start(120).await;
             genres::run(pool, &client).await
+        }),
+        guarded("series of albums", || async {
+            after_start(60).await;
+            music_series::run(pool, &client).await
         }),
         guarded("names in other scripts", || async {
             after_start(130).await;
