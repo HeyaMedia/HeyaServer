@@ -151,6 +151,9 @@ pub(super) struct Marks {
     pub own: String,
     /// The episodes of the shows that the account follows.
     pub podcasts: String,
+    /// The same only while the account has no party and no invitation: what
+    /// belongs to one is partly in memory and not told to those invited.
+    pub rooms: String,
     /// For administrators, as the next.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jobs: Option<String>,
@@ -159,11 +162,35 @@ pub(super) struct Marks {
 }
 
 impl Marks {
+    /// The account has a party or an invitation: a mark that no other
+    /// connection has, so that the client reads them after a gap.
+    pub fn has_rooms(&mut self) {
+        if self.rooms == no_rooms() {
+            self.rooms = mark(&Uuid::new_v4());
+        }
+    }
+
     /// Whether only the parts differ that change all the time during a scan.
     pub fn can_wait(&self, sent: &Self) -> bool {
-        (&self.profile, &self.own, &self.podcasts, &self.admin)
-            == (&sent.profile, &sent.own, &sent.podcasts, &sent.admin)
+        (
+            &self.profile,
+            &self.own,
+            &self.podcasts,
+            &self.rooms,
+            &self.admin,
+        ) == (
+            &sent.profile,
+            &sent.own,
+            &sent.podcasts,
+            &sent.rooms,
+            &sent.admin,
+        )
     }
+}
+
+/// The mark of an account without a party and an invitation.
+pub(super) fn no_rooms() -> String {
+    mark(&"no rooms")
 }
 
 /// One mark. A new version can answer differently, so it changes all of them.

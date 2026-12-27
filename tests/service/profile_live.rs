@@ -247,8 +247,11 @@ async fn marks_tell_a_client_what_it_missed() {
             .cloned()
             .collect::<Vec<_>>()
     };
-    assert_eq!(names(&reads), ["catalog", "own", "podcasts", "profile"]);
-    assert_eq!(names(&manages).len(), 6);
+    assert_eq!(
+        names(&reads),
+        ["catalog", "own", "podcasts", "profile", "rooms"]
+    );
+    assert_eq!(names(&manages).len(), 7);
     assert_eq!(moved(&reads, &marks(&phone).await), [""; 0]);
     assert_eq!(moved(&manages, &marks(&alice).await), [""; 0]);
 
@@ -309,6 +312,30 @@ async fn marks_tell_a_client_what_it_missed() {
     let [alice, phone] = tokens.map(|token| Api::bearer(&service, &server, &token));
     assert_eq!(moved(&reads, &marks(&phone).await), ["catalog"]);
     assert_eq!(moved(&manages, &marks(&alice).await), ["admin", "catalog"]);
+
+    // With an invitation the marks of the rooms are never the same.
+    let quiet = marks(&phone).await;
+    let mut line = socket(&phone).await;
+    event(&mut line, "resync").await;
+    let guest = phone.get("/v1/sessions/current").await["id"].take();
+    let room = alice
+        .request(Method::POST, "/v1/rooms", Some(&json!({})), 200)
+        .await;
+    alice
+        .request(
+            Method::POST,
+            &format!("/v1/rooms/{}/members", room["id"].as_str().unwrap()),
+            Some(&json!({"account_ids":[guest]})),
+            200,
+        )
+        .await;
+    event(&mut line, "room_invitation").await;
+    let invited = event(&mut line, "marks").await["marks"].take();
+    assert_eq!(moved(&quiet, &invited), ["rooms"]);
+    drop(line);
+    let first = marks(&phone).await;
+    assert_eq!(moved(&invited, &first), ["rooms"]);
+    assert_eq!(moved(&first, &marks(&phone).await), ["rooms"]);
 
     // The command line is another process, and its changes are told as well.
     let mut admins = socket(&alice).await;

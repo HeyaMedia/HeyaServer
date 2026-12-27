@@ -30,7 +30,7 @@ use super::{
     look::{self, Caller, Incoming, Inside, Looks, Tells},
     newest_changes, only_playing,
     playbacks::Playbacks,
-    told::{Marks, Written, mark},
+    told::{Marks, Written, mark, no_rooms},
     unauthorized, watch,
 };
 use crate::http::{listen, playback::Ended, players, rooms};
@@ -157,6 +157,8 @@ struct Scope {
     /// When the newest episode of the shows that the account follows was found.
     episode_found: Option<DateTime<Utc>>,
     newest_jobs: Option<String>,
+    /// The account is in a party or invited to one.
+    in_rooms: bool,
     observed_at: DateTime<Utc>,
 }
 
@@ -174,6 +176,8 @@ async fn scope(conn: &mut PgConnection, session: &Session) -> sqlx::Result<Optio
                      SELECT max(e.found_at) AS found_at FROM podcast_episodes e
                      WHERE e.feed_key=p.feed_key AND e.found_at IS NOT NULL) n
                  WHERE p.account_id=a.id AND p.episode_key IS NULL) AS episode_found,
+                EXISTS (SELECT FROM room_members r WHERE r.account_id=a.id
+                        AND r.state IN ('invited','here','away','apart')) AS in_rooms,
                 CASE WHEN a.is_admin THEN concat_ws('/',(SELECT id FROM task_runs ORDER BY id DESC LIMIT 1),
                     (SELECT max(id) FROM river_job)) END AS newest_jobs,
                 coalesce(o.names,'') AS names,coalesce(o.newest,'') AS newest,
@@ -345,6 +349,12 @@ impl StreamState {
             ));
         }
         marks.profile = mark(&self.profile);
+        if all {
+            marks.rooms = no_rooms();
+        }
+        if scope.in_rooms {
+            marks.has_rooms();
+        }
         if scope.own_changes <= self.own_changes {
             marks.own = mark(&(scope.own_changes, scope.database_since));
         }
@@ -618,7 +628,14 @@ async fn serve(
                         rooms::event(pool, session.user, session.id, signal),
                     ).await {
                         Ok(Ok(Some(event))) => match serde_json::to_string(&event) {
-                            Ok(data) => send_message(socket, Message::Text(data.into())).await,
+                            Ok(data) => {
+                                state.marks.has_rooms();
+                                send_message(socket, Message::Text(data.into())).await
+                                    && match state.marks_due() {
+                                        Some(marks) => send(socket, Event::Marks { marks }).await,
+                                        None => true,
+                                    }
+                            }
                             Err(_) => false,
                         },
                         Ok(Ok(None)) => true,
