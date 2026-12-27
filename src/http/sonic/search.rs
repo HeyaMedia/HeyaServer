@@ -238,10 +238,20 @@ pub(super) async fn neighbors(
                )
          ), few AS MATERIALIZED (
              -- Any order: this is every track of a small catalog, or else the
-             -- proof that the catalog is large.
-             SELECT file_id, library_id, stamp FROM playable LIMIT $4 + 1
+             -- proof that the catalog is large. One by one, or the planner
+             -- puts all playable tracks together first.
+             SELECT p.* FROM (
+                 SELECT file_id FROM sonic_analysis
+                 WHERE model_version = $2 AND embedding IS NOT NULL OFFSET 0
+             ) a CROSS JOIN LATERAL (
+                 SELECT file_id, library_id, stamp FROM playable
+                 WHERE playable.file_id = a.file_id LIMIT 1
+             ) p LIMIT $4 + 1
          ), nearest AS MATERIALIZED ({nearest}), vector_hits AS MATERIALIZED (
-             SELECT file_id, library_id, stamp FROM nearest JOIN playable USING (file_id)
+             SELECT p.* FROM nearest n CROSS JOIN LATERAL (
+                 SELECT file_id, library_id, stamp FROM playable
+                 WHERE playable.file_id = n.file_id LIMIT 1
+             ) p
          ), ranked AS MATERIALIZED (
              SELECT file_id, {score} AS score FROM sonic_analysis
              WHERE (SELECT count(*) FROM few) > $4 AND (SELECT count(*) FROM vector_hits) < 128

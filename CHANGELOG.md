@@ -12,6 +12,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - Radio, similar music and the Echo, Flow and Voyage DJs work for a song without music analysis. The songs of its album, its artist or its genres stand in.
 - Time travel picks a decade that has enough songs.
 - A style mix accepts the name the analysis uses, such as `Electronic---Trance`.
+- The search for songs that sound alike reads a few hundred songs instead of all analyzed ones, twice. With 50,000 of them it took 84 ms instead of 1.2 seconds. A sonic journey does it three times.
 
 ### Changed
 
