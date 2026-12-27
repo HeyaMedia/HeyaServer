@@ -584,7 +584,7 @@ impl Progressive<'_> {
         } else {
             None
         };
-        let mut tx = conn.begin().await?;
+        let mut tx = crate::db::begin_found(conn).await?;
         super::lock_live(&mut tx, library.id).await?;
         write_changes(&mut tx, library.id, self.path_id, changes).await?;
         write_companions(&mut tx, library, self.path_id, changes, companions).await?;
@@ -762,7 +762,7 @@ async fn scan_path(
     if let Some(identity) = &identity {
         confirm_local(volume, identity).await?;
     }
-    let mut tx = conn.begin().await?;
+    let mut tx = crate::db::begin_found(conn).await?;
     super::lock_live(&mut tx, library.id).await?;
     apply(&mut tx, pool, library, root.id, &plan, run.local).await?;
     // Missing files are decided on after the commit, like on network storage.
@@ -1025,7 +1025,7 @@ async fn date_files(
     for files in files.chunks(1_000) {
         ensure!(!cancelled.is_cancelled(), "library scan cancelled");
         let (ids, times): (Vec<Uuid>, Vec<DateTime<Utc>>) = files.iter().copied().unzip();
-        let mut tx = conn.begin().await?;
+        let mut tx = crate::db::begin_found(conn).await?;
         sqlx::query(
             "UPDATE library_files f SET arrived_at=v.at
              FROM unnest($1::uuid[],$2::timestamptz[]) v(id,at)

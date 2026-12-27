@@ -273,7 +273,7 @@ async fn mark(conn: &mut PgConnection, library: Uuid, gone: &Gone) -> Result<()>
     if gone.files.is_empty() {
         return Ok(());
     }
-    let mut tx = conn.begin().await?;
+    let mut tx = crate::db::begin_found(conn).await?;
     mark_missing(&mut tx, library, gone.root, &gone.files).await?;
     inventory::check_root_identity(&mut tx, gone.root, &gone.identity).await?;
     tx.commit().await?;
@@ -414,7 +414,7 @@ async fn remove(
     let mut removed = Removed::default();
     for batch in rows.chunks(BATCH) {
         let (files, others): (Vec<Uuid>, Vec<Option<Uuid>>) = batch.iter().copied().unzip();
-        let mut tx = conn.begin().await?;
+        let mut tx = crate::db::begin_found(conn).await?;
         super::lock_live(&mut tx, library).await?;
         // Playback of a song takes another file by itself.
         sqlx::query(

@@ -342,7 +342,7 @@ pub(super) async fn note_absent(
     kind: crate::library::Kind,
     only: Option<&[String]>,
 ) -> Result<()> {
-    let mut tx = conn.begin().await?;
+    let mut tx = crate::db::begin_found(conn).await?;
     sqlx::query(
         "DELETE FROM scan_checkpoints WHERE library_path_id=$1 AND skip_reason='not_in_library'
            AND ($2::text[] IS NULL OR branch_path=ANY($2))",
@@ -474,7 +474,7 @@ async fn publish(
     // After the last look at the storage whose result is written, and before
     // the library is locked.
     volume::answered(view.clone().confirm()).await??;
-    let mut tx = conn.begin().await?;
+    let mut tx = crate::db::begin_found(conn).await?;
     // A folder where nothing changed takes no lock and queues nothing.
     if changes {
         crate::library::lock_live(&mut tx, folder.library.id).await?;

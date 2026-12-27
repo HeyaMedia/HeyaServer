@@ -425,7 +425,7 @@ async fn save_facts(
     if new.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut tx = conn.begin().await?;
+    let mut tx = crate::db::begin_found(conn).await?;
     let free: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id,xmin::text FROM library_files WHERE id=ANY($1) AND status<>'missing'
          FOR UPDATE SKIP LOCKED",
@@ -481,7 +481,7 @@ async fn apply(
         return Ok(());
     }
     let saved = save_facts(conn, library.kind, &results).await?;
-    let mut tx = conn.begin().await?;
+    let mut tx = crate::db::begin_found(conn).await?;
     super::lock_live(&mut tx, library.id).await?;
     let ids: Vec<_> = results.iter().map(|result| result.work.id).collect();
     let current: HashMap<_, _> = sqlx::query_as::<_, (Uuid, String)>(

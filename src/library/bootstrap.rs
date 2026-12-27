@@ -1,7 +1,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Result, ensure};
-use sqlx::{Connection, PgConnection, Postgres, QueryBuilder};
+use sqlx::{PgConnection, Postgres, QueryBuilder};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -77,7 +77,7 @@ pub(super) async fn begin(
 ) -> Result<HashMap<String, String>> {
     super::inventory::check_root_identity(conn, path_id, root_identity).await?;
     let identity = root_proof(root_identity);
-    let mut tx = conn.begin().await?;
+    let mut tx = crate::db::begin_found(conn).await?;
     if restart {
         sqlx::query("DELETE FROM scan_checkpoints WHERE library_path_id=$1")
             .bind(path_id)
@@ -157,7 +157,7 @@ pub(super) async fn save_branch(
     fingerprint: &str,
     snapshot: &Snapshot,
 ) -> Result<()> {
-    let mut tx = conn.begin().await?;
+    let mut tx = crate::db::begin_found(conn).await?;
     sqlx::query("DELETE FROM scan_checkpoints WHERE library_path_id=$1 AND branch_path=$2")
         .bind(path_id)
         .bind(name)

@@ -9,6 +9,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - Two searches that run in the background all the time read much less of the database: the next titles for the picture queue (0.2 seconds to 3 ms) and the next seasons for skip marks (10 seconds to 1).
 - The music analysis takes the songs of a folder together, after those that somebody played or loves. A disk reads them much faster than songs from all over the library.
+- A scan no longer waits for the disk after each folder. On a busy server it spent most of its time with that. The next scan finds again what a crash loses of the last second.
 
 ### Fixed
 

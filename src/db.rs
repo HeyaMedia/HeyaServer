@@ -106,6 +106,15 @@ pub(crate) async fn begin_unsynced(
         .await
 }
 
+/// The same on a connection, for what a scan reads from the storage. The next
+/// scan finds what a crash loses of it. Later commits of anybody else carry
+/// this one to the disk too, so nothing is ever saved without it.
+pub(crate) async fn begin_found(
+    conn: &mut sqlx::PgConnection,
+) -> sqlx::Result<Transaction<'_, sqlx::Postgres>> {
+    sqlx::Connection::begin_with(conn, "BEGIN; SET LOCAL synchronous_commit=off").await
+}
+
 /// Let the commit of a transaction that began in the usual way not wait for the
 /// disk, once it shows that it holds only signs of life.
 pub(crate) async fn unsynced(tx: &mut sqlx::PgConnection) -> sqlx::Result<()> {
@@ -383,6 +392,14 @@ mod tests {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        assert_eq!(outside().await?, "on");
+
+        let mut conn = pool.acquire().await?;
+        let mut tx = begin_found(&mut conn).await?;
+        let inside: String = sqlx::query_scalar(setting).fetch_one(&mut *tx).await?;
+        assert_eq!(inside, "off");
+        tx.commit().await?;
+        drop(conn);
         assert_eq!(outside().await?, "on");
 
         // One that is given up, as when a player leaves, takes its write along.
