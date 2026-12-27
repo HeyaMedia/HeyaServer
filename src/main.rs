@@ -1,6 +1,7 @@
 mod accelerator;
 mod account;
 mod addresses;
+mod background;
 mod cli;
 mod db;
 mod diagnostics;

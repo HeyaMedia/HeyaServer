@@ -52,7 +52,7 @@ fn starts(samples: usize) -> Vec<usize> {
 async fn window(input: &MediaInput, start: usize, expected: usize) -> Result<Vec<u8>> {
     let seek = (start / RATE).saturating_sub(1);
     let offset = start - seek * RATE;
-    let mut ffmpeg = super::ffmpeg();
+    let mut ffmpeg = crate::background::tool("ffmpeg");
     ffmpeg.args([
         "-nostdin",
         "-v",
@@ -204,7 +204,7 @@ pub(super) async fn audio(file: &File, analyzed_ms: u64, dir: PathBuf) -> Result
     {
         return Err(err);
     }
-    tokio::task::spawn_blocking(move || {
+    crate::background::compute(move || {
         let windows: Vec<_> = clips.iter().map(|clip| patches(&mel(clip))).collect();
         inference::audio(&dir, &windows)
     })

@@ -7,7 +7,6 @@ use crate::library::volume::{Purpose, Volume};
 use anyhow::{Context, Result, ensure};
 use sqlx::PgPool;
 use std::{path::Path, time::Instant};
-use tokio::process::Command;
 use uuid::Uuid;
 
 use super::super::progress::{self, Phase, Progress, Task, Unit};
@@ -130,7 +129,7 @@ async fn one(pool: &PgPool, movie: &Episode) -> Result<(Option<(i64, i64)>, bool
             let input = file.input().await?;
             let tail = (movie.duration_ms / 4).min(LONGEST_TAIL_MS);
             let start = movie.duration_ms - tail;
-            let mut ffmpeg = Command::new("ffmpeg");
+            let mut ffmpeg = crate::background::tool("ffmpeg");
             // Key frames are enough, and decoding only those is far faster.
             ffmpeg
                 .args(["-nostdin", "-v", "error", "-xerror", "-skip_frame", "nokey"])

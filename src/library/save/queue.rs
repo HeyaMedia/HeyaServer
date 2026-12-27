@@ -486,7 +486,7 @@ impl Worker<Save> for Saver {
         // Stopped in the middle, a file is finished or as it was before.
         let outcome = tokio::select! {
             _ = ctx.cancellation_token().cancelled() => return Err(crate::library::interrupted()),
-            outcome = save(&self.0, &job.args) => outcome,
+            outcome = crate::background::job(save(&self.0, &job.args)) => outcome,
         };
         match outcome {
             Ok(done) => {

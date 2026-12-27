@@ -150,7 +150,7 @@ impl Worker<Identify> for Identifier {
 
     async fn work(&self, ctx: WorkContext, job: Job<Identify>) -> Result<WorkOutcome> {
         tokio::select! {
-            result = self.publish(job.args.id) => result,
+            result = crate::background::job(self.publish(job.args.id)) => result,
             _ = ctx.cancellation_token().cancelled() => Err(crate::library::interrupted()),
         }
     }

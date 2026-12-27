@@ -42,6 +42,7 @@ pub(crate) async fn output_with_timeout(
     limit: u64,
     budget: Duration,
 ) -> Result<Option<Vec<u8>>> {
+    let _turn = crate::background::turn(budget).await;
     let mut child = command
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -95,6 +96,7 @@ pub(crate) async fn output_or_reason(
     limit: u64,
     budget: Duration,
 ) -> Result<Vec<u8>> {
+    let _turn = crate::background::turn(budget).await;
     let mut child = command
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -150,7 +152,7 @@ pub(crate) async fn output_or_reason(
 // Decode a short sample of the first real video and audio streams. Cover
 // images are not video. This does not certify the rest of the file.
 pub async fn verify(input: &MediaInput) -> Result<bool> {
-    let mut command = Command::new("ffmpeg");
+    let mut command = crate::background::tool("ffmpeg");
     command
         .args([
             "-nostdin",
@@ -186,7 +188,7 @@ pub(crate) async fn read(file: &File) -> Result<Value> {
         .and_then(|s| s.to_str())
         .is_some_and(|ext| super::inventory::audio_extension(&ext.to_ascii_lowercase()));
     let input = file.input().await?;
-    let mut command = Command::new("ffprobe");
+    let mut command = crate::background::tool("ffprobe");
     command
         .args([
             "-v",

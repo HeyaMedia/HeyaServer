@@ -20,7 +20,7 @@ pub(super) struct Signature {
 }
 
 async fn window(input: &MediaInput, start: i64, len: i64) -> Result<Vec<i32>> {
-    let mut ffmpeg = Command::new("ffmpeg");
+    let mut ffmpeg = crate::background::tool("ffmpeg");
     ffmpeg
         .args([
             "-nostdin",
@@ -53,7 +53,7 @@ async fn window(input: &MediaInput, start: i64, len: i64) -> Result<Vec<i32>> {
         ]);
     let bytes = decode(ffmpeg, input.as_ref()).await?;
     ensure!(bytes.len() >= 22050, "missing audio");
-    tokio::task::spawn_blocking(move || {
+    crate::background::compute(move || {
         let config = Configuration::preset_test2();
         let mut fp = Fingerprinter::new(&config);
         fp.start(11025, 1)?;
@@ -75,6 +75,7 @@ async fn window(input: &MediaInput, start: i64, len: i64) -> Result<Vec<i32>> {
 
 /// Run ffmpeg and keep the end of what it reports, so that a failure says why.
 pub(super) async fn decode(mut ffmpeg: Command, input: &OsStr) -> Result<Vec<u8>> {
+    let _turn = crate::background::turn(DECODE_LIMIT).await;
     let mut child = ffmpeg
         .kill_on_drop(true)
         .stdin(Stdio::null())

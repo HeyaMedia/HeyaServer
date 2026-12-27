@@ -10,7 +10,6 @@ use std::{collections::HashSet, time::Duration};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use sqlx::PgPool;
-use tokio::process::Command;
 use uuid::Uuid;
 
 use super::{
@@ -332,7 +331,7 @@ async fn read_end(input: &MediaInput, duration_ms: i64) -> Result<Option<bool>> 
 }
 
 async fn decode(input: &MediaInput, end_only: bool) -> Result<Option<Vec<i16>>> {
-    let mut ffmpeg = Command::new("ffmpeg");
+    let mut ffmpeg = crate::background::tool("ffmpeg");
     ffmpeg.args([
         "-nostdin",
         "-v",

@@ -46,7 +46,6 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{collections::BTreeMap, path::PathBuf};
-use tokio::process::Command as Process;
 use uuid::Uuid;
 
 #[derive(clap::Subcommand)]
@@ -136,7 +135,7 @@ fn reached(seconds: f64, duration: f64) -> bool {
 }
 
 async fn decode(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
-    let mut ffmpeg = ffmpeg();
+    let mut ffmpeg = crate::background::tool("ffmpeg");
     if recover {
         ffmpeg.args(["-max_error_rate", DAMAGED]);
     } else {
@@ -216,7 +215,7 @@ fn samples(bytes: &[u8]) -> Vec<i16> {
 async fn levels(file: &File) -> Result<Value> {
     let input = file.input().await?;
     let (bytes, _) = decoded(file, &input).await?;
-    let found = tokio::task::spawn_blocking(move || dsp::features(&samples(&bytes))).await??;
+    let found = crate::background::compute(move || dsp::features(&samples(&bytes))).await??;
     input.whole()?;
     Ok(found.0)
 }
@@ -237,8 +236,6 @@ impl Lap {
 }
 
 tokio::task_local! {
-    /// Whether this job is for a song that nobody is playing.
-    static LOW: bool;
     /// The file of this job, to name it in the log.
     static FILE: Option<Uuid>;
 }
@@ -251,17 +248,6 @@ fn damaged(found: &str) {
     let new = file.is_none_or(|file| SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(file));
     if new {
         tracing::warn!(file_id = ?file, "damaged audio file, {found}");
-    }
-}
-
-/// FFmpeg, behind `nice` for work that nobody waits to hear.
-fn ffmpeg() -> Process {
-    if cfg!(unix) && LOW.try_with(|low| *low).unwrap_or(false) {
-        let mut command = Process::new("nice");
-        command.args(["-n", "10", "ffmpeg"]);
-        command
-    } else {
-        Process::new("ffmpeg")
     }
 }
 
@@ -283,7 +269,7 @@ async fn analyze(
     };
     let discogs = dir.clone();
     lap.ms();
-    let (mut details, vector, fingerprint) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (mut details, vector, fingerprint) = crate::background::compute(move || -> Result<_> {
         let samples = samples(&bytes);
         drop(bytes);
         let (mut details, fingerprint) = match known {

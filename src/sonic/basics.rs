@@ -144,7 +144,7 @@ async fn fingerprint(input: &MediaInput, duration_ms: Option<i64>) -> Result<Vec
 
 /// The first two minutes as 16 kHz mono samples.
 async fn opening(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
-    let mut ffmpeg = super::ffmpeg();
+    let mut ffmpeg = crate::background::tool("ffmpeg");
     if recover {
         ffmpeg.args(["-max_error_rate", super::DAMAGED]);
     } else {
@@ -174,7 +174,7 @@ async fn opening(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
 }
 
 async fn print(bytes: Vec<u8>) -> Result<Vec<u8>> {
-    tokio::task::spawn_blocking(move || {
+    crate::background::compute(move || {
         let pcm: Vec<_> = bytes
             .as_chunks::<2>()
             .0

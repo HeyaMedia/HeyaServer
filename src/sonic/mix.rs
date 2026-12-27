@@ -132,7 +132,7 @@ pub(super) async fn measure(
     duration_ms: Option<i64>,
     print: Option<&Path>,
 ) -> Option<Meter> {
-    let mut meter = super::ffmpeg();
+    let mut meter = crate::background::tool("ffmpeg");
     if recovered_duration.is_some() {
         // A damaged file. Its loudness is that of the part that decodes, the
         // whole of it even for works longer than the ten-minute sample.
@@ -184,6 +184,7 @@ pub(super) async fn measure(
             ])
             .arg(path);
     }
+    let _turn = crate::background::turn(Duration::from_secs(90)).await;
     let mut child = meter
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

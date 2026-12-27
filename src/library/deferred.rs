@@ -884,7 +884,7 @@ impl Worker<Process> for Processor {
             Ok(WorkOutcome::Complete)
         };
         tokio::select! {
-            result = result => result,
+            result = crate::background::job(result) => result,
             _ = token.cancelled() => Err(super::interrupted()),
         }
     }
@@ -989,7 +989,7 @@ impl Worker<ProbeFiles> for Prober {
 
     async fn work(&self, ctx: WorkContext, job: Job<ProbeFiles>) -> Result<WorkOutcome> {
         let report = tokio::select! {
-            report=run(&self.0,job.args.library_id,job.args.limit)=>report?,
+            report = crate::background::job(run(&self.0, job.args.library_id, job.args.limit)) => report?,
             _ = ctx.cancellation_token().cancelled() => return Err(super::interrupted()),
         };
         ctx.record_output(&report)?;

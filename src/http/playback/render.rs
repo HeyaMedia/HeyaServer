@@ -641,7 +641,7 @@ pub(super) async fn keyframes(
     budget: Duration,
 ) -> Result<Vec<i64>> {
     let _slot = COPIES.acquire().await?;
-    let mut command = Command::new("ffprobe");
+    let mut command = crate::background::tool("ffprobe");
     command
         .args([
             "-v",
@@ -761,7 +761,7 @@ pub async fn boundaries(
 // the start of the file. MP4 segment selection needs the difference.
 async fn keyframe_origin(path: &MediaInput, video: u32) -> Option<u64> {
     let _slot = COPIES.acquire().await.ok()?;
-    let mut command = Command::new("ffprobe");
+    let mut command = crate::background::tool("ffprobe");
     command
         .args([
             "-v",
@@ -809,7 +809,7 @@ fn drop_before(start: u64) -> String {
 async fn keyframe_before(path: &MediaInput, video: u32, at_ms: u64) -> Option<u64> {
     let _slot = COPIES.acquire().await.ok()?;
     let read = async |interval: Option<String>| -> Option<serde_json::Value> {
-        let mut command = Command::new("ffprobe");
+        let mut command = crate::background::tool("ffprobe");
         command.args([
             "-v",
             "error",

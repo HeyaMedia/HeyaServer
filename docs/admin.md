@@ -337,6 +337,15 @@ Hand edits still win over the new values. Provider values still win over NFO val
 | `POST /metadata/{id}/retry` | Resubmits the original evidence for a failed or unresolved item in an enabled library |
 | `POST /metadata/{id}/select` | Accepts `{"choice":"UUID"}` from the current candidate list for that item |
 
+Background work runs at a lower priority than playback. This applies to the programs that it starts, such as FFmpeg, and to its own calculations.
+
+The server also limits how many of these programs run at once. The limit starts at the number of processor cores.
+
+- While somebody plays, two programs run.
+- While the disks or the processor are busy, the limit falls by one every three seconds, to two at least. When they are calm, it rises again. Only Linux reports this load. It includes other programs, so the server also gives way to them.
+
+A program that already runs continues.
+
 ### Work windows
 
 A work window limits one kind of background work to a daily time span. No kind has a window by default.

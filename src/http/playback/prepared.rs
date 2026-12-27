@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tempfile::{NamedTempFile, TempDir};
-use tokio::{process::Command, sync::Mutex, task::spawn_blocking};
+use tokio::{sync::Mutex, task::spawn_blocking};
 use uuid::Uuid;
 
 use super::{Profile, plan, render};
@@ -579,7 +579,7 @@ async fn sheets(
         trickplay::WIDTH,
         GRID = trickplay::GRID,
     );
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::background::tool(program);
     cmd.args([
         "-nostdin",
         "-v",

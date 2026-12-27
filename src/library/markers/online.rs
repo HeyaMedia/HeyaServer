@@ -24,7 +24,7 @@ pub(crate) const SETTING: &str = "online_markers";
 const PAUSE: Duration = Duration::from_secs(60);
 
 /// The longest time that the start of playback waits for a lookup.
-const PATIENCE: Duration = Duration::from_millis(1500);
+const PATIENCE: Duration = Duration::from_millis(300);
 
 /// Running lookups. A channel closes when its lookup ends.
 static RUNNING: LazyLock<Mutex<HashMap<Uuid, watch::Receiver<()>>>> = LazyLock::new(Mutex::default);

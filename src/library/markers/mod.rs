@@ -447,8 +447,7 @@ async fn season(pool: &PgPool, season: Uuid, run: &Run) -> Result<Season> {
                 continue;
             }
             let (left, right) = (current.clone(), other.clone());
-            let matches =
-                tokio::task::spawn_blocking(move || audio::compare(&left, &right)).await?;
+            let matches = crate::background::compute(move || audio::compare(&left, &right)).await?;
             for (here, there) in matches {
                 if here.end_ms <= episode.duration_ms && there.end_ms <= reference.duration_ms {
                     if lacks(episode, &here.kind) {
@@ -563,7 +562,7 @@ impl Worker<Detect> for Detector {
                 let outcome = if asked { "cancelled" } else { "interrupted" };
                 (outcome, Err(super::interrupted()))
             }
-            result = detect(&self.0, job.args.id, job.args.season, &run) => match result {
+            result = crate::background::job(detect(&self.0, job.args.id, job.args.season, &run)) => match result {
                 Ok(None) => ("completed", Ok(WorkOutcome::Complete)),
                 Ok(Some(until)) => {
                     let wait = until.saturating_duration_since(Instant::now()) + MARGIN;

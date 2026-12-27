@@ -857,7 +857,7 @@ async fn process(
             .fetch_optional(pool)
             .await?
             .flatten();
-    let waits = super::LOW.try_with(|low| *low).unwrap_or(false);
+    let waits = crate::background::is_low();
     let _room = super::room::enter(duration, waits).await;
     let file = source
         .checked(pool, Purpose::Playback)
@@ -1037,7 +1037,7 @@ impl Worker<Analyze> for Analyzer {
             | Target::Levels { file_id, .. } => Some(file_id),
             _ => None,
         };
-        let run = super::FILE.scope(file, super::LOW.scope(!playing, run));
+        let run = super::FILE.scope(file, crate::background::when(!playing, run));
         let started = Instant::now();
         let result = tokio::select! {
             _ = ctx.cancellation_token().cancelled() => {
