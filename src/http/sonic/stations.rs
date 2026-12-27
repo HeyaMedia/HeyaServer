@@ -1,4 +1,5 @@
 mod builder;
+mod collection;
 mod seeds;
 
 use std::collections::HashSet;

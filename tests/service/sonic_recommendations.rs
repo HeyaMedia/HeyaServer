@@ -560,6 +560,7 @@ async fn run(pg: Postgres, count: i64) {
     smart_lists(&viewer, &cold, &tracks).await;
     membership(&db, &service, &viewer, &tracks).await;
     unheard(&db, &viewer, visible, &tracks).await;
+    collection(&db, &viewer, &outsider, &tracks).await;
     distractors(&db, visible, count).await;
     let radio = queue(&viewer, "radio", Some(seed.item)).await;
     assert!(radio.contains(&nearest.item) && radio.contains(&tracks["next"].item));
@@ -657,6 +658,108 @@ async fn smart_lists(viewer: &Api<'_>, cold: &Api<'_>, tracks: &BTreeMap<&'stati
     viewer
         .request(Method::GET, "/v1/browse?view=smart", None, 400)
         .await;
+}
+
+/// A series of five albums: its second volume in two editions, and a special.
+async fn collection(
+    db: &PgPool,
+    viewer: &Api<'_>,
+    outsider: &Api<'_>,
+    tracks: &BTreeMap<&'static str, Track>,
+) {
+    let id = |name: &str| tracks[name].item;
+    let series = Uuid::now_v7();
+    sqlx::query("INSERT INTO music_collections(id,title,artist_key,title_key) VALUES($1,'Series','','series')")
+        .bind(series)
+        .execute(db)
+        .await
+        .unwrap();
+    for (place, special, name, year) in [
+        (1, false, "seed", 1997),
+        (2, false, "nearest", 2000),
+        (2, false, "next", 2010),
+        (3, false, "old", 2005),
+        (4, true, "veto", 2005),
+    ] {
+        let album = tracks[name].album;
+        for sql in [
+            "INSERT INTO music_collection_places(collection_id,place,special) SELECT $1,$2,$3
+             WHERE $4::uuid IS NOT NULL AND $5::integer IS NOT NULL ON CONFLICT DO NOTHING",
+            "INSERT INTO music_collection_albums(collection_id,place,album_id) SELECT $1,$2,$4
+             WHERE $3::boolean IS NOT NULL AND $5::integer IS NOT NULL",
+            "UPDATE entities SET year=$5 WHERE id=$4 AND $1::uuid IS NOT NULL
+             AND $2::integer IS NOT NULL AND $3::boolean IS NOT NULL",
+        ] {
+            sqlx::query(sql)
+                .bind(series)
+                .bind(place)
+                .bind(special)
+                .bind(album)
+                .bind(year)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+    }
+    let ask = async |api: &Api<'_>, extra: Value, limit: Value, code: u16| -> Value {
+        let mut seed = json!({"kind":"collection","id":series});
+        seed.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let mut body = json!({"seed":seed});
+        if !limit.is_null() {
+            body["limit"] = limit;
+        }
+        api.request(Method::POST, "/v1/music/mix", Some(&body), code)
+            .await
+    };
+    let songs = async |extra: Value, limit: Value| -> Vec<Uuid> {
+        serde_json::from_value(ask(viewer, extra, limit, 200).await).unwrap()
+    };
+    let is = |song: Uuid, names: &[&str]| names.iter().any(|name| id(name) == song);
+
+    // The radio takes from all volumes, also the song without analysis, and
+    // never what the listener dislikes.
+    let radio = songs(json!({}), Value::Null).await;
+    let all = ["seed", "sibling", "nearest", "next", "old", "quiet"];
+    assert_eq!(radio.len(), all.len());
+    assert!(radio.iter().all(|song| is(*song, &all)));
+
+    // One song of each volume in order, whichever edition it comes from.
+    let trip = songs(json!({"order":"trip"}), Value::Null).await;
+    assert_eq!(trip.len(), 3);
+    assert!(is(trip[0], &["seed", "sibling"]));
+    assert!(is(trip[1], &["nearest", "next"]));
+    assert!(is(trip[2], &["old", "quiet"]));
+    let ends = songs(json!({"order":"trip"}), json!(2)).await;
+    assert_eq!(ends.len(), 2);
+    assert!(is(ends[0], &["seed", "sibling"]) && is(ends[1], &["old", "quiet"]));
+
+    // Whole volumes, without the second edition and the special.
+    let whole = songs(json!({"order":"series"}), json!(500)).await;
+    assert_eq!(whole.len(), 5);
+    assert!(is(whole[0], &["seed", "sibling"]) && is(whole[1], &["seed", "sibling"]));
+    assert_eq!(whole[2], id("nearest"));
+    assert_eq!(songs(json!({"order":"series"}), json!(3)).await, whole[..3]);
+
+    let span = songs(json!({"from_year":2004,"to_year":2006}), Value::Null).await;
+    assert_eq!(span.len(), 2);
+    assert!(span.iter().all(|song| is(*song, &["old", "quiet"])));
+    assert!(
+        songs(json!({"from_year":2020}), Value::Null)
+            .await
+            .is_empty()
+    );
+    ask(
+        viewer,
+        json!({"from_year":2006,"to_year":2004}),
+        Value::Null,
+        400,
+    )
+    .await;
+    ask(viewer, json!({}), json!(501), 400).await;
+    ask(viewer, json!({"id":Uuid::now_v7()}), Value::Null, 404).await;
+    ask(outsider, json!({}), Value::Null, 404).await;
 }
 
 /// Songs whose artist has no analysis at all, and the queues of a label.

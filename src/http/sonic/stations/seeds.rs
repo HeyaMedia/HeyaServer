@@ -51,6 +51,14 @@ enum MusicMixSeed {
     Style {
         value: String,
     },
+    /// A series of albums, or its volumes of some years. Takes up to 500 songs.
+    Collection {
+        id: Uuid,
+        from_year: Option<i32>,
+        to_year: Option<i32>,
+        #[serde(default)]
+        order: collection::CollectionOrder,
+    },
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -75,7 +83,10 @@ pub(super) async fn build_mix(
 ) -> Result<Json<Vec<Uuid>>, ApiError> {
     use MusicMixSeed::*;
 
-    let limit = queue_limit(input.limit)?;
+    let limit = match &input.seed {
+        Collection { order, .. } => collection::length(*order, input.limit)?,
+        _ => queue_limit(input.limit)?,
+    };
     let _slot = search_slot()?;
     let mut tx = snapshot(&pool).await?;
     let user = session.user;
@@ -92,6 +103,12 @@ pub(super) async fn build_mix(
         Genre { value } => for_label(&mut tx, user, MusicLabelKind::Genre, &value, limit).await?,
         Mood { value } => for_label(&mut tx, user, MusicLabelKind::Mood, &value, limit).await?,
         Style { value } => for_label(&mut tx, user, MusicLabelKind::Style, &value, limit).await?,
+        Collection {
+            id,
+            from_year,
+            to_year,
+            order,
+        } => collection::queue(&mut tx, user, id, order, (from_year, to_year), limit).await?,
     };
     tx.commit().await?;
     Ok(Json(ids))

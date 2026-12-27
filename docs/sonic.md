@@ -162,6 +162,15 @@ File tags and sonic neighbors fill up a queue that is still short.
 A style can be written `Electronic / Trance` or `Electronic---Trance`.
 An inaccessible seed item or an item of a different kind returns HTTP 404. A valid seed with no playable matches returns an empty array.
 
+A `collection` seed plays a series of albums. `id` comes from `GET /v1/music/collections`, and `limit` goes up to 500.
+`from_year` and `to_year` keep the volumes of those years, both ends included.
+
+| `order` | Queue |
+| --- | --- |
+| `radio` | Random songs of the whole series. The default |
+| `trip` | One song of each volume, in order. A smaller `limit` spreads the volumes evenly |
+| `series` | Whole volumes one after another |
+
 For a Sonic journey, choose two distinct, playable tracks with completed analysis.
 Send `{"seed":{"kind":"journey","from":"<first-track-uuid>","to":"<last-track-uuid>"},"limit":12}` to `POST /v1/music/mix`.
 Request 3 to 30 tracks including the endpoints.
