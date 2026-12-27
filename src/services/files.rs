@@ -79,8 +79,10 @@ pub(crate) fn read(name: &str, bytes: &[u8]) -> Result<Vec<List>, Stop> {
 fn decode(bytes: &[u8]) -> String {
     let wide = |of: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|pair| of([pair[0], pair[1]]))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|pair| of(*pair))
             .collect();
         String::from_utf16_lossy(&units)
     };
