@@ -379,12 +379,14 @@ impl Said {
 }
 
 fn tokens(usage: &Value) -> Option<Tokens> {
+    // Speech comes from an older request, which has other names for them.
+    let of = |name: &str, older: &str| usage[name].as_i64().or_else(|| usage[older].as_i64());
     let details = &usage["input_tokens_details"];
     Some(Tokens {
-        input: usage["input_tokens"].as_i64()?,
+        input: of("input_tokens", "prompt_tokens")?,
         cached: details["cached_tokens"].as_i64().unwrap_or_default(),
         kept: details["cache_write_tokens"].as_i64().unwrap_or_default(),
-        output: usage["output_tokens"].as_i64()?,
+        output: of("output_tokens", "completion_tokens")?,
     })
 }
 

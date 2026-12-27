@@ -78,7 +78,7 @@ struct TaskView {
     /// In English, for a client that does not know the name.
     title: &'static str,
     on: bool,
-    /// `text` or `pictures`: what its model has to make.
+    /// `text`, `pictures` or `speech`: what its model has to make.
     needs: &'static str,
     #[serde(flatten)]
     model: ModelView,
@@ -87,7 +87,7 @@ struct TaskView {
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "AiKnownModel")]
 struct KnownView {
-    /// `text` or `pictures`. It fits the tasks that need the same.
+    /// `text`, `pictures` or `speech`. It fits the tasks that need the same.
     makes: &'static str,
     #[serde(flatten)]
     model: ModelView,

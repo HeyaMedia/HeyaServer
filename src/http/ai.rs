@@ -2,6 +2,7 @@
 //! administrator turns it on. Nothing is sent before that.
 mod account;
 mod assistant;
+mod host;
 mod pictures;
 mod provider;
 mod recap;
@@ -32,6 +33,7 @@ use provider::{Shaped, ask_shaped, ask_whole};
 pub(super) fn routes() -> aide::axum::ApiRouter<PgPool> {
     account::routes()
         .merge(assistant::routes())
+        .merge(host::routes())
         .merge(pictures::routes())
         .merge(recap::routes())
         .merge(titles::routes())
@@ -61,6 +63,8 @@ pub(in crate::http) enum Task {
     Recap,
     /// A cover for a playlist.
     Covers,
+    /// What the host of the radio says between two songs.
+    Host,
 }
 
 /// What a model makes. One kind cannot take the place of another.
@@ -68,6 +72,7 @@ pub(in crate::http) enum Task {
 pub(super) enum Makes {
     Text,
     Pictures,
+    Speech,
 }
 
 impl Makes {
@@ -75,17 +80,19 @@ impl Makes {
         match self {
             Self::Text => "text",
             Self::Pictures => "pictures",
+            Self::Speech => "speech",
         }
     }
 }
 
 impl Task {
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Assistant,
         Self::Titles,
         Self::Tonight,
         Self::Recap,
         Self::Covers,
+        Self::Host,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -95,6 +102,7 @@ impl Task {
             Self::Tonight => "tonight",
             Self::Recap => "recap",
             Self::Covers => "covers",
+            Self::Host => "host",
         }
     }
 
@@ -106,6 +114,7 @@ impl Task {
             Self::Tonight => "What to watch tonight",
             Self::Recap => "What happened in a show so far",
             Self::Covers => "Covers for playlists",
+            Self::Host => "Radio host",
         }
     }
 
@@ -120,6 +129,7 @@ impl Task {
             Self::Tonight => "ai_model_tonight",
             Self::Recap => "ai_model_recap",
             Self::Covers => "ai_model_covers",
+            Self::Host => "ai_model_host",
         }
     }
 
@@ -131,12 +141,14 @@ impl Task {
             Self::Tonight => "ai_off_tonight",
             Self::Recap => "ai_off_recap",
             Self::Covers => "ai_off_covers",
+            Self::Host => "ai_off_host",
         }
     }
 
     pub(super) fn needs(self) -> Makes {
         match self {
             Self::Covers => Makes::Pictures,
+            Self::Host => Makes::Speech,
             _ => Makes::Text,
         }
     }
@@ -153,6 +165,7 @@ impl Task {
         match self {
             Self::Assistant | Self::Titles | Self::Tonight | Self::Recap => MODELS[1].model(),
             Self::Covers => MODELS[4].model(),
+            Self::Host => MODELS[7].model(),
         }
     }
 }
@@ -202,7 +215,7 @@ const fn paints(id: &'static str) -> Known {
 
 /// The models of OpenAI for this, with the standard prices of 27 December 2026:
 /// <https://developers.openai.com/api/docs/pricing>.
-pub(super) const MODELS: [Known; 7] = [
+pub(super) const MODELS: [Known; 8] = [
     known("gpt-6.3-astra", 8_000_000, 400_000, 40_000_000),
     known("gpt-6.2-sol", 2_000_000, 100_000, 10_000_000),
     known("gpt-6.1-terra", 1_000_000, 50_000, 5_000_000),
@@ -210,6 +223,11 @@ pub(super) const MODELS: [Known; 7] = [
     paints("gpt-image-2.5-flare"),
     paints("gpt-image-2.6-flare"),
     paints("gpt-image-2.6-sunburst"),
+    // The price of speech. The few tokens of its text would cost less.
+    Known {
+        makes: Makes::Speech,
+        ..known("gpt-audio-1.5", 2_500_000, 2_500_000, 64_000_000)
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq)]

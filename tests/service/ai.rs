@@ -112,6 +112,7 @@ pub(super) async fn stand_in() -> (Provider, String, tokio::task::JoinHandle<()>
     let told = Provider::default();
     let app = Router::new()
         .route("/v1/responses", post(responses))
+        .route("/v1/chat/completions", post(spoken))
         .route(
             "/v1/images/generations",
             post(super::ai_pictures::generations),
@@ -517,7 +518,7 @@ async fn the_assistant_answers_from_the_own_library() {
         (&own["state"], &own["tasks"]),
         (
             &json!("ready"),
-            &json!(["assistant", "tonight", "recap", "covers"])
+            &json!(["assistant", "tonight", "recap", "covers", "host"])
         )
     );
     provider.abort();
@@ -682,5 +683,162 @@ async fn an_evening_and_a_recap_use_only_what_is_allowed() {
     let recap = owner.request(Method::POST, recaps, Some(&wish), 200).await;
     assert_eq!(recap["text"], Value::Null);
     assert_eq!(told.lock().unwrap().asked.len(), asked);
+    provider.abort();
+}
+/// Speak a break. The sound is "mp3".
+async fn spoken(State(told): State<Provider>, Json(body): Json<Value>) -> Response {
+    let mut told = told.lock().unwrap();
+    told.asked.push((String::new(), body));
+    if let Some((status, code)) = told.refuse {
+        let status = StatusCode::from_u16(status).unwrap();
+        return (status, Json(json!({"error": {"code": code}}))).into_response();
+    }
+    Json(json!({
+        "choices": [{"finish_reason": "stop", "message": {
+            "audio": {"id": "a", "data": "bXAz", "transcript": "Next is Two."}}}],
+        "usage": {"prompt_tokens": 1000, "completion_tokens": 300,
+            "completion_tokens_details": {"audio_tokens": 240, "text_tokens": 60}}
+    }))
+    .into_response()
+}
+
+#[tokio::test]
+async fn the_radio_host_speaks_from_what_heya_knows() {
+    let (told, base, provider) = stand_in().await;
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let root = tempfile::tempdir().unwrap();
+    service
+        .cli(&[
+            "library",
+            "add",
+            "music",
+            "music",
+            root.path().to_str().unwrap(),
+        ])
+        .await;
+    let owner = service.create_account("owner", true).await;
+    service.cli(&["user", "grant", "owner", "music"]).await;
+    let other = service.create_account("other", false).await;
+    let running = service.start("serve").await;
+    let owner = Api::login(&service, &running, &owner).await;
+    let other = Api::login(&service, &running, &other).await;
+    let settings = json!({"on": true, "address": base, "cents_per_month": 100});
+    owner
+        .request(Method::PUT, "/v1/admin/ai", Some(&settings), 200)
+        .await;
+    sqlx::raw_sql(
+        "UPDATE accounts SET may_use_ai=true;
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,year,parent_id)
+         SELECT md5(x.key)::uuid,l.id,x.key,x.key,x.key,x.key,x.kind,1999,md5(x.parent)::uuid
+         FROM (VALUES ('Band','artist',NULL),('Record','album','Band'),
+             ('One','track','Record'),('Two','track','Record')) x(key,kind,parent),libraries l
+         ORDER BY array_position(ARRAY['artist','album','track'],x.kind);
+         INSERT INTO entities_details(entity_id,key,ordinal,value)
+             VALUES(md5('Band')::uuid,'overview',10000,'A band from Aarhus.');
+         INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count,last_played_at)
+         SELECT id,md5('Two')::uuid,'ms',7,'2020-05-01' FROM accounts WHERE username='owner'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let id = async |title: &str| -> uuid::Uuid {
+        sqlx::query_scalar("SELECT md5($1)::uuid")
+            .bind(title)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let (one, two) = (id("One").await, id("Two").await);
+
+    // It is off until the person turns it on.
+    let host = "/v1/account/radio-host";
+    let first = owner.get(host).await;
+    assert_eq!(
+        (
+            &first["on"],
+            &first["songs_from"],
+            &first["songs_to"],
+            &first["voice"]
+        ),
+        (&json!(false), &json!(5), &json!(8), &json!("marin"))
+    );
+    let breaks = "/v1/assistant/breaks";
+    let wish = json!({"after": one, "before": two, "language": "en"});
+    let refused = owner.request(Method::POST, breaks, Some(&wish), 409).await;
+    assert_eq!(refused["code"], "host_off");
+    let choice = |from: i32, voice: &str, language: Value| json!({"on": true, "songs_from": from, "songs_to": 9, "voice": voice, "language": language});
+    for odd in [
+        choice(10, "cedar", Value::Null),
+        choice(0, "cedar", Value::Null),
+        choice(5, "nobody", Value::Null),
+        choice(5, "cedar", json!("da. Swear")),
+    ] {
+        owner.request(Method::PUT, host, Some(&odd), 400).await;
+    }
+    let own = choice(3, "cedar", json!("da"));
+    owner.request(Method::PUT, host, Some(&own), 200).await;
+    assert_eq!(owner.get(host).await["songs_from"], 3);
+    assert_eq!(other.get(host).await["on"], false);
+    assert!(told.lock().unwrap().asked.is_empty());
+
+    let made = owner.request(Method::POST, breaks, Some(&wish), 200).await;
+    assert_eq!(
+        (&made["text"], &made["duration_ms"], &made["ai_voice"]),
+        (&json!("Next is Two."), &json!(12000), &json!(true))
+    );
+    {
+        let told = told.lock().unwrap();
+        let sent = &told.asked[0].1;
+        assert_eq!(sent["audio"]["voice"], "cedar");
+        let rules = sent["messages"][0]["content"].as_str().unwrap();
+        assert!(rules.contains("code da") && rules.contains("you are an AI voice"));
+        let facts = sent["messages"][1]["content"].as_str().unwrap();
+        assert!(facts.contains("\"Two\" by Band") && facts.contains("from Aarhus"));
+        // What was played goes out only with the leave of the account.
+        assert!(!facts.contains("played the next song") && !facts.contains("2020"));
+    }
+    // The same break costs nothing more, and only its owner can load it.
+    let again = owner.request(Method::POST, breaks, Some(&wish), 200).await;
+    assert_eq!(again["id"], made["id"]);
+    assert_eq!(told.lock().unwrap().asked.len(), 1);
+    // The address needs its ticket and nothing else, and gives parts.
+    let sound = made["url"].as_str().unwrap();
+    let anyone = Api::public(&service, &running);
+    let loaded = anyone.exchange(Method::GET, sound, None, None, 200).await;
+    assert_eq!(loaded.headers()["content-type"], "audio/mpeg");
+    assert_eq!(loaded.bytes().await.unwrap(), "mp3");
+    let part = anyone
+        .exchange(Method::GET, sound, None, Some("bytes=1-"), 206)
+        .await;
+    assert_eq!(part.headers()["content-range"], "bytes 1-2/3");
+    let (path, _) = sound.split_once('?').unwrap();
+    owner
+        .request(Method::GET, &format!("{path}?ticket=x"), None, 404)
+        .await;
+
+    // A song that the account cannot open is not told, and nothing is asked.
+    other
+        .request(
+            Method::PUT,
+            host,
+            Some(&choice(5, "marin", Value::Null)),
+            200,
+        )
+        .await;
+    other.request(Method::POST, breaks, Some(&wish), 404).await;
+    assert_eq!(told.lock().unwrap().asked.len(), 1);
+
+    sqlx::query("UPDATE accounts SET ai_history=true")
+        .execute(&db)
+        .await
+        .unwrap();
+    let wish = json!({"after": null, "before": two, "language": "en"});
+    owner.request(Method::POST, breaks, Some(&wish), 200).await;
+    let sent = told.lock().unwrap().asked[1].1.to_string();
+    assert!(sent.contains("7 times") && sent.contains("in 2020"));
+    assert!(sent.contains("Do not introduce yourself"));
     provider.abort();
 }

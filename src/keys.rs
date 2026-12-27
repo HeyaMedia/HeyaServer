@@ -116,12 +116,13 @@ impl<'name> Key<'name> {
                 Server,
                 "online_markers" | "lan_announcement" | "lyrics_words_first" | "ai_enabled"
                 | "ai_off_assistant" | "ai_off_titles" | "ai_off_tonight" | "ai_off_recap"
-                | "ai_off_covers",
+                | "ai_off_covers" | "ai_off_host",
             ) => Bool,
             (
                 Server,
                 "lyrics_sources" | "translators" | "ai_address" | "ai_model_assistant"
-                | "ai_model_titles" | "ai_model_tonight" | "ai_model_recap" | "ai_model_covers",
+                | "ai_model_titles" | "ai_model_tonight" | "ai_model_recap" | "ai_model_covers"
+                | "ai_model_host",
             ) => Text,
             (
                 Server,
@@ -254,8 +255,13 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         | "audio_commentary"
         | "subtitles_foreign_only"
         | "reduce_transparency"
-        | "eq_on" => Bool,
-        "language" | "audio_language" | "subtitles" | "eq_preset" => PreferenceText(40),
+        | "eq_on"
+        | "host_on" => Bool,
+        "host_from" | "host_to" => NonnegativeInteger,
+        "host_voice" => PreferenceText(20),
+        "language" | "host_language" | "audio_language" | "subtitles" | "eq_preset" => {
+            PreferenceText(40)
+        }
         "audio_channels" | "audio_codec" => PreferenceText(40),
         "subtitles_kind" => Choice(&["full", "forced", "sdh"]),
         "preferred_edition" => PreferenceText(120),

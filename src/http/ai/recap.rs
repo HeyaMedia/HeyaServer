@@ -157,7 +157,7 @@ async fn watched(pool: &PgPool, account: Uuid, show: Uuid) -> sqlx::Result<Vec<E
 }
 
 /// Letters, digits and hyphens: nothing that could be read as an instruction.
-fn language(text: &str) -> bool {
+pub(super) fn language(text: &str) -> bool {
     (2..=20).contains(&text.len())
         && text.split('-').all(|part| {
             (1..=8).contains(&part.len()) && part.bytes().all(|c| c.is_ascii_alphanumeric())

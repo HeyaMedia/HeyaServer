@@ -45,7 +45,7 @@ An account has one answer at a time.
 | `no_credit` | The provider wants to be paid first |
 | `waiting` | The provider asked to wait |
 | `unreachable`, `failed` | The provider did not answer, or not in a way that Heya understands |
-| `declined` | The provider does not want to paint this. Only covers have it |
+| `declined` | The provider does not want to make this. Only covers and the radio host have it |
 | `too_long` | The conversation is too long. Begin a new one |
 | `assistant_busy` | The answer before is not finished |
 | `conversation_gone` | The server has forgotten the conversation, or the account may now open or send something else than when it began. Begin a new one |
@@ -96,6 +96,30 @@ The answer is the picture itself, and nothing is stored. A client shows it, and 
 
 The provider gets the name of the playlist, up to four genres, the decade of most of its songs, and the wish. It gets no songs or artists.
 With the first model of the list, a picture costs a little more than one cent.
+
+## The radio host
+
+The host speaks a few sentences between two songs. It is off until the person turns it on.
+
+`GET /v1/account/radio-host` reads the choice of the account, and `PUT` changes it. `PUT` needs a real sign-in.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `on` | `false` | The host speaks |
+| `songs_from`, `songs_to` | 5, 8 | After how many songs, 1 to 50. The client picks a new number in this range after each break |
+| `voice` | `marin` | One of `voices` |
+| `language` | null | A code such as `da`. Null is the language of the app |
+
+`POST /v1/assistant/breaks` makes a break. It takes `after`, the song before it or null, `before`, the next song, and `language`, the language of the app.
+The answer has `id`, `text`, `url`, `duration_ms` and `ai_voice`. `url` loads the sound as MP3. It holds a ticket, needs no other sign-in, works for an hour and takes `Range`.
+
+- A break takes about five seconds. Ask while the song before still plays. When the break is not there in time, play on without it.
+- The same two songs give the same break again for an hour. It is kept in memory only.
+- The client has to show that the voice is made by AI. The host says so itself in its first break, and again after two hours without one.
+- An account gets one break at a time, and at most 20 an hour. The codes are `host_busy` and `host_resting`. `host_off` means that the person has not turned the host on.
+
+The provider gets the names of both songs, their artists, albums and years, and the beginning of the description of the next artist. It must not use anything else.
+How often and when the person played the next song is sent only with `may_use_history`.
 
 ## Source
 
