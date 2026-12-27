@@ -328,6 +328,10 @@ pub(super) fn start_history(
     if !kinds.is_empty() && !kinds.contains(&"track") {
         // Said as the index `entity_progress_watched` says it.
         sql.push(" AND NOT p.of_song AND (p.finished OR p.position>0 OR p.reading_progression>0)");
+        // So are the episodes for a list of films or books.
+        if !kinds.contains(&"episode") && !kinds.contains(&"season") {
+            sql.push(" AND p.season_id IS NULL");
+        }
     }
     sql.push("), history AS (SELECT item_id,state,progress,viewed FROM activity");
     if series {

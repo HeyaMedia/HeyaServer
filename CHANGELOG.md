@@ -30,6 +30,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- A list of films or books no longer looks up every episode that the account has watched.
 - All background work runs at a lower priority than playback. At most two of its programs run while somebody plays, and fewer than usual while the disks or the processor are busy.
 - The music analysis reads each song from a share once and decodes it once. In a test on a NAS, decoding took 19 % less processor time, with the same results.
 - Background work no longer waits for the disk after everything that it saves. Those waits held up what people save and play.
