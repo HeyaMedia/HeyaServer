@@ -238,6 +238,7 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
     // SQLx keeps its lock on the connection when it refuses a migration, so the
     // connection ends here and does not go back to the pool.
     let mut own = pool.acquire().await?.detach();
+    drop_half_made(&mut own, &before).await?;
     let done = MIGRATIONS.run(&mut own).await;
     own.close().await?;
     done?;
@@ -250,6 +251,43 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
     PostgresMigrator::new(pool.clone()).migrate_up().await?;
     ready(pool).await?;
     name_newer(pool).await
+}
+
+/// Remove the indexes that a waiting migration began to build and did not
+/// finish. Its `IF NOT EXISTS` would find the name and leave it at that, and
+/// nothing reads such an index. Other broken ones stay for a rebuild.
+async fn drop_half_made(
+    conn: &mut PgConnection,
+    before: &HashMap<i64, (Vec<u8>, bool)>,
+) -> sqlx::Result<()> {
+    let waiting: Vec<&str> = MIGRATIONS
+        .iter()
+        .filter(|m| m.no_tx && !before.contains_key(&m.version))
+        .map(|m| m.sql.as_str())
+        .collect();
+    if waiting.is_empty() || before.is_empty() {
+        return Ok(());
+    }
+    let broken: Vec<(String, String)> = sqlx::query_as(
+        "SELECT i.relname::text,format('DROP INDEX CONCURRENTLY IF EXISTS %I.%I',n.nspname,i.relname)
+         FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid
+         JOIN pg_namespace n ON n.oid=i.relnamespace
+         WHERE n.nspname=current_schema() AND NOT x.indisvalid
+           AND NOT EXISTS (SELECT FROM pg_stat_progress_create_index p
+               WHERE p.datname=current_database())",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (name, statement) in broken {
+        let begins = format!("CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ");
+        if waiting.iter().any(|sql| sql.contains(&begins)) {
+            tracing::info!(name, "removing an index that was not finished");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// The checksum of every applied migration, and whether it succeeded.
@@ -399,6 +437,31 @@ mod tests {
             .execute(&pool)
             .await?;
         assert!(ready(&pool).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn an_index_that_was_cut_off_is_built_again() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("cut_off_test").await;
+        // The migration of the first one waits again, that of the second not.
+        sqlx::raw_sql(
+            "UPDATE pg_index SET indisvalid=false
+             WHERE indexrelid IN ('entities_atmos'::regclass,'entities_hdr10_plus'::regclass);
+             DELETE FROM _sqlx_migrations WHERE version=179",
+        )
+        .execute(&pool)
+        .await?;
+        migrate(&pool).await?;
+        let valid: Vec<bool> = sqlx::query_scalar(
+            "SELECT indisvalid FROM pg_index
+             WHERE indexrelid IN ('entities_atmos'::regclass,'entities_hdr10_plus'::regclass)
+             ORDER BY indexrelid::regclass::text",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(valid, [true, false]);
         Ok(())
     }
 

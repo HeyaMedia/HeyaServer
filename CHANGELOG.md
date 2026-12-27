@@ -45,6 +45,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Fixed
 
+- An update that is cut off while it builds an index builds it again at the next start. The half-made index counted as done, and the lists that need it stayed slow.
 - A song or video starts at once while a scan, the music analysis or the search for skip marks writes. On a busy server, a start waited up to 10 seconds.
 - **Play** on a show with many episodes answers at once. With 812 episodes it took more than 20 seconds, and now 44 ms.
 - A video waits at most 0.3 seconds for the online skip marks, not 1.5. A later answer is kept for the next time.
