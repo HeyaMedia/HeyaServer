@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.15 - 2026-12-27
+
 ### Added
 
 - Music has collections: series of albums, such as "Vol. 1" to "Vol. 95" of one name. The server finds them by the titles of the albums. Editions of a volume take one place, and special editions have a shelf of their own. MusicBrainz adds the volumes that are missing and series by several artists. A collection plays as a radio, as a trip through its years or volume by volume.
