@@ -65,10 +65,16 @@ macro_rules! series_sql {
             "SELECT e.id,e.library_id,e.display_title AS title,t.anime,t.status,t.episode_order,
                 m.document_key,coalesce(m.provider_entity_key,e.id) AS work,
                 m.season_order IS NOT NULL AS ordered,
-                EXISTS(SELECT FROM entities season
-                    JOIN entities episode ON episode.parent_id=season.id
-                    JOIN entity_progress p ON p.entity_id=episode.id AND p.account_id=$1
-                    WHERE season.parent_id=e.id AND (p.finished OR p.position>0)) AS started
+                -- From the few seasons with a place, read once. From the shows, it
+                -- asked for every episode that was never begun.
+                e.id IN (SELECT season.parent_id FROM (
+                        SELECT DISTINCT p.season_id FROM entity_progress p
+                        WHERE p.account_id=$1 AND p.season_id IS NOT NULL AND NOT p.of_song
+                          -- The index `entity_progress_watched`.
+                          AND (p.finished OR p.position>0 OR p.reading_progression>0)
+                          AND (p.finished OR p.position>0) OFFSET 0) p
+                    JOIN entities season ON season.id=p.season_id
+                    WHERE season.parent_id IS NOT NULL OFFSET 0) AS started
              FROM entities e JOIN tv_series t ON t.id=e.id
              JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
              JOIN library_access a ON a.library_id=l.id AND a.account_id=$1

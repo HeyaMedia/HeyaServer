@@ -9,6 +9,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - The page of a film or an episode, and Play, no longer wait up to 0.3 seconds for PostgreSQL to plan the question for skip marks.
 
+### Changed
+
+- The upcoming episodes find the shows that the account began from its watched seasons, not from every episode.
+
 ## 0.1.14 - 2026-12-27
 
 ### Before you update
