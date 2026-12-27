@@ -8,6 +8,7 @@ alone=(
     playback::playback_hls_delivery_and_seeking
     inventory_scale::inventory_and_processing_scale
     sonic::real_sonic_models
+    song_edges::real_beats_of_a_song
 )
 # The slowest of the others, by the times that a run prints. They go to different
 # parts, the first to part 1, the second to part 2 and so on.
