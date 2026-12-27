@@ -129,7 +129,7 @@ async fn remove(actor: Admin, State(pool): State<PgPool>) -> Result<Json<ServerD
 #[serde(deny_unknown_fields)]
 struct SetCloudflare {
     #[schemars(with = "Option<String>")]
-    token: Option<crate::smb::secret::Password>,
+    token: Option<crate::smb::Password>,
     #[serde(default)]
     take_over: bool,
     home_address: Option<std::net::Ipv4Addr>,

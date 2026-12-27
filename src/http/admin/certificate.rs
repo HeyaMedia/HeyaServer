@@ -37,7 +37,7 @@ struct ServerCertificate {
 struct SetCertificate {
     chain: String,
     #[schemars(with = "String")]
-    key: crate::smb::secret::Password,
+    key: crate::smb::Password,
 }
 
 async fn read(_: Admin, State(pool): State<PgPool>) -> Result<Json<ServerCertificate>> {

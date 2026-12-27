@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 
 use super::reach;
-use crate::smb::secret::{self, Password};
+use crate::smb::{Password, secret};
 
 const API: &str = "https://api.cloudflare.com/client/v4";
 const SCOPE: &[u8] = b"cloudflare token";

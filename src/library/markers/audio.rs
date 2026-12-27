@@ -2,7 +2,7 @@
 //! the match so an unrelated scene after the credits is never included.
 use super::{Episode, Marker, cache::Cache};
 use crate::library::probe;
-use crate::library::volume::{MediaInput, Purpose, Volume};
+use crate::library::volume::{self, MediaInput, Purpose};
 use anyhow::{Context, Result, ensure};
 use rusty_chromaprint::{Configuration, Fingerprinter, match_fingerprints};
 use sqlx::PgPool;
@@ -131,7 +131,7 @@ pub(super) async fn decode(mut ffmpeg: Command, input: &OsStr) -> Result<Vec<u8>
 }
 
 pub(super) async fn signature(pool: &PgPool, episode: &Episode) -> Result<(Signature, bool)> {
-    let volume = Volume::for_path(pool, episode.library_path_id, Purpose::Scan).await?;
+    let volume = volume::for_path(pool, episode.library_path_id, Purpose::Scan).await?;
     let path = Path::new(&episode.path);
     let file = volume.checked(path, &episode.content_stamp).await?;
     let duration = episode.duration_ms;

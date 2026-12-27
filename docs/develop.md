@@ -72,7 +72,7 @@ The server has three roles: HTTP, worker and scheduler. One process can hold all
 | `src/http/` | The API. Folders such as `admin`, `client`, `playback` and `profile` hold its parts. |
 | `src/http/jellyfin/`, `src/http/subsonic/`, `src/http/mcp.rs` | The APIs for other apps |
 | `src/library/` | Folders, scans, file names, tags, books, skip markers, trash and files saved beside the media |
-| `src/smb/` | The SMB client |
+| `src/smb/` | The saved settings and credentials of SMB shares |
 | `src/metadata/` | Matching, and copies of records from the metadata service |
 | `src/accelerator.rs` | The choice of an FFmpeg path for video conversion |
 | `src/sonic/` | Music analysis and its models |
@@ -142,14 +142,25 @@ The hooks keep secrets and private files out of the repository.
 - `testdata/library/` holds a sample library with file names, NFO files and subtitles. Its media files are links into `testdata/media/`.
 - Artwork and MP3 files of the sample library are not in the repository. Tests that need them are among those in `scripts/test-part`.
 
+## Shared crates
+
+[HeyaShared](https://github.com/HeyaMedia/HeyaShared) holds the code that the server shares with other parts of Heya. Change it there first, then move the revision of all crates in `Cargo.toml`.
+
+| Crate | Purpose |
+| --- | --- |
+| `heya-audio` | Finds the beats of a song and mixes songs |
+| `heya-files` | Reads and moves files in local folders and SMB shares |
+| `heya-keys` | Seals saved passwords and tokens |
+| `heya-media` | Reads media files, tags, NFO files and the files beside them |
+| `heya-watch` | Tells which files changed below some folders |
+
 ## Vendored code
 
 | Folder | Contents |
 | --- | --- |
 | `vendor/metadata/` | The client and API types of [Heya Metadata](https://github.com/HeyaMedia/HeyaMetadata) |
-| `vendor/smb2/` | The SMB library with [one change](../vendor/smb2/HEYA.md) |
 
-Each folder has a `SHA256SUMS` file. The checks of the repository and the image build compare every file with it.
+The folder has a `SHA256SUMS` file. The checks of the repository and the image build compare every file with it.
 
 To update the metadata client, export it with `scripts/freeze-inputs.py --output DIRECTORY`. This step needs a checkout of Heya Metadata beside this one.
 Then replace the folder as a whole, and set the version of `heya-metadata-client` in `Cargo.toml`.

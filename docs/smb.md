@@ -83,4 +83,4 @@ During an outage a scan waits, tries again and continues. It does not mark files
 - **Names:** A scan skips symbolic links and names that differ only in upper and lower case.
 - **Comics:** RAR, 7z and TAR archives need a local path.
 
-The API for folders is in the [administration API](admin-api.md#folders-of-a-library). The client is [`src/smb/`](../src/smb/).
+The API for folders is in the [administration API](admin-api.md#folders-of-a-library). The client is the crate [`heya-files`](https://github.com/HeyaMedia/HeyaShared/tree/main/crates/heya-files).

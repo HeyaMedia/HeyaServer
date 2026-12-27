@@ -3,7 +3,6 @@ pub(crate) mod assigned;
 mod books;
 mod bootstrap;
 mod catalog;
-mod companions;
 pub(crate) mod deferred;
 pub(crate) mod extras;
 pub(crate) mod inventory;
@@ -15,7 +14,6 @@ pub(crate) mod probe;
 pub(crate) mod progress;
 mod scan;
 mod scan_summary;
-mod standstill;
 pub(crate) use scan::{
     Confirmation, Refused, Unread, confirm as confirm_held, held as held_files,
     unread as unread_paths,
@@ -114,6 +112,19 @@ pub enum Kind {
     Music,
     Books,
     Audiobooks,
+}
+
+impl From<Kind> for heya_media::files::Kind {
+    fn from(kind: Kind) -> Self {
+        match kind {
+            Kind::Movies => Self::Movies,
+            Kind::Tv => Self::Tv,
+            Kind::Anime => Self::Anime,
+            Kind::Music => Self::Music,
+            Kind::Books => Self::Books,
+            Kind::Audiobooks => Self::Audiobooks,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, sqlx::FromRow)]

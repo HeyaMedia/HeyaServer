@@ -32,8 +32,7 @@ FROM base AS manifests
 COPY Cargo.toml Cargo.lock ./
 COPY vendor/ vendor/
 RUN sha256sum --check vendor/metadata/SHA256SUMS \
-    && sha256sum --check vendor/smb2/SHA256SUMS \
-    && rm vendor/metadata/SHA256SUMS vendor/smb2/SHA256SUMS \
+    && rm vendor/metadata/SHA256SUMS \
     && sed -i '0,/^version = /s/^version = .*/version = "0.0.0"/' Cargo.toml \
     && sed -i '/^name = "heya"$/{n;s/.*/version = "0.0.0"/}' Cargo.lock
 

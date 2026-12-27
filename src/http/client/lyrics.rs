@@ -16,7 +16,7 @@ use crate::{
     keys::{Key, Scope},
     library::{
         probe::{MAX_LYRICS as MAX_BYTES, embedded_lyrics},
-        volume::{self, Purpose, Volume},
+        volume::{self, Purpose},
     },
 };
 pub(in crate::http) use online::{SETTING, WORDS_FIRST, service_names, words_first};
@@ -276,7 +276,7 @@ async fn from_file(
         // Nothing found can also mean that the storage stopped answering.
         // An open handle can be kept, so ask the storage itself.
         if text.is_none() {
-            Volume::for_path(pool, source.file.library_path_id, Purpose::Playback)
+            volume::for_path(pool, source.file.library_path_id, Purpose::Playback)
                 .await
                 .map_err(ApiError::unavailable)?
                 .checked(std::path::Path::new(&source.file.path), &source.file.stamp)

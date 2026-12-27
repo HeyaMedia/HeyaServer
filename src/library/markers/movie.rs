@@ -3,7 +3,7 @@
 //! files that no chapter and no public service marks.
 use super::{CREDITS, Episode, Run, audio, cache::Cache, online};
 use crate::library::probe;
-use crate::library::volume::{Purpose, Volume};
+use crate::library::volume::{self, Purpose};
 use anyhow::{Context, Result, ensure};
 use sqlx::PgPool;
 use std::{path::Path, time::Instant};
@@ -119,7 +119,7 @@ pub(crate) async fn file(pool: &PgPool, file: Uuid) -> Result<Option<(i64, i64)>
 /// Find, keep and publish the credits of one file. The flag says that the
 /// answer came from the cache.
 async fn one(pool: &PgPool, movie: &Episode) -> Result<(Option<(i64, i64)>, bool)> {
-    let volume = Volume::for_path(pool, movie.library_path_id, Purpose::Scan).await?;
+    let volume = volume::for_path(pool, movie.library_path_id, Purpose::Scan).await?;
     let path = Path::new(&movie.path);
     let file = volume.checked(path, &movie.content_stamp).await?;
     let cache = Cache::new(movie);

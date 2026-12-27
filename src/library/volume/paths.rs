@@ -7,12 +7,14 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use futures_util::future::join_all;
+use heya_files::mirror::Refused;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
 
 use crate::{
+    http::say::Say,
     keys::{Key, Scope},
     library,
     smb::{self, Location, Password},
@@ -144,6 +146,22 @@ pub(crate) struct Registered {
     pub(crate) local: Option<LocalSide>,
 }
 
+/// Why a local folder is not used, for other languages.
+pub(crate) fn refusal(reason: Refused) -> Say {
+    match reason {
+        Refused::Folder => Say::plain("folder_unreadable"),
+        Refused::File => Say::plain("file_unreadable"),
+        Refused::Silent => Say::plain("folder_silent"),
+        Refused::Differs {
+            saved,
+            same,
+            different,
+        } => Say::one("files_differ", "saved", saved as i64)
+            .with("same", same as i64)
+            .with("different", different as i64),
+    }
+}
+
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "LibraryPathLocal")]
 pub(crate) struct LocalSide {
@@ -155,7 +173,7 @@ pub(crate) struct LocalSide {
     /// Why it is not the same folder.
     pub(crate) reason: Option<String>,
     /// What `reason` says, for other languages.
-    pub(crate) reason_say: Option<crate::http::say::Say>,
+    pub(crate) reason_say: Option<Say>,
 }
 
 // PostgreSQL has no unsigned 16-bit integer. Decode the port as int4 then

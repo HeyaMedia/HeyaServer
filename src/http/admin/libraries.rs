@@ -644,7 +644,7 @@ async fn local_side(pool: &PgPool, path: &mut paths::Registered) {
         checked_at: proof.checked,
         files: proof.result.as_ref().ok().map(|found| found.same),
         reason: proof.result.err().map(|reason| reason.to_string()),
-        reason_say: proof.result.err().map(|reason| reason.say()),
+        reason_say: proof.result.err().map(volume::paths::refusal),
     });
 }
 

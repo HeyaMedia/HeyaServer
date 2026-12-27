@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction, postgres::PgAdvisoryLock};
 use uuid::Uuid;
 
-use super::standstill::Watch;
 use super::{
     Kind, Library, catalog,
     inventory::{self, facts},
@@ -25,6 +24,7 @@ use super::{
     sidecar,
     volume::{self, Root, Volume},
 };
+use heya_files::standstill::Watch;
 
 pub(crate) mod identify;
 
@@ -579,8 +579,8 @@ async fn step(
         });
     }
     let volume = match scope.worker_pool {
-        Some(pool) => Volume::open(pool, root, volume::Purpose::Scan).await?,
-        None => Volume::open(&mut *conn, root, volume::Purpose::Scan).await?,
+        Some(pool) => volume::open(pool, root, volume::Purpose::Scan).await?,
+        None => volume::open(&mut *conn, root, volume::Purpose::Scan).await?,
     };
     let identity = volume
         .identity()

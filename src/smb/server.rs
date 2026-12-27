@@ -4,32 +4,9 @@ use uuid::Uuid;
 
 use crate::keys::{CredentialScheme, Key, ParsedValue, Scope, ShareType};
 
-use super::{Location, Password, secret};
+use super::{Location, Server, secret};
 
 /// The connection settings and decrypted credential for one library path.
-#[derive(Clone, Debug)]
-pub(crate) struct Server {
-    pub(crate) id: Uuid,
-    pub(crate) host: String,
-    pub(crate) port: u16,
-    pub(crate) share: String,
-    pub(crate) username: Option<Password>,
-    pub(crate) password: Option<Password>,
-    /// A configuration update replaces pooled clients.
-    pub(crate) updated_at: crate::Timestamp,
-}
-
-impl Server {
-    pub(crate) fn location(&self, path: &str) -> Location {
-        Location {
-            host: self.host.clone(),
-            port: self.port,
-            share: self.share.clone(),
-            path: path.into(),
-        }
-    }
-}
-
 pub(crate) async fn load_path(
     db: impl PgExecutor<'_>,
     library_id: Uuid,
@@ -88,6 +65,7 @@ pub(crate) async fn load_path(
     };
     Ok(Some(Server {
         id: path_id,
+        blocked: crate::outbound::blocked(&location.host),
         host: location.host,
         port: location.port,
         share: location.share,

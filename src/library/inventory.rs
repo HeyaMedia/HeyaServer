@@ -41,170 +41,10 @@ pub struct File {
     pub object_key: Option<String>,
 }
 
-pub(super) fn visible(name: &OsStr) -> bool {
-    let name = name.to_string_lossy().to_ascii_lowercase();
-    if name.starts_with('.') && name != ".plexmatch" {
-        return false;
-    }
-    !matches!(
-        name.as_str(),
-        "@eadir" | "#recycle" | "lost+found" | "$recycle.bin" | "system volume information"
-    )
-}
-
-/// The extras kind a folder name stands for, such as "Behind the Scenes" or "Trailers".
-pub(crate) fn extras_folder(name: &str) -> Option<&'static str> {
-    let key = name.to_ascii_lowercase().replace([' ', '-', '_'], "");
-    Some(match key.as_str() {
-        "behindthescenes" => "behindthescenes",
-        "deletedscenes" => "deleted",
-        "ed" | "eds" | "ending" | "endings" | "nced" | "nceds" => "ending",
-        "op" | "ops" | "opening" | "openings" | "ncop" | "ncops" => "opening",
-        "pv" | "pvs" | "trailer" | "trailers" => "trailer",
-        "featurette" | "featurettes" => "featurette",
-        "interview" | "interviews" => "interview",
-        "sample" | "samples" => "sample",
-        "short" | "shorts" => "short",
-        "scene" | "scenes" => "scene",
-        "extras" | "other" => "other",
-        _ => return None,
-    })
-}
-
-pub(crate) fn extra(path: &Path) -> Option<&'static str> {
-    for parent in path.ancestors().skip(1).filter_map(Path::file_name) {
-        if let Some(asset) = extras_folder(&parent.to_string_lossy()) {
-            return Some(asset);
-        }
-    }
-    let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
-    if stem == "sample" {
-        return Some("sample");
-    }
-    [
-        "trailer",
-        "deleted",
-        "featurette",
-        "sample",
-        "behindthescenes",
-        "interview",
-        "other",
-        "short",
-        "scene",
-    ]
-    .into_iter()
-    .find(|suffix| stem.ends_with(&format!("-{suffix}")))
-}
-
-fn artwork(stem: &str) -> Option<&'static str> {
-    Some(match stem {
-        "poster" | "folder" | "cover" | "primary" => "poster",
-        "banner" => "banner",
-        "clearart" | "art" => "art",
-        "cdart" | "disc" | "discart" => "disc",
-        "clearlogo" | "logo" => "logo",
-        "landscape" | "thumb" => "thumb",
-        _ if stem.starts_with("season") && stem.ends_with("-poster") => "season_poster",
-        _ if stem.ends_with("-thumb") => "thumb",
-        _ if stem.ends_with("-poster") || stem.ends_with("-cover") => "poster",
-        _ if stem.ends_with("-fanart") || stem.ends_with("-backdrop") => "backdrop",
-        _ if stem.ends_with("-logo") => "logo",
-        _ if matches!(
-            stem.trim_end_matches(|c: char| c.is_ascii_digit())
-                .trim_end_matches(['-', '_']),
-            "backdrop" | "fanart"
-        ) =>
-        {
-            "backdrop"
-        }
-        _ => return None,
-    })
-}
-
-pub(super) fn audio_extension(ext: &str) -> bool {
-    matches!(
-        ext,
-        "flac"
-            | "mp3"
-            | "m4a"
-            | "m4b"
-            | "aac"
-            | "ogg"
-            | "oga"
-            | "wav"
-            | "opus"
-            | "wma"
-            | "alac"
-            | "aiff"
-            | "aif"
-    )
-}
+pub(crate) use heya_media::files::{extra, extras_folder, visible};
 
 pub(crate) fn classify(kind: Kind, path: &Path) -> Option<(&'static str, Option<&'static str>)> {
-    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
-    if name == ".plexmatch" {
-        return Some(("plexmatch", None));
-    }
-    let (stem, ext) = name.rsplit_once('.')?;
-    let video = matches!(kind, Kind::Movies | Kind::Tv | Kind::Anime);
-    if video
-        && path
-            .ancestors()
-            .skip(1)
-            .filter_map(Path::file_name)
-            .any(|name| {
-                name.to_str()
-                    .is_some_and(|s| s.to_ascii_lowercase().ends_with(".trickplay"))
-            })
-    {
-        return matches!(
-            ext,
-            "jpg" | "jpeg" | "png" | "webp" | "bif" | "vtt" | "json"
-        )
-        .then_some(("index", Some("trickplay")));
-    }
-    match ext {
-        "bif" | "tpi" | "mta" if video => Some(("index", Some("trickplay"))),
-        "vtt" | "json"
-            if video
-                && [
-                    "-trickplay",
-                    ".trickplay",
-                    "-thumbnails",
-                    ".thumbnails",
-                    "-sprites",
-                ]
-                .iter()
-                .any(|suffix| stem.ends_with(suffix)) =>
-        {
-            Some(("index", Some("trickplay")))
-        }
-        "nfo" if !stem.is_empty() => Some(("nfo", None)),
-        "jpg" | "jpeg" | "png" | "webp" | "gif" => {
-            Some(("artwork", Some(artwork(stem).unwrap_or("adjacent"))))
-        }
-        "srt" | "vtt" | "ssa" | "ass" | "sub" | "idx" | "sup" | "smi" | "ttml" if video => {
-            Some(("subtitle", None))
-        }
-        "lrc" if kind == Kind::Music => Some(("lyrics", None)),
-        "mkv" | "mp4" | "avi" | "mov" | "m4v" | "wmv" | "webm" | "ts" | "m2ts" | "mpg" | "mpeg"
-            if video =>
-        {
-            Some(match extra(path) {
-                Some(asset) => ("extra", Some(asset)),
-                None => ("primary", None),
-            })
-        }
-        ext if audio_extension(ext) && matches!(kind, Kind::Music | Kind::Audiobooks) => {
-            Some(("primary", None))
-        }
-        "epub" | "pdf" | "mobi" | "azw3" | "cbz" | "cbr" | "cb7" | "cbt" | "fb2" | "txt"
-            if kind == Kind::Books =>
-        {
-            Some(("primary", None))
-        }
-        _ => None,
-    }
+    heya_media::files::classify(kind.into(), path)
 }
 
 /// What the last scan saved. A network mount can report an unchanged file in
@@ -361,7 +201,7 @@ fn walk_local(
                 &linked.entry,
                 &linked.stat,
             )?;
-            if let Some(recorded) = local.recorded() {
+            if let Some(recorded) = local.recorded::<Recorded>() {
                 recorded.apply(&mut file, linked.twinned);
             }
             observe(Observation::File(file), linked.twinned)
@@ -1492,42 +1332,6 @@ mod tests {
         assert!(under_skipped("Movie/other/Teaser.mkv", &skipped));
         assert!(!under_skipped("Artist 2/Album/Track.flac", &skipped));
     }
-
-    #[test]
-    fn classes_respect_the_library_and_extra_markers() {
-        for (kind, path, class) in [
-            (
-                Kind::Tv,
-                "TV/NCOPs/intro.mkv",
-                Some(("extra", Some("opening"))),
-            ),
-            (
-                Kind::Movies,
-                "Trailer Park Boys (2006).MKV",
-                Some(("primary", None)),
-            ),
-            (
-                Kind::Movies,
-                "Film-trailer.mp4",
-                Some(("extra", Some("trailer"))),
-            ),
-            (
-                Kind::Music,
-                "Sample/01 - Track.mp3",
-                Some(("primary", None)),
-            ),
-            (Kind::Tv, "theme.mp3", None),
-            (
-                Kind::Tv,
-                "season01-poster.JPG",
-                Some(("artwork", Some("season_poster"))),
-            ),
-            (Kind::Books, "Volume 1.CBZ", Some(("primary", None))),
-            (Kind::Music, "copy.flac.part", None),
-        ] {
-            assert_eq!(classify(kind, Path::new(path)), class, "{path}");
-        }
-    }
 }
 
 /// A scanned file and the library that holds it.
@@ -1564,7 +1368,7 @@ impl Source {
         pool: &sqlx::PgPool,
         purpose: volume::Purpose,
     ) -> Result<volume::File, volume::Error> {
-        Volume::open(pool, &self.root, purpose)
+        volume::open(pool, &self.root, purpose)
             .await?
             .checked(Path::new(&self.path), &self.stamp)
             .await

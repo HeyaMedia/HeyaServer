@@ -15,7 +15,6 @@
 !vendor/metadata/client/README.md
 !vendor/metadata/*/src/**/*.rs
 # Complete: its checksum list names every file.
-!vendor/smb2/**
 **/.env*
 **/*.secret
 **/*.key

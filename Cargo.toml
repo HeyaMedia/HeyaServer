@@ -16,8 +16,13 @@ axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 ebur128 = "0.1.11"
-# The sound shared with the client. Commit there first, then move the revision here.
-heya-audio = { git = "https://github.com/HeyaMedia/heya-audio", rev = "8c84fa49f9e8425e0935038c47bb068e62e8231a" }
+# Shared with the client and HeyArr, see docs/develop.md. Push there first, then
+# move the revision of all five.
+heya-audio = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "342ef3a0881d3ca969bd1fba4e93e3a11dea67ee" }
+heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "342ef3a0881d3ca969bd1fba4e93e3a11dea67ee" }
+heya-keys = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "342ef3a0881d3ca969bd1fba4e93e3a11dea67ee" }
+heya-media = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "342ef3a0881d3ca969bd1fba4e93e3a11dea67ee" }
+heya-watch = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "342ef3a0881d3ca969bd1fba4e93e3a11dea67ee" }
 flate2 = "1"
 hex = "0.4"
 hmac = "0.13"
@@ -51,8 +56,6 @@ schemars = { version = "1", features = ["uuid1", "chrono04"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-# A copy with one change, see vendor/smb2/HEYA.md.
-smb2 = { path = "vendor/smb2", version = "=0.44.0" }
 mdns-sd = { version = "0.23.1", default-features = false }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk", "network"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring", "migrate", "macros", "uuid", "json", "chrono"] }
@@ -77,12 +80,6 @@ resvg = { version = "0.51.0", default-features = false, features = ["raster-imag
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-inotify = { version = "0.11", default-features = false }
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-notify = "8.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ort = { version = "=2.0.0-rc.15", features = ["coreml"] }
@@ -109,5 +106,6 @@ ort = { version = "=2.0.0-rc.15", features = ["webgpu"] }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(heya_ort, values("cuda", "openvino"))'] }
 
 [dev-dependencies]
+heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "342ef3a0881d3ca969bd1fba4e93e3a11dea67ee", features = ["testing"] }
 tokio = { version = "1", features = ["test-util"] }
 rcgen = { version = "0.14", features = ["x509-parser"] }

@@ -18,11 +18,12 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    Library, bootstrap, catalog, companions, deferred, inventory,
+    Library, bootstrap, catalog, deferred, inventory,
     progress::{self, Phase, Progress, Task, Unit},
     scan_summary::ScanCounts,
     volume::{self, Root, Volume},
 };
+use heya_media::companions;
 
 mod folders;
 pub(crate) use folders::{Confirmation, Refused, Unread, confirm, held, unread};
@@ -288,7 +289,7 @@ async fn inventory(
             .iter()
             .all(|root| root.storage == volume::Storage::Local)
     {
-        let first = Volume::open(&mut *conn, &roots[0], volume::Purpose::Scan).await?;
+        let first = volume::open(&mut *conn, &roots[0], volume::Purpose::Scan).await?;
         ensure!(
             first.native().is_none(),
             "batched inventory requires network storage"
@@ -303,7 +304,7 @@ async fn inventory(
     for root in roots.iter().copied() {
         ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
         let result = async {
-            let volume = Volume::open_for_scan(pool, &mut *conn, root).await?;
+            let volume = volume::open_for_scan(pool, &mut *conn, root).await?;
             let options = volume.native().is_none().then(|| {
                 run.bootstrap.as_ref().map_or(
                     bootstrap::Options {
@@ -498,7 +499,7 @@ impl Progressive<'_> {
             for file in chunk {
                 if matches!(file.class, "primary" | "extra")
                     && companions
-                        .for_media(library.kind, file, &mut Sha256::new())
+                        .for_media(library.kind.into(), &file.path, &mut Sha256::new())
                         .iter()
                         .any(|asset| {
                             ready
@@ -835,7 +836,7 @@ fn revision(
     index: &companions::Index<'_>,
 ) -> sha2::digest::Output<Sha256> {
     let mut revision = Sha256::new();
-    index.for_media(library.kind, file, &mut revision);
+    index.for_media(library.kind.into(), &file.path, &mut revision);
     revision.finalize()
 }
 
@@ -1397,7 +1398,7 @@ async fn write_companions(
     {
         media.push(change.id);
         for (ordinal, asset) in index
-            .for_media(library.kind, change.file, &mut Sha256::new())
+            .for_media(library.kind.into(), &change.file.path, &mut Sha256::new())
             .into_iter()
             .enumerate()
         {

@@ -75,7 +75,7 @@ impl Folders {
         let mut open = Vec::new();
         for root in Root::for_library(&mut *conn, library).await? {
             let answer = async {
-                let volume = Volume::open(pool, &root, volume::Purpose::Scan).await?;
+                let volume = volume::open(pool, &root, volume::Purpose::Scan).await?;
                 same_root(&mut *conn, root.id, &volume).await?;
                 anyhow::Ok(volume)
             };
@@ -923,7 +923,7 @@ mod tests {
             };
             let mut conn = shelf.pool.acquire().await?;
             let of = Root::for_library(&mut *conn, library).await?.remove(0);
-            let volume = Volume::open(&shelf.pool, &of, volume::Purpose::Scan).await?;
+            let volume = volume::open(&shelf.pool, &of, volume::Purpose::Scan).await?;
             let identity = root_identity(&volume).await?;
             inventory::save_root_identity(&mut conn, library, root, &identity).await?;
             Ok(shelf)

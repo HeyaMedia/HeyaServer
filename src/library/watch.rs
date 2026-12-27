@@ -3,22 +3,19 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
+use heya_watch::{Changes, Options};
 use riverqueue::Client;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
-
-mod tree;
 
 use super::{
     Scan, enqueue,
     volume::{self, Root, Storage},
 };
-use tree::{News, Tree};
 
 /// Why a library with watching enabled is not fully watched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,133 +216,55 @@ struct Side {
     share: bool,
 }
 
-/// More changes than this are one reason to look at everything. Saving beside
-/// the media changes some thousand names in the time of one wait, and those
-/// must stay single, to be told from the changes of others.
-const MOST: usize = 100_000;
-
-/// What changed since the last look.
-#[derive(Debug, Default)]
-struct Seen {
-    paths: HashSet<PathBuf>,
-    all: bool,
-}
-
-impl Seen {
-    fn none(&self) -> bool {
-        !self.all && self.paths.is_empty()
-    }
-
-    fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        if !self.all {
-            self.paths.extend(paths);
-            if self.paths.len() > MOST {
-                *self = Self {
-                    all: true,
-                    ..Default::default()
-                };
-            }
-        }
-    }
-
-    fn take(&mut self, news: News) {
-        match news {
-            News::Changed(path) => {
-                // A file under such a name comes under its own when it is whole.
-                if path.file_name().is_none_or(super::inventory::visible) {
-                    self.add([path]);
-                }
-            }
-            News::Lost => self.all = true,
-        }
-    }
-}
-
 struct Watch {
-    tree: Tree,
-    news: Arc<Mutex<Seen>>,
-    waiting: Seen,
-    since: Option<Instant>,
-    due: Option<Instant>,
+    files: heya_watch::Watch,
     sides: Vec<Side>,
-    /// The folders by the names that events carry.
-    real: Vec<PathBuf>,
 }
 
-/// Changes go on for a while. The scan waits for this much quiet, but not
-/// longer than `LATEST` after the first change.
+/// The scan waits for this much quiet.
 const QUIET: Duration = Duration::from_secs(2);
 /// Folders of a share get music and series file by file.
 const SHARE_QUIET: Duration = Duration::from_secs(10);
-const LATEST: Duration = Duration::from_secs(300);
+
+/// The pictures of the seek bar say nothing about the media, and are most of
+/// the folders of a library.
+fn sheets(folder: &Path) -> bool {
+    folder.extension().is_some_and(|end| end == "trickplay")
+}
 
 impl Watch {
     fn new(sides: Vec<Side>) -> Result<Self> {
-        // A whole look at a share can take long. The scheduled scans find what
-        // changed while nobody watched.
-        let news = Arc::new(Mutex::new(Seen {
-            all: sides.iter().any(|side| !side.share),
-            ..Default::default()
-        }));
-        let told = news.clone();
+        let local = sides.iter().any(|side| !side.share);
+        let options = Options {
+            quiet: if local { QUIET } else { SHARE_QUIET },
+            // A whole look at a share can take long. The scheduled scans find
+            // what changed while nobody watched.
+            begin: local,
+            pass_over: sheets,
+            // A file under such a name comes under its own when it is whole.
+            counts: super::inventory::visible,
+        };
         let folders: Vec<_> = sides.iter().map(|side| side.folder.clone()).collect();
-        let tree = Tree::start(&folders, move |change| {
-            told.lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take(change);
-        })?;
-        let real = folders
-            .into_iter()
-            .map(|folder| std::fs::canonicalize(&folder).unwrap_or(folder))
-            .collect();
         Ok(Self {
-            tree,
-            news,
-            waiting: Seen::default(),
-            since: None,
-            due: None,
+            files: heya_watch::Watch::new(&folders, options)?,
             sides,
-            real,
         })
-    }
-
-    /// Take over the news, and say whether it is time to look.
-    fn due(&mut self, now: Instant) -> bool {
-        let news =
-            std::mem::take(&mut *self.news.lock().unwrap_or_else(|error| error.into_inner()));
-        if !news.none() {
-            self.waiting.all |= news.all;
-            self.waiting.add(news.paths);
-            let quiet = if self.sides.iter().any(|side| !side.share) {
-                QUIET
-            } else {
-                SHARE_QUIET
-            };
-            let latest = *self.since.get_or_insert(now) + LATEST;
-            self.due = Some((now + quiet).min(latest));
-        }
-        self.due.is_some_and(|due| due <= now)
     }
 
     /// The library folder of a changed path, and the path in it.
     fn place(&self, path: &Path) -> Option<(&Side, String)> {
-        self.sides.iter().zip(&self.real).find_map(|(side, real)| {
-            let inside = path
-                .strip_prefix(&side.folder)
-                .or_else(|_| path.strip_prefix(real))
-                .ok()?;
-            Some((side, inside.to_str()?.to_owned()))
-        })
+        let (n, inside) = self.files.place(path)?;
+        Some((&self.sides[n], inside.to_str()?.to_owned()))
     }
 
     /// The scan that these changes ask for, if any.
-    async fn scan(&self, pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Scan>> {
+    async fn scan(&self, pool: &PgPool, id: Uuid, changes: &Changes) -> sqlx::Result<Option<Scan>> {
         let whole = || Ok(Some(Scan::asked(id, false, false)));
-        if self.waiting.all {
+        if changes.all {
             return whole();
         }
         let mut places = HashMap::<Uuid, Vec<(String, &Path)>>::new();
-        for path in &self.waiting.paths {
+        for path in &changes.paths {
             // A name that is no text, or a folder above.
             let Some((side, inside)) = self.place(path) else {
                 return whole();
@@ -372,10 +291,6 @@ impl Watch {
         // Equal requests are one job.
         folders.sort_unstable();
         Ok(Some(Scan::of_folders(id, folders)))
-    }
-
-    fn done(&mut self) {
-        (self.waiting, self.since, self.due) = (Seen::default(), None, None);
     }
 }
 
@@ -498,7 +413,7 @@ async fn refresh(
     failed.retain(|id, _| by_library.contains_key(id));
     let mut over = Vec::new();
     watches.retain(|&id, watch| {
-        let Some(why) = watch.tree.over() else {
+        let Some(why) = watch.files.over() else {
             return true;
         };
         over.push((id, watch.sides.clone(), why));
@@ -562,7 +477,7 @@ pub async fn run(pool: &PgPool) -> Result<()> {
             _=tick.tick()=>{}
         }
         for (&id, watch) in &mut watches {
-            if !watch.due(Instant::now()) {
+            if !watch.files.due(Instant::now()) {
                 continue;
             }
             // Keep a trailing scan pending if the library changed mid-scan.
@@ -574,20 +489,20 @@ pub async fn run(pool: &PgPool) -> Result<()> {
             .fetch_one(pool)
             .await;
             if !matches!(busy, Ok(false)) {
-                watch.due = Some(Instant::now() + Duration::from_secs(3));
+                watch.files.later(Instant::now(), Duration::from_secs(3));
                 continue;
             }
             let queued = async {
-                if let Some(scan) = watch.scan(pool, id).await? {
+                if let Some(scan) = watch.scan(pool, id, watch.files.changes()).await? {
                     enqueue(&jobs, scan).await?;
                 }
                 anyhow::Ok(())
             };
             match queued.await {
-                Ok(()) => watch.done(),
+                Ok(()) => watch.files.done(),
                 Err(error) => {
                     tracing::warn!(%id,%error,"could not queue library change");
-                    watch.due = Some(Instant::now() + Duration::from_secs(10));
+                    watch.files.later(Instant::now(), Duration::from_secs(10));
                 }
             }
         }
@@ -634,33 +549,6 @@ mod tests {
         assert!(failed.is_empty());
     }
 
-    #[test]
-    fn a_share_waits_for_quiet_but_not_for_ever() -> Result<()> {
-        let folder = tempfile::tempdir()?;
-        let folder = folder.path().to_str().unwrap();
-        let mut watch = Watch::new(vec![side(folder, true)])?;
-        let start = Instant::now();
-        // Nothing is looked at because a watch began.
-        watch.news = Default::default();
-        assert!(!watch.due(start + LATEST));
-        let mut due = None;
-        for second in 0..400 {
-            let now = start + Duration::from_secs(second);
-            watch.news.lock().unwrap().add([PathBuf::from("/x")]);
-            if watch.due(now) {
-                due = Some(second);
-                break;
-            }
-        }
-        assert_eq!(due, Some(LATEST.as_secs()));
-        watch.done();
-        watch.news.lock().unwrap().add([PathBuf::from("/x")]);
-        assert!(!watch.due(start));
-        assert!(!watch.due(start + SHARE_QUIET - QUIET));
-        assert!(watch.due(start + SHARE_QUIET));
-        Ok(())
-    }
-
     #[tokio::test]
     #[ignore = "starts PostgreSQL in Docker"]
     async fn a_share_scans_the_changed_folders_and_not_what_heya_wrote() -> Result<()> {
@@ -689,13 +577,14 @@ mod tests {
             folder.join("Alpha/film.trickplay/320 - 10x10/0.jpg"),
             "text",
         )?;
-        let mut watch = Watch::new(vec![side(folder.to_str().unwrap(), true)])?;
-        let mut asked = async |changed: &[&str]| -> Result<Option<Vec<(Uuid, String)>>> {
-            watch.waiting = Seen::default();
-            watch
-                .waiting
-                .add(changed.iter().map(|path| folder.join(path)));
-            Ok(watch.scan(&pool, id).await?.map(|scan| scan.folders))
+        let watch = Watch::new(vec![side(folder.to_str().unwrap(), true)])?;
+        let asked = async |changed: &[&str]| -> Result<Option<Vec<(Uuid, String)>>> {
+            let changes = Changes {
+                paths: changed.iter().map(|path| folder.join(path)).collect(),
+                all: false,
+            };
+            let scan = watch.scan(&pool, id, &changes).await?;
+            Ok(scan.map(|scan| scan.folders))
         };
         let own = [
             "",
@@ -721,19 +610,9 @@ mod tests {
     }
 
     #[test]
-    fn many_changes_are_one_for_everything() {
-        let mut seen = Seen::default();
-        seen.add((0..=MOST).map(|n| PathBuf::from(format!("/{n}"))));
-        assert!(seen.all && seen.paths.is_empty());
-        let mut seen = Seen::default();
-        seen.take(News::Lost);
-        assert!(seen.all);
-        let mut seen = Seen::default();
-        seen.take(News::Changed("/Film/.heya-0123.part".into()));
-        assert!(seen.none());
-        seen.take(News::Changed("/Film/movie.nfo".into()));
-        assert_eq!(seen.paths.len(), 1);
+    fn unfinished_files_are_hidden() {
         assert!(hidden("Film/.heya-0123.part") && !hidden("Film/film.part"));
         assert!(!hidden("Film/.plexmatch"));
+        assert!(sheets(Path::new("Film/film.trickplay")) && !sheets(Path::new("Film")));
     }
 }

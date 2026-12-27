@@ -206,7 +206,7 @@ async fn storage_answers(pool: &PgPool, account: Uuid) -> anyhow::Result<()> {
             .fetch_optional(pool)
             .await?;
             let read = tokio::time::timeout(ANSWER, async {
-                let folder = volume::Volume::open(pool, &root, volume::Purpose::Scan).await?;
+                let folder = volume::open(pool, &root, volume::Purpose::Scan).await?;
                 let identity = folder.identity().await?;
                 // One recorded file that is there shows that the folder is not
                 // empty. The whole folder is only listed when it is not.

@@ -716,7 +716,7 @@ async fn sides(
                     "{}: {reason}; read through the share",
                     root.root_path
                 ));
-                let volume = Volume::open(pool, &root, Purpose::Scan).await?;
+                let volume = volume::open(pool, &root, Purpose::Scan).await?;
                 sides.insert(root.id, Side::Share(volume));
             }
             Err(reason) => notes.push(format!("{}: {reason}", root.root_path)),
@@ -870,7 +870,7 @@ async fn plan(
             }
             let mut parts = Vec::new();
             for about in &target.about {
-                parts.extend(Nfo::load(pool, *about).await?);
+                parts.extend(nfo::load(pool, *about).await?);
             }
             // One episode without a match would make the file say too little.
             if parts.len() != target.about.len() {

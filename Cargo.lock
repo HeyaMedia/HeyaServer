@@ -1682,13 +1682,16 @@ dependencies = [
  "futures-util",
  "hex",
  "heya-audio",
+ "heya-files",
+ "heya-keys",
+ "heya-media",
  "heya-metadata-client",
+ "heya-watch",
  "hmac",
  "hyper",
  "hyper-util",
  "image",
  "imagesize",
- "inotify",
  "instant-acme",
  "libc",
  "lindera",
@@ -1696,7 +1699,6 @@ dependencies = [
  "lopdf",
  "md-5",
  "mdns-sd",
- "notify",
  "ort",
  "percent-encoding",
  "rand_core 0.6.4",
@@ -1716,7 +1718,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "smb2",
  "sqlx",
  "sysinfo",
  "tempfile",
@@ -1741,12 +1742,70 @@ dependencies = [
 
 [[package]]
 name = "heya-audio"
-version = "0.2.0"
-source = "git+https://github.com/HeyaMedia/heya-audio?rev=8c84fa49f9e8425e0935038c47bb068e62e8231a#8c84fa49f9e8425e0935038c47bb068e62e8231a"
+version = "0.2.1"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=342ef3a0881d3ca969bd1fba4e93e3a11dea67ee#342ef3a0881d3ca969bd1fba4e93e3a11dea67ee"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
  "realfft",
+]
+
+[[package]]
+name = "heya-files"
+version = "0.1.0"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=342ef3a0881d3ca969bd1fba4e93e3a11dea67ee#342ef3a0881d3ca969bd1fba4e93e3a11dea67ee"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "hex",
+ "libc",
+ "percent-encoding",
+ "rand_core 0.6.4",
+ "serde",
+ "sha2",
+ "smb2",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "walkdir",
+ "zeroize",
+]
+
+[[package]]
+name = "heya-keys"
+version = "0.1.0"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=342ef3a0881d3ca969bd1fba4e93e3a11dea67ee#342ef3a0881d3ca969bd1fba4e93e3a11dea67ee"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "hex",
+ "hmac",
+ "rand_core 0.6.4",
+ "sha2",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "heya-media"
+version = "0.1.0"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=342ef3a0881d3ca969bd1fba4e93e3a11dea67ee#342ef3a0881d3ca969bd1fba4e93e3a11dea67ee"
+dependencies = [
+ "anyhow",
+ "hex",
+ "heya-files",
+ "lofty",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1770,6 +1829,17 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "heya-watch"
+version = "0.1.0"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=342ef3a0881d3ca969bd1fba4e93e3a11dea67ee#342ef3a0881d3ca969bd1fba4e93e3a11dea67ee"
+dependencies = [
+ "inotify",
+ "libc",
+ "notify",
+ "walkdir",
 ]
 
 [[package]]
@@ -4330,6 +4400,7 @@ dependencies = [
 [[package]]
 name = "smb2"
 version = "0.44.0"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=342ef3a0881d3ca969bd1fba4e93e3a11dea67ee#342ef3a0881d3ca969bd1fba4e93e3a11dea67ee"
 dependencies = [
  "aes",
  "aes-gcm",

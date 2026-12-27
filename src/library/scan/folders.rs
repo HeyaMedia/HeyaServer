@@ -865,7 +865,7 @@ pub(crate) async fn confirm(
             continue;
         }
         let looked = async {
-            let volume = Volume::open(pool, &root, volume::Purpose::Scan).await?;
+            let volume = volume::open(pool, &root, volume::Purpose::Scan).await?;
             same_root(&mut *conn, root.id, &volume).await?;
             let (gone, found) = self::gone(&mut *conn, &volume, rows, || false).await?;
             // After the looks above, and before the library is locked.
@@ -1176,7 +1176,7 @@ mod tests {
             fs::rename(&aside, &root_path).unwrap();
         };
         // What follows a scan opens the folder as the server does.
-        let opened = Volume::open(&mut *conn, &root, volume::Purpose::Scan).await?;
+        let opened = volume::open(&mut *conn, &root, volume::Purpose::Scan).await?;
         sqlx::query("DELETE FROM libraries_config WHERE library_id=$1 AND key<>'share_type'")
             .bind(library.id)
             .execute(&mut *conn)
@@ -1342,7 +1342,7 @@ mod tests {
                 bootstrap: None,
                 local: false,
             };
-            let volume = Volume::open_for_scan(&pool, &mut conn, &root).await?;
+            let volume = volume::open_for_scan(&pool, &mut conn, &root).await?;
             let prior = previous(&mut conn, root.id).await?;
             let mut report = Report::default();
             let options = bootstrap::Options {

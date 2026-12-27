@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
-use super::volume::{self, Purpose, Volume};
+use super::volume::{self, Purpose};
 
 /// What Heya makes itself: the defaults of Jellyfin, which assumes the seconds
 /// of its own settings for every set that it finds.
@@ -367,7 +367,7 @@ async fn read(pool: &PgPool, path_id: Option<Uuid>, path: &str, stamp: &str) -> 
     let Some(path_id) = path_id else {
         return Ok(tokio::fs::read(path).await?);
     };
-    let volume = Volume::for_path(pool, path_id, Purpose::Playback).await?;
+    let volume = volume::for_path(pool, path_id, Purpose::Playback).await?;
     let file = volume.handy(path.as_ref(), stamp).await?;
     ensure!(file.size() <= MAX_SHEET, "the sheet is too large");
     let mut data = Vec::with_capacity(file.size() as usize);

@@ -61,19 +61,8 @@ pub(crate) fn scope_series_ids(kind: &str, ids: &mut Claims) {
     }
 }
 
-/// A MusicBrainz ID from a tag. Some download tools write a store's number in
-/// the form of one, with each of the first four groups one repeated digit. No
-/// real ID looks so. The version says nothing: old IDs have others. The SQL
-/// function `tag_mbid` is the same rule.
-pub(crate) fn tag_mbid(value: &str) -> Option<Uuid> {
-    let id = Uuid::parse_str(value).ok()?;
-    let text = id.simple().to_string();
-    let padded = [0..8, 8..12, 12..16, 16..20].into_iter().all(|group| {
-        let digits = &text.as_bytes()[group];
-        digits.iter().all(|digit| *digit == digits[0])
-    });
-    (!padded).then_some(id)
-}
+/// The SQL function `tag_mbid` is the same rule.
+pub(crate) use heya_media::sidecar::tag_mbid;
 
 pub(crate) fn usable_claim(key: &str, value: &str) -> bool {
     !matches!(key, "musicbrainz" | "musicbrainz_release") || tag_mbid(value).is_some()
