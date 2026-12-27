@@ -194,6 +194,214 @@ impl Features {
     }
 }
 
+/// Up to here every song that fits is compared with the text. Of more, the
+/// index over the sound finds the nearest.
+const FEW: i64 = 5000;
+/// Before access and dislikes are looked at.
+const NEAR: i64 = 800;
+const BEST: i64 = 4096;
+const WANTED: usize = 512;
+
+/// The labels of the classifier that hold all of these words.
+fn labels(words: &[&str]) -> Vec<&'static str> {
+    static LABELS: std::sync::LazyLock<Vec<(String, String)>> = std::sync::LazyLock::new(|| {
+        let labels: Vec<String> =
+            serde_json::from_str(include_str!("../../sonic/genres.json")).expect("Discogs labels");
+        let small = |label: String| (label.to_lowercase(), label);
+        labels.into_iter().map(small).collect()
+    });
+    let fits = LABELS
+        .iter()
+        .filter(|l| words.iter().all(|w| l.0.contains(w)));
+    fits.map(|l| l.1.as_str()).collect()
+}
+
+/// Asks for songs in one snapshot. The analysis alone says which fit, and
+/// quickly. Only those are looked up in the library.
+struct Songs<'a> {
+    user: Uuid,
+    filters: &'a Features,
+}
+
+impl Songs<'_> {
+    /// The analyses that fit, as `p`.
+    fn fits(&self, words: &[&str], columns: &str, more: &str) -> String {
+        let mut sql = format!("SELECT p.file_id,{columns} FROM sonic_analysis p");
+        if self.filters.lower.is_some() || self.filters.upper.is_some() {
+            sql += " LEFT JOIN song_beats b ON b.file_id=p.file_id
+                LEFT JOIN file_tempo w ON w.file_id=p.file_id";
+        }
+        sql += " WHERE p.model_version=$2";
+        if !words.is_empty() {
+            sql += " AND p.styles && $3::text[]";
+        }
+        for tag in &self.filters.tags {
+            sql += &format!(" AND {}>=0.5", tagged(tag));
+        }
+        if self.filters.instrumental {
+            sql += &format!(" AND {}<0.5", tagged("voice"));
+        }
+        let tempo = sonic::beats::tempo!("b", "w", "p");
+        if self.filters.lower.is_some() {
+            sql += &format!(" AND {tempo}>=$4");
+        }
+        if self.filters.upper.is_some() {
+            sql += &format!(" AND {tempo}<=$5");
+        }
+        if self.filters.key.is_some() {
+            sql += " AND (lower(p.musical_key)=$6 OR split_part(lower(p.musical_key),' ',2)=$6)";
+        }
+        sql + more
+    }
+
+    async fn ask<T>(
+        &self,
+        conn: &mut PgConnection,
+        words: &[&str],
+        vector: Option<&[f32]>,
+        sql: String,
+    ) -> sqlx::Result<Vec<T>>
+    where
+        T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
+    {
+        // Only names and numbers of this program are written into the text.
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(self.user)
+            .bind(VERSION)
+            .bind(labels(words))
+            .bind(self.filters.lower)
+            .bind(self.filters.upper)
+            .bind(&self.filters.key)
+            .bind(sonic::CLAP_VERSION)
+            .bind(vector)
+            .fetch_all(conn)
+            .await
+    }
+
+    /// The songs that somebody may play now, with their numbers in `p`.
+    async fn playable<T>(
+        &self,
+        conn: &mut PgConnection,
+        words: &[&str],
+        vector: Option<&[f32]>,
+        (fits, columns, more): (String, &str, &str),
+    ) -> sqlx::Result<Vec<T>>
+    where
+        T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
+    {
+        let sql = format!(
+            "WITH fits AS MATERIALIZED ({fits})
+             SELECT t.id,{columns} FROM fits p
+             JOIN library_files f ON f.id=p.file_id
+             JOIN library_paths r ON r.id=f.library_path_id
+             JOIN entity_files s ON s.file_id=f.id
+             JOIN entities t ON t.id=s.entity_id AND t.library_id=r.library_id
+             JOIN library_access g ON g.library_id=t.library_id AND g.account_id=$1
+             JOIN libraries l ON l.id=t.library_id AND l.kind='music' AND l.removed_at IS NULL
+             WHERE t.kind='track' AND t.available AND f.class='primary' AND f.status='ok'
+               AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed
+               AND EXISTS (SELECT FROM file_streams a WHERE a.file_id=f.id AND a.kind='audio')
+               AND NOT EXISTS (SELECT FROM lists d JOIN list_items m ON m.list_id=d.id
+                   WHERE d.account_id=$1 AND d.type='disliked' AND m.entity_id=t.id)
+               AND t.id NOT IN {}
+             {more}",
+            marked!("disliked")
+        );
+        self.ask(conn, words, vector, sql).await
+    }
+
+    /// Songs with the file and the revision of its sound, for a text.
+    async fn sounding(
+        &self,
+        conn: &mut PgConnection,
+        words: &[&str],
+        query: &sonic::text::Query,
+    ) -> sqlx::Result<Vec<(Uuid, Uuid, i64)>> {
+        const SOUND: &str = " AND p.clap_version=$7 AND p.clap_embedding IS NOT NULL";
+        let revision = "p.xmin::text::bigint AS revision";
+        let columns = "p.file_id,p.revision";
+        if sonic::index::ready(conn).await? {
+            let some = self.fits(words, "1", &format!("{SOUND} LIMIT {}", FEW + 1));
+            let some = format!("SELECT count(*) FROM ({some}) few");
+            let count: Vec<(i64,)> = self.ask(&mut *conn, words, None, some).await?;
+            if count.first().is_some_and(|c| c.0 > FEW) {
+                let nearest = format!(
+                    "{SOUND} ORDER BY p.clap_embedding::halfvec(512) <=> ($8::real[])::halfvec(512)
+                     LIMIT {NEAR}"
+                );
+                let fits = self.fits(words, revision, &nearest);
+                // Goes on until enough of them fit the filters.
+                sqlx::raw_sql(
+                    "SET LOCAL hnsw.ef_search=200; SET LOCAL hnsw.iterative_scan=relaxed_order",
+                )
+                .execute(&mut *conn)
+                .await?;
+                let vector = Some(query.vector());
+                let found = self.playable(&mut *conn, words, vector, (fits, columns, ""));
+                let found = found.await?;
+                // Somebody who sees a small part of the music gets all of it
+                // compared.
+                if found.len() as i64 >= NEAR / 8 {
+                    return Ok(found);
+                }
+            }
+        }
+        let fits = self.fits(words, revision, SOUND);
+        self.playable(conn, words, None, (fits, columns, "")).await
+    }
+
+    /// The best songs by the scores of the classifier. `silent` takes only
+    /// those whose sound cannot be compared with a text.
+    async fn labelled(
+        &self,
+        conn: &mut PgConnection,
+        silent: bool,
+    ) -> sqlx::Result<Vec<(Uuid, f32)>> {
+        let words: Vec<&str> = self.filters.styles.iter().map(String::as_str).collect();
+        let mut score = Vec::new();
+        if !words.is_empty() {
+            score.push(
+                "(SELECT max(score) FROM unnest(p.styles,p.style_scores) AS label(name,score)
+                  WHERE name=ANY($3::text[]))"
+                    .to_owned(),
+            );
+        }
+        let mut tags = self.filters.tags.clone();
+        tags.sort_unstable();
+        tags.dedup();
+        if !tags.is_empty() {
+            let all: Vec<_> = tags.iter().map(|tag| tagged(tag)).collect();
+            score.push(format!("({})/{}", all.join("+"), all.len()));
+        }
+        if self.filters.instrumental {
+            score.push(format!("1-{}", tagged("voice")));
+        }
+        if score.is_empty() {
+            score.push("0".into());
+        }
+        let score = format!("({})::real AS score", score.join("+"));
+        let sound = " AND (p.clap_embedding IS NULL OR p.clap_version IS DISTINCT FROM $7)";
+        let sound = if silent { sound } else { "" };
+        for limit in [format!("LIMIT {BEST}"), String::new()] {
+            let more = format!("{sound} ORDER BY score DESC,p.file_id {limit}");
+            let fits = self.fits(&words, &score, &more);
+            let best = format!("GROUP BY t.id ORDER BY 2 DESC,t.id LIMIT {WANTED}");
+            let ask = (fits, "max(p.score)", best.as_str());
+            let found = self.playable(&mut *conn, &words, None, ask).await?;
+            // Too few of the best may be played: then all of them count.
+            if found.len() == WANTED || limit.is_empty() || silent {
+                return Ok(found);
+            }
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// The score of a sound, which nobody but this program names.
+fn tagged(tag: &str) -> String {
+    format!("p.tag_scores[array_position(p.tags,'{tag}')]")
+}
+
 /// Songs whose analysis fits every filter, best first.
 async fn scores(
     conn: &mut PgConnection,
@@ -201,85 +409,29 @@ async fn scores(
     filters: &Features,
     query: Option<sonic::text::Query>,
 ) -> Result<Vec<(Uuid, f32)>, ApiError> {
-    // Explicit filters require measured scores, including the voice score for instrumentals.
-    let mut tags = filters.tags.clone();
-    tags.sort_unstable();
-    tags.dedup();
-    // Keep the permission, availability and measured feature conditions identical
-    // for text ranking and the label fallback. Only static SQL varies here.
-    macro_rules! songs {
-        ($columns:literal, $words:expr, $condition:literal) => {
-        sqlx::query_as(concat!("SELECT ", $columns, "
-         FROM entities t
-         JOIN library_access g ON g.library_id = t.library_id AND g.account_id = $1
-         JOIN libraries l ON l.id = t.library_id AND l.kind = 'music' AND l.removed_at IS NULL
-         JOIN entity_files s ON s.entity_id = t.id
-         JOIN library_files f ON f.id = s.file_id
-         JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = t.library_id
-         JOIN sonic_analysis p ON p.file_id = f.id AND p.model_version = $2
-         LEFT JOIN song_beats b ON b.file_id = p.file_id
-         LEFT JOIN file_tempo w ON w.file_id = p.file_id
-         CROSS JOIN LATERAL (
-             SELECT max(score) AS score
-             FROM unnest(p.styles, p.style_scores) AS label(name, score)
-             WHERE NOT EXISTS (SELECT FROM unnest($3::text[]) word
-                 WHERE strpos(lower(label.name), word) = 0)
-         ) style
-         CROSS JOIN LATERAL (
-             SELECT avg(score) FILTER (WHERE name = ANY($4::text[])) AS score,
-                    count(*) FILTER (WHERE name = ANY($4) AND score >= 0.5) AS hits,
-                    max(score) FILTER (WHERE name = 'voice') AS voice
-             FROM unnest(p.tags, p.tag_scores) AS tag(name, score)
-         ) mood
-         WHERE t.kind = 'track' AND t.available AND f.class = 'primary' AND f.status = 'ok'
-           AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed
-           AND EXISTS (SELECT FROM file_streams a WHERE a.file_id = f.id AND a.kind = 'audio')
-           AND NOT EXISTS (SELECT FROM lists d JOIN list_items m ON m.list_id=d.id
-               WHERE d.account_id=$1 AND d.type='disliked' AND m.entity_id=t.id)
-           AND t.id NOT IN ", marked!("disliked"), "
-           AND (cardinality($3) = 0 OR style.score IS NOT NULL)
-           AND mood.hits = cardinality($4)
-           AND ($5::real IS NULL OR ", sonic::beats::tempo!("b", "w", "p"), " >= $5)
-           AND ($6::real IS NULL OR ", sonic::beats::tempo!("b", "w", "p"), " <= $6)
-           AND ($7::text IS NULL OR lower(p.musical_key) = $7
-                OR split_part(lower(p.musical_key), ' ', 2) = $7)
-           AND (NOT $8::boolean OR mood.voice < 0.5)
-         ", $condition))
-        .bind(user).bind(VERSION).bind($words).bind(&tags)
-        .bind(filters.lower).bind(filters.upper).bind(&filters.key).bind(filters.instrumental)
-        };
-    }
+    // One look at all analyses takes a tenth of a second when three read it.
+    sqlx::raw_sql(
+        "SET LOCAL jit=off; SET LOCAL parallel_setup_cost=0; SET LOCAL parallel_tuple_cost=0",
+    )
+    .execute(&mut *conn)
+    .await?;
+    let songs = Songs { user, filters };
     let mut ranked = Vec::new();
     let mut semantic = false;
     if let Some(query) = query {
-        let candidates = songs!(
-            "t.id, p.file_id, p.xmin::text::bigint",
-            filters.named_styles(),
-            "AND p.clap_version = $9 AND p.clap_embedding IS NOT NULL"
-        )
-        .bind(sonic::CLAP_VERSION)
-        .fetch_all(&mut *conn)
-        .await?;
+        let candidates = songs
+            .sounding(conn, &filters.named_styles(), &query)
+            .await?;
         if !candidates.is_empty() {
             semantic = true;
             ranked = query.rank(conn, &candidates).await?;
             keep_matches(&mut ranked);
         }
     }
-    if ranked.len() < 512 {
+    if ranked.len() < WANTED {
         // A library may be only partly backfilled. Exact label matches on files
         // without CLAP remain usable, below matches in the shared vector space.
-        let labels: Vec<(Uuid, f32)> = songs!(
-            "t.id, max(coalesce(style.score, 0) + coalesce(mood.score, 0)
-                + CASE WHEN $8 THEN 1 - mood.voice ELSE 0 END)::real",
-            &filters.styles,
-            "AND (NOT $9 OR p.clap_embedding IS NULL OR p.clap_version IS DISTINCT FROM $10)
-             GROUP BY t.id ORDER BY 2 DESC, t.id LIMIT 512"
-        )
-        .bind(semantic)
-        .bind(sonic::CLAP_VERSION)
-        .fetch_all(conn)
-        .await?;
+        let labels = songs.labelled(conn, semantic).await?;
         if !semantic {
             return Ok(labels);
         }
@@ -291,7 +443,7 @@ async fn scores(
                 .map(|(id, score)| (id, 0.17 * score / (1. + score))),
         );
     }
-    ranked.truncate(512);
+    ranked.truncate(WANTED);
     Ok(ranked)
 }
 
@@ -465,4 +617,97 @@ pub(super) async fn credits(
     ).bind(session.user).bind(id).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(rows))
+}
+
+/// With `HEYA_TEST_POSTGRES=pgvector/pgvector:0.8.7-pg19-trixie` the index
+/// answers, and without it every song is compared.
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn many_songs_are_searched_by_their_sound() -> anyhow::Result<()> {
+    let postgres = crate::test_postgres::Postgres::start().await;
+    let (_, pool) = postgres.database("many_songs").await;
+    let able = "SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name='vector')";
+    let able: bool = sqlx::query_scalar(able).fetch_one(&pool).await?;
+    if able {
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+            .execute(&pool)
+            .await?;
+    }
+    crate::db::migrate(&pool).await?;
+    // The sound of song n lies at an angle of n: the first ones are nearest to
+    // the text. Every second one is rock, and every tenth of these is slow.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO accounts(id,username,password_hash) VALUES (md5('me')::uuid,'me','x'),
+             (md5('guest')::uuid,'guest','x');
+         INSERT INTO libraries(id,name,kind) VALUES (md5('l')::uuid,'l','music');
+         INSERT INTO library_access(account_id,library_id) VALUES (md5('me')::uuid,md5('l')::uuid)
+             ON CONFLICT DO NOTHING;
+         DELETE FROM library_access WHERE account_id=md5('guest')::uuid;
+         INSERT INTO library_paths(id,library_id,path) VALUES (md5('p')::uuid,md5('l')::uuid,'/p');
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+             SELECT md5(k)::uuid,md5('l')::uuid,k,k,k,k,k,md5(parent)::uuid
+             FROM (VALUES ('artist',NULL),('album','artist')) AS s(k,parent);
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+             SELECT md5('t'||n)::uuid,md5('l')::uuid,'t'||n,n::text,n::text,n::text,'track',
+                 md5('album')::uuid FROM generate_series(1,12000) n;
+         INSERT INTO library_files(id,library_id,library_path_id,path,size_bytes,modified_at,class,
+                 content_stamp,status)
+             SELECT md5('f'||n)::uuid,md5('l')::uuid,md5('p')::uuid,n||'.flac',1,now(),'primary','s','ok'
+             FROM generate_series(1,12000) n;
+         UPDATE library_files SET inspection_pending=false,rescan_needed=false,verification_needed=false;
+         INSERT INTO entity_files(entity_id,file_id)
+             SELECT md5('t'||n)::uuid,md5('f'||n)::uuid FROM generate_series(1,12000) n;
+         INSERT INTO file_streams(file_id,stream_index,kind,codec)
+             SELECT md5('f'||n)::uuid,0,'audio','flac' FROM generate_series(1,12000) n;
+         INSERT INTO sonic_analysis(file_id,model_version,clap_version,clap_embedding,tempo_bpm,
+                 styles,style_scores,tags,tag_scores)
+             SELECT md5('f'||n)::uuid,'{VERSION}','{}',
+                 ARRAY[cos(n/8000.),sin(n/8000.)]::real[]||array_fill(0::real,ARRAY[510]),
+                 CASE WHEN n%20=0 THEN 80 ELSE 120 END,
+                 ARRAY[CASE WHEN n%2=0 THEN 'Rock---Grunge' ELSE 'Jazz---Bop' END],ARRAY[n/12000.]::real[],
+                 ARRAY['mood_relaxed','voice'],ARRAY[1-n/24000.,0.1]::real[]
+             FROM generate_series(1,12000) n;
+         ANALYZE;",
+        sonic::CLAP_VERSION
+    )))
+    .execute(&pool)
+    .await?;
+    sonic::index::keep(pool.clone()).await;
+    let mut tx = snapshot(&pool).await.ok().unwrap();
+    assert_eq!(sonic::index::ready(&mut tx).await?, able);
+    let account = async |name: &str| -> sqlx::Result<Uuid> {
+        let sql = "SELECT id FROM accounts WHERE username=$1";
+        sqlx::query_scalar(sql).bind(name).fetch_one(&pool).await
+    };
+    let (me, guest) = (account("me").await?, account("guest").await?);
+    let song = async |id: Uuid| -> sqlx::Result<i32> {
+        let sql = "SELECT title::int FROM entities WHERE id=$1";
+        sqlx::query_scalar(sql).bind(id).fetch_one(&pool).await
+    };
+    let mut found = async |user, text: &str, sound: bool| {
+        let filters = Features::parse(text).ok().unwrap();
+        let mut vector = vec![0.; 512];
+        vector[0] = 1.;
+        let query = sound.then(|| sonic::text::Query::of(vector));
+        scores(&mut tx, user, &filters, query).await.ok().unwrap()
+    };
+    // Free words, a common style, and one with a rare tempo.
+    for (text, first) in [("rainy night", 1), ("rock", 2), ("rock under 90 bpm", 20)] {
+        let all = found(me, text, true).await;
+        assert_eq!(song(all[0].0).await?, first, "{text}");
+        assert!(all.len() >= 80, "{text}: {}", all.len());
+        assert!(all.is_sorted_by(|a, b| a.1 >= b.1));
+    }
+    // The labels alone, where the server has no model.
+    let calm = found(me, "calm", false).await;
+    assert_eq!((calm.len(), song(calm[0].0).await?), (512, 1));
+    let rock = found(me, "calm rock under 90 bpm", false).await;
+    assert_eq!((rock.len(), song(rock[0].0).await?), (512, 12000));
+    assert!(found(me, "calm polka", false).await.is_empty());
+    assert!(found(me, "sad", false).await.is_empty());
+    for sound in [true, false] {
+        assert!(found(guest, "rock", sound).await.is_empty());
+    }
+    Ok(())
 }

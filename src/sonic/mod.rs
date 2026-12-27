@@ -4,6 +4,7 @@ pub(crate) mod beats;
 mod dsp;
 pub(crate) mod edges;
 pub(crate) mod ends;
+pub(crate) mod index;
 mod inference;
 pub(crate) use inference::on_processor;
 mod mix;

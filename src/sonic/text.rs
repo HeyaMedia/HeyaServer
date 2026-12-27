@@ -168,6 +168,18 @@ fn decode_vector(bytes: &[u8]) -> Option<Vec<f32>> {
 }
 
 impl Query {
+    #[cfg(test)]
+    pub(crate) fn of(vector: Vec<f32>) -> Self {
+        Self {
+            vector: semantic::normalize(vector).unwrap(),
+            cache: Cache::default(),
+        }
+    }
+
+    pub(crate) fn vector(&self) -> &[f32] {
+        &self.vector
+    }
+
     /// Rank only the files selected for this account and snapshot. Stream
     /// cache misses in bounded batches instead of transferring every vector.
     pub(crate) async fn rank(

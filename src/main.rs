@@ -200,6 +200,7 @@ async fn run(
         http::listening(socket.local_addr()?);
         tokio::spawn(http::measure_folders());
         tokio::spawn(http::read_schedules(pool.clone()));
+        tokio::spawn(sonic::index::keep(pool.clone()));
         let app = http::follow_joined_songs(
             pool.clone(),
             http::router(db::connect_for_pages().await?, web),

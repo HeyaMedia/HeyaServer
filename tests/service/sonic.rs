@@ -595,7 +595,7 @@ async fn queue_capacity(check: &Check<'_>, first: &Path) {
             .await
             .unwrap();
     sqlx::query("INSERT INTO sonic_analysis(file_id,model_version,styles,style_scores,clap_embedding,clap_version)
-        SELECT file_id,'discogs-1-mel96-v1',ARRAY['Jazz'],ARRAY[0.9]::real[],array_fill(1::real,ARRAY[512]),
+        SELECT file_id,'discogs-1-mel96-v1',ARRAY['Jazz---Bop'],ARRAY[0.9]::real[],array_fill(1::real,ARRAY[512]),
             'larger-clap-music-speech-v1'
         FROM entity_files WHERE entity_id=$1
         -- The loudness of the song may be there already, in the same row.

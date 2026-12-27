@@ -154,6 +154,10 @@ Album and artist matches rerank the best 32 candidates using samples of up to 12
 Large-catalog retrieval is approximate.
 The HTTP process runs up to eight queue and similarity searches at a time.
 
+A description such as "calm jazz under 100 BPM" is searched in two steps. The analysis alone says which songs fit the style, mood, tempo and key. Only those are looked up in the library.
+Up to 5,000 songs that fit are all compared with the text. Of more, a second HNSW index finds the nearest 800. It needs pgvector 0.8 or newer.
+The server builds this index in the background after a start. Until it is there, every song that fits is compared.
+
 ## Defaults
 
 Scheduling starts paused.
