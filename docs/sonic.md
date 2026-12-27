@@ -64,7 +64,28 @@ Each reference has an `id` and `role` set to `cover` for `GET /v1/items/{id}/art
 The server looks for catalog artwork, embedded cover flags, and common cover files beside the seed tracks.
 Use a placeholder when no cover is listed or the artwork request fails.
 
-`GET /v1/music/mixes/{id}` returns `id`, `mix`, `kind`, `title`, `description`, `artist`, `made_at`, `total`, `duration_ms`, `revision`, `items` and `shelves`. `items` has the songs with their albums and artists, as `POST /v1/browse/resolve` gives them, and `shelves.results` has the songs in the order in which they play. The four fixed mixes are drawn when first opened or played. A list stays until the day ends or the account asks for new mixes, and `revision` grows each time it is drawn anew. `GET /v1/music/queue` for a listed mix returns exactly the songs of its page, whatever `limit` says. Songs that the account may no longer see are left out. An unknown ID returns HTTP 404.
+`GET /v1/music/mixes/{id}` returns `id`, `mix`, `kind`, `title`, `description`, `artist`, `made_at`, `total`, `duration_ms`, `revision`, `items`, `shelves` and `reasons`. `items` has the songs with their albums and artists, as `POST /v1/browse/resolve` gives them, and `shelves.results` has the songs in the order in which they play. The four fixed mixes are drawn when first opened or played. A list stays until the day ends or the account asks for new mixes, and `revision` grows each time it is drawn anew. `GET /v1/music/queue` for a listed mix returns exactly the songs of its page, whatever `limit` says. Songs that the account may no longer see are left out. An unknown ID returns HTTP 404.
+
+`reasons` says for each song, by its ID, why it is in the mix: a `code` and its `values`. The client says it in its own language. A song without an entry was drawn by chance, or before the server kept reasons.
+
+| Code | Values | Meaning |
+| --- | --- | --- |
+| `song_loved`, `song_liked` | | The account loves the song, or gave it a thumbs up |
+| `song_backed` | | Its album or artist has a thumbs up |
+| `song_played_often` | | Five plays or more |
+| `song_played` | | Played before |
+| `song_this_time` | | Often played at this time of the day |
+| `song_last_played` | `year` | Not played for half a year or longer, last in that year |
+| `song_not_heard_lately` | | Not played for a while, last in this year |
+| `song_like` | `song`, `artist` | Sounds like this song that the account plays |
+| `song_like_artist` | `artist` | Sounds like the music of this artist |
+| `song_by_artist` | `artist` | A song of the artist that the mix is about |
+| `song_missed` | `artist` | Never played, by an artist that the account plays |
+| `song_just_added` | | New in the library |
+| `song_genre`, `song_mood`, `song_style` | `genre`, `mood` or `style` | What the mix is about |
+| `song_decade` | `decade` | The first year of the decade, as a number |
+
+`GET /v1/music/mixes?utc_offset=60` begins with a mix for this time of the day, with the ID `moment`. `utc_offset` is the number of minutes that the listener's clock is ahead of UTC. The mix takes the genre that the account finished on at least four days of the last 90 in the same part of the day: night from 0, morning from 5, afternoon from 12 or evening from 17 o'clock. Without such a habit there is no mix. It stays until that part of the day ends. `POST /v1/music/mixes/refresh` takes `utc_offset` too.
 
 | `mix` | Queue content |
 | --- | --- |

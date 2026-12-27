@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::{
     ApiError, VERSION,
     made::{self, Made, MixKind},
+    reasons::{self, Heard, Reason},
     search,
 };
 use crate::http::say::Say;
@@ -128,6 +129,16 @@ impl Track {
     pub(super) fn feedback(&self) -> f32 {
         // One thumb on an album or artist is spread over many songs.
         f32::from(self.loved) * 1.5 + f32::from(self.liked) + f32::from(self.backed) * 0.5
+    }
+
+    pub(super) fn heard(&self) -> Heard {
+        Heard {
+            loved: self.loved,
+            liked: self.liked,
+            backed: self.backed,
+            plays: self.play_count,
+            age: self.age,
+        }
     }
 
     fn taste(&self) -> f32 {
@@ -304,6 +315,63 @@ async fn taste_center(
             .into_iter()
             .map(|(file_id, vector)| (vector, files[&file_id])),
     ))
+}
+
+/// Why each of these songs is in a ranked mix, in their order.
+pub(super) async fn reasons(
+    conn: &mut PgConnection,
+    user: Uuid,
+    mix: Mix,
+    songs: &[Uuid],
+) -> Result<Vec<Option<Reason>>, ApiError> {
+    let now = chrono::Utc::now();
+    let tracks: HashMap<Uuid, Track> = tracks(conn, user, songs)
+        .await?
+        .into_iter()
+        .map(|track| (track.id, track))
+        .collect();
+    let mut why: HashMap<Uuid, Reason> = tracks
+        .values()
+        .filter_map(|track| {
+            let reason = match (track.heard().reason(now), track.age) {
+                (reason, Some(days)) if mix == Mix::Rediscover => reason
+                    .filter(|reason| reason.code != "song_played_often")
+                    .unwrap_or_else(|| reasons::long_ago(days, now)),
+                (Some(reason), _) => reason,
+                (None, Some(_)) => Reason::plain("song_played"),
+                (None, None) => return None,
+            };
+            Some((track.id, reason))
+        })
+        .collect();
+    // The others are there for their sound. Name the song they come from.
+    let near: Vec<&Track> = tracks
+        .values()
+        .filter(|track| !why.contains_key(&track.id))
+        .collect();
+    if !near.is_empty() {
+        let evidence = evidence(conn, user, mix).await?;
+        let taste = taste_files(&evidence);
+        let known: Vec<&Track> = evidence
+            .iter()
+            .filter(|track| taste.contains_key(&track.file_id))
+            .collect();
+        let files: Vec<Uuid> = near.iter().map(|track| track.file_id).collect();
+        let closest = reasons::closest(conn, &files, &known).await?;
+        let ids: Vec<Uuid> = closest.values().copied().collect();
+        let names = reasons::names(conn, &ids).await?;
+        for track in near {
+            if let Some((song, artist)) = closest
+                .get(&track.file_id)
+                .and_then(|known| names.get(known))
+            {
+                let about = vec![song.clone(), artist.clone()];
+                let code = "song_like";
+                why.insert(track.id, Reason { code, about });
+            }
+        }
+    }
+    Ok(songs.iter().map(|id| why.remove(id)).collect())
 }
 
 /// Seed tracks in the order in which they speak for a mix.

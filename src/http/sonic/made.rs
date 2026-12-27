@@ -20,7 +20,11 @@ use sqlx::{PgConnection, PgPool};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{ApiError, VERSION, lists, mixes, search, snapshot};
+use super::{
+    ApiError, VERSION, lists, mixes,
+    reasons::{Heard, Reason},
+    search, snapshot,
+};
 use crate::http::say::{Say, SayValue};
 
 /// Songs in a full mix.
@@ -52,9 +56,19 @@ pub(super) enum MixKind {
     Unplayed,
     Fresh,
     Surprise,
+    /// For this time of the day. Listed only when the client sends its clock.
+    Moment,
 }
 
 impl MixKind {
+    /// The name as it is kept and sent.
+    pub(super) fn name(self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|name| name.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
     fn weekly(self) -> bool {
         matches!(
             self,
@@ -73,6 +87,25 @@ pub(super) struct Made {
     pub(super) personal: Option<bool>,
     pub(super) expires_at: DateTime<Utc>,
     pub(super) songs: Vec<Uuid>,
+    /// Why each song is there. Empty for a mix that was read back.
+    why: Vec<Option<Reason>>,
+}
+
+impl Made {
+    /// A kept list. None for a kind that this server does not know.
+    pub(super) fn kept(row: lists::List) -> Option<Self> {
+        Some(Self {
+            kind: serde_json::from_value(row.kind.into()).ok()?,
+            id: row.mix,
+            title: row.title,
+            description: row.description,
+            about: row.about,
+            personal: row.personal,
+            expires_at: row.expires_at,
+            songs: row.songs,
+            why: Vec::new(),
+        })
+    }
 }
 
 /// The title and the description of a mix for other languages, from what is
@@ -113,6 +146,19 @@ pub(super) fn said(
             pick("artist_you_play", "artist_in_library"),
             "artist",
             artist.as_str().into(),
+        ),
+        (MixKind::Moment, [part, genre]) => (
+            Some(Say::one(
+                match part.as_str() {
+                    "night" => "genre_tonight",
+                    "morning" => "genre_this_morning",
+                    "afternoon" => "genre_this_afternoon",
+                    _ => "genre_this_evening",
+                },
+                "genre",
+                genre.as_str(),
+            )),
+            Some(Say::one("genre_at_this_time", "genre", genre.as_str())),
         ),
         // The title of a mood is fixed.
         (MixKind::Mood, [mood]) => (
@@ -238,21 +284,7 @@ async fn stored(pool: &PgPool, user: Uuid, libraries: &[Uuid]) -> sqlx::Result<O
         .iter()
         .map(|row| (row.mix.clone(), row.made_at))
         .collect();
-    let mixes = rows
-        .into_iter()
-        .filter_map(|row| {
-            Some(Made {
-                kind: serde_json::from_value(row.kind.into()).ok()?,
-                id: row.mix,
-                title: row.title,
-                description: row.description,
-                about: row.about,
-                personal: row.personal,
-                expires_at: row.expires_at,
-                songs: row.songs,
-            })
-        })
-        .collect();
+    let mixes = rows.into_iter().filter_map(Made::kept).collect();
     Ok(Some(Stored {
         until,
         turn,
@@ -510,7 +542,9 @@ async fn make(
             libraries: libraries.clone(),
             songs: mix.songs.clone(),
         };
-        lists::save(&mut tx, user, &list, place).await?;
+        let mut why = mix.why.clone();
+        why.resize(list.songs.len(), None);
+        lists::save(&mut tx, user, &list, &why, place).await?;
     }
     tx.commit().await?;
     Ok(made)
@@ -537,6 +571,17 @@ struct Row {
 impl Row {
     fn heard(&self) -> bool {
         self.age.is_some() || self.loved || self.liked
+    }
+
+    fn reason(&self, now: DateTime<Utc>) -> Option<Reason> {
+        Heard {
+            loved: self.loved,
+            liked: self.liked,
+            backed: self.backed,
+            plays: self.plays,
+            age: self.age,
+        }
+        .reason(now)
     }
 
     /// How much this account cares for the song.
@@ -780,6 +825,8 @@ struct Draft {
     about: Option<Vec<String>>,
     personal: Option<bool>,
     pool: Vec<usize>,
+    /// Why a song is among them, where the mix as a whole does not say it.
+    why: HashMap<usize, Reason>,
     /// Songs one artist may hold.
     per_artist: usize,
     min_artists: usize,
@@ -795,6 +842,7 @@ impl Draft {
             about: None,
             personal: None,
             pool: Vec::new(),
+            why: HashMap::new(),
             per_artist: PER_ARTIST,
             min_artists: MIN_ARTISTS,
         }
@@ -804,6 +852,25 @@ impl Draft {
         self.about = Some(about);
         self.personal = Some(personal);
         self
+    }
+
+    /// Why this song is in the mix: what the account did with it, or else
+    /// what the mix is about.
+    fn reason(&self, n: usize, row: &Row, now: DateTime<Utc>) -> Option<Reason> {
+        let about = || self.about.as_ref()?.first().cloned();
+        row.reason(now)
+            .or_else(|| self.why.get(&n).cloned())
+            .or_else(|| {
+                Some(match self.kind {
+                    MixKind::Genre => Reason::one("song_genre", about()?),
+                    MixKind::Mood => Reason::one("song_mood", about()?),
+                    MixKind::Decade => Reason::one("song_decade", about()?),
+                    MixKind::Sound => Reason::one("song_style", about()?),
+                    MixKind::Unplayed => Reason::one("song_missed", row.artist_name.clone()),
+                    MixKind::Fresh => Reason::plain("song_just_added"),
+                    _ => return None,
+                })
+            })
     }
 }
 
@@ -1160,6 +1227,28 @@ impl Maker<'_> {
             }
         }
         others.retain(|&n, _| self.library.rows[n].artist != artist);
+        for &n in &own {
+            draft
+                .why
+                .insert(n, Reason::one("song_by_artist", name.clone()));
+        }
+        let near: HashSet<usize> = near
+            .iter()
+            .filter_map(|(id, _)| self.library.at.get(id).copied())
+            .collect();
+        for &n in others.keys() {
+            let shared = self.library.genres[n]
+                .iter()
+                .find(|genre| genres.contains(genre));
+            let reason = match shared {
+                _ if near.contains(&n) => Reason::one("song_like_artist", name.clone()),
+                Some(genre) => {
+                    Reason::one("song_genre", self.library.names[*genre as usize].clone())
+                }
+                None => continue,
+            };
+            draft.why.insert(n, reason);
+        }
         let mut others: Vec<_> = others.into_iter().collect();
         others.sort_unstable_by_key(|(n, _)| *n);
         let mine = self.draw(&seed, own.into_iter().map(|n| (n, 1.0)));
@@ -1178,7 +1267,7 @@ impl Maker<'_> {
     }
 }
 
-fn capitalized(text: &str) -> String {
+pub(super) fn capitalized(text: &str) -> String {
     let mut letters = text.chars();
     letters
         .next()
@@ -1485,7 +1574,8 @@ async fn build(
         let mut artists = HashMap::<Uuid, usize>::new();
         let mut albums = HashMap::<Uuid, usize>::new();
         let mut songs = Vec::new();
-        for n in draft.pool {
+        let mut why = HashMap::new();
+        for &n in &draft.pool {
             if songs.len() == SIZE {
                 break;
             }
@@ -1505,6 +1595,7 @@ async fn build(
             *by_artist += 1;
             *on_album += 1;
             songs.push((row.id, track.artist));
+            why.insert(row.id, draft.reason(n, row, now));
         }
         let enough = artists.values().filter(|&&count| count > 0).count() >= draft.min_artists;
         let songs = spread(songs);
@@ -1521,6 +1612,7 @@ async fn build(
                 } else {
                     day_end
                 },
+                why: songs.iter().map(|id| why.remove(id).flatten()).collect(),
                 songs,
             });
         }

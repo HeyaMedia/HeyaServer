@@ -21,7 +21,7 @@ fi
 # Its own data folder. Only the key for the network share is the shared one.
 data=$root/.data-dev
 mkdir -p "$data/keys"
-ln -sfn "$root/.data/keys/smb.key" "$data/keys/smb.key"
+ln -f "$root/.data/keys/smb.key" "$data/keys/smb.key"
 
 # The last commit of both repositories, as files. Those that did not change keep
 # their time, so Cargo builds only what a commit touched. The copy has a target

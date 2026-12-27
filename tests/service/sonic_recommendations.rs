@@ -230,6 +230,13 @@ async fn mix_pages(
         cold.request(Method::GET, path, None, 404).await;
     }
 
+    // Each song says why it is there: loved, or like one of those.
+    let why = |name: &str| page["reasons"][tracks[name].item.to_string()].clone();
+    assert_eq!(why("quiet"), json!({"code":"song_loved","values":{}}));
+    let near = why("nearest");
+    assert_eq!(near["code"], "song_like", "{page}");
+    assert!(near["values"]["song"].is_string() && near["values"]["artist"].is_string());
+
     // A made mix, with a song of a library that the account may not see.
     let songs = ["seed", "secret", "nearest"].map(|name| tracks[name].item);
     sqlx::query(
@@ -256,6 +263,7 @@ async fn mix_pages(
     let made = viewer.get("/v1/music/mixes/genre-test").await;
     assert_eq!(page_songs(&made), [songs[0], songs[2]], "{made}");
     assert_eq!(made["mix"], "made");
+    assert_eq!(made["reasons"], json!({}));
     assert_eq!(
         (&made["title_say"], &made["description_say"]),
         (
@@ -471,6 +479,83 @@ async fn ranked_music_scale() {
     run(Postgres::with_storage("3g").await, 400_000).await;
 }
 
+/// A genre that comes back at this time of the day gets a mix of its own.
+async fn this_time(db: &PgPool, viewer: &Api<'_>, visible: Uuid, secret: Uuid) {
+    let moment = async || {
+        let listed = viewer.get("/v1/music/mixes?utc_offset=0").await;
+        let first = listed[0].clone();
+        (first["kind"] == "moment").then_some(first)
+    };
+    // Ten artists with songs of one genre.
+    for n in 0..10 {
+        let artist = item(db, &format!("time-artist-{n}"), "artist", visible, None).await;
+        let album = item(
+            db,
+            &format!("time-album-{n}"),
+            "album",
+            visible,
+            Some(artist),
+        )
+        .await;
+        sqlx::query(
+            "WITH artist AS (INSERT INTO music_artists(id) VALUES($1)),
+                  album AS (INSERT INTO music_albums(id,primary_artist_id) VALUES($2,$1)),
+                  songs AS (
+                      UPDATE entities SET parent_id=$2
+                      WHERE entity_key ~ ('^scale-[1-9]' || $3::int || '$') RETURNING id
+                  )
+             INSERT INTO entities_details(entity_id,key,ordinal,value)
+             SELECT id,'genre',0,'ambient' FROM songs",
+        )
+        .bind(artist)
+        .bind(album)
+        .bind(n)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+    let play = async |days: i32| {
+        sqlx::query(
+            "INSERT INTO play_events(account_id,entity_id,started_at,last_at,played_ms,kind,source,completed)
+             SELECT p.account_id,e.id,now()-$1*interval '1 day',now()-$1*interval '1 day',
+                 120000,'track','heya',true
+             FROM (SELECT account_id FROM entity_progress WHERE entity_id<>$2
+                   GROUP BY 1 ORDER BY count(*) DESC LIMIT 1) p,
+                  (SELECT d.entity_id AS id FROM entities_details d
+                   WHERE d.key='genre' AND d.value='ambient' ORDER BY 1 LIMIT 3) e",
+        )
+        .bind(days)
+        .bind(secret)
+        .execute(db)
+        .await
+        .unwrap();
+    };
+    for days in 1..=3 {
+        play(days).await;
+    }
+    assert!(moment().await.is_none(), "three days are no habit");
+    play(4).await;
+    let mix = moment().await.expect("a mix for this time");
+    assert_eq!(mix["id"], "moment");
+    assert_eq!(mix["title_say"]["values"], json!({"genre":"Ambient"}));
+    let page = viewer.get("/v1/music/mixes/moment").await;
+    let songs = page_songs(&page);
+    assert!(songs.len() >= 15 && !songs.contains(&secret), "{page}");
+    let codes: Vec<&str> = songs
+        .iter()
+        .filter_map(|id| page["reasons"][id.to_string()]["code"].as_str())
+        .collect();
+    assert!(codes.contains(&"song_this_time") && codes.contains(&"song_genre"));
+    // The same list while this time lasts, and none without a clock.
+    moment().await.unwrap();
+    let again = viewer.get("/v1/music/mixes/moment").await;
+    assert_eq!(page_songs(&again), songs);
+    assert_ne!(viewer.get("/v1/music/mixes").await[0]["id"], "moment");
+    viewer
+        .request(Method::GET, "/v1/music/mixes?utc_offset=2000", None, 400)
+        .await;
+}
+
 async fn run(pg: Postgres, count: i64) {
     let (url, db) = pg.database("backend").await;
     let service = Service::new(url);
@@ -567,6 +652,7 @@ async fn run(pg: Postgres, count: i64) {
     assert_eq!(similar(&viewer, seed.item).await[0], nearest.item);
     assert_eq!(similar(&viewer, seed.artist).await[0], nearest.artist);
     assert!(!radio.contains(&secret));
+    this_time(&db, &viewer, visible, secret).await;
     server.stop().await;
 
     // After a restart, and with new songs in the library, the list is the same.

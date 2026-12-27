@@ -19,6 +19,8 @@ use super::{
     ApiError,
     made::{self, MixKind},
     mixes::{self, Mix, MixArtist},
+    moment,
+    reasons::{self, Reason},
     search_slot, snapshot,
 };
 use crate::http::client::{Item, Session, hidden, listed_songs};
@@ -53,7 +55,12 @@ fn ranked_mix(id: &str) -> Option<Mix> {
 
 /// The IDs that the made mixes never use.
 pub(super) fn ranked_ids() -> Vec<String> {
-    RANKED.map(|mix| mix.id().to_string()).to_vec()
+    RANKED
+        .iter()
+        .map(|mix| mix.id())
+        .chain([moment::ID])
+        .map(str::to_owned)
+        .collect()
 }
 
 macro_rules! read {
@@ -81,7 +88,11 @@ pub(super) async fn made(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<List>> {
     .await
 }
 
-async fn one(conn: &mut PgConnection, user: Uuid, id: &str) -> sqlx::Result<Option<List>> {
+pub(super) async fn one(
+    conn: &mut PgConnection,
+    user: Uuid,
+    id: &str,
+) -> sqlx::Result<Option<List>> {
     sqlx::query_as(read!("AND l.mix=$2"))
         .bind(user)
         .bind(id)
@@ -89,11 +100,13 @@ async fn one(conn: &mut PgConnection, user: Uuid, id: &str) -> sqlx::Result<Opti
         .await
 }
 
-/// Keep one list in place of the old one, and count the change.
+/// Keep one list in place of the old one, and count the change. `why` has a
+/// reason for each of its songs, in their order.
 pub(super) async fn save(
     conn: &mut PgConnection,
     user: Uuid,
     list: &List,
+    why: &[Option<Reason>],
     place: i32,
 ) -> sqlx::Result<()> {
     sqlx::query(
@@ -130,17 +143,30 @@ pub(super) async fn save(
         .await?;
     // A song that was removed while the list was drawn is left out.
     sqlx::query(
-        "INSERT INTO music_mix_songs(account_id,mix,position,song_id)
-         SELECT $1,$2,u.position,e.id
-         FROM unnest($3::uuid[]) WITH ORDINALITY u(id,position)
+        "INSERT INTO music_mix_songs(account_id,mix,position,song_id,reason,reason_values)
+         SELECT $1,$2,u.position,e.id,u.reason,
+                CASE WHEN u.reason IS NOT NULL THEN array_remove(ARRAY[u.one,u.two],NULL) END
+         FROM unnest($3::uuid[],$4::text[],$5::text[],$6::text[]) WITH ORDINALITY u(id,reason,one,two,position)
          JOIN entities e ON e.id=u.id",
     )
     .bind(user)
     .bind(&list.mix)
     .bind(&list.songs)
+    .bind(each(why, |reason| Some(reason.code)))
+    .bind(each(why, |reason| reason.about.first().map(String::as_str)))
+    .bind(each(why, |reason| reason.about.get(1).map(String::as_str)))
     .execute(conn)
     .await?;
     Ok(())
+}
+
+fn each<'a>(
+    why: &'a [Option<Reason>],
+    part: impl Fn(&'a Reason) -> Option<&'a str>,
+) -> Vec<Option<&'a str>> {
+    why.iter()
+        .map(|reason| reason.as_ref().and_then(&part))
+        .collect()
 }
 
 /// The list of a ranked mix, drawn now if there is none or it has ended.
@@ -168,6 +194,7 @@ async fn ranked(pool: &PgPool, user: Uuid, mix: Mix) -> Result<Option<List>, Api
         return Ok(None);
     };
     let songs = mixes::queue(&mut read, user, mix, None, RANKED_SIZE).await?;
+    let why = mixes::reasons(&mut read, user, mix, &songs).await?;
     read.commit().await?;
     if songs.is_empty() {
         return Ok(None);
@@ -190,7 +217,7 @@ async fn ranked(pool: &PgPool, user: Uuid, mix: Mix) -> Result<Option<List>, Api
         libraries,
         songs,
     };
-    save(&mut tx, user, &list, 0).await?;
+    save(&mut tx, user, &list, &why, 0).await?;
     let kept = one(&mut tx, user, mix.id()).await?;
     tx.commit().await?;
     Ok(kept)
@@ -248,6 +275,9 @@ pub(super) struct MixPage {
     items: Vec<Item>,
     /// `results` has the songs in the order in which they play.
     shelves: BTreeMap<String, Vec<Uuid>>,
+    /// Why a song is in the mix, by its ID. A song without one was drawn by
+    /// chance, or before the server kept reasons.
+    reasons: BTreeMap<Uuid, Say>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -283,7 +313,20 @@ pub(super) async fn page(
         .filter_map(|id| playable.get(id).copied())
         .collect();
     let artist = mixes::artist_of(&mut tx, session.user, kind, seeds).await?;
+    let kept: Vec<(Uuid, String, Vec<String>)> = sqlx::query_as(
+        "SELECT song_id,reason,coalesce(reason_values,'{}') FROM music_mix_songs
+         WHERE account_id=$1 AND mix=$2 AND reason IS NOT NULL",
+    )
+    .bind(session.user)
+    .bind(&list.mix)
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
+    let reasons = kept
+        .into_iter()
+        .filter(|(id, ..)| playable.contains_key(id))
+        .filter_map(|(id, code, about)| Some((id, reasons::said(&code, &about)?)))
+        .collect();
     let (title_say, description_say) = made::said(kind, list.about.as_deref(), list.personal);
     let listed = listed_songs(&pool, session.user, songs).await?;
     Ok(Json(MixPage {
@@ -301,5 +344,6 @@ pub(super) async fn page(
         revision: list.revision,
         items: listed.items,
         shelves: listed.shelves,
+        reasons,
     }))
 }

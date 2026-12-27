@@ -6,6 +6,8 @@ mod draw;
 mod lists;
 mod made;
 mod mixes;
+mod moment;
+mod reasons;
 mod search;
 mod stations;
 
@@ -356,30 +358,57 @@ pub(super) async fn radio(
     Ok(queue)
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Clock {
+    /// Minutes the listener's clock is ahead of UTC. With it the list begins
+    /// with a mix for this time of the day, if the account has such a habit.
+    utc_offset: Option<i32>,
+}
+
+impl Clock {
+    async fn moment(&self, pool: &PgPool, user: Uuid) -> Result<Option<made::Made>, ApiError> {
+        match self.utc_offset {
+            None => Ok(None),
+            Some(offset) if (-14 * 60..=14 * 60).contains(&offset) => {
+                moment::current(pool, user, offset).await
+            }
+            Some(_) => Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_input")),
+        }
+    }
+}
+
 async fn mix_options(
     session: Session,
     State(pool): State<PgPool>,
+    Query(clock): Query<Clock>,
 ) -> Result<Json<Vec<mixes::MixOption>>, ApiError> {
     // Before the snapshot: making them takes its own.
     let made = made::current(&pool, session.user).await?;
-    listed(&pool, session.user, made).await
+    let moment = clock.moment(&pool, session.user).await?;
+    listed(&pool, session.user, moment, made).await
 }
 
 async fn refresh_mixes(
     session: Session,
     State(pool): State<PgPool>,
+    Query(clock): Query<Clock>,
 ) -> Result<Json<Vec<mixes::MixOption>>, ApiError> {
     let made = made::refresh(&pool, session.user).await?;
-    listed(&pool, session.user, made).await
+    let moment = clock.moment(&pool, session.user).await?;
+    listed(&pool, session.user, moment, made).await
 }
 
 async fn listed(
     pool: &PgPool,
     user: Uuid,
+    moment: Option<made::Made>,
     made: Vec<made::Made>,
 ) -> Result<Json<Vec<mixes::MixOption>>, ApiError> {
     let mut tx = snapshot(pool).await?;
-    let mut options = mixes::options(&mut tx, user).await?;
+    let moment = moment.into_iter().collect();
+    let mut options = mixes::made_options(&mut tx, user, moment).await?;
+    options.extend(mixes::options(&mut tx, user).await?);
     options.extend(mixes::made_options(&mut tx, user, made).await?);
     mixes::pictured(&mut tx, user, &mut options).await?;
     let drawing = made::drawing(user);
