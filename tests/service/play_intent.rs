@@ -374,6 +374,31 @@ async fn movie_transitions(
         .unwrap();
 }
 
+/// Another 800 episodes for the show, in a season of their own.
+async fn long_show(db: &PgPool, series: Uuid) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+           SELECT md5('long')::uuid,library_id,'long','Season 2','season 2','Season 2','season',id
+           FROM entities WHERE id='{series}';
+         INSERT INTO tv_seasons(id,season_number) VALUES(md5('long')::uuid,2);
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+           SELECT md5('long'||n)::uuid,s.library_id,'long'||n,'Part '||n,'part '||n,'Part '||n,'episode',s.id
+           FROM entities s,generate_series(1,800) n WHERE s.id=md5('long')::uuid;
+         INSERT INTO tv_episodes(id,episode_number)
+           SELECT md5('long'||n)::uuid,n FROM generate_series(1,800) n;
+         INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,status,library_id)
+           SELECT e.id,p.id,e.entity_key||'.mp4','primary',123,now(),e.entity_key,'ok',e.library_id
+           FROM entities e JOIN library_paths p ON p.library_id=e.library_id
+           WHERE e.parent_id=md5('long')::uuid;
+         INSERT INTO entity_files(entity_id,file_id,part_number,library_id)
+           SELECT id,id,1,library_id FROM entities WHERE parent_id=md5('long')::uuid;
+         ANALYZE entities; ANALYZE tv_episodes; ANALYZE entity_files; ANALYZE library_files;"
+    )))
+    .execute(db)
+    .await
+    .unwrap();
+}
+
 async fn series_transitions(
     db: &PgPool,
     service: &Service,
@@ -441,6 +466,14 @@ async fn series_transitions(
     let last = next(viewer, &current, false, 201).await;
     assert_eq!(last["up_next"]["consecutive"], 0);
     assert_eq!(last["up_next"]["action"], "none");
+    long_show(db, series).await;
+    // It took more than 20 seconds when each episode was compared with all.
+    let before = std::time::Instant::now();
+    let long = start(viewer, series).await;
+    assert_eq!(long["item"]["id"], json!(episodes[0]));
+    assert_eq!(long["up_next"]["item"]["id"], json!(episodes[1]));
+    play(viewer, series, "resume", json!({}), 201).await;
+    assert!(before.elapsed() < Duration::from_secs(4));
     service.cli(&["user", "revoke", "viewer", "tv"]).await;
     play(viewer, series, "start", json!({}), 404).await;
     invalid_ticket(guest, &last).await;

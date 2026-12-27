@@ -201,8 +201,10 @@ pub(super) async fn select(
             _ => "resume",
         }
     };
-    // `grouped` names the first episode of each shared file. A shuffled order
-    // holds only that episode, so that the file plays once.
+    // `first` is the first episode of a shared file. A shuffled order holds only
+    // that episode, so that the file plays once. PostgreSQL expects one episode
+    // here where a show has hundreds, so nothing is joined to the episodes: each
+    // step goes over them once.
     let (chosen, following, preceding) =
         sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<Uuid>)>(concat!(
             "WITH viewer AS (SELECT $1::uuid account_id),
@@ -213,29 +215,42 @@ pub(super) async fn select(
             crate::rights::age_open!("e", "$1"),
             "), ",
             include_str!("../../client/episode_progress.sql"),
-            ", grouped AS (
-             SELECT m.root,m.id,(array_agg(o.id ORDER BY o.season,o.number,o.id))[1] AS first
+            ", linked AS MATERIALIZED (
+             SELECT m.root,m.id,m.season,m.number,f.file_id,f.library_id,f.playable
              FROM ordered_members m
-             JOIN entity_files a ON a.entity_id=m.id
-             JOIN entity_files b ON b.file_id=a.file_id AND b.library_id=a.library_id
-             JOIN ordered_members o ON o.id=b.entity_id AND o.root=m.root
-             GROUP BY m.root,m.id
-         ), playable AS (
-             SELECT DISTINCT m.id FROM ordered_members m
-             JOIN roots r ON r.id=m.root
-             JOIN entity_files link ON link.entity_id=m.id
-             JOIN library_files f ON f.id=link.file_id AND f.status='ok' AND f.class='primary'
-             JOIN library_paths path ON path.id=f.library_path_id AND path.library_id=r.library_id
-         ), sequence AS (
-             SELECT m.root,m.id,coalesce(g.first,m.id) AS first,p.id IS NOT NULL AS playable,
+             LEFT JOIN LATERAL (
+                 SELECT link.file_id,link.library_id,EXISTS(
+                     SELECT FROM library_files file
+                     JOIN library_paths path ON path.id=file.library_path_id
+                     WHERE file.id=link.file_id AND file.status='ok' AND file.class='primary'
+                       AND path.library_id=(SELECT r.library_id FROM roots r WHERE r.id=m.root)
+                 ) AS playable
+                 FROM entity_files link WHERE link.entity_id=m.id OFFSET 0
+             ) f ON true
+         ), shared AS (
+             SELECT l.root,l.id,l.season,l.number,l.playable,
+                 CASE WHEN l.file_id IS NULL THEN l.id ELSE first_value(l.id) OVER file END AS first,
+                 first_value(l.season) OVER file AS first_season,
+                 first_value(l.number) OVER file AS first_number
+             FROM linked l
+             WINDOW file AS (PARTITION BY l.root,l.file_id,l.library_id ORDER BY l.season,l.number,l.id)
+         ), whole AS (
+             SELECT s.root,s.id,s.season,s.number,coalesce(bool_or(s.playable),false) AS playable,
+                 (array_agg(s.first ORDER BY s.first_season,s.first_number,s.first))[1] AS first
+             FROM shared s GROUP BY s.root,s.id,s.season,s.number
+         ), sequence AS MATERIALIZED (
+             SELECT m.root,m.id,m.first,m.playable,
                  CASE WHEN $5::bigint IS NULL THEN 0
-                     ELSE hashtextextended(coalesce(g.first,m.id)::text,$5) END AS mix,
+                     ELSE hashtextextended(m.first::text,$5) END AS mix,
                  CASE WHEN $5::bigint IS NULL THEN m.season ELSE 0 END AS season,
                  CASE WHEN $5::bigint IS NULL THEN m.number ELSE 0 END AS number,
-                 CASE WHEN $5::bigint IS NULL THEN m.id ELSE coalesce(g.first,m.id) END AS tie
-             FROM ordered_members m
-             LEFT JOIN grouped g ON g.root=m.root AND g.id=m.id
-             LEFT JOIN playable p ON p.id=m.id
+                 CASE WHEN $5::bigint IS NULL THEN m.id ELSE m.first END AS tie
+             FROM whole m
+         ), chosen AS MATERIALIZED (
+             SELECT m.* FROM sequence m JOIN episode_summary s USING(root)
+             WHERE ($3<>'episode' OR m.id=$4) AND ($3<>'resume' OR m.id=s.next_id)
+               AND ($3<>'shuffled' OR m.id=m.first AND m.playable)
+             ORDER BY m.mix,m.season,m.number,m.tie LIMIT 1
          )
          SELECT m.id,
              (SELECT n.id FROM sequence n
@@ -248,10 +263,7 @@ pub(super) async fn select(
                 AND (n.mix,n.season,n.number,n.tie)<(m.mix,m.season,m.number,m.tie)
                 AND n.playable AND ($5::bigint IS NULL OR n.id=n.first)
               ORDER BY n.mix DESC,n.season DESC,n.number DESC,n.tie DESC LIMIT 1)
-          FROM sequence m JOIN episode_summary s USING(root)
-          WHERE ($3<>'episode' OR m.id=$4) AND ($3<>'resume' OR m.id=s.next_id)
-            AND ($3<>'shuffled' OR m.id=m.first AND m.playable)
-          ORDER BY m.mix,m.season,m.number,m.tie LIMIT 1"
+          FROM chosen m"
         ))
         .bind(user)
         .bind(root.id)

@@ -22,6 +22,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Fixed
 
+- **Play** on a show with many episodes answers at once. The Simpsons, with 812 episodes, took more than 20 seconds and now takes 44 ms. The cards of the current, next and previous episode are read side by side.
 - A video starts after 0.3 seconds when the online skip marks do not answer, not after 1.5. A later answer is kept for the next time.
 - The Dashboard shows only what really plays. A song or video whose app has said nothing for 30 seconds goes away by itself, and comes back when the app does. Before, it stayed for up to 4 hours. A device shows one title at a time, and songs that are loaded ahead do not show. The number of streams, the stream limit and the nightly clean-up go by the same rule. A paused app of ours stays while it is connected, and a paused Jellyfin app for 5 minutes.
 - An NFO file has the description that a person wrote in Heya. It had the provider's.

@@ -220,6 +220,7 @@ async fn build(
     consecutive: u32,
     warm: Option<&Warm>,
 ) -> Result<Pending> {
+    let mut steps = Steps::new("video, before the ticket");
     let selection = sequence::select(
         pool,
         session.user,
@@ -228,16 +229,19 @@ async fn build(
         request.context,
     )
     .await?;
-    let item = play_item(pool, session.user, selection.item).await?;
-    let mut work = versions::choose(
-        pool,
-        session.user,
-        selection.item,
-        request.file_id,
-        &request.profile,
-        &session.rights.limits,
-    )
-    .await?;
+    steps.done("choose");
+    let (item, mut work) = tokio::try_join!(
+        play_item(pool, session.user, selection.item),
+        versions::choose(
+            pool,
+            session.user,
+            selection.item,
+            request.file_id,
+            &request.profile,
+            &session.rights.limits,
+        ),
+    )?;
+    steps.done("version");
     let resume = if matches!(request.intent, Intent::Resume | Intent::Episode) {
         item.resume_position.unwrap_or_default()
     } else {
@@ -246,6 +250,7 @@ async fn build(
     let (index, within) = work.locate(resume, request.file_id)?;
     let file_id = work.parts[index].file_id;
     let src = source(pool, session, file_id).await?;
+    steps.done("file");
     if src.probe["encrypted"] == true {
         return Err(bad("encrypted"));
     }
@@ -264,7 +269,9 @@ async fn build(
         request.subtitle_track,
     )
     .await?;
+    steps.done("tracks");
     let prepared = prepare_video(pool, file_id, src, &profile, warm).await?;
+    steps.done("plan");
     if prepared.plan.video.is_none() {
         return Err(bad("not_playable"));
     }
@@ -353,14 +360,12 @@ impl Pending {
         {
             crate::library::markers::online::prefetch(pool, part.file_id);
         }
-        let card = match next {
-            Some(id) => Some(play_item(pool, session.user, id).await?),
-            None => None,
+        // Each card of an episode goes over its whole show.
+        let card = async |id: Option<Uuid>| match id {
+            Some(id) => play_item(pool, session.user, id).await.map(Some),
+            None => Ok(None),
         };
-        let earlier = match state.preceding {
-            Some(id) => Some(play_item(pool, session.user, id).await?),
-            None => None,
-        };
+        let (card, earlier) = tokio::try_join!(card(next), card(state.preceding))?;
         let context = state.context;
         let enabled = match action {
             Transition::NextPart => true,
