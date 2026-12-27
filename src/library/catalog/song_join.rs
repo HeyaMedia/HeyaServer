@@ -437,6 +437,7 @@ const MOVES: &[&str] = &[
     "UPDATE play_events SET entity_id=$1 WHERE entity_id=$2",
     "UPDATE playback_sessions SET entity_id=$1 WHERE entity_id=$2",
     "UPDATE playback_sessions SET next_entity_id=$1 WHERE next_entity_id=$2",
+    "UPDATE cast_playbacks SET entity_id=$1 WHERE entity_id=$2",
     "UPDATE lists SET queue_page_entity_id=$1 WHERE queue_page_entity_id=$2",
     "UPDATE lists SET queue_music_seed_id=$1 WHERE queue_music_seed_id=$2",
     // A mix that held both holds the song once.
