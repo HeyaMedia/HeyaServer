@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.18 (2026-12-27)
+
 ### Added
 
 - Titles, texts and pictures come without any setting. The server uses `https://heya.media` by itself and makes its own random identity for lookups. `HEYA_METADATA_TOKEN` goes on working, and an empty one counts as not set. Set `HEYA_METADATA_URL` to `off` to ask no metadata service.
