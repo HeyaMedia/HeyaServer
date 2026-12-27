@@ -442,7 +442,9 @@ async fn analysis_controls(check: &Check<'_>) {
     assert_eq!(found["memory_gb"], found["default_memory_gb"]);
     assert!((1..=4).contains(&found["memory_gb"].as_u64().unwrap()));
     let models = rows(&found["models"]);
-    assert_eq!(models.len(), 15);
+    // Each file of the manifest, and the two of the beat finder as one.
+    let all: Value = serde_json::from_str(include_str!("../../src/sonic/manifest.json")).unwrap();
+    assert_eq!(models.len(), all.as_object().unwrap().len() - 1);
     assert!(models.iter().all(|model| model["installed"] == false));
     let libraries = rows(&found["libraries"]);
     assert_eq!(libraries.len(), 2);
@@ -475,11 +477,16 @@ async fn analysis_controls(check: &Check<'_>) {
         (&set["tracks_at_once"], &set["memory_gb"]),
         (&json!(3), &json!(2))
     );
-    let models = format!("{path}/models");
-    let first = check.admin.request(Method::POST, &models, None, 202).await;
-    let all: Value = serde_json::from_str(include_str!("../../src/sonic/manifest.json")).unwrap();
-    assert_eq!(first["missing"], all.as_object().unwrap().len());
-    let second = check.admin.request(Method::POST, &models, None, 202).await;
+    let download = format!("{path}/models");
+    let first = check
+        .admin
+        .request(Method::POST, &download, None, 202)
+        .await;
+    assert_eq!(first["missing"], models.len());
+    let second = check
+        .admin
+        .request(Method::POST, &download, None, 202)
+        .await;
     assert_eq!(first["job_id"], second["job_id"]);
     // The download must not count as analysis work, and it leaves the queue here.
     let job = format!("/v1/admin/jobs/{}", first["job_id"]);

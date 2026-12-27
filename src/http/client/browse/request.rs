@@ -80,9 +80,9 @@ pub(super) struct Browse {
     /// Library and shuffle views of songs: relaxed, happy, sad, aggressive,
     /// party, acoustic, electronic or instrumental.
     pub(super) mood: Option<String>,
-    /// The slowest tagged tempo, for the same song views.
+    /// The slowest tempo, for the same song views.
     pub(super) bpm_from: Option<i32>,
-    /// The fastest tagged tempo, for the same song views.
+    /// The fastest tempo, for the same song views.
     pub(super) bpm_to: Option<i32>,
     pub(super) filter: Option<String>,
     /// Library and saved views: combined filters as a JSON object, in the shape

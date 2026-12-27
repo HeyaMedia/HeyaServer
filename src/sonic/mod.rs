@@ -22,7 +22,7 @@ pub(crate) mod text;
 macro_rules! eligible_files {
     ($($lower:literal)?) => {
         concat!(
-            "SELECT f.id AS file_id, f.content_stamp, f.library_id
+            "SELECT f.id AS file_id, f.content_stamp, f.library_id, f.duration_ms
              FROM library_files f JOIN libraries l ON l.id = f.library_id
              WHERE l.kind = 'music' AND l.removed_at IS NULL
                AND f.class = 'primary' AND f.status = 'ok'
@@ -49,7 +49,12 @@ use crate::library::{
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 #[derive(clap::Subcommand)]
@@ -431,23 +436,110 @@ async fn whole_library(pool: &PgPool) -> sqlx::Result<sqlx::Transaction<'static,
     Ok(tx)
 }
 
-pub async fn text_coverage(pool: &PgPool) -> Result<Vec<TextCoverage>> {
-    let mut tx = whole_library(pool).await?;
-    Ok(sqlx::query_as(concat!(
-        "SELECT l.id AS library_id, l.name, count(f.file_id) AS tracks,
-             count(p.file_id) AS with_text_embedding
-         FROM libraries l LEFT JOIN (",
+/// What is counted over all songs of a music library.
+#[derive(Clone, Default, sqlx::FromRow)]
+struct Tally {
+    library_id: Uuid,
+    eligible: i64,
+    analyzed: i64,
+    mean_ms: Option<f64>,
+    /// The file that was analyzed last.
+    latest: Option<Uuid>,
+    /// Songs that are long enough for beats, those that were looked at, and
+    /// those with a steady beat.
+    long: i64,
+    measured: i64,
+    steady: i64,
+}
+
+async fn count(pool: &PgPool) -> sqlx::Result<Vec<Tally>> {
+    // Read the narrow columns of all analyzed files once, not one for each track.
+    sqlx::query_as(concat!(
+        "SELECT f.library_id,count(*) AS eligible,
+             count(p.file_id) FILTER (WHERE p.full_result) AS analyzed,
+             (avg(p.elapsed_ms) FILTER (WHERE p.full_result))::float8 AS mean_ms,
+             (array_agg(p.file_id ORDER BY p.analyzed_at DESC,p.file_id)
+                 FILTER (WHERE p.file_id IS NOT NULL))[1] AS latest,
+             count(*) FILTER (WHERE f.duration_ms>=$3) AS long,
+             count(b.file_id) FILTER (WHERE f.duration_ms>=$3) AS measured,
+             count(*) FILTER (WHERE f.duration_ms>=$3
+                 AND (b.start_beat_ms IS NOT NULL OR b.end_beat_ms IS NOT NULL)) AS steady
+         FROM (",
         eligible_files!(),
-        ") f ON f.library_id = l.id
-         -- Read the few analyzed files once, not one lookup for each track.
-         LEFT JOIN (SELECT file_id FROM sonic_analysis WHERE model_version = $1
-             AND clap_version = $2 AND clap_embedding IS NOT NULL OFFSET 0) p ON p.file_id = f.file_id
-         WHERE l.kind = 'music' AND l.removed_at IS NULL GROUP BY l.id ORDER BY l.name",
+        ") f
+         LEFT JOIN (SELECT file_id,elapsed_ms,analyzed_at,
+                 clap_version IS NOT DISTINCT FROM $2 AND clap_embedding IS NOT NULL AS full_result
+             FROM sonic_analysis WHERE model_version=$1 OFFSET 0) p ON p.file_id=f.file_id
+         LEFT JOIN song_beats b ON b.file_id=f.file_id AND b.version=$4
+         GROUP BY f.library_id",
     ))
     .bind(VERSION)
     .bind(CLAP_VERSION)
-    .fetch_all(&mut *tx)
-    .await?)
+    .bind(i64::from(beats::SHORTEST_MS))
+    .bind(beats::VERSION)
+    .fetch_all(&mut *whole_library(pool).await?)
+    .await
+}
+
+/// The counts of all music libraries. Where counting is quick they are of now.
+/// In a large library they are up to a minute old, and after a pause the last
+/// ones are given while new ones are counted for the next look.
+async fn tallies(pool: &PgPool) -> sqlx::Result<Arc<Vec<Tally>>> {
+    type Known = Option<(Instant, Arc<Vec<Tally>>)>;
+    const QUICK: Duration = Duration::from_millis(100);
+    const FRESH: Duration = Duration::from_secs(60);
+    const OLD: Duration = Duration::from_secs(3600);
+    static KNOWN: Mutex<Known> = Mutex::new(None);
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    async fn renew(pool: &PgPool) -> sqlx::Result<Arc<Vec<Tally>>> {
+        let started = Instant::now();
+        let counts = Arc::new(count(pool).await?);
+        let kept = (started.elapsed() > QUICK).then(|| (Instant::now(), counts.clone()));
+        *KNOWN.lock().unwrap_or_else(PoisonError::into_inner) = kept;
+        Ok(counts)
+    }
+    let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some((at, counts)) = known().filter(|(at, _)| at.elapsed() < OLD) {
+        if at.elapsed() > FRESH
+            && let Ok(one) = ONE.try_lock()
+        {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                let _one = one;
+                if let Err(error) = renew(&pool).await {
+                    tracing::warn!(%error, "could not count the analyzed songs");
+                }
+            });
+        }
+        return Ok(counts);
+    }
+    let _one = ONE.lock().await;
+    // Another look may have counted meanwhile.
+    match known().filter(|(at, _)| at.elapsed() < FRESH) {
+        Some((_, counts)) => Ok(counts),
+        None => renew(pool).await,
+    }
+}
+
+pub async fn text_coverage(pool: &PgPool) -> Result<Vec<TextCoverage>> {
+    let counts = tallies(pool).await?;
+    let libraries: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id,name FROM libraries WHERE kind='music' AND removed_at IS NULL ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(libraries
+        .into_iter()
+        .map(|(library_id, name)| {
+            let found = counts.iter().find(|one| one.library_id == library_id);
+            TextCoverage {
+                library_id,
+                name,
+                tracks: found.map_or(0, |one| one.eligible),
+                with_text_embedding: found.map_or(0, |one| one.analyzed),
+            }
+        })
+        .collect())
 }
 
 pub async fn status(pool: &PgPool) -> Result<Vec<SonicLibrary>> {
@@ -457,11 +549,8 @@ pub async fn status(pool: &PgPool) -> Result<Vec<SonicLibrary>> {
         name: String,
         scheduled: bool,
         pending: bool,
-        eligible: i64,
-        analyzed: i64,
         failed: i64,
         queued: i64,
-        mean_ms: Option<f64>,
         provider_name: Option<String>,
         timing_providers: Option<Vec<String>>,
         timing_verified: Option<Vec<bool>>,
@@ -470,50 +559,52 @@ pub async fn status(pool: &PgPool) -> Result<Vec<SonicLibrary>> {
         timing_errors: Option<Vec<Option<String>>>,
     }
 
-    let rows: Vec<Status> = sqlx::query_as(concat!(
-        "WITH eligible AS MATERIALIZED (", eligible_files!(), "), jobs AS MATERIALIZED (
-            SELECT id, state, args->>'id' AS library_key, args#>>'{target,file_id}' AS file_key,
+    let counts = tallies(pool).await?;
+    let latest: Vec<Uuid> = counts.iter().filter_map(|one| one.latest).collect();
+    // Hundreds of thousands of jobs are completed. Those that are not are few,
+    // and an index finds them by their state.
+    let rows: Vec<Status> = sqlx::query_as(
+        "WITH jobs AS MATERIALIZED (
+            SELECT id, state IN ('cancelled', 'discarded') AS ended, args->>'id' AS library_key,
+                   (args#>>'{target,file_id}')::uuid AS file_id,
                    args#>>'{target,stamp}' AS stamp, args#>>'{target,scope}' AS scope
             FROM river_job WHERE queue = 'sonic' AND kind = 'sonic_analysis' AND args->>'version' = $1
-         ), last_job AS (
-            SELECT DISTINCT ON (library_key, file_key, stamp) library_key, file_key, stamp, state
-            FROM jobs WHERE scope = 'file' ORDER BY library_key, file_key, stamp, id DESC
-         ), coverage AS (
-            SELECT f.library_id, count(*) AS eligible, count(p.file_id) AS analyzed,
-                count(*) FILTER (WHERE j.state IN ('cancelled', 'discarded') AND p.file_id IS NULL) AS failed,
-                count(*) FILTER (WHERE j.state IN ('available', 'scheduled', 'running', 'retryable', 'pending')) AS queued,
-                avg(p.elapsed_ms)::float8 AS mean_ms
-            FROM eligible f
-            LEFT JOIN sonic_analysis p ON p.file_id = f.file_id AND p.model_version = $1
-                AND p.clap_version = $3 AND p.clap_embedding IS NOT NULL
-            LEFT JOIN last_job j ON j.library_key = f.library_id::text AND j.file_key = f.file_id::text
-                AND j.stamp = f.content_stamp
-            GROUP BY f.library_id
+              AND state IN ('available', 'scheduled', 'running', 'retryable', 'pending',
+                            'cancelled', 'discarded')
+         ), songs AS (
+            SELECT f.library_id, count(DISTINCT f.id) FILTER (WHERE NOT j.ended) AS queued,
+                count(DISTINCT f.id) FILTER (WHERE j.ended AND NOT EXISTS (
+                    SELECT FROM sonic_analysis p WHERE p.file_id = f.id AND p.model_version = $1
+                      AND p.clap_version = $3 AND p.clap_embedding IS NOT NULL)
+                    AND NOT EXISTS (SELECT FROM jobs n WHERE NOT n.ended AND n.scope = 'file'
+                        AND n.file_id = j.file_id AND n.stamp = j.stamp)) AS failed
+            FROM jobs j JOIN library_files f ON f.id = j.file_id AND f.content_stamp = j.stamp
+                AND f.library_id::text = j.library_key AND f.status = 'ok'
+            WHERE j.scope = 'file' GROUP BY f.library_id
          ), latest AS (
-            SELECT DISTINCT ON (f.library_id) f.library_id, p.provider_name, p.timing_providers,
-                   p.timing_verified, p.timing_us, p.timing_cosine, p.timing_errors
-            FROM eligible f JOIN sonic_analysis p ON p.file_id = f.file_id AND p.model_version = $1
-            ORDER BY f.library_id, p.analyzed_at DESC, f.file_id
+            SELECT f.library_id, p.* FROM sonic_analysis p JOIN library_files f ON f.id = p.file_id
+            WHERE p.file_id = ANY($4)
          ) SELECT l.id AS library_id, l.name, coalesce(c.value = 'true', false) AS scheduled,
              EXISTS (SELECT FROM jobs j WHERE j.library_key = l.id::text AND j.scope = 'dispatch'
-                     AND j.state IN ('available', 'scheduled', 'running', 'retryable', 'pending')) AS pending,
-             coalesce(q.eligible, 0) AS eligible, coalesce(q.analyzed, 0) AS analyzed,
-             coalesce(q.failed, 0) AS failed, coalesce(q.queued, 0) AS queued, q.mean_ms,
+                     AND NOT j.ended) AS pending,
+             coalesce(q.failed, 0) AS failed, coalesce(q.queued, 0) AS queued,
              m.provider_name, m.timing_providers, m.timing_verified, m.timing_us, m.timing_cosine, m.timing_errors
-         FROM libraries l LEFT JOIN coverage q ON q.library_id = l.id
+         FROM libraries l LEFT JOIN songs q ON q.library_id = l.id
          LEFT JOIN latest m ON m.library_id = l.id
          LEFT JOIN libraries_config c ON c.library_id = l.id AND c.library_path_id IS NULL AND c.key = $2
          WHERE l.kind = 'music' AND l.removed_at IS NULL ORDER BY l.name",
-    ))
+    )
     .bind(VERSION)
     .bind(queue::SCHEDULED_KEY)
     .bind(CLAP_VERSION)
-    .fetch_all(&mut *whole_library(pool).await?)
+    .bind(latest)
+    .fetch_all(pool)
     .await?;
 
     Ok(rows
         .into_iter()
         .map(|row| {
+            let found = counts.iter().find(|one| one.library_id == row.library_id);
             let latest_timings = row.timing_providers.map(|providers| {
                 providers
                     .into_iter()
@@ -540,11 +631,11 @@ pub async fn status(pool: &PgPool) -> Result<Vec<SonicLibrary>> {
                 name: row.name,
                 scheduled: row.scheduled,
                 pending: row.pending,
-                eligible: row.eligible,
-                analyzed: row.analyzed,
+                eligible: found.map_or(0, |one| one.eligible),
+                analyzed: found.map_or(0, |one| one.analyzed),
                 failed: row.failed,
                 queued: row.queued,
-                mean_ms: row.mean_ms,
+                mean_ms: found.and_then(|one| one.mean_ms),
                 latest_provider: row.provider_name,
                 latest_timings,
             }

@@ -1,4 +1,4 @@
-//! The moods of a song's sound and the tempo in its tags. Smart rules, song
+//! The moods of a song's sound and its tempo. Smart rules, song
 //! filters and the browse facets share these conditions.
 use super::*;
 use crate::sonic::VERSION;
@@ -17,9 +17,17 @@ const MOODS: &[(&str, &str)] = &[
 ];
 /// The classifier score from which a mood applies, as in text search.
 const SCORE: f32 = 0.5;
-/// Tagged tempos outside this range are placeholders such as 0.
+/// Tempos outside this range are placeholders such as 0.
 const SLOWEST: i32 = 30;
 const FASTEST: i32 = 300;
+/// The files with a tempo to rely on: that of steady beats, and without them the
+/// whole BPM of the tags. The tempo that the music analysis estimates is often
+/// half or two thirds of the real one, so it takes no part.
+const TIMED: &str = "(SELECT file_id,round(tempo_bpm)::int AS bpm FROM song_beats
+        WHERE start_beat_ms IS NOT NULL OR end_beat_ms IS NOT NULL
+    UNION ALL SELECT w.file_id,w.bpm::int FROM file_tempo w
+        WHERE NOT EXISTS (SELECT FROM song_beats b WHERE b.file_id=w.file_id
+            AND (b.start_beat_ms IS NOT NULL OR b.end_beat_ms IS NOT NULL)))";
 /// Bounds, both included, and label of each tempo band.
 const TEMPOS: &[(i32, i32, &str)] = &[
     (SLOWEST, 99, "Under 100 BPM"),
@@ -58,25 +66,24 @@ pub(super) fn mood_condition(sql: &mut QueryBuilder<Postgres>, mood: &str) {
     .push(")");
 }
 
-/// A condition that holds when the tags of the song `b` give a tempo in the range.
+/// A condition that holds when the song `b` has a tempo in the range.
 pub(super) fn tempo_condition(
     sql: &mut QueryBuilder<Postgres>,
     from: Option<i32>,
     to: Option<i32>,
 ) {
-    // `file_tempo` is the whole BPM of the file's tags. The tempo that analysis
-    // estimates is often half or two thirds of the real one, so it takes no part.
     // The songs of the range are found once, from the files that have a tempo.
-    sql.push(
-        "b.id IN (SELECT s.entity_id FROM file_tempo t
-            JOIN entity_files s ON s.file_id=t.file_id
+    sql.push("b.id IN (SELECT s.entity_id FROM ")
+        .push(TIMED)
+        .push(
+            " t JOIN entity_files s ON s.file_id=t.file_id
             WHERE NOT EXISTS (SELECT FROM library_files f WHERE f.id=s.file_id AND f.status<>'ok')
                 AND t.bpm BETWEEN ",
-    )
-    .push_bind(from.unwrap_or(SLOWEST).max(SLOWEST))
-    .push(" AND ")
-    .push_bind(to.unwrap_or(FASTEST).min(FASTEST))
-    .push(")");
+        )
+        .push_bind(from.unwrap_or(SLOWEST).max(SLOWEST))
+        .push(" AND ")
+        .push_bind(to.unwrap_or(FASTEST).min(FASTEST))
+        .push(")");
 }
 
 /// The shown songs that have the mood or tempo of a rule. A copy that is not
@@ -120,8 +127,11 @@ pub(super) async fn facets(
     // The files with a tempo are few among all, and the count starts from them.
     // For the tempo, what is broken or gone is asked of the small indexes that
     // hold just that, so that no file and no song is read for each.
+    if tempo {
+        sql.push("t.bpm FROM ").push(TIMED);
+    }
     sql.push(if tempo {
-        "t.bpm FROM file_tempo t JOIN entity_files s ON s.file_id=t.file_id
+        " t JOIN entity_files s ON s.file_id=t.file_id
             JOIN entities e ON e.id=s.entity_id AND e.kind='track'"
     } else {
         "s.file_id FROM entity_files s

@@ -86,6 +86,13 @@ async fn tempo_counts(api: &Api<'_>, db: &PgPool) {
           VALUES(md5('3b')::uuid,'probe_music_tag_bpm',0,'90')")
     .await;
     assert_eq!(bands().await, [band("30-99"), band("140-159")]);
+    // Steady beats go before the tag. A song without them keeps that of the tag.
+    run("INSERT INTO song_beats(file_id,version,tempo_bpm,end_beat_ms,end_bar_ms,end_to_ms,end_low,end_all)
+          VALUES(md5('3b')::uuid,1,180,333.3,0,0,'\\x01','\\x01'),
+              (md5('3')::uuid,1,75,NULL,NULL,NULL,NULL,NULL)")
+    .await;
+    assert_eq!(bands().await, [band("140-159"), band("160-300")]);
+    run("DELETE FROM song_beats").await;
     // A broken file and a hidden song are not counted.
     run("UPDATE library_files SET status='error' WHERE id=md5('3b')::uuid").await;
     assert_eq!(bands().await, [band("140-159")]);

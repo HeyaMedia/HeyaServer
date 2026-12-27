@@ -8,6 +8,31 @@ use uuid::Uuid;
 
 pub(crate) use heya_audio::beats::{Beats, SHORTEST_MS, Sound, VERSION, WINDOW, loud, read};
 
+/// The tempo of a song, from its rows in `song_beats`, `file_tempo` and
+/// `sonic_analysis`, which may all be missing. Steady beats are right more often
+/// than a tag, which often counts them twice as fast. The analysis comes last:
+/// it can say half or two thirds.
+macro_rules! tempo {
+    ($beats:literal, $tag:literal, $analysis:literal) => {
+        concat!(
+            "coalesce(CASE WHEN num_nonnulls(",
+            $beats,
+            ".start_beat_ms,",
+            $beats,
+            ".end_beat_ms)>0 THEN ",
+            $beats,
+            ".tempo_bpm END,",
+            $tag,
+            ".bpm::real,",
+            $beats,
+            ".tempo_bpm,",
+            $analysis,
+            ".tempo_bpm)"
+        )
+    };
+}
+pub(crate) use tempo;
+
 pub(super) async fn save(found: &Beats, conn: &mut PgConnection, file: Uuid) -> sqlx::Result<()> {
     let (start, end) = (found.start.as_ref(), found.end.as_ref());
     sqlx::query(
@@ -15,7 +40,7 @@ pub(super) async fn save(found: &Beats, conn: &mut PgConnection, file: Uuid) -> 
              start_beat_ms,start_bar_ms,start_from_ms,start_low,start_all,
              end_beat_ms,end_bar_ms,end_to_ms,end_low,end_all)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(file_id) DO UPDATE SET
-             version=excluded.version,tempo_bpm=excluded.tempo_bpm,
+             version=excluded.version,tempo_bpm=excluded.tempo_bpm,measured_at=now(),
              start_beat_ms=excluded.start_beat_ms,start_bar_ms=excluded.start_bar_ms,
              start_from_ms=excluded.start_from_ms,
              start_low=excluded.start_low,start_all=excluded.start_all,

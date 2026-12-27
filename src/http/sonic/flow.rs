@@ -98,26 +98,25 @@ impl Flow {
     ) -> Result<Self, ApiError> {
         let tracks: Vec<_> = tracks.into_iter().collect();
         let files: Vec<_> = tracks.iter().map(|track| track.file_id).collect();
-        // Steady beats are right more often than a tag, which often counts them
-        // twice as fast. The analysis comes last: it can say two thirds.
-        let beats: HashMap<Uuid, Beat> = sqlx::query_as::<_, (Uuid, Option<f32>, Option<String>)>(
-            "SELECT x.id,coalesce(
-                        CASE WHEN num_nonnulls(b.start_beat_ms,b.end_beat_ms)>0 THEN b.tempo_bpm END,
-                        t.bpm::real,b.tempo_bpm,p.tempo_bpm),p.musical_key
+        let beats: HashMap<Uuid, Beat> =
+            sqlx::query_as::<_, (Uuid, Option<f32>, Option<String>)>(concat!(
+                "SELECT x.id,",
+                crate::sonic::beats::tempo!("b", "t", "p"),
+                ",p.musical_key
              FROM unnest($1::uuid[]) x(id)
              LEFT JOIN file_tempo t ON t.file_id=x.id
              LEFT JOIN song_beats b ON b.file_id=x.id
-             LEFT JOIN sonic_analysis p ON p.file_id=x.id",
-        )
-        .bind(files)
-        .fetch_all(conn)
-        .await?
-        .into_iter()
-        .map(|(file, tempo, key)| {
-            let key = key.as_deref().and_then(fifths);
-            (file, Beat { tempo, key })
-        })
-        .collect();
+             LEFT JOIN sonic_analysis p ON p.file_id=x.id"
+            ))
+            .bind(files)
+            .fetch_all(conn)
+            .await?
+            .into_iter()
+            .map(|(file, tempo, key)| {
+                let key = key.as_deref().and_then(fifths);
+                (file, Beat { tempo, key })
+            })
+            .collect();
         Ok(Self(
             tracks
                 .into_iter()

@@ -181,6 +181,17 @@ async fn an_ai_app_uses_the_library_with_a_token() {
         (&slow["total"], &slow["songs"][0]["tempo"]),
         (&json!(2), &json!(70))
     );
+    // Steady beats go before the tag.
+    sqlx::query(
+        "INSERT INTO song_beats(file_id,version,tempo_bpm,start_beat_ms,start_bar_ms,
+             start_from_ms,start_low,start_all)
+         SELECT file_id,1,127.8,469.5,0,0,'\\x01','\\x01' FROM file_tempo",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let fast = done(&reader, "find_songs", json!({"tempo_from":100})).await;
+    assert_eq!(fast["songs"][0]["tempo"], 128);
     let calm = json!({"order":"calm_last","limit":2});
     let songs = done(&reader, "find_songs", calm.clone()).await;
     assert_eq!((&songs["total"], &songs["shown"]), (&json!(3), &json!(2)));

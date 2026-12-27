@@ -155,8 +155,20 @@ pub(super) fn session(
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .with_parallel_execution(false)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // The beat finder leaves its sizes open, and OpenVINO then fails on a
+    // graphics chip. Each piece has the same size.
+    if path.ends_with(format!("{}.onnx", models::BEATS)) {
+        for (name, size) in [("batch", 1), ("time", FRAMES as i64)] {
+            builder = builder
+                .with_dimension_override(name, size)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+    }
     if let Some(ep) = provider {
+        // Its errors are told in our words, and the processor takes over.
         builder = builder
+            .with_log_level(ort::logging::LogLevel::Fatal)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
             .with_memory_pattern(false)
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .with_execution_providers([ep])
@@ -252,9 +264,20 @@ impl Engine {
                 timings[&name] = json!({"verified":false,"error":"provider_unavailable"});
                 continue;
             };
-            let Ok((result, elapsed)) = timed(&mut candidate, input, run) else {
-                timings[&name] = json!({"verified":false,"error":"inference_failed"});
-                continue;
+            let (result, elapsed) = match timed(&mut candidate, input, run) {
+                Ok(found) => found,
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    let error = error.lines().rfind(|line| !line.trim().is_empty());
+                    tracing::warn!(
+                        model,
+                        provider = name,
+                        error,
+                        "this device cannot run the model, trying the next"
+                    );
+                    timings[&name] = json!({"verified":false,"error":"inference_failed"});
+                    continue;
+                }
             };
             let similarity = reference
                 .0
@@ -299,6 +322,7 @@ impl Engine {
                 let Some(cpu) = self.backup.take() else {
                     return Err(err);
                 };
+                tracing::warn!(provider = self.selected, error = %format!("{err:#}"), "a model failed on this device, the processor takes over");
                 self.primary = cpu;
                 self.selected = "cpu".into();
                 predict(&mut self.primary, input)

@@ -45,7 +45,7 @@ pub(super) enum FacetField {
     SubtitleLanguage,
     /// Songs only: moods from sound analysis.
     Mood,
-    /// Songs only: bands of the tagged tempo.
+    /// Songs only: bands of the tempo.
     Tempo,
 }
 

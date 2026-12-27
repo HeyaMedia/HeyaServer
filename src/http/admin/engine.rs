@@ -785,19 +785,26 @@ struct MusicAnalysis {
     default_memory_gb: u64,
     models: Vec<sonic::Model>,
     libraries: Vec<sonic::TextCoverage>,
+    /// The beats and the tempo of all music, which follow the analysis.
+    beats: sonic::ends::Progress,
 }
 
 async fn music_analysis(_: Admin, State(pool): State<PgPool>) -> Result<Json<MusicAnalysis>> {
     let engine = load(&pool).await?;
     let default_memory_gb = sonic::room::default_gb();
+    let models = sonic::inventory().await.map_err(ApiError::unavailable)?;
+    let finder = models.iter().any(sonic::Model::finds_beats);
     Ok(Json(MusicAnalysis {
         tracks_at_once: engine.sonic_tracks,
         default_tracks_at_once: settings::default_sonic_tracks(),
         most_tracks_at_once: settings::MOST_SONIC_TRACKS,
         memory_gb: engine.sonic_memory_gb.unwrap_or(default_memory_gb),
         default_memory_gb,
-        models: sonic::inventory().await.map_err(ApiError::unavailable)?,
+        models,
         libraries: sonic::text_coverage(&pool)
+            .await
+            .map_err(ApiError::unavailable)?,
+        beats: sonic::ends::progress(&pool, finder)
             .await
             .map_err(ApiError::unavailable)?,
     }))

@@ -275,9 +275,10 @@ async fn details(
     }
 
     let data: Analysis = sqlx::query_as(
-        "SELECT p.model_version AS model, p.analyzed_ms, p.active_start_ms, p.active_end_ms,
+        concat!("SELECT p.model_version AS model, p.analyzed_ms, p.active_start_ms, p.active_end_ms,
                 p.mono_lufs, p.mono_true_peak, p.loudness_lufs, p.true_peak_dbtp,
-                coalesce(p.waveform_summary, '{}') AS waveform, p.tempo_bpm AS bpm,
+                coalesce(p.waveform_summary, '{}') AS waveform, ",
+                crate::sonic::beats::tempo!("b", "w", "p"), " AS bpm,
                 p.musical_key AS key, p.styles, p.style_scores, p.tags, p.tag_scores
          FROM entities t
          JOIN library_access g ON g.library_id = t.library_id AND g.account_id = $2
@@ -286,12 +287,14 @@ async fn details(
          JOIN library_files f ON f.id = s.file_id
          JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = t.library_id
          JOIN sonic_analysis p ON p.file_id = f.id AND p.model_version = $3
+         LEFT JOIN song_beats b ON b.file_id = f.id
+         LEFT JOIN file_tempo w ON w.file_id = f.id
          WHERE t.id = $1 AND t.kind = 'track' AND t.available
            AND p.analyzed_ms IS NOT NULL AND p.active_start_ms IS NOT NULL AND p.active_end_ms IS NOT NULL
            AND f.class = 'primary' AND f.status = 'ok'
            AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed
            AND EXISTS (SELECT FROM file_streams a WHERE a.file_id = f.id AND a.kind = 'audio')
-         ORDER BY s.part_number, f.id LIMIT 1",
+         ORDER BY s.part_number, f.id LIMIT 1"),
     )
     .bind(id)
     .bind(session.user)

@@ -513,7 +513,12 @@ pub async fn request_models(pool: &PgPool, tx: &mut Transaction<'_, Postgres>) -
     Ok(job.id())
 }
 
-pub async fn maintain(_pool: &PgPool) -> Result<()> {
+pub async fn maintain(pool: &PgPool) -> Result<()> {
+    // So that the first look at the page of Music analysis does not wait.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    if let Err(error) = super::tallies(pool).await {
+        tracing::warn!(%error, "could not count the analyzed songs");
+    }
     let mut timer = tokio::time::interval(Duration::from_secs(10));
     loop {
         timer.tick().await;
@@ -955,6 +960,9 @@ async fn process(
         }
     }
     tx.commit().await?;
+    if let Err(error) = super::ends::behind(pool, file_id, &source, &file, &input).await {
+        tracing::debug!(%file_id, error=%format!("{error:#}"), "could not read the ends of a song");
+    }
     Ok(WorkOutcome::Complete)
 }
 

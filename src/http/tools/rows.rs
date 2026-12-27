@@ -149,9 +149,9 @@ pub(super) async fn songs(
 /// How a song sounds, as far as it is known.
 #[derive(Clone, Default)]
 pub(super) struct Sound {
-    /// The tempo in the tags of the file, or the measured one. The tags go
-    /// first: of the files that have both, the measured tempo is the same for
-    /// four of ten only, and often half or two thirds of the real one.
+    /// The tempo of steady beats, else that in the tags of the file, or the one
+    /// of the music analysis. That goes last: of the files that have both, it is
+    /// as in the tags for four of ten only.
     pub(super) tempo: Option<i32>,
     /// The measured key, such as `A minor`.
     pub(super) key: Option<String>,
@@ -171,15 +171,17 @@ type Measured = (
 /// scores for a relaxed, an aggressive and a party mood. Over a large library
 /// classical music has about 10, ambient 30, trance 60 and hardcore 70.
 pub(super) async fn sounds(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uuid, Sound>> {
-    let rows: Vec<Measured> = sqlx::query_as(
-        "SELECT DISTINCT ON (s.entity_id) s.entity_id,
-             coalesce(t.bpm::int,round(p.tempo_bpm)::int),p.musical_key,p.tags,p.tag_scores
+    let rows: Vec<Measured> = sqlx::query_as(concat!(
+        "SELECT DISTINCT ON (s.entity_id) s.entity_id,round(",
+        sonic::beats::tempo!("b", "t", "p"),
+        ")::int,p.musical_key,p.tags,p.tag_scores
          FROM entity_files s JOIN library_files f ON f.id=s.file_id AND f.status='ok'
          LEFT JOIN file_tempo t ON t.file_id=s.file_id
+         LEFT JOIN song_beats b ON b.file_id=s.file_id
          LEFT JOIN sonic_analysis p ON p.file_id=s.file_id AND p.model_version=$2
          WHERE s.entity_id=ANY($1)
-         ORDER BY s.entity_id,p.tags IS NULL,t.bpm IS NULL,s.file_id",
-    )
+         ORDER BY s.entity_id,p.tags IS NULL,t.bpm IS NULL,s.file_id"
+    ))
     .bind(ids)
     .bind(sonic::VERSION)
     .fetch_all(pool)

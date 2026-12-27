@@ -84,13 +84,19 @@ pub struct Model {
     size_exact: bool,
 }
 
+impl Model {
+    /// Whether this is the beat finder, and it is here.
+    pub fn finds_beats(&self) -> bool {
+        self.installed && self.name == BEATS
+    }
+}
+
 fn purpose(name: &str) -> &'static str {
     match name {
         AUDIO => "Describes how a track sounds, for search by description",
         TEXT => "Reads search descriptions",
         TOKENIZER => "Splits search descriptions into words",
         BEATS => "Finds the beats of songs, for mixing",
-        MEL => "Prepares songs for the beat finder",
         BASE => "Finds music styles and similar tracks",
         "danceability" => "Scores how danceable a track is",
         "voice_instrumental" => "Tells vocal tracks from instrumentals",
@@ -131,12 +137,20 @@ fn installed(dir: &Path, name: &str) -> Option<u64> {
 fn list(dir: &Path) -> Vec<Model> {
     manifest()
         .into_keys()
+        // One part of the beat finder, which is counted with the other.
+        .filter(|name| name != MEL)
         .map(|name| {
-            let found = installed(dir, &name);
+            let files: &[&str] = if name == BEATS {
+                &[BEATS, MEL]
+            } else {
+                &[&name]
+            };
+            let found: Option<u64> = files.iter().map(|name| installed(dir, name)).sum();
+            let download: usize = files.iter().map(|name| source(name).1).sum();
             Model {
                 purpose: purpose(&name),
                 installed: found.is_some(),
-                size_bytes: found.unwrap_or(source(&name).1 as u64),
+                size_bytes: found.unwrap_or(download as u64),
                 size_exact: found.is_some() || name.contains('/'),
                 name,
             }
@@ -210,13 +224,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(path(dir.path(), BASE), b"not the model").unwrap();
         let found = list(dir.path());
-        assert_eq!(found.len(), manifest().len());
+        // The beat finder is two files and one model.
+        assert_eq!(found.len(), manifest().len() - 1);
         assert!(found.iter().all(|model| !model.installed));
         assert!(
             found
                 .iter()
                 .all(|model| model.purpose != "Scores a track feature")
         );
+        let beats = found.iter().find(|model| model.name == BEATS).unwrap();
+        assert_eq!(beats.size_bytes, 10_555_592 + 270_742);
         let text = found.iter().find(|model| model.name == TEXT).unwrap();
         assert_eq!((text.size_bytes, text.size_exact), (124_377_570, true));
     }

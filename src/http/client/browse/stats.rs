@@ -297,8 +297,12 @@ const SOUNDS: &str = concat!(
         FROM plays GROUP BY 1,2,3
      ), sounds AS MATERIALIZED (
         SELECT p.played_ms,s.* FROM one p CROSS JOIN LATERAL (
-            SELECT a.tempo_bpm,a.styles,a.style_scores,a.tags,a.tag_scores FROM entity_files link
-            JOIN sonic_analysis a ON a.file_id=link.file_id WHERE link.entity_id=p.entity_id
+            SELECT ",
+    crate::sonic::beats::tempo!("b", "w", "a"),
+    " AS tempo_bpm,a.styles,a.style_scores,a.tags,a.tag_scores FROM entity_files link
+            JOIN sonic_analysis a ON a.file_id=link.file_id
+            LEFT JOIN song_beats b ON b.file_id=a.file_id
+            LEFT JOIN file_tempo w ON w.file_id=a.file_id WHERE link.entity_id=p.entity_id
             ORDER BY a.file_id LIMIT 1) s
         WHERE p.kind='track'
      ), found AS (

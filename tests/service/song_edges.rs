@@ -113,6 +113,18 @@ async fn two_minutes_of_a_song_show_its_ends() {
         }
     };
     forget().await;
+    // Who pauses the analysis wants no songs read, and sees that on its page.
+    let beats = async || api.get("/v1/admin/music-analysis").await["beats"].clone();
+    let page = beats().await;
+    assert_eq!((&page["tracks"], &page["measured"]), (&json!(3), &json!(0)));
+    // Without the model there is nothing to wait for.
+    assert_eq!(
+        (&page["state"], &page["per_hour"]),
+        (&json!("off"), &json!(null))
+    );
+    let path = "/v1/admin/queues/sonic";
+    api.request(Method::PUT, path, Some(&json!({"paused": false})), 204)
+        .await;
     service.cli(&["cron", "run", "song_edges"]).await;
     let light = eventually("the light pass", async || {
         let rows = stored(&db).await;
@@ -251,6 +263,10 @@ async fn real_beats_of_a_song() {
     ] {
         sqlx::query(wish).execute(&db).await.unwrap();
     }
+    // The pause of the analysis would hold the search for beats as well.
+    let path = "/v1/admin/queues/sonic";
+    api.request(Method::PUT, path, Some(&json!({"paused": false})), 204)
+        .await;
     service.cli(&["cron", "run", "song_edges"]).await;
     let rows: Vec<(String, f32, f64, f64, i32, i32, i32)> =
         eventually("the beats of all songs", async || {
@@ -275,6 +291,12 @@ async fn real_beats_of_a_song() {
         }
         assert!(row.4 < 1000 && row.5 > 168_000 && row.6 > 30, "{rows:?}");
     }
+    let page = api.get("/v1/admin/music-analysis").await["beats"].clone();
+    for name in ["tracks", "measured", "steady"] {
+        assert_eq!(page[name], 3, "{page}");
+    }
+    assert_eq!(page["state"], "done");
+    assert!(page["per_hour"].as_i64().unwrap() >= 3, "{page}");
     worker.stop().await;
     server.stop().await;
 }

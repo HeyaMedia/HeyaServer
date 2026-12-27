@@ -5,6 +5,18 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- Music analysis shows how far the beats and the tempo of your songs are: how many have them, how many are left and the pace. The two files of the model that finds beats are one entry in its list.
+- A program such as HeyArr can read a whole library, page by page, with `GET /v1/admin/inventory`.
+
+### Changed
+
+- A new song gets its beats and its tempo right behind its analysis when no other song waits. Before, it waited for the next hourly run.
+- The page of Music analysis opens at once in a large library. Its counts can be a minute old there.
+- Pausing Music analysis also pauses the search for beats in older songs.
+- The tempo of a song comes from its beats where they are steady, then from its tags, and last from the music analysis. This holds for the song information, the filters and lists by tempo, the statistics and Ask Heya.
+
 ## 0.1.25 (2026-12-27)
 
 Versions 0.1.22 to 0.1.24 were not published. Their changes are here.

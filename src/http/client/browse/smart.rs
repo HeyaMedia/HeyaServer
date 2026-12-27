@@ -100,7 +100,8 @@ enum SmartField {
     /// The analyzed mood in `text`: relaxed, happy, sad, aggressive, party,
     /// acoustic, electronic or instrumental.
     Mood,
-    /// The tempo in the file's tags, in BPM between `from` and `to`.
+    /// The tempo in BPM, between `from` and `to`: that of steady beats, or of the
+    /// file's tags.
     Tempo,
     /// The fields from here are for movies and series. A keyword in `text`.
     Keyword,

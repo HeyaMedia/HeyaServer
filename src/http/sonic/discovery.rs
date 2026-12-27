@@ -217,6 +217,8 @@ async fn scores(
          JOIN library_files f ON f.id = s.file_id
          JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = t.library_id
          JOIN sonic_analysis p ON p.file_id = f.id AND p.model_version = $2
+         LEFT JOIN song_beats b ON b.file_id = p.file_id
+         LEFT JOIN file_tempo w ON w.file_id = p.file_id
          CROSS JOIN LATERAL (
              SELECT max(score) AS score
              FROM unnest(p.styles, p.style_scores) AS label(name, score)
@@ -237,8 +239,8 @@ async fn scores(
            AND t.id NOT IN ", marked!("disliked"), "
            AND (cardinality($3) = 0 OR style.score IS NOT NULL)
            AND mood.hits = cardinality($4)
-           AND ($5::real IS NULL OR p.tempo_bpm >= $5)
-           AND ($6::real IS NULL OR p.tempo_bpm <= $6)
+           AND ($5::real IS NULL OR ", sonic::beats::tempo!("b", "w", "p"), " >= $5)
+           AND ($6::real IS NULL OR ", sonic::beats::tempo!("b", "w", "p"), " <= $6)
            AND ($7::text IS NULL OR lower(p.musical_key) = $7
                 OR split_part(lower(p.musical_key), ' ', 2) = $7)
            AND (NOT $8::boolean OR mood.voice < 0.5)
