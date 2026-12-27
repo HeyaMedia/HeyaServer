@@ -33,7 +33,7 @@ pub(super) struct Follower {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Edges {
     length_ms: i32,
-    sound_ms: Option<(i32, i32)>,
+    pub(crate) sound_ms: Option<(i32, i32)>,
     fade_in_end_ms: Option<i32>,
     fade_out_start_ms: Option<i32>,
     opening: Vec<u8>,

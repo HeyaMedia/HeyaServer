@@ -19,14 +19,21 @@ pub(super) struct Signature {
     pub(super) tail_ms: i64,
 }
 
-async fn window(input: &MediaInput, start: i64, len: i64) -> Result<Vec<i32>> {
+/// The sound of one part of an episode. A broken packet fails it. The second
+/// reading, `damaged`, takes what decodes, with silence for the rest, so that
+/// what follows keeps its place.
+async fn window(input: &MediaInput, start: i64, len: i64, damaged: bool) -> Result<Vec<i32>> {
     let mut ffmpeg = crate::background::tool("ffmpeg");
+    if damaged {
+        ffmpeg.args(["-max_error_rate", "1"]);
+    } else {
+        ffmpeg.arg("-xerror");
+    }
     ffmpeg
         .args([
             "-nostdin",
             "-v",
             "error",
-            "-xerror",
             "-protocol_whitelist",
             input.protocols(),
             "-format_whitelist",
@@ -36,6 +43,11 @@ async fn window(input: &MediaInput, start: i64, len: i64) -> Result<Vec<i32>> {
             "-i",
         ])
         .arg(input)
+        .args(if damaged {
+            &["-af", "aresample=async=1:first_pts=0"][..]
+        } else {
+            &[]
+        })
         .args([
             "-map",
             "0:a:0",
@@ -52,6 +64,9 @@ async fn window(input: &MediaInput, start: i64, len: i64) -> Result<Vec<i32>> {
             "pipe:1",
         ]);
     let bytes = decode(ffmpeg, input.as_ref()).await?;
+    if damaged && bytes.len() < 22050 {
+        return Ok(Vec::new());
+    }
     ensure!(bytes.len() >= 22050, "missing audio");
     crate::background::compute(move || {
         let config = Configuration::preset_test2();
@@ -127,15 +142,24 @@ pub(super) async fn signature(pool: &PgPool, episode: &Episode) -> Result<(Signa
     }
 
     let input = file.input().await?;
-    let windows = async {
-        anyhow::Ok((
-            window(&input, 0, (duration / 4).min(600_000)).await?,
-            window(&input, tail_ms, duration - tail_ms).await?,
-        ))
+    let mut parts = [
+        (0, (duration / 4).min(600_000)),
+        (tail_ms, duration - tail_ms),
+    ]
+    .map(|(start, len)| (start, len, Vec::new()));
+    for (start, len, points) in &mut parts {
+        let mut read = window(&input, *start, *len, false).await;
+        // Storage that went away is no damage.
+        input.reached()?;
+        if let Err(error) = read {
+            tracing::debug!(file_id=%episode.id, %error, "read damaged episode audio as far as it decodes");
+            read = window(&input, *start, *len, true).await;
+            input.reached()?;
+        }
+        *points = read?;
     }
-    .await;
-    input.reached()?;
-    let (opening, ending) = windows?;
+    let [(.., opening), (.., ending)] = parts;
+    ensure!(!opening.is_empty() || !ending.is_empty(), "missing audio");
     ensure!(
         volume.checked(path, &episode.content_stamp).await?.target() == file.target(),
         "source changed"

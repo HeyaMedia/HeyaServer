@@ -560,3 +560,34 @@ async fn a_file_in_memory_is_read_without_the_share() {
     let other = file.input().await.unwrap();
     assert!(other.hold().await.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs FFmpeg"]
+async fn the_ends_of_a_song_are_read_from_a_share() {
+    let folder = tempfile::tempdir().unwrap();
+    // The first two are read whole at once, the last one by its two ends.
+    for (name, seconds) in [("a.mp3", 40), ("short.m4a", 136), ("long.m4a", 180)] {
+        let mut ffmpeg = std::process::Command::new("ffmpeg");
+        ffmpeg.args(["-v", "error", "-f", "lavfi", "-i"]);
+        ffmpeg.arg(format!("sine=frequency=440:duration={seconds},volume=4"));
+        let path = folder.path().join(name);
+        assert!(ffmpeg.arg(&path).status().unwrap().success());
+        let server = Server::new(folder.path());
+        let volume = super::super::Volume::Remote(server.clone());
+        let stamp = server.row(name).content_stamp;
+        let file = volume.checked(Path::new(name), &stamp).await.unwrap();
+        let input = file.input().await.unwrap();
+        let container = if name == "a.mp3" {
+            "mp3"
+        } else {
+            "mov,mp4,m4a"
+        };
+        let found = crate::sonic::ends::read(&input, Some(seconds * 1000), Some(container));
+        let found = found.await.unwrap().expect("the edges of the song");
+        let (_, end) = found.sound_ms.unwrap();
+        assert!(
+            (i64::from(end) - seconds * 1000).abs() < 300,
+            "{name} {end}"
+        );
+    }
+}

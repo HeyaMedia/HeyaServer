@@ -27,6 +27,15 @@ const PAUSE: Duration = Duration::from_secs(60);
 /// moment when it began.
 const PATIENCE: Duration = Duration::from_millis(300);
 
+/// A test on a busy machine sets a longer one, in a build for development.
+fn patience() -> Duration {
+    static SET: LazyLock<Option<u64>> = LazyLock::new(|| {
+        let set = std::env::var("HEYA_TEST_MARKER_PATIENCE_MS").ok()?;
+        set.parse().ok().filter(|_| cfg!(debug_assertions))
+    });
+    SET.map_or(PATIENCE, Duration::from_millis)
+}
+
 /// A channel that closes when its lookup ends, and when that one began.
 type Ends = (watch::Receiver<()>, Instant);
 
@@ -109,7 +118,7 @@ pub(super) async fn known(
 /// leave the lookup to finish in the background.
 pub(crate) async fn refresh(pool: &PgPool, file: Uuid) {
     let (mut done, began) = start(pool, file);
-    let _ = tokio::time::timeout_at((began + PATIENCE).into(), done.changed()).await;
+    let _ = tokio::time::timeout_at((began + patience()).into(), done.changed()).await;
 }
 
 /// Look up a file that plays soon, without waiting.

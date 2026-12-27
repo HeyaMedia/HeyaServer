@@ -14,6 +14,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - The radio host performs live: it laughs, whispers and holds back. A second step writes how an actor would play the words. A break costs about 2 cents in place of 3. Servers with the old voice `marin` or the old model `gpt-audio-1.5` move to the new ones. Somebody who chose one of the two on purpose has to choose it again. Every other choice stays.
 
+### Fixed
+
+- A season gets its intros and credits also when the sound of one episode is damaged. The episode is read as far as it decodes. Before, it failed the whole season.
+
 ## 0.1.16 (2026-12-27)
 
 ### Added

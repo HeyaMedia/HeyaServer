@@ -4,7 +4,10 @@
 use super::{edges, mix};
 use crate::{
     background,
-    library::{inventory::Source, volume::Purpose},
+    library::{
+        inventory::Source,
+        volume::{MediaInput, Purpose},
+    },
 };
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream};
@@ -63,7 +66,7 @@ pub(crate) async fn run(pool: &PgPool) -> Result<i64> {
                 match measure(pool, file, &stamp).await {
                     Ok(saved) => saved,
                     Err(error) => {
-                        tracing::debug!(%file, %error, "could not read the ends of a song");
+                        tracing::debug!(%file, error=%format!("{error:#}"), "could not read the ends of a song");
                         false
                     }
                 }
@@ -122,7 +125,7 @@ pub(crate) fn soon(pool: &PgPool, file: Uuid, stamp: &str) {
     tokio::spawn(background::job(async move {
         let _slot = SLOTS.acquire().await;
         if let Err(error) = measure(&pool, file, &stamp).await {
-            tracing::debug!(%file, %error, "could not read the ends of a song");
+            tracing::debug!(%file, error=%format!("{error:#}"), "could not read the ends of a song");
         }
         NOW.lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -154,29 +157,9 @@ async fn measure(pool: &PgPool, id: Uuid, stamp: &str) -> Result<bool> {
     };
     let file = source.checked(pool, Purpose::Playback).await?;
     let input = file.input().await?;
-    // The end by itself, where a jump into the file is exact. In an MP3 it is
-    // a guess, and reading one whole takes little.
-    let exact = container.is_some_and(|name| {
-        ["flac", "mp4", "ogg", "wav"]
-            .iter()
-            .any(|kind| name.split(',').any(|n| n == *kind))
-    });
-    let from = (length.unwrap_or_default() - TAIL_MS) / 100 * 100;
-    let mut found = None;
-    if exact && from > i64::from(HEAD) * 1000 {
-        let from = i32::try_from(from)?;
-        if let Some(first) = mix::follow(&input, 0, Some(HEAD)).await
-            && let Some(last) = mix::follow(&input, from, None).await
-        {
-            found = first.joined(last, from);
-        }
-    }
-    if found.is_none() {
-        input.whole()?;
-        found = mix::follow(&input, 0, None).await;
-    }
-    input.whole()?;
-    let found = found.context("the song does not decode")?;
+    let found = read(&input, length, container.as_deref())
+        .await?
+        .context("the song does not decode")?;
     let current = source.checked(pool, Purpose::Playback).await?;
     ensure!(current.target() == file.target(), "source changed");
     let mut tx = pool.begin().await?;
@@ -193,4 +176,35 @@ async fn measure(pool: &PgPool, id: Uuid, stamp: &str) -> Result<bool> {
     found.save(&mut tx, id).await?;
     tx.commit().await?;
     Ok(true)
+}
+
+pub(crate) async fn read(
+    input: &MediaInput,
+    length: Option<i64>,
+    container: Option<&str>,
+) -> Result<Option<edges::Edges>> {
+    // The end by itself, where a jump into the file is exact. In an MP3 it is
+    // a guess, and reading one whole takes little.
+    let exact = container.is_some_and(|name| {
+        ["flac", "mp4", "ogg", "wav"]
+            .iter()
+            .any(|kind| name.split(',').any(|n| n == *kind))
+    });
+    let from = (length.unwrap_or_default() - TAIL_MS) / 100 * 100;
+    let mut found = None;
+    if exact && from > i64::from(HEAD) * 1000 {
+        let from = i32::try_from(from)?;
+        if let Some(first) = mix::follow(input, 0, Some(HEAD)).await
+            && let Some(last) = mix::follow(input, from, None).await
+        {
+            found = first.joined(last, from);
+        }
+        // Before anything is read, a share always says no.
+        input.whole()?;
+    }
+    if found.is_none() {
+        found = mix::follow(input, 0, None).await;
+    }
+    input.whole()?;
+    Ok(found)
 }
