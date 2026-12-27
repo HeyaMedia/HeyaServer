@@ -404,7 +404,8 @@ async fn an_own_certificate_turns_on_https_at_the_same_port() {
     let wrong = json!({"chain":chain,"key":other.signing_key.serialize_pem()});
     let problem = owner.request(Method::PUT, FILES, Some(&wrong), 400).await;
     assert_eq!(problem["code"], "key_mismatch");
-    let files = json!({"chain":chain,"key":key});
+    // Some tools write the key and the certificate into one file.
+    let files = json!({"chain":format!("{key}{chain}"),"key":key});
     let set = owner.request(Method::PUT, FILES, Some(&files), 200).await;
     assert_eq!(set["certificate"]["names"], json!(["heya.test"]));
     assert!(!set.to_string().contains("PRIVATE"));
@@ -421,11 +422,11 @@ async fn an_own_certificate_turns_on_https_at_the_same_port() {
     let (port, told) = secure(server.url("/")).await.unwrap();
     assert_eq!(told, format!("https://heya.test:{port}"));
     assert_eq!(owner.get(FILES).await, set);
-    let sealed: String = sqlx::query_scalar("SELECT sealed_key FROM server_certificates")
+    let stored: String = sqlx::query_scalar("SELECT chain||sealed_key FROM server_certificates")
         .fetch_one(&db)
         .await
         .unwrap();
-    assert!(!sealed.contains("PRIVATE"));
+    assert!(!stored.contains("PRIVATE"));
 
     drop(server);
     let server = service.start("serve").await;

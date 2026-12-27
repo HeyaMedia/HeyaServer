@@ -66,7 +66,7 @@ async fn change(
         return Err(wrong("certificate_expired"));
     }
     let mut tx = pool.begin().await?;
-    certificate::store(&mut tx, "own", &input.chain, input.key.expose())
+    certificate::store(&mut tx, "own", &pair, input.key.expose())
         .await
         .map_err(ApiError::unavailable)?;
     audit(&mut tx, &actor, "certificate.changed", "network").await?;

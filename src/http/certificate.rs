@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine, prelude::BASE64_STANDARD};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -37,6 +38,24 @@ pub(super) struct Pair {
     pub(super) about: Certificate,
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
+}
+
+impl Pair {
+    /// The certificates alone as PEM text. A file can hold its key as well,
+    /// which must not be stored open.
+    fn chain_text(&self) -> String {
+        let mut text = String::new();
+        for certificate in &self.chain {
+            text.push_str("-----BEGIN CERTIFICATE-----\n");
+            let code = BASE64_STANDARD.encode(certificate);
+            for line in code.as_bytes().chunks(64) {
+                text.extend(line.iter().map(|&byte| char::from(byte)));
+                text.push('\n');
+            }
+            text.push_str("-----END CERTIFICATE-----\n");
+        }
+        text
+    }
 }
 
 /// Read a pair of PEM files. The error is the code of the problem.
@@ -88,7 +107,7 @@ pub(super) fn read(chain: &str, key: &str) -> Result<Pair, &'static str> {
 pub(super) async fn store(
     conn: &mut PgConnection,
     source: &str,
-    chain: &str,
+    pair: &Pair,
     key: &str,
 ) -> anyhow::Result<()> {
     let sealed = secret::seal(SCOPE, key.as_bytes(), WHAT)?;
@@ -98,7 +117,7 @@ pub(super) async fn store(
          SET chain=excluded.chain,sealed_key=excluded.sealed_key,changed_at=now()",
     )
     .bind(source)
-    .bind(chain)
+    .bind(pair.chain_text())
     .bind(sealed)
     .execute(conn)
     .await?;
@@ -190,6 +209,14 @@ mod tests {
             ["heya.example.com", "*.example.com", "192.168.1.5"]
         );
         assert!(pair.about.from < pair.about.until);
+        // One file with the key and the certificate gives away no key.
+        let both = read(&format!("{key}{chain}"), &key).ok().unwrap();
+        assert_eq!(both.chain_text(), pair.chain_text());
+        assert_eq!(both.chain_text().matches("-----BEGIN").count(), 1);
+        assert_eq!(
+            read(&both.chain_text(), &key).ok().unwrap().about,
+            pair.about
+        );
         let (_, other) = made(&["heya.example.com"]);
         let code = |chain: &str, key: &str| read(chain, key).err();
         assert_eq!(code(&chain, &other), Some("key_mismatch"));
