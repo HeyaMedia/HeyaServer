@@ -103,6 +103,13 @@ Trust only addresses that a client cannot use itself. Whoever sends from one can
 - The server does not renew this certificate. Send the new files before `until`.
 - The key is stored encrypted with the key in `HEYA_DATA_DIR`. `problem` is `key_lost` when that one is missing.
 
+`PUT /network/domain` gets the certificate from Let's Encrypt instead, and renews it.
+
+- Port 443 of the name must lead to the port of this server.
+- The order runs in the background. `ready` or `problem` tells how it went, and `detail` has the words of Let's Encrypt.
+- After a failure the server tries again after 15 minutes, one hour, six hours, and then once a day.
+- Your own certificate goes before this one.
+
 ### Restart
 
 `POST /v1/admin/restart` stops running work and starts the serving process again with the same arguments. It returns HTTP `202` before the process stops.

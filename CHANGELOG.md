@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- The server gets a certificate from Let's Encrypt for your own domain, and renews it. Set it under `/v1/admin/network/domain`; port 443 of the name must lead to the server.
 - A song or album whose title is Japanese, Korean or in another script is found by its other names, such as `heavy rotation` for ヘビーローテーション, and how kana and Hangul sound. `known_as` holds the name to show below the title, where a source gives one. After the update, the names of the whole library come in the background.
 - A film or episode that is paused for longer than an administrator allows can end by itself, and the app says why. Off unless you set it. Music never ends this way.
 - An administrator can limit players outside the home networks: how many of an account play at once, and the best quality of video and music. The limits are for the server, and an account can have its own. At home nothing changes. `/v1/admin/stream-limits`

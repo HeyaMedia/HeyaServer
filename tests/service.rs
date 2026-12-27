@@ -2,6 +2,8 @@
 
 #[path = "service/accounts.rs"]
 mod accounts;
+#[path = "service/acme.rs"]
+mod acme;
 #[path = "service/acoustic.rs"]
 mod acoustic;
 #[path = "service/admin.rs"]

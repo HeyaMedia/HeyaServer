@@ -29,14 +29,20 @@ pub(super) struct Certificate {
     /// `*.example.com`.
     names: Vec<String>,
     issuer: String,
-    from: crate::Timestamp,
+    pub(super) from: crate::Timestamp,
     pub(super) until: crate::Timestamp,
+}
+
+impl Certificate {
+    pub(super) fn covers(&self, name: &str) -> bool {
+        self.names.iter().any(|own| own == name)
+    }
 }
 
 /// A chain and its key that fit each other.
 pub(super) struct Pair {
     pub(super) about: Certificate,
-    chain: Vec<CertificateDer<'static>>,
+    pub(super) chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 }
 
@@ -129,6 +135,15 @@ pub(super) async fn stored(pool: &PgPool) -> sqlx::Result<Option<Result<Pair, &'
     Ok(row(pool)
         .await?
         .map(|(chain, sealed)| open(&chain, &sealed)))
+}
+
+/// The certificate that Let's Encrypt gave, unless it cannot be read.
+pub(super) async fn from_authority(pool: &PgPool) -> sqlx::Result<Option<Pair>> {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT chain,sealed_key FROM server_certificates WHERE source='acme'")
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.and_then(|(chain, sealed)| open(&chain, &sealed).ok()))
 }
 
 /// An administrator's own certificate goes before any other.

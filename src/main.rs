@@ -196,6 +196,7 @@ async fn run(
         jobs::settings::follow(pool);
         http::follow_networks(pool).await?;
         http::follow_certificate(pool).await?;
+        http::follow_domain(pool);
         http::listening(socket.local_addr()?);
         tokio::spawn(http::measure_folders());
         tokio::spawn(http::read_schedules(pool.clone()));
@@ -243,10 +244,11 @@ async fn run(
             tracing::info!("offline: no requests leave this computer");
         }
         tracing::info!(address = %socket.local_addr()?, version = VERSION, "serving {TITLE}");
+        let door = http::Door::open(socket, pool.clone())?;
         tasks.spawn(async move {
             let app = app.layer(axum::middleware::from_fn(http::introduce));
             axum::serve(
-                http::Door::open(socket)?,
+                door,
                 app.into_make_service_with_connect_info::<http::Visitor>(),
             )
             .with_graceful_shutdown(done)

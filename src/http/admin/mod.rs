@@ -8,6 +8,7 @@ mod certificate;
 mod clean_up;
 mod dashboard;
 mod database;
+mod domain;
 mod engine;
 mod folders;
 mod history;
@@ -192,6 +193,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminServerAddresses"
             | "adminCertificate"
             | "adminRemoveCertificate"
+            | "adminDomain"
+            | "adminRemoveDomain"
     ) {
         op = errors::<400>(
             op,
@@ -203,6 +206,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
                 &["invalid_input", "admin_limit"]
             } else if id == "adminSetNetwork" {
                 &["invalid_input", "invalid_network", "too_many"]
+            } else if id == "adminSetDomain" {
+                &["invalid_input", "invalid_domain", "terms_not_agreed"]
             } else if id == "adminSetCertificate" {
                 &[
                     "invalid_input",
@@ -356,6 +361,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(network::routes())
         .merge(addresses::routes())
         .merge(certificate::routes())
+        .merge(domain::routes())
         .merge(secure::routes())
         .merge(router::routes())
         .merge(system::routes())

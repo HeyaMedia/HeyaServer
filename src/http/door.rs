@@ -20,14 +20,17 @@ use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer},
 };
+use sqlx::PgPool;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{Semaphore, mpsc},
     task::JoinHandle,
     time::timeout,
 };
-use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use tokio_rustls::{LazyConfigAcceptor, server::TlsStream};
+
+use super::acme;
 
 /// The first byte of a TLS handshake.
 const HANDSHAKE: u8 = 0x16;
@@ -104,10 +107,10 @@ pub(crate) struct Door {
 }
 
 impl Door {
-    pub(crate) fn open(socket: TcpListener) -> io::Result<Self> {
+    pub(crate) fn open(socket: TcpListener, pool: PgPool) -> io::Result<Self> {
         let address = socket.local_addr()?;
         let (send, ready) = mpsc::channel(64);
-        let accepting = tokio::spawn(accept(socket, send));
+        let accepting = tokio::spawn(accept(socket, send, pool));
         Ok(Self {
             address,
             ready,
@@ -140,7 +143,7 @@ impl Listener for Door {
     }
 }
 
-async fn accept(mut socket: TcpListener, ready: mpsc::Sender<(Stream, Visitor)>) {
+async fn accept(mut socket: TcpListener, ready: mpsc::Sender<(Stream, Visitor)>, pool: PgPool) {
     let places = Arc::new(Semaphore::new(WAITING));
     loop {
         // Waits and goes on when the computer has no more files to open.
@@ -155,9 +158,9 @@ async fn accept(mut socket: TcpListener, ready: mpsc::Sender<(Stream, Visitor)>)
         let Ok(place) = places.clone().try_acquire_owned() else {
             continue;
         };
-        let ready = ready.clone();
+        let (ready, pool) = (ready.clone(), pool.clone());
         tokio::spawn(async move {
-            let greeted = greet(stream).await;
+            let greeted = greet(stream, &pool).await;
             drop(place);
             if let Some(stream) = greeted {
                 let tls = matches!(stream, Stream::Tls(_));
@@ -168,7 +171,7 @@ async fn accept(mut socket: TcpListener, ready: mpsc::Sender<(Stream, Visitor)>)
 }
 
 /// Look at the first byte, and make the handshake if it asks for one.
-async fn greet(stream: TcpStream) -> Option<Stream> {
+async fn greet(stream: TcpStream, pool: &PgPool) -> Option<Stream> {
     let mut first = [0];
     let read = timeout(FIRST_BYTE, stream.peek(&mut first)).await.ok()?;
     if read.ok()? == 0 {
@@ -177,17 +180,34 @@ async fn greet(stream: TcpStream) -> Option<Stream> {
     if first[0] != HANDSHAKE {
         return Some(Stream::Plain(stream));
     }
-    let config = CONFIG
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()?;
-    match timeout(TLS, TlsAcceptor::from(config).accept(stream)).await {
-        Ok(Ok(stream)) => Some(Stream::Tls(Box::new(stream))),
+    match timeout(TLS, handshake(stream, pool)).await {
+        Ok(Ok(stream)) => stream.map(|stream| Stream::Tls(Box::new(stream))),
         Ok(Err(error)) => {
             tracing::debug!(%error, "no TLS connection");
             None
         }
         Err(_) => None,
+    }
+}
+
+/// Nothing when there is no certificate for this client. A check of the
+/// certificate authority gets its answer in the handshake, and ends there.
+async fn handshake(stream: TcpStream, pool: &PgPool) -> io::Result<Option<TlsStream<TcpStream>>> {
+    let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream).await?;
+    if let Some(proof) = acme::answer(pool, &start.client_hello()).await {
+        if let Some(proof) = proof {
+            let mut stream = start.into_stream(Arc::new(proof)).await?;
+            stream.shutdown().await?;
+        }
+        return Ok(None);
+    }
+    let config = CONFIG
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    match config {
+        Some(config) => start.into_stream(config).await.map(Some),
+        None => Ok(None),
     }
 }
 
@@ -253,7 +273,7 @@ impl AsyncWrite for Stream {
 #[cfg(test)]
 mod tests {
     use axum::{Router, middleware, routing::get};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
 
     use super::*;
 
@@ -275,7 +295,7 @@ mod tests {
         let app = Router::new()
             .route("/", get(seen))
             .layer(middleware::from_fn(introduce));
-        let door = Door::open(socket).unwrap();
+        let door = Door::open(socket, PgPool::connect_lazy("postgres://nowhere").unwrap()).unwrap();
         tokio::spawn(async move {
             let app = app.into_make_service_with_connect_info::<Visitor>();
             axum::serve(door, app).await.unwrap();
