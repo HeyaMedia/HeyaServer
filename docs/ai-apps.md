@@ -7,7 +7,7 @@ Heya sends nothing to an AI company by itself. The AI app asks Heya, and the ans
 
 ## Connect an app
 
-1. As an administrator, open **Settings › AI › Apps** and turn on **Let AI apps use this server**.
+1. As an administrator, open **Settings** → **AI** → **Apps** and turn on **Let AI apps use this server**.
 2. On the same page, press **Connect** and enter a name. Choose **Read only** if the app must not change anything.
 3. Press **Create token** and copy what Heya shows. It shows the token once.
 4. In the AI app, add an MCP server with the address of your Heya server and `/mcp`, such as `https://media.example/mcp`.

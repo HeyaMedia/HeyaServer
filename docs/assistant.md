@@ -1,6 +1,20 @@
-# Assistant
+# Assistant and radio host
 
-Heya can answer questions about the library of an account with an AI provider. An administrator turns it on, see [AI provider](admin.md#ai-provider).
+Heya can use an AI provider to answer questions about your library, suggest titles, tell what happened in a show, paint covers and present a radio show. Every feature is off until an administrator sets up an [AI provider](admin.md#ai-provider) and allows it for an account. The provider costs money.
+
+This page explains each feature, what the provider gets, and the routes for client developers.
+
+## Contents
+
+- [Ask a question](#ask-a-question)
+- [Find a film or show from a description](#find-a-film-or-show-from-a-description)
+- [Choose what to watch tonight](#choose-what-to-watch-tonight)
+- [What happened so far in a show](#what-happened-so-far-in-a-show)
+- [Paint a cover for a playlist](#paint-a-cover-for-a-playlist)
+- [The radio host](#the-radio-host)
+
+## Before you start
+
 `GET /v1/account/ai` says whether the account can use it: `state` is `ready`, and `tasks` lists what the server can be asked for.
 
 What the provider gets is the question, and what the tools below return for it. Statistics, and what the account watched or played, are sent only with `may_use_history`.
@@ -13,7 +27,7 @@ What the provider gets is the question, and what the tools below return for it. 
 | `GET /v1/assistant/answers/{id}` | Returns the parts so far |
 | `DELETE /v1/assistant/answers/{id}` | Stops the answer. Returns HTTP 204. No further request is made, and the one under way still costs money |
 
-The answer comes over the [event socket](subtitles-and-events.md#websocket-events) of the session that asked, in messages of the type `assistant`:
+The answer comes over the [event socket](events.md#websocket-events) of the session that asked, in messages of the type `assistant`:
 
 ```json
 {"type":"assistant","answer_id":"…","conversation_id":"…","number":2,"part":{"kind":"text","text":"Here are"}}
@@ -158,4 +172,5 @@ The weather comes from [Open-Meteo](https://open-meteo.com/), under [CC BY 4.0](
 
 ## Source
 
-`src/http/ai/`, and the tools in `src/http/tools/`.
+- [AI features](../src/http/ai/)
+- [Tools of the assistant](../src/http/tools/)

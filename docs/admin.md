@@ -50,7 +50,7 @@ An administrator has every permission.
 | `may_edit_metadata` | Off | Correct details and pictures of titles in the libraries of the account |
 | `may_see_activity` | Off | See what plays now from those libraries, and find titles that nobody has started |
 | `may_translate` | On | Have lyrics [translated](client.md#translated-lyrics) |
-| `may_fetch_subtitles` | On | Download [subtitles](subtitles-and-events.md#subtitle-lookup) |
+| `may_fetch_subtitles` | On | Download [subtitles](subtitles.md#subtitle-lookup) |
 | `may_share_playing` | On without an age limit | Show others outside this server what it plays, such as in Discord. The server has no connection to Discord. The client follows this setting. |
 | `may_use_ai` | Off | Use the features that ask an [AI provider](#ai-provider), which cost money |
 | `may_use_mcp` | On | Let [AI apps](ai-apps.md) use the server as this account |

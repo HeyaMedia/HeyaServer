@@ -1,6 +1,8 @@
-# Rooms
+# Rooms: watch and listen together
 
-A room lets accounts of one server play the same titles at the same time. The app calls it a party. The routes start with `/v1/rooms`.
+A room lets several accounts of one server play the same titles at the same time. The client calls it a party. This page explains how a room behaves and lists its routes.
+
+To start one, open the party button in the client and invite people, or send them the link. A room holds up to 16 people and 500 titles.
 
 ## Time
 
@@ -31,7 +33,24 @@ Everybody in a room may control what plays, change the queue and invite others. 
 
 A room does not exist for an account that is not in it, administrators included. Messages are deleted with the room.
 
-## Code
+## Routes
+
+All routes start with `/v1`. The state of a room also arrives as [events](events.md#websocket-events).
+
+| Request | Purpose |
+| --- | --- |
+| `GET /time` | The clock of the server |
+| `POST /rooms`, `GET /rooms/current`, `DELETE /rooms/{id}` | Start, read or end a room |
+| `POST /rooms/join`, `/rooms/{id}/join`, `/rooms/{id}/decline`, `/rooms/{id}/leave` | Join with a link, answer an invitation, or leave |
+| `POST /rooms/{id}/play`, `/pause`, `/seek`, `/select`, `/continue` | Control what plays |
+| `GET`, `POST /rooms/{id}/items` and `PUT`, `DELETE /rooms/{id}/items/{entry}` | Read and change the queue |
+| `GET /rooms/{id}/people`, `POST /rooms/{id}/members`, `DELETE /rooms/{id}/members/{account}` | Find, invite and remove people |
+| `POST /rooms/{id}/link` | Make a link |
+| `GET`, `POST /rooms/{id}/messages` | Read and write messages |
+| `PUT /rooms/{id}/output` | Report what this device can play |
+| `GET`, `PUT /account/rooms` | Whether others may invite this account |
+
+## Source
 
 All parts are in `src/http/rooms/`.
 

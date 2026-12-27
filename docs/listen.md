@@ -1,6 +1,6 @@
 # Radio and podcasts
 
-Heya stores radio stations, podcast subscriptions, and episode progress for each signed-in account. Library scans do not manage these sources.
+Heya plays internet radio and podcasts beside your own media. Each account has its own stations, subscriptions and episode progress. This reference is for client developers.
 
 ## Contract
 
@@ -64,7 +64,7 @@ The now-playing route reads the stream's ICY metadata up to the first title and 
 The answer is `null` for a stream without titles, such as HLS. The server keeps it for ten seconds for each address.
 Ask again after about 20 seconds.
 When a listener plays a directory result, send its `stationuuid` to the click route. radio-browser.info gets the ID and nothing about the account.
-Saved stations don't keep this ID.
+Saved stations do not keep this ID.
 The directory skips a genre tag that only names the station's country.
 
 A preview saves nothing in the database. The server keeps the feed for ten minutes, and `POST /v1/podcasts` uses that copy.

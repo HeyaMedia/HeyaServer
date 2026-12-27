@@ -1,6 +1,18 @@
-# Artwork previews
+# Artwork
 
-Heya serves sized artwork from stored metadata and scanned files. Clients use the same library grant and bearer session as browsing. The server keeps each full-size original in a readable folder for its item and generates the sizes from that copy.
+Heya stores the posters, covers and other pictures of your titles and serves them in the size that a client needs. This page explains where a picture comes from, how a client asks for it, and how much space the pictures take.
+
+An administrator can [choose another picture](matching.md#edit-details-and-pictures) for a title.
+
+## Contents
+
+- [Contract](#contract)
+- [Pictures of providers](#pictures-of-providers)
+- [Album covers](#album-covers)
+- [Local extras](#local-extras)
+- [Storage](#storage)
+- [Defaults](#defaults)
+- [Failure modes](#failure-modes)
 
 ## Contract
 
@@ -77,22 +89,22 @@ All artwork is in the `artwork` folder of `HEYA_DATA_DIR`. Each item has one fol
 ```text
 artwork/
   movies/
-    War Machine (2017) [1a2b3c4d]/
+    Harbor (2019) [1a2b3c4d]/
       manifest.json
       poster.jpg
       backdrop.jpg
       logo.png
       sizes/poster-320.webp
   tv/
-    Severance (2022) [9f8e7d6c]/
+    Night Ferry (2016) [9f8e7d6c]/
       poster.jpg
       Season 01/
         poster.jpg
         Episode 03/still.jpg
   music/
-    Daft Punk [5a6b7c8d]/
+    Example Artist [5a6b7c8d]/
       portrait.jpg
-      Discovery (2001) [2b3c4d5e]/cover.jpg
+      First Album (2001) [2b3c4d5e]/cover.jpg
 ```
 
 The kind folders are `movies`, `tv`, `anime`, `music`, `books`, and `audiobooks`. Albums are in their artist folder. Seasons are in their series folder, and episodes are in their season folder.
@@ -121,15 +133,15 @@ Tracks do not get folders. Track artwork uses the album folder. A track with the
 
 When a title changes, the next request finds the old folder by its `[id]` suffix and renames it. The hourly `cleanup` task also renames folders after title changes.
 
-The `cleanup` task deletes the folder of each item that no longer exists. It also deletes folders below the wrong parent and previews from the previous flat layout. A later request creates a deleted folder again when the item still exists.
+The `cleanup` task deletes the folder of each item that no longer exists. It also deletes folders below the wrong parent. A later request creates a deleted folder again when the item still exists.
 
 Each `cleanup` run walks the tree for at most four seconds. The next run continues after the last folder that the previous run checked. An unavailable item keeps its folder until Heya deletes the item.
 
 ### Background preparation
 
-The worker prepares common sizes for new artwork and older library items: posters at 320, covers at 480, portraits at 320, backdrops at 1280, logos at 640 and stills at 640. It checks up to 32 outstanding jobs and runs one artwork job at a time. It waits while someone plays, or asked for a picture in the last minute. While the initial library walk is active, it reserves at least a third of each batch for older items. Recent changes can use the other slots even during a large import. Episode stills become eligible as soon as the season supplies an image.
+The worker prepares common sizes for new artwork and older library items: posters at 320, covers at 480, portraits at 320, backdrops at 1280, logos at 640 and stills at 640. It waits while someone plays, or asked for a picture in the last minute.
 
-The worker saves its library position and change timestamp in `artwork/.warm-cursor` after River accepts the jobs. A restart resumes both walks. A paused artwork queue keeps its position. River skips versions it already knows about. To prepare the whole library again, such as after raising the size limit, delete `artwork/.warm-cursor`. The worker retries a failed provider image after 11 minutes, up to three attempts in total. A missing optional image needs no retry.
+To prepare the whole library again, such as after raising the size limit, delete `artwork/.warm-cursor`. The worker tries a failed picture again after 11 minutes, up to three times in total.
 
 Browsing can still request any size while the queue is busy or paused. When the size limit evicts a preview, the next request can regenerate it from the stored original.
 
@@ -183,16 +195,6 @@ If a source fails download or decode, the server tries the next source. It serve
 - [Item folders and cleanup](../src/http/client/artwork/library.rs)
 - [Shared renders and the size limit](../src/http/client/artwork/cache.rs)
 - [Provider image rules](../src/http/client/artwork/provider.rs)
-- [Disposable server tests](../tests/artwork.py)
 - [TMDB image sizes](https://developer.themoviedb.org/docs/image-basics)
 - [Cover Art Archive sizes and redirects](https://musicbrainz.org/doc/Cover_Art_Archive/API)
 - [Fanart.tv image previews](https://api.fanart.tv/)
-
-Run the integration test from the Heya project root with Docker and OpenSSL available.
-
-```sh
-cargo build --locked -p heya
-HEYA_TEST_BACKEND="$PWD/target/debug/heya" python3 -u backend/tests/artwork.py
-```
-
-The test uses `HEYA_ARTWORK_TEST_ORIGIN` and `HEYA_ARTWORK_TEST_CA` in debug builds. The origin must be an HTTPS address on `127.0.0.1`. The fixture client trusts the supplied certificate and maps only TMDB image requests to that origin. The test client blocks redirects. Release builds omit both settings.

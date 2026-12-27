@@ -148,7 +148,7 @@ A scan runs in two steps. It first records the names, sizes and times of all fil
 - Films and series can appear before Heya has read the files. Starting one reads it at once.
 - Music and books appear after Heya has read their tags.
 - A file that did not change is not read again.
-- Clients update their pages by [live events](subtitles-and-events.md#live-events) while the scan runs.
+- Clients update their pages by [live events](events.md#live-events) while the scan runs.
 
 A file keeps its ID when you move or rename it within a folder of the library. Progress, ratings and playlists belong to the title and stay as well.
 A new file with an old name gets a new ID.

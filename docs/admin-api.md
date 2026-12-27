@@ -37,7 +37,7 @@ The API never returns job arguments, credentials or stack traces.
 | --- | --- |
 | `GET /overview` | Traffic, processes, database, library totals, queues, schedules, metadata and recent activity |
 | `GET /playback` | What plays now or is paused, with streams, conversion, device and errors |
-| `POST /playback/{id}/commands` | [Pause, resume or send a message](subtitles-and-events.md#administrator-commands) |
+| `POST /playback/{id}/commands` | [Pause, resume or send a message](events.md#administrator-commands) |
 | `DELETE /playback/{id}` | Stop a [playback session](playback.md) and revoke its ticket |
 | `GET /activity` | Earlier actions, scans and scheduled work. Show `subject_name` when present. |
 | `GET /history` | The load of the server over an hour, a day, a week or a month |
@@ -346,7 +346,7 @@ A film that was paused for too long ends with `playback_ended` and the reason `p
 | `POST /ai/test` | Asks one short question, with `task`, `model` and `prices` as options. Returns `result` and `cents`. |
 | `GET`, `PUT /translation` | The translators for [lyrics](client.md#translated-lyrics) |
 | `PUT`, `DELETE /translation/{translator}/key` | The key of one translator |
-| `GET`, `PUT /subtitles` | The account for [subtitles from online](subtitles-and-events.md#subtitle-lookup) |
+| `GET`, `PUT /subtitles` | The account for [subtitles from online](subtitles.md#subtitle-lookup) |
 | `GET /subtitles/account` | Checks that account and its remaining downloads |
 | `GET /metadata/providers` | Metadata providers that are not asked at the moment |
 

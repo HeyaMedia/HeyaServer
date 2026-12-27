@@ -1,77 +1,27 @@
-# Subtitle lookup and live library events
+# Live events and remote control
 
-This reference describes two optional features for connected Heya clients. Fixture playback uses its existing tracks and makes no requests.
+A client learns about changes from the server over a WebSocket. The same connection carries commands from one player to another. This reference is for client developers.
 
-## Contract
+## Contents
 
-These endpoints require a current Heya session. Use the `Authorization` bearer header unless the WebSocket client requires subprotocol authentication. Keep tokens out of URLs.
+- [Live events](#live-events): how to use them
+- [WebSocket events](#websocket-events) and [messages from the client](#messages-from-the-client)
+- [Players and remote control](#players-and-remote-control), [administrator commands](#administrator-commands)
+- [Server-sent events](#server-sent-events)
+- [Limits](#limits) and [failure modes](#failure-modes)
 
-### Subtitle lookup
+## Live events
 
-`POST /v1/play/{id}/subtitles` accepts a JSON object for an active video playback. The server checks its session, account, library grant, item, source and file stamp.
+1. Open the WebSocket after sign-in.
+2. When `resync` arrives, read again what the page shows.
+3. On each later message, read the part that changed.
+4. When the connection ends, open it again. The stream does not repeat old messages.
 
-| `action` | Additional fields | Successful result |
-| --- | --- | --- |
-| `status` | None | `ready` with `languages` and `preferred`. This checks configuration without contacting the provider. |
-| `search` | `language` from `languages[].code`, `hearing_impaired` and `forced` booleans | `matches` with up to 12 `candidates`. An empty array indicates no match. |
-| `acquire` | `choice` from one candidate | `acquired` with `track`, the stored `subtitle` ID and the provider's `remaining` allowance, when known. |
+A client that cannot use a WebSocket can read [server-sent events](#server-sent-events).
 
-The player opens lookup from **Subtitles**. A search sends the title identifier, language, flags and available file fingerprint to OpenSubtitles. It sends no file name.
-The server uses a movie identifier or a series identifier with season and episode numbers.
-It prefers The Movie Database (TMDB) and accepts Internet Movie Database (IMDb) identifiers when TMDB identifiers are missing.
-It excludes ambiguous episodes, multi-file subtitle sets and results that disagree with the requested flags.
-A forced subtitle contains only the foreign-language parts. Both flags require an exact match.
+Events contain no paths, tickets, credentials or raw errors.
 
-Each choice includes a release label, download count, trusted flag and confidence reason.
-`file` also matches the fingerprint from the file size and two 64 KiB windows.
-`movie` and `episode` identify the title without confirming the cut or timing.
-
-Only an explicit selection requests a download link. Use the returned track with `POST /v1/play/{id}/tracks` at the current position.
-The existing playback contract controls ticket replacement, WebVTT delivery and cue delivery.
-
-### Lookup before playback
-
-A film's or an episode's page can use the same lookup without a playback session. It needs the same library access as the player.
-
-`GET /v1/items/{id}/subtitles` returns `file_id` and `subtitles` for one file of the item. The entries have the shape of `subtitle_tracks`.
-A `downloaded` object marks a download. Other entries with `external: true` are files beside the video. The rest are embedded tracks.
-A file that was never played or inspected is inspected first.
-
-`POST /v1/items/{id}/subtitles` takes the `status`, `search` and `acquire` actions and returns the same results as the player's lookup.
-A `choice` works only for the sign-in, item and file that searched for it.
-
-Both requests accept `?file={file}`. Without it, the server uses the saved version, else the first part in its highest resolution.
-An item or file that the account cannot see returns HTTP 404. HTTP 422 gives `missing_source`, `encrypted`, `not_playable` or `invalid_language`.
-
-A download appears in the player for that file. Remove it with the request below.
-
-### Stored subtitles
-
-The server keeps each download for its media file. Every account that can see the file gets the track, like a sidecar.
-The language preference can select it. An embedded track or a sidecar wins between equal choices.
-
-A downloaded entry in `subtitle_tracks` has `external: true` and a `downloaded` object.
-
-| `downloaded` field | Meaning |
-| --- | --- |
-| `id` | Stored subtitle ID |
-| `provider` | `opensubtitles` |
-| `release` | Release name from the provider, or `null` |
-| `hearing_impaired` | The search asked for this flag. The track's `forced` field gives the other flag. |
-| `removable` | This account can delete it |
-
-`DELETE /v1/files/{file}/subtitles/{id}` removes a downloaded subtitle and returns HTTP 204.
-An administrator or the account that downloaded it can delete it. Others get HTTP 403 with `not_permitted`.
-Playback of a stream that shows the deleted track stays valid. An open video response can end once.
-The next request continues. A later request for that track turns subtitles off.
-
-The WebVTT file is in `HEYA_DATA_DIR/subtitles`, named by its content. The server writes nothing to library paths.
-The same text for the same media file stays one track. A media file keeps up to 32 downloads.
-A rescan keeps them, also after the media file changes. Delete a track that no longer fits.
-A missing subtitle file hides its track. Removal of the media file or library removes the stored file.
-The `cleanup` task removes files that remain.
-
-### WebSocket events
+## WebSocket events
 
 `GET /v1/events/ws` opens a WebSocket. A browser offers `heya.events.v1` and `heya.bearer.<session-token>` as subprotocols. The server selects only `heya.events.v1`. Native clients can also send the session in the `Authorization` bearer header.
 
@@ -86,7 +36,7 @@ Each text frame contains one JSON object. Use its `type` field to select the mes
 | `queue` | — | Read the profile's queue section again. |
 | `profile` | `sections` and `edit_revision` say [what changed](profile.md#change-feed). Sent after `connected`, then after each change. While something plays, a change of progress and history alone comes at most every 10 seconds. | Use `GET /v1/profile/changes` with the last accepted `since` cursor. |
 | `players` | `players` lists the account's players: `id`, `name`, `this`, `item`, `position_ms`, `duration_ms`, `paused` and `volume`. | Replace the list. Advance the position of a playing entry locally. |
-| `assistant` | One part of an [answer](assistant.md): `answer_id`, `conversation_id`, `number` and `part`. Sent to the sign-in that asked |
+| `assistant` | One part of an [answer](assistant.md): `answer_id`, `conversation_id`, `number` and `part`. Sent to the sign-in that asked. | Add the part to the answer. |
 | `playback_ended` | `playback_id`, and `reason`: `stopped` by an administrator, `paused_too_long`, `expired`, or `revoked` because the sign-in or the right to play ended. Sent to the sign-in that plays, within about five seconds. Not sent when the client itself ends or replaces a playback. | Stop this playback. |
 | `command` | `command` names the action, with its value. | Apply it to this session's player. |
 | `changed` | `of` lists the addresses under `/v1/admin` that an administrator changed. Only administrators receive these messages. | Read an open page again when its address starts with one of these, or one of these starts with its address. |
@@ -107,7 +57,7 @@ The `counts` object reports `added`, `changed`, `missing`, `failed`, `processed`
 
 Every connection starts with `resync` and reason `connected`. Administrators then receive an activity snapshot. The server sends another snapshot when either activity list changes. It checks the session, grants, and administrator role before each sample. Reconnect and refresh to recover after disconnect. The stream has no replay cursor.
 
-#### Messages from the client
+### Messages from the client
 
 A client sends these when `tells` in the first `resync` names them. The server ignores a message that it does not know. A message has at most 80 KiB.
 
@@ -128,7 +78,7 @@ At most 16 addresses count. A status of 401, 403 or 404 ends that address.
 The paths are `/v1/players/current`, `/v1/listens` and `/v1/items/{id}/progress`, which can carry a query. Another path gets status 404.
 The `told` message has the same `id`. Send the calls over HTTP when it does not come within five seconds or the socket closes. The same report twice changes nothing.
 
-### Players and remote control
+## Players and remote control
 
 Each client that can play sends `PUT /v1/players/current` when its playback changes and every 15 seconds while it plays. An idle player leaves `item` out.
 The server keeps players in memory and drops one after 45 seconds without a report or when its WebSocket closes. A player that makes no sound stays without reports while its WebSocket is open. `GET /v1/players` returns the current list.
@@ -144,7 +94,7 @@ A player that starts to play pauses the others. Send a command to another player
 
 The server delivers commands to open WebSockets only and does not store them.
 
-#### Administrator commands
+### Administrator commands
 
 An administrator can control the player of a playback session with `POST /v1/admin/playback/{id}/commands`.
 The route accepts `{"command":"pause"}`, `{"command":"play"}`, or `{"command":"message","text":"…"}`, and answers HTTP 202.
@@ -161,7 +111,7 @@ A player that is not connected returns HTTP 409 with `player_unreachable`.
 `DELETE /v1/admin/playback/{id}` also sends `stop` when the player has the title of that session open.
 The audit log records the account and title of each command. It never records the message text.
 
-### Server-sent events
+## Server-sent events
 
 `GET /v1/events` returns `text/event-stream`. Each `revision` event contains one JSON snapshot.
 
@@ -185,54 +135,24 @@ The `tv` and `anime` kinds identify series. The client reads item details throug
 The first event establishes a baseline. Each reconnect supplies a complete revision snapshot for comparison with the previous one.
 The additions are a bounded notification, so large batches can coalesce. Profile cursors and browse revisions remain authoritative.
 
-## Defaults
+Disable response buffering for this address on a reverse proxy. The server sends a comment every 15 seconds and closes the stream after 15 minutes.
 
-Subtitle lookup is off until an administrator stores an OpenSubtitles account. It needs an application key, a user name and a password.
+## Limits
 
-| Request | Purpose |
-| --- | --- |
-| `GET /v1/admin/subtitles` | Tells whether an account is stored, and the downloads that each account of the server has in a day |
-| `PUT /v1/admin/subtitles` | Stores `api_key`, `username` and `password` together |
-| `PATCH /v1/admin/subtitles` | Changes `downloads_per_account_and_day`. The default is 5 |
-| `DELETE /v1/admin/subtitles` | Removes the account |
-| `GET /v1/admin/subtitles/account` | Signs in and tells the downloads that are left |
-
-The three values are stored encrypted and never returned. They go to OpenSubtitles only. The temporary link for a download gets none of them.
-An API token cannot change the account.
-
-All accounts of the server share the allowance of the OpenSubtitles account. Each has its own part of a day (UTC).
-A download counts before the request. It is given back when OpenSubtitles surely did not count it.
-A subtitle that the media file already has is not downloaded again and costs nothing. With a share of 0, nobody can look up subtitles.
-When OpenSubtitles refuses the account, the server waits an hour, or six hours after a refused sign-in. A newly stored account is tried at once.
-
-The server sends one request at a time to OpenSubtitles and waits nine seconds at most. It allows four concurrent discovery requests.
-Choices expire after 285 seconds or a new search on that playback. Each choice can be used once.
-The provider charges the shared account when it issues a download link. A later transfer or conversion failure can still consume quota.
-
-The service accepts one UTF-8 SubRip file up to 512 KiB. It rejects redirects, archives and unapproved download hosts.
-FFmpeg reads a pipe with the SubRip demuxer. A stored WebVTT file has the sidecar limit of 4 MiB.
-Search results stay in memory, so use the same server process for a search and its download.
-
-The event endpoints share a limit of eight streams per account and 64 per process. The WebSocket samples every two seconds and sends a control ping every 15 seconds. It sends `resync` when a change batch exceeds the stream limit. Activity includes up to 32 active entries and 24 recent entries.
-
-The server-sent event feed samples every two seconds and sends keepalive comments every 15 seconds. The server closes each of these streams after 15 minutes. Disable response buffering for this endpoint on reverse proxies.
+- An account can have 8 open streams, and a process 64.
+- The server looks for changes every two seconds.
+- Activity lists up to 32 active entries and 24 recent ones.
 
 ## Failure modes
 
 | Result | Action |
 | --- | --- |
-| `disabled` | `not_allowed`: the account lacks `may_fetch_subtitles`. Otherwise check `not_configured`, `credentials_rejected` or `missing_identity`. Correct the service configuration or match the title first. |
-| `limited` | Wait `retry_seconds`. `quota` means that the server's allowance is used up. `share` means that this account used up its own part of the day. No automatic download retry occurs. |
-| `failed` | Search again for `expired`. Choose another release for `invalid_subtitle`. Delete a download for `cache_full`. Check service availability for `unavailable`. |
-| HTTP 401 or 404 | Sign in again or reopen the authorized playback. Older servers may lack these endpoints. |
-| HTTP 409 | The file changed. Reopen playback after the library reflects the current file. |
-| HTTP 429 | The server has no free slots. Retain the current tracks or continue polling. |
-| Stream loss or invalid frame | Reconnect and refresh authorized resources. Clear the old stream and markers on a session change. |
+| HTTP 401 | Sign in again. |
+| HTTP 429 | No stream is free. Read the pages at intervals instead. |
+| The stream ends, or a message is invalid | Connect again and refresh. After a change of account, clear everything from the old stream. |
 
 ## Source
 
-- [Playback intent](client.md#video-playback-intent)
-- [OpenSubtitles API reference](https://ai.opensubtitles.com/api-docs)
-- [Playback discovery](../src/http/playback/tracks/discovery.rs)
-- [Item subtitles](../src/http/playback/tracks/item.rs)
-- [Event stream](../src/http/events.rs)
+- [WebSocket](../src/http/events/live.rs)
+- [Server-sent events](../src/http/events.rs)
+- [Players](../src/http/players.rs)
