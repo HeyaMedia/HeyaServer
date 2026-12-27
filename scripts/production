@@ -6,17 +6,42 @@
 #
 # It applies new migrations to that database when it starts. The server on the
 # NAS goes on with them, so they must leave its version working. A migration that
-# is committed later waits for the next start.
+# is committed later waits for the next start while a server runs.
 set -eu
 cd "$(dirname "$0")/../.."
 root=$PWD
 port=5471
 on_nas() { kubectl --context k0s-knas -n heya "$@"; }
 
-if nc -z 127.0.0.1 "$port" 2>/dev/null || nc -z 127.0.0.1 3070 2>/dev/null; then
+# A run that was killed can leave its way to the database behind. It is ours when
+# the port is held by exactly that command and no run is alive.
+way="port-forward --address 127.0.0.1 deploy/heya-postgres $port:5432"
+mkdir -p "$root/.data-dev"
+running=$root/.data-dev/production.pid
+alive() {
+    pid=$(cat "$running" 2>/dev/null) && [ -n "$pid" ] &&
+        ps -o command= -p "$pid" 2>/dev/null | grep -q 'scripts/production'
+}
+if ! alive && ! nc -z 127.0.0.1 3070 2>/dev/null; then
+    for pid in $(lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null); do
+        case $(ps -o command= -p "$pid") in
+            *"$way"*)
+                echo '[dev] Closing the way to the database that an earlier run left open.'
+                kill "$pid" 2>/dev/null || true
+                ;;
+        esac
+    done
+    tries=0
+    while nc -z 127.0.0.1 "$port" 2>/dev/null && [ "$tries" -lt 5 ]; do
+        tries=$((tries + 1))
+        sleep 1
+    done
+fi
+if alive || nc -z 127.0.0.1 "$port" 2>/dev/null || nc -z 127.0.0.1 3070 2>/dev/null; then
     echo "Port $port or 3070 is taken: another development server runs." >&2
     exit 1
 fi
+echo $$ >"$running"
 
 # Its own data folder. Only the key for the network share is the shared one.
 data=$root/.data-dev
@@ -71,9 +96,13 @@ fi
 # PostgreSQL listens inside its pod only and asks for no password there.
 forward() {
     child=
-    trap '[ -z "$child" ] || kill "$child" 2>/dev/null; exit 0' TERM INT
-    while :; do
-        on_nas port-forward --address 127.0.0.1 deploy/heya-postgres "$port:5432" >/dev/null 2>&1 &
+    trap '[ -z "$child" ] || kill "$child" 2>/dev/null; exit 0' TERM INT HUP
+    # Ends with the run, also when that was killed and could not say so.
+    while kill -0 $$ 2>/dev/null; do
+        # Not through on_nas: a function in the background has a shell around
+        # it, and ending that shell would leave kubectl running.
+        # shellcheck disable=SC2086
+        kubectl --context k0s-knas -n heya $way >/dev/null 2>&1 &
         child=$!
         wait "$child" || true
         sleep 2
@@ -82,7 +111,7 @@ forward() {
 forward &
 forward=$!
 trap 'kill "$forward" 2>/dev/null || true' EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
 tries=0
 until nc -z 127.0.0.1 "$port" 2>/dev/null; do
     tries=$((tries + 1))
@@ -138,6 +167,9 @@ export HEYA_DEVELOPMENT_RECORDS="$old"
 HEYA_DEVELOPMENT_MIGRATIONS=$(find "$source/backend/migrations" -name '*.sql' |
     sed -nE 's#.*/0*([0-9]+)_[^/]*$#\1#p' | sort -n | tail -n 1)
 export HEYA_DEVELOPMENT_MIGRATIONS
+# The copy holds commits only: a later migration may start with its build when no
+# server runs.
+export HEYA_DEVELOPMENT_COMMITTED=true
 # The server on the NAS holds up to 80 of 200 connections, and two run while it
 # is updated.
 export HEYA_DB_MAX_CONNS=4 HEYA_DB_PAGE_CONNS=4
