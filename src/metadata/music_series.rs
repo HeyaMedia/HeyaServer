@@ -13,7 +13,7 @@ use std::{
 
 /// Records in one request, and the pause between two.
 const BATCH: usize = 500;
-const PAUSE: Duration = Duration::from_secs(2);
+const PAUSE: Duration = Duration::from_secs(1);
 /// How long after a round the albums are looked through for new records.
 const REST: Duration = Duration::from_secs(3600);
 /// A new volume can come out at any time. A restart asks again too.
@@ -32,7 +32,8 @@ pub(crate) async fn run(pool: &PgPool, client: &Client) {
     }
 }
 
-/// Ask for all records that were not asked for lately. Gives how many series
+/// Ask for all records that were not asked for lately, those of the series that
+/// the names have found first. Gives how many series
 /// changed.
 async fn round(
     pool: &PgPool,
@@ -43,7 +44,8 @@ async fn round(
         "SELECT e.id,d.value FROM {ACTIVE_LIBRARIES}
          JOIN entities e ON e.library_id=l.id AND e.kind='album' AND e.available
          JOIN entities_details d ON d.entity_id=e.id AND d.key IN ('musicbrainz','musicbrainz_release')
-         WHERE l.kind='music' ORDER BY e.id"
+         WHERE l.kind='music'
+         ORDER BY EXISTS(SELECT FROM music_collection_albums a WHERE a.album_id=e.id) DESC,e.id"
     )))
     .fetch_all(pool)
     .await?;

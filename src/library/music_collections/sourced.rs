@@ -190,11 +190,13 @@ pub(crate) async fn save(pool: &PgPool, series: Sourced) -> sqlx::Result<bool> {
     }
     let places = merge(places, &named);
     let changed = write(&mut tx, id, &places).await?;
-    // One artist for all of them is the artist of the series.
+    // One artist for all of them is the artist of the series. A name for
+    // several artists is none.
     let headed = sqlx::query(
         "UPDATE music_collections c SET title=$2,musicbrainz_id=$3,
                 artist=CASE WHEN c.artist_key IS NULL THEN n.artist ELSE c.artist END
-         FROM (SELECT CASE WHEN count(DISTINCT r.display_title)=1 THEN min(r.display_title) END AS artist
+         FROM (SELECT CASE WHEN count(DISTINCT r.display_title)=1 AND NOT bool_or(lower(r.display_title)=ANY($4))
+                    THEN min(r.display_title) END AS artist
                FROM music_collection_albums a JOIN entities b ON b.id=a.album_id
                JOIN entities r ON r.id=b.parent_id WHERE a.collection_id=$1) n
          WHERE c.id=$1 AND (c.title,c.musicbrainz_id,c.artist) IS DISTINCT FROM
@@ -203,6 +205,7 @@ pub(crate) async fn save(pool: &PgPool, series: Sourced) -> sqlx::Result<bool> {
     .bind(id)
     .bind(&series.title)
     .bind(series.id)
+    .bind(["various artists", "various", "va"].as_slice())
     .execute(&mut *tx)
     .await?
     .rows_affected()
