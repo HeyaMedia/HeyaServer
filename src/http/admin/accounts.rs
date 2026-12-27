@@ -79,6 +79,7 @@ async fn users(_: AccountAdmin, State(pool): State<PgPool>) -> Result<Json<Vec<U
         (is_admin OR may_see_activity) AS may_see_activity,
         (is_admin OR may_translate) AS may_translate,
         (is_admin OR may_fetch_subtitles) AS may_fetch_subtitles,
+        (is_admin OR may_use_ai) AS may_use_ai,
         (is_admin OR coalesce(may_share_playing,max_age IS NULL)) AS may_share_playing,
         ARRAY(SELECT library_id FROM library_access WHERE account_id=a.id ORDER BY library_id) library_ids,
         (SELECT count(*) FROM account_sessions WHERE account_id=a.id AND NOT api_token AND revoked_at IS NULL AND expires_at>now()) sessions,
@@ -286,6 +287,9 @@ async fn change(
     if let Some(permissions) = input.permissions {
         crate::rights::set_permissions(&mut tx, id, permissions).await?;
         audit(&mut tx, &actor, "user.permissions", id).await?;
+        if permissions.may_use_ai.is_some() {
+            crate::http::note_change(&mut tx, Some(id), "/v1/account/ai").await?;
+        }
     }
     if let Some(age) = input.age.filter(|age| age.max_age.is_some()) {
         crate::rights::set_age(&mut tx, id, age).await?;

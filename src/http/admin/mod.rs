@@ -2,6 +2,7 @@
 //! an ordinary session first and checks the account's current role.
 mod accounts;
 mod addresses;
+mod ai;
 mod apps;
 mod cards;
 mod certificate;
@@ -382,7 +383,8 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(secure::routes())
         .merge(router::routes())
         .merge(system::routes())
-        .merge(translation::routes());
+        .merge(translation::routes())
+        .merge(ai::routes());
     #[cfg(unix)]
     let routes = routes.merge(trash::routes());
     routes

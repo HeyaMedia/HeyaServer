@@ -112,11 +112,20 @@ impl<'name> Key<'name> {
             (Server, crate::metadata::RATING_COUNTRY) => Country,
             (Server, "video_prepare") => Choice(&["on_demand", "all"]),
             (Server, "secure_connections") => Choice(&["off", "preferred", "required"]),
-            (Server, "online_markers" | "lan_announcement" | "lyrics_words_first") => Bool,
-            (Server, "lyrics_sources" | "translators") => Text,
             (
                 Server,
-                "translation_month" | "translation_day" | "subtitle_downloads_day" | "missing_days",
+                "online_markers" | "lan_announcement" | "lyrics_words_first" | "ai_enabled",
+            ) => Bool,
+            (Server, "lyrics_sources" | "translators" | "ai_address" | "ai_model_assistant") => {
+                Text
+            }
+            (
+                Server,
+                "translation_month"
+                | "translation_day"
+                | "subtitle_downloads_day"
+                | "missing_days"
+                | "ai_cents_per_month",
             ) => NonnegativeInteger,
             (Server, "sonic_tracks") => SonicTracks,
             (Server, "sonic_memory_gb") => SonicMemory,

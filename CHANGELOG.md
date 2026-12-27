@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- An administrator can enter the key of an AI provider, with a monthly limit in dollars and a model for each task. It is off at first, and each account needs a permission and has a switch of its own.
 - Music has collections: series of albums, such as "Vol. 1" to "Vol. 95" of one name. The server finds them by the titles of the albums. Editions of a volume take one place, and special editions have a shelf of their own.
 
 ### Fixed

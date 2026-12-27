@@ -1,0 +1,370 @@
+//! One request to the Responses interface of OpenAI, or of a provider that has
+//! the same one. The answer is read while it is written.
+use std::{sync::LazyLock, time::Duration};
+
+use reqwest::{Client, StatusCode, header};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use zeroize::Zeroizing;
+
+use super::{Settings, Task, Tokens, Trouble, count, rest, settle};
+
+/// A model that thinks can say nothing for a while.
+const SILENCE: Duration = Duration::from_secs(90);
+const LONGEST: Duration = Duration::from_secs(300);
+/// A token has at least one byte, so this also stays below the length at which
+/// the provider asks for more money.
+const MAX_REQUEST: usize = 250_000;
+const MAX_EVENT: usize = 4 << 20;
+const MAX_ANSWER: usize = 16 << 20;
+
+static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
+    crate::outbound::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(SILENCE)
+        .timeout(LONGEST)
+        .user_agent(concat!("Heya/", env!("CARGO_PKG_VERSION")))
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()
+});
+
+pub(in crate::http) struct Question<'a> {
+    pub(in crate::http) task: Task,
+    pub(in crate::http) instructions: &'a str,
+    /// All items of the conversation. The provider keeps none of it.
+    pub(in crate::http) input: &'a [Value],
+    pub(in crate::http) tools: &'a [Value],
+    /// The most tokens of the answer, with the thinking.
+    pub(in crate::http) most: i64,
+}
+
+/// What the model said: items to send again with the next question.
+#[derive(Debug, Default)]
+pub(in crate::http) struct Reply {
+    pub(in crate::http) items: Vec<Value>,
+    /// It was cut off at the most tokens.
+    pub(in crate::http) cut: bool,
+}
+
+/// Ask, and hand on each piece of text as it comes. Dropping the future ends
+/// the request. What it can have cost at most then stays counted.
+pub(in crate::http) async fn ask(
+    pool: &PgPool,
+    settings: &Settings,
+    question: Question<'_>,
+    mut text: impl FnMut(&str) + Send,
+) -> Result<Reply, Trouble> {
+    settings.ready()?;
+    let model = settings.model(question.task);
+    let mut body = json!({
+        "model": model.id,
+        "instructions": question.instructions,
+        "input": question.input,
+        "max_output_tokens": question.most,
+        "reasoning": {"effort": "low"},
+        "store": false,
+        "stream": true,
+    });
+    if !question.tools.is_empty() {
+        body["tools"] = question.tools.into();
+        body["parallel_tool_calls"] = false.into();
+    }
+    let body = serde_json::to_vec(&body).map_err(|_| Trouble::Failed)?;
+    if body.len() > MAX_REQUEST {
+        return Err(Trouble::TooLong);
+    }
+    let failed = |error: sqlx::Error| {
+        tracing::error!(%error, "could not count what an AI request costs");
+        Trouble::Failed
+    };
+    let size = body.len() as i64;
+    let most = Tokens {
+        input: size,
+        kept: size,
+        cached: 0,
+        output: question.most,
+    };
+    let counted = count(pool, settings, question.task, &model, most)
+        .await
+        .map_err(failed)?
+        .ok_or(Trouble::LimitReached)?;
+    let (reply, tokens) = send(settings, body, &mut text).await;
+    if let Some(tokens) = tokens {
+        settle(pool, &counted, &model, tokens)
+            .await
+            .map_err(failed)?;
+    }
+    reply
+}
+
+/// The answer, and what it used. None when nobody knows.
+async fn send(
+    settings: &Settings,
+    body: Vec<u8>,
+    text: &mut (impl FnMut(&str) + Send),
+) -> (Result<Reply, Trouble>, Option<Tokens>) {
+    let nothing = Some(Tokens::default());
+    let Some(client) = CLIENT.as_ref() else {
+        return (Err(Trouble::Failed), nothing);
+    };
+    let mut request = client
+        .post(format!("{}/responses", settings.address))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body);
+    if let Some(key) = &settings.key {
+        let bearer = Zeroizing::new(format!("Bearer {}", key.expose()));
+        let Ok(mut value) = header::HeaderValue::from_str(&bearer) else {
+            return (Err(Trouble::KeyRefused), nothing);
+        };
+        value.set_sensitive(true);
+        request = request.header(header::AUTHORIZATION, value);
+    }
+    let mut response = match request.send().await {
+        Ok(response) => response,
+        // Without a connection it got nothing.
+        Err(error) => {
+            return (
+                Err(Trouble::Unreachable),
+                error.is_connect().then(Tokens::default),
+            );
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        let wait = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+            .unwrap_or(20)
+            .clamp(1, 3_600);
+        let answer = error_body(&mut response).await;
+        let (trouble, pause) = refusal(status, &answer["error"], wait);
+        if let Some(pause) = pause {
+            rest(settings, trouble, pause);
+        }
+        // One that broke down may have done some of the work.
+        return (
+            Err(trouble),
+            (!status.is_server_error()).then(Tokens::default),
+        );
+    }
+    let mut events = Events::default();
+    let mut said = Said::default();
+    let mut size = 0;
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            // It ended before the model was done.
+            Ok(None) | Err(_) => return (Err(Trouble::Unreachable), said.tokens),
+        };
+        size += chunk.len();
+        if size > MAX_ANSWER || !events.add(&chunk) {
+            return (Err(Trouble::Failed), said.tokens);
+        }
+        while let Some(event) = events.next() {
+            if let Some(end) = said.hear(event, text) {
+                return (end.map(|()| said.reply), said.tokens);
+            }
+        }
+    }
+}
+
+async fn error_body(response: &mut reqwest::Response) -> Value {
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        body.extend_from_slice(&chunk);
+        if body.len() > 64 << 10 {
+            break;
+        }
+    }
+    serde_json::from_slice(&body).unwrap_or_default()
+}
+
+/// What a refusal means, and how long nothing more is asked: until another key
+/// comes, or for a time.
+fn refusal(status: StatusCode, error: &Value, wait: u64) -> (Trouble, Option<Option<Duration>>) {
+    let is = |names: &[&str]| {
+        [&error["code"], &error["type"]]
+            .iter()
+            .any(|value| value.as_str().is_some_and(|value| names.contains(&value)))
+    };
+    let after = |seconds| Some(Some(Duration::from_secs(seconds)));
+    match status.as_u16() {
+        401 => (Trouble::KeyRefused, Some(None)),
+        404 => (Trouble::ModelUnknown, None),
+        400 | 403 if is(&["model_not_found"]) => (Trouble::ModelUnknown, None),
+        403 => (Trouble::KeyRefused, None),
+        402 => (Trouble::NoCredit, after(300)),
+        429 if is(&["insufficient_quota", "credit_balance_exhausted"]) => {
+            (Trouble::NoCredit, after(300))
+        }
+        429 => (Trouble::Waiting, after(wait)),
+        500..=599 => (Trouble::Unreachable, None),
+        _ => {
+            // The message can hold a part of the question, so only the code.
+            let code = error["code"].as_str().unwrap_or_default();
+            tracing::warn!(%status, code, "the AI provider refused a request");
+            (Trouble::Failed, None)
+        }
+    }
+}
+
+/// What came so far.
+#[derive(Default)]
+struct Said {
+    reply: Reply,
+    tokens: Option<Tokens>,
+}
+
+impl Said {
+    /// Take in one event. Some when it was the last.
+    fn hear(
+        &mut self,
+        mut event: Value,
+        text: &mut impl FnMut(&str),
+    ) -> Option<Result<(), Trouble>> {
+        let kind = event["type"].as_str().unwrap_or_default();
+        match kind {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                if let Some(piece) = event["delta"].as_str() {
+                    text(piece);
+                }
+                None
+            }
+            "response.output_item.done" => {
+                self.reply.items.push(event["item"].take());
+                None
+            }
+            "response.completed" | "response.incomplete" => {
+                self.reply.cut = kind == "response.incomplete";
+                self.tokens = tokens(&event["response"]["usage"]);
+                Some(Ok(()))
+            }
+            "response.failed" | "error" => {
+                self.tokens = tokens(&event["response"]["usage"]);
+                let error = match &event["response"]["error"] {
+                    Value::Null => &event,
+                    error => error,
+                };
+                let code = error["code"].as_str().unwrap_or_default();
+                tracing::warn!(code, "the AI provider broke off");
+                Some(Err(match code {
+                    "rate_limit_exceeded" | "slow_down" => Trouble::Waiting,
+                    "insufficient_quota" | "credit_balance_exhausted" => Trouble::NoCredit,
+                    _ => Trouble::Failed,
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn tokens(usage: &Value) -> Option<Tokens> {
+    let details = &usage["input_tokens_details"];
+    Some(Tokens {
+        input: usage["input_tokens"].as_i64()?,
+        cached: details["cached_tokens"].as_i64().unwrap_or_default(),
+        kept: details["cache_write_tokens"].as_i64().unwrap_or_default(),
+        output: usage["output_tokens"].as_i64()?,
+    })
+}
+
+/// Server-sent events out of pieces that end anywhere.
+#[derive(Default)]
+struct Events {
+    bytes: Vec<u8>,
+    /// The data of the event that is not finished.
+    data: Vec<u8>,
+    /// Up to here there is no end of a line.
+    looked: usize,
+}
+
+impl Events {
+    /// False when an event is longer than any real one.
+    fn add(&mut self, bytes: &[u8]) -> bool {
+        self.bytes.extend_from_slice(bytes);
+        self.bytes.len() + self.data.len() <= MAX_EVENT
+    }
+
+    fn next(&mut self) -> Option<Value> {
+        while let Some(at) = self.bytes[self.looked..].iter().position(|c| *c == b'\n') {
+            let end = self.looked + at;
+            let line: Vec<u8> = self.bytes.drain(..=end).collect();
+            self.looked = 0;
+            let line = line.trim_ascii_end();
+            if let Some(data) = line.strip_prefix(b"data:") {
+                self.data.extend_from_slice(data.trim_ascii_start());
+                self.data.push(b'\n');
+            } else if line.is_empty()
+                && let Ok(event) = serde_json::from_slice(&std::mem::take(&mut self.data))
+            {
+                return Some(event);
+            }
+        }
+        self.looked = self.bytes.len();
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ANSWER: &str = concat!(
+        "event: response.output_text.delta\r\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hé\"}\r\n\r\n",
+        ": still here\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ya\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":175,",
+        "\"input_tokens_details\":{\"cached_tokens\":100,\"cache_write_tokens\":5},",
+        "\"output_tokens\":36}}}\n\n",
+    );
+
+    #[test]
+    fn an_answer_can_be_cut_anywhere() {
+        for size in [1, 2, 7, 64, ANSWER.len()] {
+            let (mut events, mut said, mut heard) =
+                (Events::default(), Said::default(), String::new());
+            let mut end = None;
+            for piece in ANSWER.as_bytes().chunks(size) {
+                assert!(events.add(piece));
+                while let Some(event) = events.next() {
+                    end = end.or(said.hear(event, &mut |text: &str| heard.push_str(text)));
+                }
+            }
+            assert_eq!((heard.as_str(), end), ("Héya", Some(Ok(()))), "{size}");
+            assert_eq!(said.reply.items.len(), 1);
+            let used = said.tokens.unwrap();
+            assert_eq!(
+                (used.input, used.cached, used.kept, used.output),
+                (175, 100, 5, 36)
+            );
+        }
+    }
+
+    #[test]
+    fn refusals_say_what_comes_next() {
+        let said = |status, code: &str| {
+            refusal(
+                StatusCode::from_u16(status).unwrap(),
+                &json!({"code": code, "type": "invalid_request_error"}),
+                7,
+            )
+        };
+        assert_eq!(
+            said(401, "invalid_api_key"),
+            (Trouble::KeyRefused, Some(None))
+        );
+        assert_eq!(said(404, "model_not_found").0, Trouble::ModelUnknown);
+        assert_eq!(said(429, "credit_balance_exhausted").0, Trouble::NoCredit);
+        assert_eq!(
+            said(429, "rate_limit_exceeded"),
+            (Trouble::Waiting, Some(Some(Duration::from_secs(7))))
+        );
+        assert_eq!(said(503, "").0, Trouble::Unreachable);
+        assert_eq!(said(400, "invalid_value").0, Trouble::Failed);
+    }
+}

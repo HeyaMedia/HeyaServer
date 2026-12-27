@@ -10,6 +10,8 @@ mod acoustic;
 mod admin;
 #[path = "service/ages.rs"]
 mod ages;
+#[path = "service/ai.rs"]
+mod ai;
 #[path = "service/album_owner.rs"]
 mod album_owner;
 #[path = "service/analyze.rs"]

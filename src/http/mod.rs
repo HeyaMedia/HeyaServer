@@ -1,4 +1,5 @@
 mod admin;
+mod ai;
 mod apps;
 pub(crate) use admin::{accept_sure, measure_folders, remember_rule, sort_reviews};
 pub(crate) use admin::{latest_scans, queue_states};
@@ -143,6 +144,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(rooms::routes())
         .merge(server::routes())
         .merge(reach::routes())
+        .merge(ai::routes())
         .layer(middleware::from_fn(|request: Request, next: Next| {
             // An answer to the clean-up looks for each file once more, which takes
             // longer than other changes on a slow share. A link of a list talks

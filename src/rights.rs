@@ -237,6 +237,7 @@ macro_rules! account_columns {
          (a.is_admin OR a.may_see_activity) AS may_see_activity,
          (a.is_admin OR a.may_translate) AS may_translate,
          (a.is_admin OR a.may_fetch_subtitles) AS may_fetch_subtitles,
+         (a.is_admin OR a.may_use_ai) AS may_use_ai,
          (a.is_admin OR coalesce(a.may_share_playing,a.max_age IS NULL)) AS may_share_playing,
          ARRAY(SELECT g.library_id FROM library_access g
                JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
@@ -534,6 +535,8 @@ pub(crate) struct Permissions {
     /// Show others outside this server what it plays, as in Discord. Off for an
     /// account with an age limit until an administrator turns it on.
     pub may_share_playing: bool,
+    /// Use what asks an AI provider, which costs the owner of the server money.
+    pub may_use_ai: bool,
 }
 
 /// What an administrator sets of [`Permissions`].
@@ -547,6 +550,8 @@ pub(crate) struct SetPermissions {
     pub may_fetch_subtitles: bool,
     /// Left out, it stays as it is.
     pub may_share_playing: Option<bool>,
+    /// Left out, it stays as it is.
+    pub may_use_ai: Option<bool>,
 }
 
 pub(crate) async fn set_permissions(
@@ -556,7 +561,8 @@ pub(crate) async fn set_permissions(
 ) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE accounts SET may_download=$2,may_edit_metadata=$3,may_see_activity=$4,
-             may_translate=$5,may_fetch_subtitles=$6 WHERE id=$1",
+             may_translate=$5,may_fetch_subtitles=$6,
+             may_use_ai=coalesce($7,may_use_ai) WHERE id=$1",
     )
     .bind(account)
     .bind(permissions.may_download)
@@ -564,6 +570,7 @@ pub(crate) async fn set_permissions(
     .bind(permissions.may_see_activity)
     .bind(permissions.may_translate)
     .bind(permissions.may_fetch_subtitles)
+    .bind(permissions.may_use_ai)
     .execute(conn)
     .await?;
     Ok(())

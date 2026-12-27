@@ -482,7 +482,7 @@ Sending `library_ids` turns it off.
 
 #### Permissions
 
-`permissions` replaces all six. An administrator has all of them, and `may_download` cannot be turned off for one.
+`permissions` replaces all of them. An administrator has all of them, and `may_download` cannot be turned off for one.
 
 | Field | Default | What it allows |
 | --- | --- | --- |
@@ -492,6 +492,7 @@ Sending `library_ids` turns it off.
 | `may_translate` | On | Have lyrics translated. See [translated lyrics](client.md#translated-lyrics) |
 | `may_fetch_subtitles` | On | Download [subtitles from online](subtitles-and-events.md#subtitle-lookup) |
 | `may_share_playing` | On without an age limit | Show others outside this server what it plays, as in Discord. A new age limit turns it off until an administrator turns it on. Left out of `permissions`, it stays as it is |
+| `may_use_ai` | Off | Use the features that ask an [AI provider](#ai-provider), which cost money. Left out of `permissions`, it stays as it is |
 
 The server has no connection to Discord. It reports `may_share_playing`, and the client keeps to it.
 
@@ -585,6 +586,35 @@ Last.fm needs an API key and secret for each server. Create an API account at La
 
 The server seals both values and never returns them. The audit log records the change without them.
 Accounts then [connect their own profiles](profile.md#lastfm). Without the key, their listens wait.
+
+### AI provider
+
+Some features ask OpenAI, or another provider with the same Responses interface. They are off until an administrator turns them on.
+
+| Request | Behavior |
+| --- | --- |
+| `GET /v1/admin/ai` | Returns the address, the state, the limit, what was used, and the model and prices of each task |
+| `PUT /v1/admin/ai` | Sets `on`, `address`, `cents_per_month` and `tasks` |
+| `PUT /v1/admin/ai/key` | Stores `key` |
+| `DELETE /v1/admin/ai/key` | Forgets the key. Returns HTTP 204 |
+| `POST /v1/admin/ai/test` | Asks one short question. It costs a fraction of a cent |
+
+The server seals the key and never returns it. The key belongs to its address: another address forgets it.
+The address needs HTTPS. A machine of the home network can use HTTP, and needs no key.
+
+`cents_per_month` is a limit for all accounts together, 500 at first. 0 allows nothing. A month begins on the first day in UTC.
+The server counts the most that a request can cost before it sends it, and takes off afterwards what it did not cost.
+A request that broke off stays counted in full, because the provider does not say what it charges.
+A model that is not listed needs its prices, in cents for a million tokens. Without them no limit holds.
+
+An administrator allows it for each account with `may_use_ai`. The account has a switch of its own:
+
+| Request | Behavior |
+| --- | --- |
+| `GET /v1/account/ai` | Returns `on`, `may_use_history`, and the state: `ready` or why not |
+| `PUT /v1/account/ai` | Sets `on` and `may_use_history` |
+
+`may_use_history` is off at first. Without it nothing that the account played or watched is sent.
 
 ### Item editing
 
