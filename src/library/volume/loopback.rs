@@ -7,14 +7,14 @@ use std::{
     net::Ipv4Addr,
     path::PathBuf,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
 };
 
 use axum::{
     Router,
-    body::Body,
+    body::{Body, Bytes},
     extract,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -52,6 +52,8 @@ struct Grant {
     failed: AtomicBool,
     /// Bytes were handed out, or the storage said why there are none.
     answered: AtomicBool,
+    /// The whole file, once something read it ahead.
+    held: OnceLock<Bytes>,
 }
 
 impl Drop for Grant {
@@ -89,6 +91,26 @@ impl Lease {
             .await?;
         self.grant.answered.store(true, Relaxed);
         Ok(file)
+    }
+
+    /// Read the whole file into memory. Programs then read it from there, however
+    /// often they open it. It is one pass over the disk.
+    pub(super) async fn hold(&self) -> Result<(), Error> {
+        if self.grant.held.get().is_some() {
+            return Ok(());
+        }
+        let file = self.file().await?;
+        let size = file.size();
+        let mut bytes = Vec::with_capacity(size as usize);
+        let mut stream = file.stream(0, size).await?;
+        while let Some(chunk) = stream.next().await {
+            bytes.extend_from_slice(&chunk?);
+        }
+        if bytes.len() as u64 != size {
+            return Err(Error::Changed);
+        }
+        let _ = self.grant.held.set(bytes.into());
+        Ok(())
     }
 
     pub(super) fn failed(&self) -> bool {
@@ -148,6 +170,7 @@ pub(super) async fn lease(volume: Volume, path: PathBuf, stamp: String) -> Resul
         lost: AtomicBool::new(false),
         failed: AtomicBool::new(false),
         answered: AtomicBool::new(false),
+        held: OnceLock::new(),
     });
     let mut grants = server.grants.lock().unwrap();
     grants.retain(|_, grant| grant.strong_count() > 0);
@@ -174,19 +197,26 @@ async fn serve(
     let Ok(slot) = server.slots.acquire().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let file = match grant.volume.handy(&grant.path, &grant.stamp).await {
-        Ok(file) => file,
-        Err(error) => {
-            grant.failed.store(true, Relaxed);
-            if matches!(error, Error::Unreachable(_)) {
-                grant.lost.store(true, Relaxed);
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let held = grant.held.get().cloned();
+    let file = match held {
+        Some(_) => None,
+        None => match grant.volume.handy(&grant.path, &grant.stamp).await {
+            Ok(file) => Some(file),
+            Err(error) => {
+                grant.failed.store(true, Relaxed);
+                if matches!(error, Error::Unreachable(_)) {
+                    grant.lost.store(true, Relaxed);
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                grant.answered.store(true, Relaxed);
+                return StatusCode::NOT_FOUND.into_response();
             }
-            grant.answered.store(true, Relaxed);
-            return StatusCode::NOT_FOUND.into_response();
-        }
+        },
     };
-    let size = file.size();
+    let size = match (&file, &held) {
+        (Some(file), _) => file.size(),
+        (None, held) => held.as_ref().map_or(0, |bytes| bytes.len() as u64),
+    };
     // An empty file is broken, and no byte will ever say so.
     if size == 0 {
         grant.answered.store(true, Relaxed);
@@ -208,7 +238,17 @@ async fn serve(
         }
         None => (0, size),
     };
-    let Ok(stream) = file.cached_stream(start, len).await else {
+    let stream = match (file, held) {
+        (Some(file), _) => file.cached_stream(start, len).await,
+        // `range` kept both within the size.
+        (None, held) => {
+            let part = held.map_or_else(Bytes::new, |bytes| {
+                bytes.slice(start as usize..(start + len) as usize)
+            });
+            Ok(futures_util::stream::iter([Ok(part)]).boxed())
+        }
+    };
+    let Ok(stream) = stream else {
         grant.failed.store(true, Relaxed);
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };

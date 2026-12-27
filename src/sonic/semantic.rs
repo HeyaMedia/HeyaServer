@@ -170,8 +170,12 @@ fn patches(features: &[f32]) -> Vec<f32> {
     patches
 }
 
-pub(super) async fn audio(file: &File, analyzed_ms: u64, dir: PathBuf) -> Result<Vec<f32>> {
-    let input = file.input().await?;
+pub(super) async fn audio(
+    file: &File,
+    input: &MediaInput,
+    analyzed_ms: u64,
+    dir: PathBuf,
+) -> Result<Vec<f32>> {
     // Discogs stops decoding after ten minutes. Position CLAP windows across
     // the whole recording even when only a prefix has Discogs measurements.
     let duration = if analyzed_ms >= 600_000 || analyzed_ms == 0 {
@@ -190,7 +194,7 @@ pub(super) async fn audio(file: &File, analyzed_ms: u64, dir: PathBuf) -> Result
     let mut clips = Vec::new();
     let mut failed = None;
     for start in starts(samples) {
-        match window(&input, start, samples.min(CLIP)).await {
+        match window(input, start, samples.min(CLIP)).await {
             Ok(clip) => clips.push(clip),
             Err(err) => {
                 input.whole()?;

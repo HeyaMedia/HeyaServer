@@ -97,7 +97,9 @@ pub async fn command(action: Command) -> Result<()> {
             crate::cli::json(&status(&pool).await?)
         }
         Command::Analyze { path } => {
-            let mut profile = analyze(&Volume::open_path(&path).await?, false, None).await?;
+            let file = Volume::open_path(&path).await?;
+            let input = file.input().await?;
+            let mut profile = analyze(&file, &input, None, false, None).await?;
             profile.details["dimensions"] = json!(profile.vector.len());
             profile.details["clap_embedding"] = json!(profile.clap);
             profile.details["fingerprint_words"] = json!(profile.fingerprint.len() / 4);
@@ -251,16 +253,48 @@ fn damaged(found: &str) {
     }
 }
 
+/// The seconds that the analysis describes.
+const READ: u32 = 600;
+
+/// The samples and the loudness of a whole song from one decode. None for a
+/// damaged file or one that FFmpeg does not measure: each part is then tried on
+/// its own.
+async fn both(
+    input: &MediaInput,
+    duration_ms: Option<i64>,
+) -> Result<Option<(Vec<u8>, mix::Meter)>> {
+    let pcm = tempfile::NamedTempFile::new()?;
+    let meter = mix::measure(input, None, duration_ms, Some((pcm.path(), READ))).await;
+    input.whole()?;
+    let Some(meter) = meter else {
+        return Ok(None);
+    };
+    let bytes = tokio::fs::read(pcm.path()).await?;
+    Ok((bytes.len() >= 16_000).then_some((bytes, meter)))
+}
+
 /// `metered` skips the full-mix loudness pass when the song already has one.
 async fn analyze(
     file: &File,
+    input: &MediaInput,
+    duration_ms: Option<i64>,
     metered: bool,
     // What a levels job stored, and whether there is a fingerprint too.
     known: Option<(Value, bool)>,
 ) -> Result<Profile> {
-    let input = file.input().await?;
     let mut lap = Lap::new();
-    let (bytes, recovered) = decoded(file, &input).await?;
+    let one = if metered {
+        None
+    } else {
+        both(input, duration_ms).await?
+    };
+    let (bytes, recovered, mut meter) = match one {
+        Some((bytes, meter)) => (bytes, None, Some(meter)),
+        None => {
+            let (bytes, recovered) = decoded(file, input).await?;
+            (bytes, recovered, None)
+        }
+    };
     let decode_ms = lap.ms();
     let dir = if inference::loaded() && inference::audio_loaded() {
         models::directory()?
@@ -293,17 +327,16 @@ async fn analyze(
     let mut lap = Lap::new();
     let clap = semantic::audio(
         file,
+        input,
         details["analyzed_ms"].as_u64().unwrap_or_default(),
         dir,
     )
     .await?;
     let clap_ms = lap.ms();
-    let meter = if metered {
-        None
-    } else {
+    if !metered && meter.is_none() {
         let ms = recovered.map(|seconds| (seconds * 1000.0) as i64);
-        mix::measure(&input, recovered, ms, None).await
-    };
+        meter = mix::measure(input, recovered, ms, None).await;
+    }
     input.whole()?;
     tracing::info!(decode_ms, clap_ms, meter_ms = lap.ms(), "analysis parts");
     details["mix"] = json!(meter.as_ref().map(|meter| meter.mix));

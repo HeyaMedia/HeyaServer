@@ -124,13 +124,13 @@ fn complete(log: &[u8], duration: f64) -> bool {
 /// Only publish a complete measurement from a successful decoder. A missing
 /// filter or a damaged file must not discard a usable model inference.
 ///
-/// `print` also writes the first two minutes as 16 kHz mono PCM from the same
-/// decode, for the fingerprint.
+/// `print` also writes the first seconds as 16 kHz mono PCM from the same
+/// decode, for the fingerprint or the analysis.
 pub(super) async fn measure(
     input: &MediaInput,
     recovered_duration: Option<f64>,
     duration_ms: Option<i64>,
-    print: Option<&Path>,
+    print: Option<(&Path, u32)>,
 ) -> Option<Meter> {
     let mut meter = crate::background::tool("ffmpeg");
     if recovered_duration.is_some() {
@@ -177,10 +177,11 @@ pub(super) async fn measure(
             "au",
             "pipe:1",
         ]);
-    if let Some(path) = print {
+    if let Some((path, seconds)) = print {
+        let seconds = seconds.to_string();
         meter
             .args([
-                "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-t", "120", "-f", "s16le",
+                "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-t", &seconds, "-f", "s16le",
             ])
             .arg(path);
     }

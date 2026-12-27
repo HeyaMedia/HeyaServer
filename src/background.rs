@@ -235,17 +235,6 @@ fn next(width: usize, most: usize, playing: bool, load: Load) -> usize {
     }
 }
 
-/// Whether a player reported within 30 seconds. Players report about every ten.
-/// A session that somebody only left open does not count.
-async fn playing(pool: &PgPool) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM playback_sessions WHERE expires_at>now()
-             AND last_observed_at>now()-interval '30 seconds')",
-    )
-    .fetch_one(pool)
-    .await
-}
-
 /// Give way to playback and to a busy machine, and take the room back later.
 /// Another program that plays shows only in the load.
 pub(crate) async fn adapt(pool: &PgPool) -> Result<()> {
@@ -255,7 +244,9 @@ pub(crate) async fn adapt(pool: &PgPool) -> Result<()> {
     loop {
         timer.tick().await;
         // Without an answer it stays as it was.
-        let playing = playing(pool).await.unwrap_or(before);
+        let playing = crate::http::playing(pool, false)
+            .await
+            .map_or(before, |players| players > 0);
         let width = GATE.width.load(Ordering::Relaxed);
         GATE.widen(next(width, most(), playing, load().await));
         if playing != before {

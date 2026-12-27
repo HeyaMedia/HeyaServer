@@ -69,10 +69,10 @@ pub(crate) async fn prepare(
         let pcm = (!row.printed)
             .then(tempfile::NamedTempFile::new)
             .transpose()?;
-        let path = pcm.as_ref().map(|file| file.path());
+        let path = pcm.as_ref().map(|file| (file.path(), PRINTED as u32));
         result.meter = mix::measure(&input, None, row.duration_ms, path).await;
         input.whole()?;
-        if let (Some(_), Some(path)) = (&result.meter, path) {
+        if let (Some(_), Some((path, _))) = (&result.meter, path) {
             result.fingerprint = print(tokio::fs::read(path).await?).await.ok();
         }
         if result.meter.is_none() && levels {

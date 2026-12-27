@@ -1104,6 +1104,15 @@ impl MediaInput {
         reader.handle.near().await.map(Self::Path)
     }
 
+    /// Read a file of a share into memory, for programs that open it several
+    /// times. A plain path stays: there the system keeps what was read.
+    pub(crate) async fn hold(&self) -> Result<(), Error> {
+        match self {
+            Self::Url(lease) => lease.hold().await,
+            Self::Path(_) => Ok(()),
+        }
+    }
+
     /// An error when the storage went away while a program read this, or the
     /// program never got at it. It cannot tell either from a broken file, so ask
     /// after it ran and before believing its answer.

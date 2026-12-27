@@ -299,6 +299,7 @@ Low-confidence tempo and key results can be null.
 Chromaprint uses up to the first two minutes.
 
 The worker also measures the full original mix with the FFmpeg `ebur128` filter, unless the song already has a measurement.
+One decode gives the samples and this measurement. If FFmpeg cannot do both, the worker makes each of them separately.
 The `mix` object records integrated loudness in loudness units relative to full scale (LUFS) and true peak in decibels.
 For untagged tracks with one audio stream, playback targets −18 LUFS and limits gain to the available peak headroom.
 See [song and album loudness](playback.md#song-and-album-loudness).
@@ -346,7 +347,13 @@ The fastest median wins if each test input reaches 0.995 cosine similarity to th
 Discogs uses eight windows for this check. CLAP tests its first window separately.
 The worker falls back to CPU if the selected provider fails.
 It releases models after 15 minutes without use, so that a playing queue keeps them.
-FFmpeg runs at a lower priority for songs that are not playing.
+The analysis of songs that are not playing gives way to playback. See [background work](admin.md#background-work).
+
+### Reading files
+
+For songs that nobody waits for, the worker reads each file from a share into memory once. It reads two files at a time.
+FFmpeg then works from memory. The file counts toward the memory limit of the analysis.
+A file that is larger than a quarter of this limit stays on the share, and FFmpeg reads it from there.
 
 | System | Candidate providers |
 | --- | --- |

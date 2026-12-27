@@ -310,7 +310,7 @@ async fn compare_clap_reference() -> Result<()> {
         let path = Path::new(&name);
         let vector = if path.is_absolute() {
             let file = Volume::open_path(path).await?;
-            semantic::audio(&file, 0, dir.clone()).await?
+            semantic::audio(&file, &file.input().await?, 0, dir.clone()).await?
         } else {
             embed(&name).await.context("missing text model")?.vector
         };

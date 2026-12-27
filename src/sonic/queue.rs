@@ -796,6 +796,11 @@ async fn eligible(
     .await?)
 }
 
+/// Two songs are read at a time, whole, one after the other. Two keep more songs
+/// busy than the computer analyzes, and the disks stay free for playback.
+static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const READ_LIMIT: Duration = Duration::from_secs(60);
+
 async fn process(
     pool: &PgPool,
     library_id: Uuid,
@@ -851,18 +856,31 @@ async fn process(
     let Some(source) = source.filter(|source| source.stamp == stamp) else {
         return Ok(WorkOutcome::Complete);
     };
-    let duration: Option<i64> =
-        sqlx::query_scalar("SELECT duration_ms FROM library_files WHERE id=$1")
+    let (duration, size): (Option<i64>, i64) =
+        sqlx::query_as("SELECT duration_ms,size_bytes FROM library_files WHERE id=$1")
             .bind(file_id)
             .fetch_optional(pool)
             .await?
-            .flatten();
+            .unwrap_or_default();
     let waits = crate::background::is_low();
-    let _room = super::room::enter(duration, waits).await;
+    let (_room, whole) = super::room::enter(duration, size.max(0) as u64, waits).await;
     let file = source
         .checked(pool, Purpose::Playback)
         .await
         .context("source_unavailable")?;
+    let input = file.input().await?;
+    if waits && whole {
+        let started = Instant::now();
+        {
+            let _reader = READERS.acquire().await?;
+            let _turn = crate::background::turn(READ_LIMIT).await;
+            input.hold().await.context("source_unavailable")?;
+        }
+        tracing::info!(
+            read_ms = started.elapsed().as_millis() as u64,
+            "analysis parts"
+        );
+    }
     // A legacy profile already has Discogs, fingerprint and timing data.
     // Only decode the missing features. Do not refresh its analysis timestamp.
     let (mut profile, mut clap, mut mix) = (None, None, None);
@@ -875,15 +893,14 @@ async fn process(
                     .await
                     .context("model_setup_failed")?
             };
-            clap = Some(super::semantic::audio(&file, duration as u64, dir).await?);
+            clap = Some(super::semantic::audio(&file, &input, duration as u64, dir).await?);
         }
         if missing_mix {
-            let input = file.input().await?;
             mix = super::mix::measure(&input, None, None, None).await;
             input.whole()?;
         }
     } else {
-        profile = Some(analyze(&file, metered, known).await?);
+        profile = Some(analyze(&file, &input, duration, metered, known).await?);
     }
     let current = source
         .checked(pool, Purpose::Playback)

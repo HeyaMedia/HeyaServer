@@ -17,7 +17,8 @@ const MODELS: u64 = 512 << 20;
 const DECODER: u64 = 48 << 20;
 /// The windows for CLAP and the patches for Discogs, with their samples.
 const WINDOWS: u64 = 6 << 20;
-/// 16 kHz mono as bytes and again as samples.
+/// 16 kHz mono as bytes and again as samples. The temporary file of the decode is
+/// the bytes, until they are read.
 const SECOND: u64 = 2 * 32_000;
 /// The analysis reads the first ten minutes.
 const MOST: u64 = 600;
@@ -53,15 +54,28 @@ fn limit() -> u64 {
     .saturating_sub(MODELS)
 }
 
+/// Whether a file of this size is read into memory whole. A long recording that
+/// would take much of the room is read from the disk as it is needed.
+fn fits(size: u64, limit: u64) -> bool {
+    size <= limit / 4
+}
+
 /// Bytes of a song of this length. Without a length it counts as the longest.
 fn need(duration_ms: Option<i64>) -> u64 {
     let seconds = duration_ms.map_or(MOST, |ms| ms.max(0).unsigned_abs().div_ceil(1000));
     DECODER + WINDOWS + seconds.min(MOST) * SECOND
 }
 
-/// Room for one song. A song that somebody waits for goes in at once.
-pub(super) async fn enter(duration_ms: Option<i64>, waits: bool) -> Held<'static> {
-    ROOM.enter(need(duration_ms), waits, limit).await
+/// Room for one song, and whether there is some for its whole file. A song that
+/// somebody waits for goes in at once.
+pub(super) async fn enter(
+    duration_ms: Option<i64>,
+    size: u64,
+    waits: bool,
+) -> (Held<'static>, bool) {
+    let whole = fits(size, limit());
+    let bytes = need(duration_ms) + if whole { size } else { 0 };
+    (ROOM.enter(bytes, waits, limit).await, whole)
 }
 
 struct Room {
@@ -160,5 +174,8 @@ mod tests {
         assert_eq!(need(None), need(Some(3_600_000)));
         assert!(need(Some(240_000)) < need(None));
         assert!(need(None) < 128 << 20);
+        // Two hours of FLAC are read in place, a song is not.
+        assert!(!fits(1 << 30, 3584 << 20));
+        assert!(fits(40 << 20, 512 << 20));
     }
 }

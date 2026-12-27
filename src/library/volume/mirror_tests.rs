@@ -536,3 +536,27 @@ async fn a_read_that_hangs_is_left_and_no_other_is_started() {
     }
     panic!("the folder stayed hung");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_in_memory_is_read_without_the_share() {
+    let folder = folder();
+    let server = Server::new(folder.path());
+    let volume = super::super::Volume::Remote(server.clone());
+    let stamp = server.row(FILES[0]).content_stamp;
+    let file = volume.checked(Path::new(FILES[0]), &stamp).await.unwrap();
+    let input = file.input().await.unwrap();
+    let url = input.as_ref().to_str().unwrap().to_owned();
+    input.hold().await.unwrap();
+    server.down.store(true, Ordering::Relaxed);
+    let client = reqwest::Client::new();
+    let whole = client.get(&url).send().await.unwrap();
+    assert_eq!(whole.bytes().await.unwrap(), FILES[0]);
+    let part = client.get(&url).header("range", "bytes=2-4");
+    let part = part.send().await.unwrap();
+    assert_eq!(part.headers()["content-range"], "bytes 2-4/9");
+    assert_eq!(part.bytes().await.unwrap(), FILES[0][2..5]);
+    input.whole().unwrap();
+    // A file that is not in memory needs the share.
+    let other = file.input().await.unwrap();
+    assert!(other.hold().await.is_err());
+}
