@@ -79,18 +79,23 @@ pub(super) async fn pending(
              JOIN entities item ON item.id = link.entity_id AND item.kind = 'episode'
              WHERE file.library_id = ANY($1) AND file.class = 'primary' AND file.status = 'ok'
                AND file.markers_detected_stamp IS DISTINCT FROM file.content_stamp
-         ), seasons AS (
+         ), used AS MATERIALIZED (
+             SELECT c.id, (",
+        last_used!("c.id"),
+        ") AS at FROM changed c ORDER BY at DESC NULLS LAST, c.id
+         )
+         -- In this order, one season after the other, until there are enough:
+         -- thousands can wait, and reading the files of all takes seconds.
+         SELECT s.library_id, s.season_id, s.files FROM used u CROSS JOIN LATERAL (
              SELECT library.id AS library_id, season.id AS season_id,
                     md5(string_agg(file.id::text || file.content_stamp, ',' ORDER BY file.id)) AS files\n",
         eligible_episodes!(),
-        // As an array the seasons are the start of the search. The database
-        // expects few of them and else reads the whole list for each episode.
-        "season.id = ANY(ARRAY(SELECT id FROM changed))
+        "episode.parent_id = u.id
              GROUP BY library.id, season.id
              HAVING count(DISTINCT numbered.episode_number) >= 2
                 AND bool_or(file.markers_detected_stamp IS DISTINCT FROM file.content_stamp)
-         )
-         SELECT library_id, season_id, files FROM seasons s
+             OFFSET 0
+         ) s
          WHERE NOT EXISTS (
              SELECT FROM river_job j WHERE j.kind = 'detect_markers'
                AND j.args @> jsonb_build_object('season', s.season_id, 'files', s.files)
@@ -100,9 +105,7 @@ pub(super) async fn pending(
                AND j.args->>'id' = s.library_id::text AND NOT j.args ? 'season'
                AND j.state IN ('available','scheduled','running','retryable','pending')
          )
-         ORDER BY (",
-        last_used!("s.season_id"),
-        ") DESC NULLS LAST, season_id LIMIT $2",
+         ORDER BY u.at DESC NULLS LAST, u.id LIMIT $2",
     ))
     .bind(libraries)
     .bind(limit)

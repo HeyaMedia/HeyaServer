@@ -61,9 +61,8 @@ struct Candidate {
 const PAGE_SQL: &str = "WITH page AS MATERIALIZED (
     SELECT e.library_id,e.id item_id,e.changed_at,e.kind,
            coalesce((SELECT m.document_key FROM entity_metadata m WHERE m.entity_id=e.id
-                     AND m.refreshed_at>=e.changed_at), e.changed_at::text) stamp
-    FROM entities e JOIN libraries l ON l.id=e.library_id
-    WHERE e.available AND l.removed_at IS NULL
+                     AND m.refreshed_at>=e.changed_at), e.changed_at::text) stamp";
+const KINDS_SQL: &str = "e.available
       AND e.kind IN ('movie','series','album','artist','book','audiobook','season','episode')";
 // Keep NOT EXISTS in the WHERE clause so PostgreSQL can use an indexed
 // anti join instead of scanning the job table for each candidate.
@@ -91,9 +90,16 @@ async fn advance(
         }
         let rows: Vec<Candidate> = if recent {
             let sql = format!(
+                // Each library for its own next ones: the index holds the times
+                // of one library in order, and not those of all.
                 "{PAGE_SQL}
-                AND (e.changed_at,e.id)>($1,$2) AND e.changed_at<now()-interval '5 seconds'
-                ORDER BY e.changed_at,e.id LIMIT {page}
+                FROM libraries l CROSS JOIN LATERAL (
+                    SELECT e.id,e.library_id,e.kind,e.changed_at FROM entities e
+                    WHERE e.library_id=l.id AND {KINDS_SQL}
+                      AND e.changed_at>=$1 AND (e.changed_at,e.id)>($1,$2)
+                      AND e.changed_at<now()-interval '5 seconds'
+                    ORDER BY e.changed_at,e.id LIMIT {page}) e
+                WHERE l.removed_at IS NULL ORDER BY e.changed_at,e.id LIMIT {page}
                 {FILTER_SQL} ORDER BY p.changed_at,p.item_id"
             );
             sqlx::query_as(sqlx::AssertSqlSafe(sql))
@@ -103,7 +109,8 @@ async fn advance(
                 .await?
         } else if let Some(after) = position.after {
             let sql = format!(
-                "{PAGE_SQL} AND e.id>$1 ORDER BY e.id LIMIT {page}
+                "{PAGE_SQL} FROM entities e JOIN libraries l ON l.id=e.library_id
+                WHERE l.removed_at IS NULL AND {KINDS_SQL} AND e.id>$1 ORDER BY e.id LIMIT {page}
                 {FILTER_SQL} ORDER BY p.item_id"
             );
             sqlx::query_as(sqlx::AssertSqlSafe(sql))
