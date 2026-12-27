@@ -7,17 +7,12 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## 0.1.24 (2026-12-27)
 
-## 0.1.23 (2026-12-27)
+Versions 0.1.22 and 0.1.23 were not published. Their changes are here.
 
 ### Added
 
 - Play on a Chromecast: the queue, movies and episodes, with pause, seek, volume, next and previous. The server steers the device, so it plays on when you close the app. The app has to find the device first and needs a version that can do that.
 - `PUT /v1/admin/network/casting` sets the address that a Chromecast fetches from. Without it the server chooses an IP address at home.
-
-## 0.1.22 (2026-12-27)
-
-### Added
-
 - The server finds the beats at the start and end of each song, so that a player can lay the next one over it as a DJ does. It works through the library by itself, once an hour for up to 55 minutes: loved and often played songs first, then all others. It waits while music analysis has work, and does less while something plays. The model that finds beats is a download of 11 MB.
 
 ### Changed
