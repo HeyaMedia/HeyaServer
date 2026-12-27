@@ -2,7 +2,7 @@
 //! items whose credits changed, and a round writes their credits to
 //! `music_person_credits` and `music_work_credits` and counts again only the
 //! names and works that they carry. A read of all credits fills the page until
-//! those tables are filled, and once a day after that.
+//! those tables are filled, and once a week after that.
 use super::names::{self, derived_id};
 use sqlx::PgPool;
 use std::collections::BTreeSet;
@@ -148,6 +148,21 @@ pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> anyhow::Res
     }
 }
 
+/// Whether the read of everything for `job` is due: once a week in a night, in
+/// UTC as the scheduled tasks are, or at any hour when nights were missed. The
+/// changes are followed as they come; this makes up for one that was missed.
+pub(super) async fn weekly(pool: &PgPool, job: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT FROM background_rounds WHERE job=$1
+             AND marked_at>now()-CASE
+                 WHEN extract(hour FROM now() AT TIME ZONE 'utc') BETWEEN 2 AND 4
+                 THEN interval '6 days 12 hours' ELSE interval '8 days' END)",
+    )
+    .bind(job)
+    .fetch_one(pool)
+    .await
+}
+
 /// One step of whatever is to do. True: more is waiting.
 async fn step(pool: &PgPool, asked: bool) -> sqlx::Result<bool> {
     crate::http::give_way().await;
@@ -166,16 +181,10 @@ async fn step(pool: &PgPool, asked: bool) -> sqlx::Result<bool> {
         self::fill(pool, fill.and_then(|(after, _)| after)).await?;
         return Ok(true);
     }
-    let daily: bool = sqlx::query_scalar(
-        "SELECT NOT EXISTS (SELECT FROM background_rounds WHERE job=$1
-             AND marked_at>now()-interval '1 day')",
-    )
-    .bind(JOB)
-    .fetch_one(pool)
-    .await?;
+    let full = weekly(pool, JOB).await?;
     let more = round(pool).await?;
     names::rebuild(pool).await?;
-    if daily {
+    if full {
         pass(pool).await?;
         sqlx::query(
             "INSERT INTO background_rounds(job,marked_at,sweep_started_at)
@@ -432,7 +441,6 @@ async fn fill(pool: &PgPool, after: Option<Uuid>) -> sqlx::Result<()> {
         let noted: i64 = sqlx::query_scalar("SELECT coalesce(max(id),0) FROM music_credit_names")
             .fetch_one(pool)
             .await?;
-        names::changed(&mut tx).await?;
         pass(pool).await?;
         sqlx::query("DELETE FROM music_credit_names WHERE id<=$1")
             .bind(noted)
@@ -480,7 +488,6 @@ async fn round(pool: &PgPool) -> sqlx::Result<bool> {
         .fetch_all(&mut *tx)
         .await?;
         store(&mut tx, &items, true).await?;
-        names::changed(&mut tx).await?;
         // An artist among them: the credits that name them. An album: the works
         // on it, whose composers may be the album's.
         sqlx::query(
@@ -492,10 +499,12 @@ async fn round(pool: &PgPool) -> sqlx::Result<bool> {
         .bind(&items)
         .execute(&mut *tx)
         .await?;
-        // An artist among them: the names that the artist's credits show.
+        // An artist among them: the names that the artist's credits show, and
+        // the artist's own, which means the artist on all of its albums.
         sqlx::query(
             "INSERT INTO music_names_due(folded)
-             SELECT DISTINCT folded FROM music_person_credits WHERE artist_id=ANY($1)",
+             SELECT folded FROM music_person_credits WHERE artist_id=ANY($1)
+             UNION SELECT lower(btrim(title)) FROM entities WHERE id=ANY($1) AND kind='artist'",
         )
         .bind(&items)
         .execute(&mut *tx)
@@ -585,16 +594,21 @@ async fn count(pool: &PgPool, noted: &[Noted], ids: &[i64]) -> sqlx::Result<()> 
             .await?;
     }
     // Under an ID count its own credits and those of the names that have no
-    // other ID, so the IDs of each name are read too, and their names.
+    // other ID, so the IDs of each name are read too, and their names. A name
+    // may have its ID from `music_name_people` alone.
     run_each(
         &mut tx,
         &[
             "ANALYZE c_names",
             "INSERT INTO c_ids SELECT DISTINCT mbid FROM music_person_credits
-             WHERE folded=ANY(ARRAY(SELECT folded FROM c_names)) AND mbid IS NOT NULL",
+             WHERE folded=ANY(ARRAY(SELECT folded FROM c_names)) AND mbid IS NOT NULL
+             UNION SELECT mbid FROM music_name_people
+             WHERE folded=ANY(ARRAY(SELECT folded FROM c_names))",
             "ANALYZE c_ids",
             "INSERT INTO c_spellings SELECT folded FROM c_names UNION
-             SELECT folded FROM music_person_credits WHERE mbid=ANY(ARRAY(SELECT mbid FROM c_ids))",
+             SELECT folded FROM music_person_credits WHERE mbid=ANY(ARRAY(SELECT mbid FROM c_ids))
+             UNION
+             SELECT folded FROM music_name_people WHERE mbid=ANY(ARRAY(SELECT mbid FROM c_ids))",
             "INSERT INTO c_keys SELECT 'mbid:'||mbid::text FROM c_ids UNION
              SELECT 'name:'||folded FROM c_names",
             "ANALYZE c_spellings",

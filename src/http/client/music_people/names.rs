@@ -14,12 +14,8 @@ use std::time::Instant;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// The note that credits changed since the last rebuild.
+/// When the last pass over everything began.
 const JOB: &str = "music_names";
-/// Changes are followed name by name. A pass over every credit makes up for
-/// what no name tells, such as an artist who got an ID, and reads hundreds of
-/// megabytes, so it is rare.
-const BETWEEN_SECONDS: f64 = 21_600.0;
 /// Past this many changed names, one pass over everything costs less than
 /// looking up each.
 const MANY: usize = 10_000;
@@ -115,38 +111,23 @@ const WANTED_CHANGED: &str = wanted!(
     " WHERE folded IN (SELECT folded FROM changed_names)"
 );
 
-/// Note that credits changed.
-pub(super) async fn changed(tx: &mut sqlx::PgConnection) -> sqlx::Result<()> {
-    sqlx::query(
-        "INSERT INTO background_rounds(job,marked_at,sweep_started_at,changes)
-         VALUES($1,'epoch','epoch',1) ON CONFLICT(job) DO UPDATE SET changes=1
-         WHERE background_rounds.changes<>1",
-    )
-    .bind(JOB)
-    .execute(tx)
-    .await?;
-    Ok(())
-}
-
-/// Work the changed names, or everything if credits changed and the last pass
-/// over everything is old. Only rows that differ are written, and their names
-/// are counted again.
+/// Work the changed names, or everything once a week. Only rows that
+/// differ are written, and their names are counted again.
 pub(super) async fn rebuild(pool: &PgPool) -> sqlx::Result<()> {
-    let due: bool = sqlx::query_scalar(
-        "SELECT NOT EXISTS (SELECT FROM background_rounds WHERE job=$1
-             AND (changes=0 OR marked_at>now()-make_interval(secs=>$2)))",
-    )
-    .bind(JOB)
-    .bind(BETWEEN_SECONDS)
-    .fetch_one(pool)
-    .await?;
+    // Changes are followed name by name. The pass over every credit makes up
+    // for what no name tells, and reads hundreds of megabytes.
+    let due = super::lists::weekly(pool, JOB).await?;
     let started = Instant::now();
     if due {
         noted(pool).await?;
     }
     let written = write(pool, due).await;
     if written.is_err() && due {
-        changed(&mut *pool.acquire().await?).await?;
+        // Again in the next night, not in a week.
+        sqlx::query("UPDATE background_rounds SET marked_at=now()-interval '6 days' WHERE job=$1")
+            .bind(JOB)
+            .execute(pool)
+            .await?;
     }
     let written = written?;
     if written > 0 {
@@ -159,7 +140,7 @@ pub(super) async fn rebuild(pool: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// What changes from here on counts for the next pass over everything.
+/// A pass over everything begins.
 async fn noted(pool: &PgPool) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO background_rounds(job,marked_at,sweep_started_at,changes)

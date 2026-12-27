@@ -5,6 +5,14 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Changed
+
+- The pages of composers and other people in music cost the database less. Their full recount runs once a week at night. Changes still show within moments.
+
+### Fixed
+
+- A person keeps all songs on their page when some of their credits name them without an ID.
+
 ## 0.1.17 (2026-12-27)
 
 ### Added

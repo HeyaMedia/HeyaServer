@@ -8,6 +8,7 @@ use super::support::{Api, Postgres, Service};
 
 const BACH: &str = "11111111-1111-1111-1111-111111111111";
 const WILLIAMS: &str = "22222222-2222-2222-2222-222222222222";
+const DOC: &str = "3f1c9a52-6b7d-4e08-9c41-d2a85e7b6f13";
 const OTHER_WILLIAMS: &str = "33333333-3333-3333-3333-333333333333";
 const WORK: &str = "44444444-4444-4444-4444-444444444444";
 
@@ -449,6 +450,56 @@ async fn a_name_without_an_id_follows_the_credits_of_its_album_artist() {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     assert_eq!(rows().await, [(band, WILLIAMS.to_owned())]);
+
+    // A spelling that no file gives an ID, only the linked artist does. The
+    // person keeps its songs when a song under either spelling comes.
+    entity(&db, "Music", "Doc", "artist", None).await;
+    sqlx::query(
+        "INSERT INTO entities_details(entity_id,key,value) VALUES(md5('Doc')::uuid,'musicbrainz',$1)",
+    )
+    .bind(DOC)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO music_artists(id) VALUES(md5('Doc')::uuid) ON CONFLICT DO NOTHING")
+        .execute(&db)
+        .await
+        .unwrap();
+    entity(&db, "Music", "Third", "album", Some("Doc")).await;
+    for track in ["d", "e", "f", "g"] {
+        entity(&db, "Music", track, "track", Some("Third")).await;
+    }
+    credit(&db, "d", "composer", "Doc. Rough", Some(DOC)).await;
+    credit(&db, "e", "performer", "Doc Rough", None).await;
+    sqlx::query(
+        "UPDATE music_contributors SET artist_id=md5('Doc')::uuid WHERE entity_id=md5('e')::uuid",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    credit(&db, "e", "composer", "Doc Rough", None).await;
+    let composed = async |wanted: i32| {
+        let mut last = None;
+        for _ in 0..900 {
+            last = sqlx::query_scalar::<_, i32>(
+                "SELECT tracks FROM music_role_people WHERE role='composer' AND key='mbid:'||$1",
+            )
+            .bind(DOC)
+            .fetch_optional(&db)
+            .await
+            .unwrap();
+            if last == Some(wanted) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        panic!("{last:?} songs in place of {wanted}");
+    };
+    composed(2).await;
+    credit(&db, "f", "composer", "Doc. Rough", Some(DOC)).await;
+    composed(3).await;
+    credit(&db, "g", "composer", "Doc Rough", None).await;
+    composed(4).await;
     worker.stop().await;
     server.stop().await;
 }
