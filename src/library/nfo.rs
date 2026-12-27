@@ -68,6 +68,45 @@ pub(crate) fn ours(text: &str) -> Option<Ours> {
     (hash == sum(body, said)).then_some(ours)
 }
 
+/// The element of an NFO that holds an edit.
+const EDITED: [(&str, &[&str]); 10] = [
+    ("title", &["title", "name"]),
+    ("year", &["year"]),
+    ("release_date", &["premiered", "aired", "releasedate"]),
+    ("overview", &["plot", "biography", "review"]),
+    ("original_title", &["originaltitle"]),
+    ("tagline", &["tagline"]),
+    ("content_rating", &["mpaa"]),
+    ("genre", &["genre"]),
+    ("keyword", &["tag"]),
+    ("label", &["label"]),
+];
+
+/// The edits of a person in a file that Heya wrote, as `field=value`. A field
+/// with several values comes once for each. A file for several episodes does
+/// not say which of them was edited.
+pub(super) fn edits(text: &str) -> Vec<String> {
+    let Some(ours) = ours(text).filter(|ours| !ours.edited.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(document) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for node in document.root_element().children() {
+        let name = node.tag_name().name();
+        let Some((key, _)) = EDITED.iter().find(|(_, names)| names.contains(&name)) else {
+            continue;
+        };
+        if let Some(value) = node.text().map(str::trim).filter(|text| !text.is_empty())
+            && ours.edited.iter().any(|edited| edited == key)
+        {
+            found.push(format!("{key}={value}"));
+        }
+    }
+    found
+}
+
 fn sum(body: &str, said: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(body);
@@ -422,8 +461,12 @@ impl Nfo {
         };
         // Values that a person set in Heya come first, as on the page.
         let details: Vec<(String, String)> = sqlx::query_as(
-            "SELECT key,value FROM entities_details WHERE entity_id=$1
-             AND octet_length(value)<=16384 ORDER BY key,ordinal",
+            "SELECT key,value FROM (
+                 SELECT key,value,ordinal FROM entities_details WHERE entity_id=$1
+                 -- An edited description has no row among the details.
+                 UNION ALL SELECT key,value,-1 FROM entity_overrides
+                 WHERE entity_id=$1 AND key='overview') d
+             WHERE octet_length(value)<=16384 ORDER BY key,ordinal",
         )
         .bind(id)
         .fetch_all(pool)

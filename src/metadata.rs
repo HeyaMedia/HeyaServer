@@ -46,7 +46,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 pub use display_links::display_links;
 pub(crate) use documents::{document, gc_documents};
-pub(crate) use edits::{EDIT_ORDINAL, apply_edits, record, record_date, set_edit};
+pub(crate) use edits::{EDIT_ORDINAL, apply_edits, record, record_date, restore_edits, set_edit};
 pub(crate) use episodes::{ListedEpisode, SeasonList};
 pub(crate) use evidence::load_local as local_evidence;
 pub(crate) use evidence::{name_key, performer, scope_series_ids, tag_mbid, usable_claim};

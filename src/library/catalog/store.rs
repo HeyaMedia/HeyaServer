@@ -253,6 +253,11 @@ async fn save_details(
         .await?;
     }
     save_nfo(conn, plan, ids).await?;
+    for (key, item) in &plan.0 {
+        if let Some(local) = item.local.as_ref().filter(|local| !local.edits.is_empty()) {
+            crate::metadata::restore_edits(conn, ids[key], &local.edits).await?;
+        }
+    }
     let ids: Vec<_> = ids.values().copied().collect();
     crate::metadata::apply_edits(conn, &ids).await?;
     Ok(())

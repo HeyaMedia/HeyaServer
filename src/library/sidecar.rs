@@ -27,6 +27,13 @@ pub struct Hints {
     pub genres: Vec<String>,
     #[serde(default)]
     pub rating_imdb: Option<String>,
+    /// Heya wrote the NFO, nobody changed it, and this database does not know
+    /// it: the database was made anew. It says what the old one had decided.
+    #[serde(default)]
+    pub ours: bool,
+    /// What a person changed in Heya, as `field=value`, from such an NFO.
+    #[serde(default)]
+    pub edits: Vec<String>,
 }
 
 /// The number of a store that pads an ID with one letter, such as
@@ -256,9 +263,12 @@ pub async fn read(file: super::volume::File, plex: bool) -> Result<(Option<Hints
     if buf.len() as u64 > LIMIT {
         return Ok((None, hash));
     }
-    let hints = std::str::from_utf8(&buf)
-        .ok()
-        .and_then(|text| parse(text, plex));
+    let hints = std::str::from_utf8(&buf).ok().and_then(|text| {
+        let mut hints = parse(text, plex)?;
+        hints.ours = super::nfo::ours(text).is_some();
+        hints.edits = super::nfo::edits(text);
+        Some(hints)
+    });
     Ok((hints, hash))
 }
 

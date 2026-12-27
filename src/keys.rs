@@ -171,7 +171,7 @@ impl<'name> Key<'name> {
             ) => MusicBrainz,
             (Entity, "record_length_ms" | "rating_votes") => NonnegativeInteger,
             (Entity, "record_version" | "recording_choice") => Text,
-            (Entity, "book_conflict") => Bool,
+            (Entity, "book_conflict" | "edits_restored") => Bool,
             (Entity, "book_edition" | "book_published" | "openlibrary_work") => Text,
             (Entity, "isbn") => Isbn,
             (Entity, "openlibrary") => OpenLibrary,
@@ -291,7 +291,8 @@ fn file_kind(name: &str) -> Option<ValueKind> {
         "object_key" | "companion_path" | "companion_stamp" | "assigned" | "numbering_kept" => Text,
         "ending" | "ending_failed" | "short_hidden" => Text,
         "nfo_kind" | "nfo_title" | "nfo_original_title" | "nfo_show_title" | "nfo_artist"
-        | "nfo_album_artist" | "nfo_plot" | "nfo_genre" => Text,
+        | "nfo_album_artist" | "nfo_plot" | "nfo_genre" | "nfo_edit" => Text,
+        "nfo_ours" => Bool,
         "nfo_rating_imdb" => ImdbRating,
         "nfo_year" => Year,
         "nfo_season" | "nfo_episode" => NfoNumber,

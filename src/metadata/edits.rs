@@ -4,6 +4,8 @@
 //! and `entities_details` need no knowledge of it: this module writes the edit
 //! into the place that they read. Detail rows of an edited key move to
 //! `<key>_source`, so a reset returns them without a new scan or download.
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use chrono::NaiveDate;
 use serde_json::Value;
@@ -174,6 +176,59 @@ async fn set_year(conn: &mut PgConnection, id: Uuid, value: Option<&str>) -> sql
             .bind(id)
             .execute(conn)
             .await?;
+    }
+    Ok(())
+}
+
+/// This row says that the edits beside the media were read once.
+const RESTORED: &str = "edits_restored";
+
+/// Bring back the edits that Heya wrote beside the media, in a database that
+/// knows none of them. Only once for a title, so that an edit that somebody
+/// takes back later stays away. Call `apply_edits` afterwards.
+pub(crate) async fn restore_edits(
+    conn: &mut PgConnection,
+    id: Uuid,
+    edits: &[String],
+) -> Result<()> {
+    let first = sqlx::query(
+        "INSERT INTO entities_details(entity_id,key,ordinal,value)
+         SELECT $1,$2,0,'true' WHERE NOT EXISTS (SELECT FROM entity_overrides
+             WHERE entity_id=$1 AND NOT starts_with(key,'artwork_'))
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(RESTORED)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        != 0;
+    if !first {
+        return Ok(());
+    }
+    let mut values: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (key, value) in edits.iter().filter_map(|edit| edit.split_once('=')) {
+        values.entry(key).or_default().push(value);
+    }
+    for (key, all) in values {
+        if key == "title" {
+            // `set_title` is for a title that people can open. The scan shows
+            // this one only after it.
+            sqlx::query("INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,'title',$2)")
+                .bind(id)
+                .bind(all[0])
+                .execute(&mut *conn)
+                .await?;
+            writer::refresh_title(conn, id).await?;
+            continue;
+        }
+        let value = match key {
+            "genre" | "keyword" => serde_json::to_string(&all)?,
+            "year" if all[0].parse::<i32>().is_err() => continue,
+            "release_date" if NaiveDate::parse_from_str(all[0], "%Y-%m-%d").is_err() => continue,
+            _ => all[0].to_owned(),
+        };
+        set_edit(conn, id, key, Some(&value)).await?;
     }
     Ok(())
 }

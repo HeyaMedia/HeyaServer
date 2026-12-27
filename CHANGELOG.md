@@ -7,7 +7,6 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
-- Jellyfin apps find the server on the home network by themselves while they may use it. In a container, the server announces the address for home that you added.
 - The server can speak HTTPS with your own certificate, at the same port as HTTP. An administrator sends the files under `/v1/admin/network/certificate`, and a new certificate counts without a restart.
 
 ### Changed
@@ -25,7 +24,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - A video starts after 0.3 seconds when the online skip marks do not answer, not after 1.5. A later answer is kept for the next time.
 - The Dashboard shows only what really plays. A song or video whose app has said nothing for 30 seconds goes away by itself, and comes back when the app does. Before, it stayed for up to 4 hours. A device shows one title at a time, and songs that are loaded ahead do not show. The number of streams, the stream limit and the nightly clean-up go by the same rule. A paused app of ours stays while it is connected, and a paused Jellyfin app for 5 minutes.
-- An empty database reads back what a person changed in Heya from the NFO files that Heya wrote: title, year, date, overview, original title, tagline, age rating, genres and keywords of videos. The mark was in the files, but nothing read it.
+- An NFO file has the description that a person wrote in Heya. It had the provider's.
+- An empty database reads back what a person changed in Heya from the NFO files that Heya wrote: title, year, date, overview, original title, tagline, age rating, genres and keywords. The mark was in the files, but nothing read it.
 - A song or video starts at once while a scan, the music analysis or the search for skip marks writes. Each start waited for all of them, and for every other start, up to 10 seconds on a busy server. A start that still takes longer than a second is in the log with the time of its steps.
 - An answer to a question of the clean-up may take 55 seconds instead of 10. It looks for every file once more, which a large folder did not finish.
 

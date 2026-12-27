@@ -271,6 +271,11 @@ impl<'a> Api<'a> {
     }
 
     pub async fn media(&self, path: &str) -> Vec<u8> {
+        self.bytes(path, "no-store").await
+    }
+
+    /// The body of an answer whose cache rule contains `cache`.
+    pub async fn bytes(&self, path: &str, cache: &str) -> Vec<u8> {
         let request = self.service.client.get(self.running.url(path));
         let request = if self.token.is_empty() {
             request
@@ -283,7 +288,7 @@ impl<'a> Api<'a> {
             response.headers()[reqwest::header::CACHE_CONTROL]
                 .to_str()
                 .unwrap()
-                .contains("no-store"),
+                .contains(cache),
             "{path}"
         );
         response.bytes().await.unwrap().to_vec()

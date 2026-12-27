@@ -174,6 +174,10 @@ pub(in crate::library) async fn save_hints(
         rows.fields("nfo_", 0, &fields, NFO_FIELDS);
         rows.list("nfo_episode", &fields["episodes"]);
         rows.list("nfo_genre", &fields["genres"]);
+        rows.list("nfo_edit", &fields["edits"]);
+        if hints.ours {
+            rows.add("nfo_ours".into(), 0, &fields["ours"]);
+        }
         for name in NFO_IDS {
             rows.add(format!("nfo_{name}"), 0, &fields["ids"][*name]);
         }
@@ -313,6 +317,8 @@ fn restore(facts: &mut FileFacts, key: &str, ordinal: i32, raw: String) {
             "episode" => hints.episodes.extend(raw.parse::<i32>().ok()),
             "plot" => hints.plot = Some(raw),
             "genre" => hints.genres.push(raw),
+            "edit" => hints.edits.push(raw),
+            "ours" => hints.ours = true,
             "rating_imdb" => hints.rating_imdb = Some(raw),
             id if NFO_IDS.contains(&id) => {
                 hints.ids.insert(id.to_owned(), raw);

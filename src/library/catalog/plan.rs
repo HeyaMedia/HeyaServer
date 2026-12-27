@@ -731,6 +731,7 @@ impl Plan {
                     let mut artist = Item::new(Layout::Artist, None, named);
                     artist.derived = entry.anchor.artist.is_some();
                     artist.chosen = artist.derived;
+                    artist.local.clone_from(&entry.local);
                     artist.details = details(
                         &entry.ids,
                         &[
@@ -780,6 +781,7 @@ impl Plan {
                     .clone()
                     .or_else(|| shared.and_then(|shared| shared.top.clone()));
                 album.derived = kept.is_some();
+                album.local.clone_from(&entry.season_local);
                 let album_key = kept.unwrap_or_else(|| {
                     // A store number keys an album, and is evidence of nothing.
                     let mut ids = written(album_ids, &mapping);

@@ -40,7 +40,8 @@ pub struct Entry {
     /// Existing catalog items that an administrator put this file in.
     #[serde(skip)]
     pub(in crate::library) anchor: super::assigned::Anchor,
-    /// NFO text of the movie or series, of its season and of the episode.
+    /// NFO text of the movie or series, of its season and of the episode. In
+    /// music the first two hold the edits of the artist and of the album.
     pub(in crate::library) local: Option<Local>,
     pub(in crate::library) season_local: Option<Local>,
     pub(in crate::library) episode_local: Option<Local>,
@@ -52,6 +53,8 @@ pub struct Local {
     pub(in crate::library) overview: Option<String>,
     pub(in crate::library) genres: Vec<String>,
     pub(in crate::library) rating_imdb: Option<String>,
+    /// `field=value`, see `Hints::edits`.
+    pub(in crate::library) edits: Vec<String>,
 }
 
 impl Local {
@@ -59,6 +62,7 @@ impl Local {
     fn plot(hints: &Hints) -> Self {
         Self {
             overview: hints.plot.clone(),
+            edits: hints.edits.clone(),
             ..Self::default()
         }
     }
@@ -361,8 +365,9 @@ fn video_hints(
         return Err(CONFLICT);
     }
     // The path names the same record. Spellings, translations and the years of
-    // a first showing or a release differ between sources.
-    if id_agrees(&entry.ids, hints) {
+    // a first showing or a release differ between sources. What Heya decided
+    // before has the title that it shows, which no folder needs to have.
+    if id_agrees(&entry.ids, hints) || hints.ours {
         return Ok(());
     }
     if dates_disagree(entry.year, hints.year) {
@@ -412,11 +417,16 @@ fn apply_video(entry: &mut Entry, hints: &Hints) {
     }
     entry.year = entry.year.or(hints.year);
     entry.ids.extend(hints.ids.clone());
-    if hints.plot.is_some() || hints.rating_imdb.is_some() || !hints.genres.is_empty() {
+    if hints.plot.is_some()
+        || hints.rating_imdb.is_some()
+        || !hints.genres.is_empty()
+        || !hints.edits.is_empty()
+    {
         entry.local = Some(Local {
             overview: hints.plot.clone(),
             genres: hints.genres.clone(),
             rating_imdb: hints.rating_imdb.clone(),
+            edits: hints.edits.clone(),
         });
     }
 }
@@ -431,7 +441,8 @@ fn episode_hints(entry: &Entry, hints: &Hints, shows: &[&Hints]) -> Result<(), &
     if hints.kind != "episodedetails"
         || dates_disagree(entry.season, hints.season)
         || hints.show_title.as_ref().is_some_and(|title| {
-            !episode_series_matches(entry, title)
+            !hints.ours
+                && !episode_series_matches(entry, title)
                 && !shows.iter().any(|show| title_matches(show, title))
         })
     {
@@ -504,7 +515,7 @@ fn apply_music(
     };
     let creator = path_entry.creator.as_deref().unwrap_or_default();
     if kind == "artist" {
-        if !title_matches(hints, creator) {
+        if !hints.ours && !title_matches(hints, creator) {
             return Err(if hints.title.is_some() && !generic(creator) {
                 CONFLICT
             } else {
@@ -531,9 +542,10 @@ fn apply_music(
     }
     let album = path_entry.album.as_deref().unwrap_or_default();
     let owner = hints.album_artist.as_deref().or(hints.artist.as_deref());
-    let owner_differs =
-        owner.is_some_and(|artist| !generic(creator) && !equal_title(artist, creator));
-    if dates_disagree(path_entry.year, hints.year) {
+    // Heya's own file has the names and the date that people gave them there.
+    let owner_differs = !hints.ours
+        && owner.is_some_and(|artist| !generic(creator) && !equal_title(artist, creator));
+    if !hints.ours && dates_disagree(path_entry.year, hints.year) {
         return Err(CONFLICT);
     }
     if owner_differs {
@@ -553,7 +565,7 @@ fn apply_music(
             return Err(CONFLICT);
         }
     }
-    if !title_matches(hints, album) {
+    if !hints.ours && !title_matches(hints, album) {
         return Err(if hints.title.is_some() && !generic(album) {
             CONFLICT
         } else {
@@ -758,7 +770,21 @@ pub fn identify(
                 ("album", nearby(sidecars, path, "album.nfo")),
             ] {
                 if let Some(hints) = hints {
-                    review(apply_music(entry, path_track.as_ref(), hints, kind));
+                    let allowed = apply_music(entry, path_track.as_ref(), hints, kind);
+                    if allowed.is_ok() && !hints.edits.is_empty() {
+                        let local = Some(Local::plot(hints));
+                        if kind == "album" {
+                            entry.season_local = local;
+                        } else if path_track.as_ref().is_some_and(|parsed| {
+                            // Not a song of somebody else in this folder.
+                            parsed.creator.as_deref().is_some_and(|folder| {
+                                equal_title(folder, entry.creator.as_deref().unwrap_or_default())
+                            })
+                        }) {
+                            entry.local = local;
+                        }
+                    }
+                    review(allowed);
                 }
             }
         }
@@ -860,6 +886,43 @@ mod tests {
         );
         assert_eq!(issue, Some(CONFLICT));
         assert_eq!(entry.unwrap().ids["tmdb"], "8374");
+    }
+
+    #[test]
+    fn heyas_own_music_files_bring_edits_back() {
+        let song = "Quiet Band/First Light (2001)/01 - Dawn.flac";
+        let read = |xml: &str, edits: &[&str]| {
+            let mut hints = super::super::sidecar::parse(xml, false).unwrap();
+            hints.ours = !edits.is_empty();
+            hints.edits = edits.iter().map(|edit| (*edit).to_owned()).collect();
+            hints
+        };
+        let artist = "<artist><name>The Quiet Band</name></artist>";
+        let album = "<album><title>First Light Again</title><year>2002</year></album>";
+        let files = |artist, album| {
+            HashMap::from([
+                ("Quiet Band/artist.nfo".to_owned(), artist),
+                ("Quiet Band/First Light (2001)/album.nfo".to_owned(), album),
+            ])
+        };
+        let (name, title) = ("title=The Quiet Band", "title=First Light Again");
+        let ours = files(read(artist, &[name]), read(album, &[title]));
+        let (entry, issue) = identify(Kind::Music, song, &ours, None);
+        let entry = entry.unwrap();
+        assert_eq!(issue, None);
+        // The song stays where its folder puts it. Only the edits come along.
+        assert_eq!(entry.creator.as_deref(), Some("Quiet Band"));
+        assert_eq!(entry.album.as_deref(), Some("First Light"));
+        assert_eq!(entry.year, Some(2001));
+        assert_eq!(entry.local.unwrap().edits, [name]);
+        assert_eq!(entry.season_local.unwrap().edits, [title]);
+
+        // The same files from another program are about something else.
+        let theirs = files(read(artist, &[]), read(album, &[]));
+        let (entry, issue) = identify(Kind::Music, song, &theirs, None);
+        let entry = entry.unwrap();
+        assert_eq!(issue, Some(CONFLICT));
+        assert!(entry.local.is_none() && entry.season_local.is_none());
     }
 
     #[test]

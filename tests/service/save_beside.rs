@@ -29,6 +29,61 @@ async fn read(db: &PgPool, path: &str) -> Vec<(String, String)> {
     .unwrap()
 }
 
+/// An empty database reads the folder and knows what the old one knew.
+async fn way_back(pg: &Postgres, base: &Path, root: &Path) {
+    let (url, db) = pg.database("way_back").await;
+    let mut service = Service::new(url);
+    service.setting("HEYA_DATA_DIR", base.join("fresh").to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let folder = root.to_str().unwrap();
+    service
+        .json(&["library", "add", "films", "movies", folder])
+        .await;
+    let scan = async || {
+        service
+            .json(&["library", "scan", "films", "--probe-limit", "0"])
+            .await;
+        service
+            .json(&["library", "probe", "films", "--limit", "10"])
+            .await;
+    };
+    scan().await;
+    let own = "Quiet Hill (2021)/Quiet Hill (2021).nfo";
+    let imdb = vec![("nfo_imdb".to_owned(), "tt000002021".to_owned())];
+    assert_eq!(read(&db, own).await, imdb);
+    let known = async || -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT o.key,o.value FROM entity_overrides o JOIN entities e ON e.id=o.entity_id
+             WHERE e.year=2021 ORDER BY o.key",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    let edits = [("overview", "Very quiet"), ("title", "Silent Hill Farm")]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()));
+    assert_eq!(known().await, edits);
+    let titles: Vec<String> =
+        sqlx::query_scalar("SELECT display_title FROM entities WHERE kind='movie' ORDER BY year")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(titles, ["Silent Hill Farm", "Red Lake"]);
+
+    // An edit that somebody takes back stays away.
+    let id: String = sqlx::query_scalar("SELECT id::text FROM entities WHERE year=2021")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    for field in [r#"{"title":null}"#, r#"{"overview":null}"#] {
+        service.cli(&["metadata", "edit", &id, field]).await;
+    }
+    let video = root.join("Quiet Hill (2021)/Quiet Hill (2021).mkv");
+    fs::write(&video, "not a real video either").unwrap();
+    scan().await;
+    assert_eq!(known().await, []);
+}
+
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn details_beside_a_film_are_written_and_never_confirm_themselves() {
@@ -115,6 +170,14 @@ async fn details_beside_a_film_are_written_and_never_confirm_themselves() {
         .collect();
     assert_eq!(copies, [theirs]);
 
+    // A person changes the title and the text, and Heya writes that too.
+    let edit = r#"{"title":"Silent Hill Farm","overview":"Very quiet"}"#;
+    service.cli(&["metadata", "edit", &quiet, edit]).await;
+    plan(&quiet, true).await;
+    assert!(text(own).contains("edited:overview,title"), "{}", text(own));
+    assert!(text(own).contains("<plot>Very quiet</plot>"));
+    way_back(&pg, &base, &root).await;
+
     // The next scan sees both files, but only what the other program wrote.
     scan().await;
     assert!(read(&db, own).await.is_empty());
@@ -134,7 +197,9 @@ async fn details_beside_a_film_are_written_and_never_confirm_themselves() {
     write(own, "<movie><title>Mine</title><tmdbid>21</tmdbid></movie>");
     scan().await;
     assert_eq!(plan(&quiet, true).await, one(own, "add"));
-    assert!(text(own).contains("<title>Mine</title>"));
+    // Only what a person edited in Heya wins over it.
+    assert!(text(own).contains("<title>Silent Hill Farm</title>"));
+    assert!(text(own).contains("<tmdbid>21</tmdbid>"));
     let other = "<movie><title>Other</title><imdbid>tt9999999</imdbid></movie>";
     write(shared, other);
     assert_eq!(plan(&red, true).await, one(shared, "leave"));
@@ -303,6 +368,46 @@ fn below(folder: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// An empty database shows the poster that a person chose in the old one, and
+/// takes the seek-bar pictures as they are.
+async fn pictures_back(pg: &Postgres, base: &Path, root: &Path) {
+    let (url, db) = pg.database("pictures_back").await;
+    let mut service = Service::new(url);
+    service.setting("HEYA_DATA_DIR", base.join("fresh").to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    service
+        .json(&["library", "add", "films", "movies", root.to_str().unwrap()])
+        .await;
+    service.cli(&["library", "scan", "films"]).await;
+    let (film, file): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
+        "SELECT e.id,l.file_id FROM entities e JOIN entity_files l ON l.entity_id=e.id
+         WHERE e.kind='movie'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let owner = service.create_account("owner", true).await;
+    service.cli(&["user", "grant", "owner", "films"]).await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    let poster = api
+        .bytes(&format!("/v1/items/{film}/artwork/poster?w=160"), "private")
+        .await;
+    let red = *image::load_from_memory(&poster)
+        .unwrap()
+        .to_rgb8()
+        .get_pixel(5, 5);
+    assert!(red[0] > 150 && red[1] < 90, "{red:?}");
+    api.bytes(&format!("/v1/files/{file}/preview?at_ms=6000"), "private")
+        .await;
+    let taken: i64 = sqlx::query_scalar("SELECT count(*) FROM trickplay_sets")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(taken, 1);
+    server.stop().await;
+}
+
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
 async fn pictures_and_sheets_go_along_with_a_moved_video() {
@@ -456,6 +561,7 @@ async fn pictures_and_sheets_go_along_with_a_moved_video() {
         second[&format!("Quiet Hill (2021) HD.{sheet}")],
         first[&format!("Quiet Hill (2021).{sheet}")]
     );
+    pictures_back(&pg, &base, &root).await;
     assert_eq!(below(&old), BTreeMap::new());
     server.stop().await;
 }
