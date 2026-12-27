@@ -31,7 +31,7 @@ You need PostgreSQL with a database of its own, FFmpeg with `ffprobe`, and `bsdt
 8. Enter the setup code from the log, and a name and a password for the administrator.
 9. Add a [library](library.md#add-a-library).
 
-The server logs a new code at each start while no account exists. After five wrong codes in a minute, wait for the rest of that minute.
+The server logs a new code at each start while no account exists. It answers five wrong codes in a minute and refuses further ones. The right code always works.
 You can also create the administrator at a terminal with `heya setup`, before step 6. It works only while no account exists.
 
 The server listens on `127.0.0.1:3070`. Set `HEYA_LISTEN` to `0.0.0.0:3070` to let other devices in.

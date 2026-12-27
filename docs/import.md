@@ -2,7 +2,7 @@
 
 People can bring playlists from Plex, Spotify, YouTube Music and playlist files into Heya. They can also take over what they watched and played in Plex.
 
-For ListenBrainz and Last.fm, see [Profile and history](listening-services.md#listenbrainz).
+For ListenBrainz and Last.fm, see [their own page](listening-services.md).
 
 ## Contents
 
