@@ -131,6 +131,7 @@ pub(super) struct ChangeList {
 
 pub(super) async fn change(pool: &PgPool, caller: &Caller, asked: ChangeList) -> Outcome {
     let list = read::own(pool, caller, asked.playlist_id).await?;
+    changeable(&list)?;
     let add = each_once(asked.add.unwrap_or_default());
     let remove = asked.remove.unwrap_or_default();
     if list.smart && !(add.is_empty() && remove.is_empty()) {
@@ -151,6 +152,15 @@ pub(super) async fn change(pool: &PgPool, caller: &Caller, asked: ChangeList) ->
     };
     profile::edit_playlist(pool, caller.session.user, list.id, edit).await?;
     now(pool, caller, list.id).await
+}
+
+fn changeable(list: &lists::Playlist) -> Result<(), Refusal> {
+    if !list.may_change {
+        return Err(Refusal::arguments(
+            "This playlist belongs to somebody else, who lets the person listen only.",
+        ));
+    }
+    Ok(())
 }
 
 fn picked_by_rules() -> Refusal {
@@ -193,6 +203,7 @@ pub(super) struct Order {
 
 pub(super) async fn order(pool: &PgPool, caller: &Caller, asked: Order) -> Outcome {
     let list = read::own(pool, caller, asked.playlist_id).await?;
+    changeable(&list)?;
     if list.smart {
         return Err(picked_by_rules());
     }

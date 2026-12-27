@@ -1,4 +1,5 @@
-//! A playlist's own cover. Only the owner of the playlist can read or change it.
+//! A playlist's own cover. Who has the playlist sees it, who may change the
+//! playlist changes it.
 use aide::axum::{ApiRouter, routing::get_with};
 use axum::{
     Json,
@@ -12,7 +13,7 @@ use serde::Deserialize;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use super::{ApiError, Problem, Section, Session, bump_revision, hidden, lock_revision};
+use super::{ApiError, Problem, Section, Session, bump_revision, hidden, sharing};
 use crate::http::client::{PreviewQuery, prune_uploads, save_upload, upload_preview};
 
 const MAX_UPLOAD: usize = 15 * 1024 * 1024;
@@ -57,19 +58,22 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
 }
 
-/// The playlist and its stored cover, when the account owns it.
-async fn owned(
+/// The playlist and its stored cover, when the account has it.
+async fn open(
     conn: &mut PgConnection,
     user: Uuid,
     key: &str,
 ) -> Result<(Uuid, Option<String>), ApiError> {
     let id = Uuid::parse_str(key.strip_prefix("playlist-").unwrap_or(key)).map_err(|_| hidden())?;
-    sqlx::query_as("SELECT id,cover FROM lists WHERE id=$1 AND account_id=$2 AND type='playlist'")
-        .bind(id)
-        .bind(user)
-        .fetch_optional(conn)
-        .await?
-        .ok_or_else(hidden)
+    sqlx::query_as(concat!(
+        "SELECT l.id,l.cover FROM lists l WHERE l.id=$1 AND l.type='playlist' AND ",
+        crate::rights::list_open!("$2")
+    ))
+    .bind(id)
+    .bind(user)
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(hidden)
 }
 
 async fn read(
@@ -80,7 +84,7 @@ async fn read(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let mut conn = pool.acquire().await?;
-    let (_, cover) = owned(&mut conn, session.user, &id).await?;
+    let (_, cover) = open(&mut conn, session.user, &id).await?;
     drop(conn);
     let cover = cover.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
     upload_preview(&cover, query, &headers).await
@@ -89,18 +93,19 @@ async fn read(
 /// Save or remove the cover with a new playlists revision, so devices read it.
 async fn save(pool: &PgPool, user: Uuid, id: Uuid, cover: Option<&str>) -> Result<(), ApiError> {
     let mut tx = pool.begin().await?;
-    lock_revision(&mut tx, user, Section::Playlists).await?;
+    sharing::lock(&mut tx, user, Some(id)).await?;
+    sharing::may_change(&mut tx, user, id).await?;
     let changed = sqlx::query(
-        "UPDATE lists SET cover=$3,updated_at=clock_timestamp()
-         WHERE id=$1 AND account_id=$2 AND cover IS DISTINCT FROM $3",
+        "UPDATE lists SET cover=$2,updated_at=clock_timestamp()
+         WHERE id=$1 AND cover IS DISTINCT FROM $2",
     )
     .bind(id)
-    .bind(user)
     .bind(cover)
     .execute(&mut *tx)
     .await?
     .rows_affected();
     if changed > 0 {
+        sharing::tell(&mut tx, user, id).await?;
         bump_revision(&mut tx, user, Section::Playlists).await?;
     }
     tx.commit().await?;
@@ -117,7 +122,8 @@ async fn upload(
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
     let mut conn = pool.acquire().await?;
-    let (id, _) = owned(&mut conn, session.user, &id).await?;
+    let (id, _) = open(&mut conn, session.user, &id).await?;
+    sharing::may_change(&mut conn, session.user, id).await?;
     drop(conn);
     let cover = save_upload(id, body)
         .await
@@ -133,7 +139,8 @@ async fn remove(
     Path(PlaylistPath { id }): Path<PlaylistPath>,
 ) -> Result<StatusCode, ApiError> {
     let mut conn = pool.acquire().await?;
-    let (id, _) = owned(&mut conn, session.user, &id).await?;
+    let (id, _) = open(&mut conn, session.user, &id).await?;
+    sharing::may_change(&mut conn, session.user, id).await?;
     drop(conn);
     save(&pool, session.user, id, None).await?;
     Ok(StatusCode::NO_CONTENT)

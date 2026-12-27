@@ -26,9 +26,9 @@ use super::{
         Entry, MAX_ITEMS, NamedList, Playlist, Queue, QueuePurpose, QueueShuffle, Section,
         visible_members,
     },
-    hidden, invalid, limit, lists, lock_revision,
+    hidden, invalid, limit, lists,
     media::{Media, Reference, Role},
-    page, read_committed, revision, snapshot, timed_problem,
+    page, read_committed, revision, sharing, snapshot, timed_problem,
 };
 use crate::http::client::SmartRules;
 
@@ -581,7 +581,7 @@ pub(in crate::http) async fn edit_playlist(
     }
     let section = Section::Playlists;
     let mut tx = read_committed(pool).await?;
-    lock_revision(&mut tx, user, section).await?;
+    sharing::lock(&mut tx, user, Some(list)).await?;
     let mut store = Store {
         conn: &mut tx,
         user,
@@ -718,8 +718,13 @@ async fn record(
     } else {
         None
     };
+    let list = input
+        .action
+        .id()
+        .filter(|_| section == Section::Playlists)
+        .and_then(|id| lists::named_id(id, "playlist"));
     let mut tx = read_committed(pool).await?;
-    let current = lock_revision(&mut tx, user, section).await?;
+    let current = sharing::lock(&mut tx, user, list).await?;
     let server_time = Utc::now();
     let oldest = server_time - TimeDelta::days(7);
     let issued_at = (input.op_id.get_version_num() == 7
@@ -830,7 +835,9 @@ impl Store<'_> {
     async fn name(&mut self, id: &str, name: Option<&str>) -> Result<String, ApiError> {
         let kind = lists::named_kind(self.section);
         let names = sqlx::query_scalar::<_, String>(
-            "SELECT name FROM lists WHERE account_id=$1 AND type=$2 AND id IS DISTINCT FROM $3",
+            // The names of one owner differ, whoever renames.
+            "SELECT name FROM lists WHERE type=$2 AND id IS DISTINCT FROM $3
+             AND account_id=coalesce((SELECT account_id FROM lists WHERE id=$3),$1)",
         )
         .bind(self.user)
         .bind(kind)
@@ -1034,9 +1041,11 @@ impl Store<'_> {
     ) -> Result<bool, Fault> {
         let kind = lists::named_kind(self.section);
         let list = lists::named_id(id, kind).ok_or_else(invalid)?;
-        let old: Option<(Option<String>, Vec<String>)> = sqlx::query_as(
-            "SELECT description,tags FROM lists WHERE account_id=$1 AND type=$2 AND id=$3",
-        )
+        sharing::may_change(self.conn, self.user, list).await?;
+        let old: Option<(Option<String>, Vec<String>)> = sqlx::query_as(concat!(
+            "SELECT l.description,l.tags FROM lists l WHERE l.type=$2 AND l.id=$3 AND ",
+            crate::rights::list_open!("$1")
+        ))
         .bind(self.user)
         .bind(kind)
         .bind(list)
@@ -1061,6 +1070,9 @@ impl Store<'_> {
         .execute(&mut *self.conn)
         .await
         .map_err(ApiError::from)?;
+        sharing::tell(self.conn, self.user, list)
+            .await
+            .map_err(ApiError::from)?;
         Ok(true)
     }
 
@@ -1095,7 +1107,8 @@ impl Store<'_> {
         let list = lists::named_id(id, kind).ok_or_else(invalid)?;
         let rows: Vec<(Uuid, Option<i32>)> = sqlx::query_as(
             "SELECT id,pin_position FROM lists WHERE account_id=$1 AND type=$2
-             ORDER BY pin_position,id",
+             UNION ALL SELECT l.id,m.pin_position FROM list_members m JOIN lists l ON l.id=m.list_id
+             WHERE m.account_id=$1 AND l.type=$2 ORDER BY pin_position,id",
         )
         .bind(self.user)
         .bind(kind)
@@ -1133,6 +1146,16 @@ impl Store<'_> {
             "UPDATE lists SET pin_position=array_position($3::uuid[],id)-1
              WHERE account_id=$1 AND type=$2
                AND pin_position IS DISTINCT FROM array_position($3::uuid[],id)-1",
+        )
+        .bind(self.user)
+        .bind(kind)
+        .bind(&order)
+        .execute(&mut *self.conn)
+        .await?;
+        sqlx::query(
+            "UPDATE list_members m SET pin_position=array_position($3::uuid[],m.list_id)-1
+             FROM lists l WHERE l.id=m.list_id AND m.account_id=$1 AND l.type=$2
+               AND m.pin_position IS DISTINCT FROM array_position($3::uuid[],m.list_id)-1",
         )
         .bind(self.user)
         .bind(kind)
@@ -1711,6 +1734,7 @@ fn collection_entry(
             description: None,
             tags: Vec::new(),
             unlearned: false,
+            shared: None,
         })
     }
 }

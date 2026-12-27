@@ -26,6 +26,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - A smart playlist can draw from several sources in shares, such as favorites and songs never played, and keep its songs until a chosen day.
 - The server can say which of the cast is on screen, for the title that somebody started. It compares faces with the photos of that title's cast, on the server itself, and leaves out everybody it is not sure of. Each library has a switch. The first use fetches two models of 39 MB together.
 - "Do not learn from this" for a song or a playlist: its plays stay in the history but no longer shape the mixes and the suggested albums.
+- Playlists for several people: the owner adds accounts of the server, to listen or also to change. Each song shows who added it. Everyone sees only the songs of their own libraries, and how many are hidden.
 
 ### Fixed
 

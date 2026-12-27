@@ -1,4 +1,4 @@
-//! The playlists of an account. Only the account itself sees them, and a song
+//! The playlists of an account, its own and those that it was added to. A song
 //! stands in one once, so the ID of an entry is that of its song.
 
 use axum::{Json, body::Bytes, extract::State, http::StatusCode};
@@ -141,7 +141,7 @@ pub(super) async fn songs(
     inside(&pool, &caller, &list, &params).await
 }
 
-/// Who can see and change a playlist: its account.
+/// A playlist and its songs. With whom it is shared stands only in Heya.
 pub(super) async fn one(
     caller: Caller,
     State(pool): State<PgPool>,
@@ -156,7 +156,7 @@ pub(super) async fn one(
 }
 
 fn owner(caller: &Caller, list: &Playlist) -> Value {
-    json!({"UserId": id(caller.rights.account), "CanEdit": !list.smart})
+    json!({"UserId": id(caller.rights.account), "CanEdit": !list.smart && list.may_change})
 }
 
 pub(super) async fn users(
@@ -221,7 +221,7 @@ fn ids(body: &[u8], query: &Params) -> Answer<Option<Vec<Uuid>>> {
     Ok(Some(ids).filter(|ids| !ids.is_empty()))
 }
 
-/// Nobody else sees a playlist of Heya, and an app must not believe so.
+/// No playlist of Heya is open to all, and an app must not believe so.
 fn private(said: &Params) -> Answer<()> {
     if said.is("ispublic") {
         return Err(Refusal::Unsupported);
@@ -248,7 +248,7 @@ pub(super) async fn create(
 async fn edit(pool: &PgPool, caller: &Caller, list: &Playlist, edit: PlaylistEdit) -> Answer<()> {
     let songs = edit.clear || !edit.remove.is_empty() || !edit.add.is_empty();
     // Rules pick the songs of a smart one.
-    if list.smart && songs {
+    if !list.may_change || list.smart && songs {
         return Err(Refusal::Forbidden);
     }
     // The songs that the account cannot open now would be lost.

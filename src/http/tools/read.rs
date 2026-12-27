@@ -90,7 +90,8 @@ pub(super) async fn title(pool: &PgPool, caller: &Caller, asked: Title) -> Outco
 pub(super) const PLAYLISTS: Entry = Entry {
     name: "list_playlists",
     title: "Playlists",
-    description: "List the person's own playlists with their IDs.",
+    description: "List the person's playlists with their IDs, also those of others that were shared \
+        with the person.",
     input: schema::<Playlists>,
     needs: Change::None,
     history: false,
@@ -132,6 +133,9 @@ fn described(list: &Playlist) -> Value {
     }
     if list.smart {
         row["picked_by_rules"] = true.into();
+    }
+    if !list.may_change {
+        row["listen_only"] = true.into();
     }
     row
 }

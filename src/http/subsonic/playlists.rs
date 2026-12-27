@@ -1,4 +1,4 @@
-//! The playlists of an account. Only the account itself sees them.
+//! The playlists of an account: its own, and those of others that it was added to.
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -15,14 +15,14 @@ use crate::http::{
 };
 
 impl Playlist {
-    fn node(self, caller: &Caller, songs: &Songs) -> Node {
+    fn node(self, songs: &Songs) -> Node {
         Node::new()
             .set("id", self.id)
             .set("name", self.name)
             .maybe("comment", self.description)
-            .set("owner", caller.name.as_str())
+            .set("owner", self.owner_name)
             .set("public", false)
-            .set("readonly", self.smart)
+            .set("readonly", self.smart || !self.may_change)
             .set("songCount", songs.count)
             .set("duration", (songs.duration_ms + 500) / 1000)
             .set("created", self.created_at)
@@ -44,7 +44,7 @@ pub(super) async fn all(pool: &PgPool, caller: &Caller, params: &Params) -> Answ
     for list in find(pool, &caller.heya(), None).await? {
         let songs = songs_of(pool, &caller.heya(), &list).await?;
         let songs = sum(pool, &caller.heya(), &songs).await?;
-        found.push(list.node(caller, &songs));
+        found.push(list.node(&songs));
     }
     Ok(Node::new().one("playlists", Node::new().many("playlist", found)))
 }
@@ -59,7 +59,7 @@ async fn show(pool: &PgPool, caller: &Caller, id: Uuid) -> Answer<Node> {
     let ids = songs_of(pool, &caller.heya(), &list).await?;
     let total = sum(pool, &caller.heya(), &ids).await?;
     let entries = songs::songs(pool, caller, &ids).await?;
-    let node = list.node(caller, &total).many("entry", entries);
+    let node = list.node(&total).many("entry", entries);
     Ok(Node::new().one("playlist", node))
 }
 
@@ -77,6 +77,9 @@ fn within(songs: &[Uuid]) -> Answer<()> {
 async fn edit(pool: &PgPool, caller: &Caller, list: &Playlist, edit: PlaylistEdit) -> Answer<()> {
     if list.smart && (edit.clear || !edit.remove.is_empty() || !edit.add.is_empty()) {
         return Err(Refusal::Forbidden("Rules pick the songs of this playlist."));
+    }
+    if !list.may_change {
+        return Err(Refusal::Forbidden("Its owner lets you listen only."));
     }
     profile::edit_playlist(pool, caller.rights.account, list.id, edit).await?;
     Ok(())
@@ -108,7 +111,9 @@ pub(super) async fn create(pool: &PgPool, caller: &Caller, params: &Params) -> A
 pub(super) async fn update(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Node> {
     let list = owned(pool, caller, params.id("playlistId")?).await?;
     if params.flag("public", false) {
-        return Err(Refusal::Forbidden("Heya shares no playlists."));
+        return Err(Refusal::Forbidden(
+            "A playlist is shared in Heya, with single accounts.",
+        ));
     }
     let add = params.ids("songIdToAdd")?;
     within(&add)?;

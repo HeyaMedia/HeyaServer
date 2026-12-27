@@ -261,6 +261,9 @@ pub(super) struct Playlist {
     /// changes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) unlearned: bool,
+    /// Who else has it. Only the routes for its people change this.
+    #[serde(skip)]
+    pub(super) shared: Option<super::sharing::Shared>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -472,7 +475,11 @@ impl Entry {
             }
             Self::Playlist(list) => {
                 let tracks = visible_members(&list.tracks, Role::Song, media);
+                let hidden = list.tracks.len().saturating_sub(tracks.len());
                 let mut value = json!({"name": list.name, "count": tracks.len(), "tracks": tracks});
+                if let Some(shared) = list.shared {
+                    value["shared"] = shared.view(&tracks, hidden);
+                }
                 if let Some(rules) = list.rules {
                     value["rules"] = json!(rules);
                 }

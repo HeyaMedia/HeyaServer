@@ -782,9 +782,12 @@ impl Query<'_> {
     async fn playlists(&self, pool: &PgPool, user: Uuid) -> sqlx::Result<(i64, Vec<PlaylistHit>)> {
         let mut sql = QueryBuilder::new(
             "WITH matches AS (SELECT l.id,coalesce(l.name,'Playlist') AS name,l.updated_at,l.rules IS NOT NULL AS smart FROM lists l
-                WHERE l.type='playlist' AND l.account_id=",
+                WHERE l.type='playlist' AND l.id IN (SELECT id FROM lists WHERE account_id=",
         );
-        sql.push_bind(user).push(" AND (");
+        sql.push_bind(user)
+            .push(" UNION ALL SELECT list_id FROM list_members WHERE account_id=")
+            .push_bind(user)
+            .push(") AND (");
         self.terms.name_matches(&mut sql, "l.name");
         sql.push(" OR EXISTS(SELECT FROM unnest(l.tags) AS t(tag) WHERE ");
         self.terms.name_matches(&mut sql, "t.tag");

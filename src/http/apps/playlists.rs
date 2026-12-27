@@ -1,4 +1,4 @@
-//! The playlists of an account. Only the account itself sees them.
+//! The playlists of an account: its own, and those of others that it was added to.
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -15,6 +15,9 @@ pub(in crate::http) struct Playlist {
     pub(in crate::http) description: Option<String>,
     /// Rules pick its songs.
     pub(in crate::http) smart: bool,
+    pub(in crate::http) owner_name: String,
+    /// The account may change it: its own, or one that is shared for that.
+    pub(in crate::http) may_change: bool,
     pub(in crate::http) created_at: crate::Timestamp,
     pub(in crate::http) updated_at: crate::Timestamp,
 }
@@ -25,10 +28,16 @@ pub(in crate::http) async fn find(
     only: Option<Uuid>,
 ) -> sqlx::Result<Vec<Playlist>> {
     sqlx::query_as(
-        "SELECT id,coalesce(name,'') AS name,description,rules IS NOT NULL AS smart,updated_at,
-            coalesce(uuid_extract_timestamp(id),updated_at) AS created_at
-         FROM lists WHERE account_id=$1 AND type='playlist' AND ($2::uuid IS NULL OR id=$2)
-         ORDER BY pin_position NULLS LAST,lower(name),id",
+        "SELECT l.id,coalesce(l.name,'') AS name,l.description,l.rules IS NOT NULL AS smart,
+            l.updated_at,coalesce(uuid_extract_timestamp(l.id),l.updated_at) AS created_at,
+            o.username AS owner_name,
+            l.account_id=$1 OR m.may_change AS may_change
+         FROM lists l JOIN accounts o ON o.id=l.account_id
+         LEFT JOIN list_members m ON m.list_id=l.id AND m.account_id=$1
+         WHERE (l.account_id=$1 OR m.list_id IS NOT NULL) AND l.type='playlist'
+           AND ($2::uuid IS NULL OR l.id=$2)
+         ORDER BY CASE WHEN l.account_id=$1 THEN l.pin_position ELSE m.pin_position END NULLS LAST,
+            lower(l.name),l.id",
     )
     .bind(session.user)
     .bind(only)

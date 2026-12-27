@@ -353,9 +353,9 @@ pub(super) async fn write_songs(
         .await?;
     sqlx::query("UPDATE accounts SET profile_revision=profile_revision+1 WHERE id=$1")
         .bind(account)
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
-    Ok(())
+    crate::http::shared_playlist_synced(conn, list).await
 }
 
 pub(super) async fn lock_account(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<()> {

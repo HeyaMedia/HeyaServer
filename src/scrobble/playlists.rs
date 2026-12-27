@@ -761,6 +761,7 @@ async fn reconcile(
         .fetch_one(&mut *tx)
         .await?;
         bump(&mut tx, account).await?;
+        crate::http::shared_playlist_synced(&mut tx, list).await?;
     }
     // A name that could not be taken stays as the base, so it is not sent back.
     let state = State {

@@ -128,9 +128,10 @@ pub(super) async fn load(
         });
     }
     let list = if let Some(id) = header.queue_page_list_id {
-        match sqlx::query_scalar::<_, String>(
-            "SELECT type FROM lists WHERE account_id=$1 AND id=$2",
-        )
+        match sqlx::query_scalar::<_, String>(concat!(
+            "SELECT l.type FROM lists l WHERE l.id=$2 AND ",
+            crate::rights::list_open!("$1")
+        ))
         .bind(user)
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -235,9 +236,10 @@ pub(super) async fn save(
         let id = if name == "loved" {
             lists::singleton(conn, user, "loved").await?
         } else if let Some(id) = lists::named_id(name, "playlist") {
-            sqlx::query_scalar(
-                "SELECT id FROM lists WHERE account_id=$1 AND id=$2 AND type='playlist'",
-            )
+            sqlx::query_scalar(concat!(
+                "SELECT l.id FROM lists l WHERE l.id=$2 AND l.type='playlist' AND ",
+                crate::rights::list_open!("$1")
+            ))
             .bind(user)
             .bind(id)
             .fetch_optional(&mut *conn)

@@ -8,7 +8,7 @@ use super::{
     entry::{AudioBookmark, BookBookmark, Entry, NamedList, Playlist, Section},
     hidden, invalid,
     media::{Chapter, Media, Reference, Role},
-    queue,
+    queue, sharing,
 };
 use crate::http::client::SmartRules;
 
@@ -214,6 +214,7 @@ async fn next_position(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<i32>
 
 async fn named_entry(
     conn: &mut PgConnection,
+    user: Uuid,
     list: Uuid,
     name: String,
     kind: &str,
@@ -232,11 +233,14 @@ async fn named_entry(
         bool,
     );
     let (rules, pinned, cover, description, tags, unlearned): Fields = sqlx::query_as(
-        "SELECT coalesce(rules||jsonb_build_object('mix',mix),rules),pin_position,cover,description,tags,unlearned
-         FROM lists WHERE id=$1",
+        "SELECT coalesce(l.rules||jsonb_build_object('mix',l.mix),l.rules),CASE WHEN l.account_id=$2 THEN l.pin_position ELSE m.pin_position END,
+                l.cover,l.description,l.tags,l.unlearned AND l.account_id=$2
+             FROM lists l LEFT JOIN list_members m ON m.list_id=l.id AND m.account_id=$2
+             WHERE l.id=$1",
     )
     .bind(list)
-    .fetch_one(conn)
+    .bind(user)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(if kind == "playlist" {
         Entry::Playlist(Playlist {
@@ -248,6 +252,7 @@ async fn named_entry(
             description,
             tags,
             unlearned,
+            shared: sharing::shared(conn, user, list).await?,
         })
     } else {
         Entry::List(NamedList {
@@ -274,16 +279,17 @@ pub(super) async fn entry(
             let Some(id) = named_id(key, kind) else {
                 return Ok(None);
             };
-            let name: Option<String> = sqlx::query_scalar(
-                "SELECT name FROM lists WHERE account_id=$1 AND id=$2 AND type=$3",
-            )
+            let name: Option<String> = sqlx::query_scalar(concat!(
+                "SELECT l.name FROM lists l WHERE l.id=$2 AND l.type=$3 AND ",
+                crate::rights::list_open!("$1")
+            ))
             .bind(user)
             .bind(id)
             .bind(kind)
             .fetch_optional(&mut *conn)
             .await?;
             match name {
-                Some(name) => Ok(Some(named_entry(conn, id, name, kind).await?)),
+                Some(name) => Ok(Some(named_entry(conn, user, id, name, kind).await?)),
                 None => Ok(None),
             }
         }
@@ -305,10 +311,11 @@ async fn save_named(
         Entry::Playlist(list) => (list.name, list.tracks, list.rules, Role::Song),
         _ => return Err(invalid()),
     };
-    let old: Option<(String, Option<Json<SmartRules>>)> = sqlx::query_as(
-        "SELECT name,coalesce(rules||jsonb_build_object('mix',mix),rules) FROM lists
-             WHERE account_id=$1 AND id=$2 AND type=$3",
-    )
+    sharing::may_change(conn, user, id).await?;
+    let old: Option<(String, Option<Json<SmartRules>>)> = sqlx::query_as(concat!(
+        "SELECT l.name,coalesce(l.rules||jsonb_build_object('mix',l.mix),l.rules) FROM lists l WHERE l.id=$2 AND l.type=$3 AND ",
+        crate::rights::list_open!("$1")
+    ))
     .bind(user)
     .bind(id)
     .bind(kind)
@@ -352,16 +359,22 @@ async fn save_named(
             return Err(hidden());
         }
     } else {
-        sqlx::query("UPDATE lists SET name=$4,rules=$5::jsonb-'mix',mix=$5::jsonb->'mix',updated_at=clock_timestamp() WHERE account_id=$1 AND id=$2 AND type=$3")
-            .bind(user).bind(id).bind(kind).bind(&name).bind(&rules).execute(&mut *conn).await?;
+        sqlx::query("UPDATE lists SET name=$3,rules=$4::jsonb-'mix',mix=$4::jsonb->'mix',updated_at=clock_timestamp() WHERE id=$1 AND type=$2")
+            .bind(id).bind(kind).bind(&name).bind(&rules).execute(&mut *conn).await?;
     }
     if !same_members {
+        if old_name.is_some() {
+            sharing::note_additions(conn, user, id, &old_ids, &ids).await?;
+        }
         let rows: Vec<_> = ids
             .into_iter()
             .enumerate()
             .map(|(i, entity)| Item::new(entity, i as i32))
             .collect();
         replace(conn, id, &rows).await?;
+    }
+    if old_name.is_some() {
+        sharing::tell(conn, user, id).await?;
     }
     Ok(true)
 }
@@ -571,6 +584,13 @@ pub(super) async fn remove(
             return super::podcasts::set_subscription(conn, user, key, false).await;
         }
         Section::Playlists | Section::Lists | Section::Queue => {
+            if let Some(id) = named_id(key, "playlist").filter(|_| section == Section::Playlists) {
+                sharing::tell(conn, user, id).await?;
+                // Who does not own it only takes it off the own playlists.
+                if sharing::leave(conn, user, id).await? {
+                    return Ok(true);
+                }
+            }
             let (kind, id) = if section == Section::Queue {
                 ("queue", singleton(conn, user, "queue").await?)
             } else {
@@ -712,17 +732,20 @@ pub(super) async fn rows(
     }
     if matches!(section, Section::Lists | Section::Playlists) {
         let kind = named_kind(section);
-        let lists: Vec<(Uuid, String)> =
-            sqlx::query_as("SELECT id,name FROM lists WHERE account_id=$1 AND type=$2 ORDER BY id")
-                .bind(user)
-                .bind(kind)
-                .fetch_all(&mut *conn)
-                .await?;
+        let lists: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT id,name FROM lists WHERE account_id=$1 AND type=$2
+                 UNION ALL SELECT l.id,l.name FROM list_members m JOIN lists l ON l.id=m.list_id
+                 WHERE m.account_id=$1 AND l.type=$2 ORDER BY id",
+        )
+        .bind(user)
+        .bind(kind)
+        .fetch_all(&mut *conn)
+        .await?;
         for (id, name) in lists {
             rows.push((
                 id,
                 format!("{kind}-{id}"),
-                named_entry(conn, id, name, kind).await?,
+                named_entry(conn, user, id, name, kind).await?,
             ));
         }
         return Ok(rows);

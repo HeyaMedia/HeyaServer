@@ -156,6 +156,8 @@ mod search_start;
 mod share;
 #[path = "service/shared_mixes.rs"]
 mod shared_mixes;
+#[path = "service/shared_playlists.rs"]
+mod shared_playlists;
 #[path = "service/skip_times.rs"]
 mod skip_times;
 #[path = "service/song_join.rs"]

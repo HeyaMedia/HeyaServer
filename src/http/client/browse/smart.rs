@@ -415,7 +415,8 @@ impl SmartRules {
         Self::read(f)
     }
 
-    /// The rules of a smart playlist or list, which its account alone can read.
+    /// The rules of a smart playlist or list that the account has. They look in
+    /// the libraries and at the plays of who asks.
     async fn saved(pool: &PgPool, user: Uuid, name: &str) -> Result<Option<Self>, ApiError> {
         let kind = if name.starts_with("list-") {
             "list"
@@ -425,10 +426,10 @@ impl SmartRules {
         let Some(id) = crate::http::profile::named_id(name, kind) else {
             return Ok(None);
         };
-        let rules: SqlJson<Self> = sqlx::query_scalar(
-            "SELECT coalesce(rules||jsonb_build_object('mix',mix),rules) FROM lists
-             WHERE id=$1 AND account_id=$2 AND type=$3 AND rules IS NOT NULL",
-        )
+        let rules: SqlJson<Self> = sqlx::query_scalar(concat!(
+            "SELECT coalesce(l.rules||jsonb_build_object('mix',l.mix),l.rules) FROM lists l WHERE l.id=$1 AND l.type=$3 AND l.rules IS NOT NULL AND ",
+            crate::rights::list_open!("$2")
+        ))
         .bind(id)
         .bind(user)
         .bind(kind)

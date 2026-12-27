@@ -12,6 +12,7 @@ mod preferences;
 mod queue;
 mod scrobbling;
 mod sessions;
+mod sharing;
 mod tokens;
 
 use std::collections::{BTreeMap, HashSet};
@@ -45,10 +46,12 @@ pub(super) use ops::{
     PlaylistEdit, create_playlist, delete_playlist, edit_playlist, new_playlist, queue_songs,
     set_loved,
 };
+pub(crate) use sharing::synced as shared_playlist_synced;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .merge(dj::routes())
+        .merge(sharing::routes())
         .api_route(
             "/v1/sessions",
             get_with(sessions::list, |op| {
@@ -619,7 +622,19 @@ async fn change(
         .collect::<Result<Vec<_>, ApiError>>()?;
     let mut tx = read_committed(&pool).await?;
     let user = session.user;
-    let revision = lock_revision(&mut tx, user, section).await?;
+    // One playlist at a time is the rule. For more, the owners of the shared
+    // ones are locked one after another in the order of the keys.
+    let mut revision = 0;
+    let named: Vec<_> = entries
+        .iter()
+        .map(|(key, _)| key)
+        .chain(&input.remove)
+        .filter(|_| section == Section::Playlists)
+        .map(|key| lists::named_id(key, "playlist"))
+        .collect();
+    for list in named.into_iter().chain([None]) {
+        revision = sharing::lock(&mut tx, user, list).await?;
+    }
     if expected != revision {
         return Err(conflict());
     }

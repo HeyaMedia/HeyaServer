@@ -348,6 +348,21 @@ macro_rules! age_open {
 }
 pub(crate) use age_open;
 
+/// The condition that an account has a list: its own, or a playlist that its
+/// owner shares with it. `l` is the alias of the row in `lists`.
+macro_rules! list_open {
+    ($account:literal) => {
+        concat!(
+            " (l.account_id=",
+            $account,
+            " OR EXISTS (SELECT FROM list_members p WHERE p.list_id=l.id AND p.account_id=",
+            $account,
+            ")) "
+        )
+    };
+}
+pub(crate) use list_open;
+
 /// A film or show as a metadata provider names it, with every ID that the name
 /// carries.
 #[derive(Default)]

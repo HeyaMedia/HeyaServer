@@ -23,6 +23,7 @@ pub(crate) use door::serve;
 mod first_admin;
 pub(crate) use first_admin::announce as announce_setup;
 pub(crate) use listen::{keep_podcasts, keep_stations};
+pub(crate) use profile::shared_playlist_synced;
 pub(crate) use sonic::keep_mixes;
 pub(crate) use upcoming::warm as read_schedules;
 mod collections;

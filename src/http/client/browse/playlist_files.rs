@@ -133,10 +133,11 @@ async fn export(
 ) -> Result<axum::response::Response, ApiError> {
     let user = session.user;
     let list = crate::http::profile::named_id(&id, "playlist").ok_or_else(hidden)?;
-    let (name, smart): (String, bool) = sqlx::query_as(
-        "SELECT name,rules IS NOT NULL FROM lists
-         WHERE id=$1 AND account_id=$2 AND type='playlist'",
-    )
+    let (name, smart): (String, bool) = sqlx::query_as(concat!(
+        "SELECT l.name,l.rules IS NOT NULL FROM lists l
+             WHERE l.id=$1 AND l.type='playlist' AND ",
+        crate::rights::list_open!("$2")
+    ))
     .bind(list)
     .bind(user)
     .fetch_optional(&pool)

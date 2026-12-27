@@ -248,6 +248,34 @@ A tag cannot contain a comma or a control character. The server trims tags and r
 A playlist entry has `description` and `tags` when they are set. `PATCH` changes to the section do not change them.
 [Search](browse.md) finds a playlist by a tag as well as by its name.
 
+### Playlists for several people
+
+The owner of a playlist can add accounts of the server, to listen or also to change it. A smart playlist works as well:
+its rules look in the libraries and at the plays of whoever opens it.
+
+| Request | Effect |
+| --- | --- |
+| `GET /v1/playlists/{id}/people` | Returns `owner`, `mine` and `people` with `id`, `name` and `may_change` |
+| `GET /v1/playlists/{id}/people/found?q=` | The owner finds accounts to add. Accounts that take no [party invitations](rooms.md) are left out. |
+| `PUT /v1/playlists/{id}/people/{account}` | With `{"may_change":true}`, the owner adds an account or sets what it may do |
+| `DELETE /v1/playlists/{id}/people/{account}` | The owner takes an account off, or an account leaves. Returns HTTP 204. |
+
+The playlist then stands in the `playlists` section of each of them, with the same ID. Its entry has `shared`:
+
+```json
+{"owner":{"id":"…","name":"Ann"},"mine":false,"may_change":true,"people":2,"hidden":3,"added":{"<song>":"Ben"}}
+```
+
+`people` counts the accounts besides the owner. `added` names who added a song, when it was not the owner.
+`hidden` counts the songs that this account cannot open. Nobody learns which ones, and a change keeps them.
+
+Whoever may change the playlist adds, removes and sorts songs, and changes its name, cover, description and tags.
+Others get HTTP 403 `playlist_listen_only`. Only the owner adds and removes people, others get HTTP 403 `playlist_not_yours`.
+Each account pins the playlist for itself. `delete` by anyone but the owner only leaves the playlist.
+If the owner deletes it, or the account of the owner is deleted, it is gone for all.
+At most 50 accounts can have a playlist besides its owner. More return HTTP 409 `playlist_full`.
+Only the owner can sync the playlist with another service.
+
 ### ListenBrainz playlist sync
 
 A connected account can sync a playlist with ListenBrainz. Sync is off until you link the playlist.

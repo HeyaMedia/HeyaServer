@@ -304,13 +304,16 @@ impl Page {
             let members = |sql: &mut QueryBuilder<Postgres>| {
                 sql.push(
                     " FROM lists l JOIN list_items m ON m.list_id=l.id
-                     JOIN entities b ON b.id=m.entity_id WHERE l.account_id=",
+                     JOIN entities b ON b.id=m.entity_id WHERE ",
                 );
-                sql.push_bind(user)
-                    .push(" AND l.type=")
-                    .push_bind(if loved { "loved" } else { "playlist" });
                 if let Some(id) = list_id {
-                    sql.push(" AND l.id=").push_bind(id);
+                    sql.push("l.type='playlist' AND l.id=").push_bind(id);
+                    sql.push(" AND (l.account_id=").push_bind(user);
+                    sql.push(" OR EXISTS (SELECT FROM list_members p WHERE p.list_id=l.id AND p.account_id=")
+                        .push_bind(user)
+                        .push("))");
+                } else {
+                    sql.push("l.type='loved' AND l.account_id=").push_bind(user);
                 }
                 sql.push(" AND b.available AND b.library_id=ANY(")
                     .push_bind(libs.to_vec())
