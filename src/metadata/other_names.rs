@@ -23,6 +23,8 @@ const UNMATCHED_EVERY: u32 = 30;
 
 /// A stored name: the name, its language and its source.
 type Name = (String, Option<String>, String);
+/// A name that may be shown, and its language.
+type Shown = (String, Option<String>);
 
 pub(super) async fn run(pool: &PgPool, client: &Client) {
     let (mut failed, mut idle) = (0, 0);
@@ -339,7 +341,7 @@ pub(crate) async fn known_as(
     .bind(titles.iter().map(|title| title.0).collect::<Vec<_>>())
     .fetch_all(pool)
     .await?;
-    let mut names: HashMap<Uuid, (Option<String>, Vec<(String, Option<String>)>)> = HashMap::new();
+    let mut names: HashMap<Uuid, (Option<String>, Vec<Shown>)> = HashMap::new();
     for (id, name, language, wanted) in rows {
         let item = names.entry(id).or_insert((wanted, Vec::new()));
         item.1.push((name, language));
@@ -355,7 +357,7 @@ pub(crate) async fn known_as(
 }
 
 /// The name in the wanted language, or else the best one in Latin letters.
-fn choose<'a>(title: &str, wanted: &str, names: &'a [(String, Option<String>)]) -> Option<&'a str> {
+fn choose<'a>(title: &str, wanted: &str, names: &'a [Shown]) -> Option<&'a str> {
     let base = |tag: &str| tag.split('-').next().unwrap_or_default().to_lowercase();
     let wanted = base(wanted);
     let own = match wanted.as_str() {
