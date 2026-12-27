@@ -8,6 +8,7 @@ pub(crate) mod deferred;
 pub(crate) mod extras;
 pub(crate) mod inventory;
 pub(crate) mod markers;
+pub(crate) mod music_collections;
 pub(crate) mod numbering;
 mod parse;
 pub(crate) mod probe;

@@ -77,6 +77,8 @@ mod media_marks;
 mod metadata_tree;
 #[path = "service/missing_films.rs"]
 mod missing_films;
+#[path = "service/music_collections.rs"]
+mod music_collections;
 #[path = "service/music_people.rs"]
 mod music_people;
 #[path = "service/namesake_moves.rs"]

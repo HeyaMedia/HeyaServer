@@ -249,6 +249,16 @@ async fn run(
             Ok(())
         });
     }
+    // The development server has no worker beside it that knows the series.
+    if worker || development {
+        let (own, end) = (pool.clone(), stop.clone());
+        tasks.spawn(async move {
+            runtime::guarded("music collections", || {
+                library::music_collections::follow(own.clone(), end.clone())
+            })
+            .await
+        });
+    }
     if worker {
         tasks.spawn(jobs::work(pool.clone(), stop.clone()));
         let (own, end) = (pool.clone(), stop.clone());

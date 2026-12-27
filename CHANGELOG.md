@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- Music has collections: series of albums, such as "Vol. 1" to "Vol. 95" of one name. The server finds them by the titles of the albums. Editions of a volume take one place, and special editions have a shelf of their own.
+
 ### Fixed
 
 - The page of a film or an episode, and Play, no longer wait up to 0.3 seconds for PostgreSQL to plan the question for skip marks.

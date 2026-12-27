@@ -33,6 +33,7 @@ mod files;
 mod health;
 mod jellyfin;
 mod listen;
+mod music_collections;
 mod network;
 pub(crate) use network::follow as follow_networks;
 mod openapi;
@@ -137,6 +138,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(sonic::routes())
         .merge(upcoming::routes())
         .merge(collections::routes())
+        .merge(music_collections::routes())
         .merge(people::routes())
         .merge(rooms::routes())
         .merge(server::routes())

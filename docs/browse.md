@@ -357,6 +357,20 @@ Book and audiobook detail pages include `reading`. Use `reading.primary` with th
 The actions are `read`, `continue`, `play`, `resume` and `replay`. Null means unavailable.
 Use `reading.restart` for restart availability. `reading.sections` excludes the open title and returns up to 12 other titles per shelf.
 
+### Music collections
+
+A collection is a series of albums, such as "Night Trains Vol. 1" to "Vol. 12".
+`GET /v1/music/collections` lists those with an album that the account can see, the largest first. `GET /v1/music/collections/{id}` adds the volumes in `shelves`: `main` in the order of the series, `special` for "Best of" and other editions without a number.
+
+- Albums that are the same volume take one entry. `album_id` is the one with the most songs, and `editions` names the others.
+- `total` is null when no source tells how many volumes there are. Offer "88 of 95" only with a `total`.
+- A volume that no library has is an entry with a null `album_id`. A volume that is only closed to this account is left out.
+- `id` stays the same when albums go and come back.
+
+The live connection names `/v1/music/collections` in `changed` when an album of a series comes, goes or changes.
+
+The server finds a series by the titles: at least three volumes with more than one song, by one artist or by several, with the same words before a number. Years are not numbers of a volume. A number without a word such as "Vol." counts when two follow each other or when there are five.
+
 ### Coming episodes
 
 `GET /v1/upcoming` lists the episodes that the [calendar](#episode-calendar) knows, of series that have not ended.
