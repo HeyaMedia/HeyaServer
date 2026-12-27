@@ -463,10 +463,13 @@ async fn heard(
     .fetch_optional(pool)
     .await?
     .unwrap_or_default();
-    let key = format!("heard:{}", next.id);
-    let is = |weight, text: String| Ok(Some(fact(key.clone(), weight, text)));
+    // Each kind is one fact, whatever the song: a second "not played before" is
+    // the same story again.
+    let is =
+        |kind: &str, weight, text: String| Ok(Some(fact(format!("heard:{kind}"), weight, text)));
     if plays == 0 {
         return is(
+            "new",
             5,
             "The listener has not played the next song in Heya before.".into(),
         );
@@ -483,12 +486,12 @@ async fn heard(
     {
         let years = today.year() - first.year();
         let text = format!("The listener first played the next song {years} years ago today.");
-        return is(25, text);
+        return is("day", 25, text);
     }
     // Of this year it says nothing worth hearing.
     if let Some(year) = last.map(|at| at.year()).filter(|year| *year < today.year()) {
         let text = format!("The listener has not played the next song since {year}.");
-        return is(10, text);
+        return is("since", 10, text);
     }
     let most: Option<(Uuid, i64)> = sqlx::query_as(
         "SELECT entity_id,count(*) FROM play_events
@@ -502,16 +505,17 @@ async fn heard(
     if let Some((_, times)) = most.filter(|(song, times)| *song == next.id && *times >= 5) {
         let text =
             format!("The next song is the one the listener played most this month: {times} times.");
-        return is(10, text);
+        return is("most", 10, text);
     }
     is(
+        "times",
         3,
         format!("The listener has played the next song {plays} times."),
     )
 }
 
 /// A few of them in an order: first the one to try first. A better story has a
-/// better chance, and what led before does not lead again.
+/// better chance, and what was told before is not told again.
 pub(super) fn choose(
     mut facts: Vec<Fact>,
     told: &HashSet<String>,

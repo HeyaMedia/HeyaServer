@@ -434,8 +434,10 @@ struct Told {
     leave: String,
     at: Instant,
     text: String,
-    /// The fact that it was to begin with.
-    lead: Option<String>,
+    /// The facts that it told.
+    facts: Vec<String>,
+    /// Its way to begin, of `ANGLES`.
+    angle: usize,
     /// Whether the weather was among its facts.
     weather: bool,
 }
@@ -646,10 +648,14 @@ async fn speak(
         return Ok(Json(one));
     }
     let busy = Busy(account);
-    let (said, leads): (Vec<String>, Vec<Option<String>>) = studio()
-        .told(account, session_id, &leave, now)
-        .map(|told| (told.text.clone(), told.lead.clone()))
-        .unzip();
+    let mut said = Vec::new();
+    let mut angles = Vec::new();
+    let mut before = HashSet::new();
+    for told in studio().told(account, session_id, &leave, now) {
+        said.push(told.text.clone());
+        angles.push(told.angle);
+        before.extend(told.facts.iter().cloned());
+    }
     let dry = !may_have_weather(studio().told(account, session_id, &leave, now), now);
     // On its own, so that a client that went away finds it afterwards, and so
     // that its real cost is counted.
@@ -661,12 +667,11 @@ async fn speak(
             history,
             &host,
             (last.as_ref(), &next),
-            &leads,
+            &before,
             dry,
         )
         .await
         .map_err(ApiError::from)?;
-        let lead = facts.first().map(|fact| fact.key.clone());
         let weather = facts.iter().any(|fact| fact.key == WEATHER);
         let data = json!({
             "just_played": last.as_ref().map(Song::named),
@@ -675,11 +680,12 @@ async fn speak(
             "facts": facts.iter().map(|fact| fact.text.as_str()).collect::<Vec<_>>(),
             "your_last_breaks": said,
         });
+        let angle = script::angle(&angles, OsRng.next_u32());
         let script = Script {
             character: character(Some(host.character)),
             voice: &between.voice,
             language: &between.language,
-            angle: ANGLES[OsRng.next_u32() as usize % ANGLES.len()],
+            angle: ANGLES[angle],
             introduce: said.is_empty(),
             duration_ms: next.duration_ms,
         };
@@ -687,6 +693,18 @@ async fn speak(
             .make(&pool, &settings, &data)
             .await
             .map_err(refused)?;
+        // One that told none of them did not want the first one.
+        let mut used: Vec<usize> = spoken.used.clone();
+        if !used.iter().any(|at| *at < facts.len()) {
+            used = vec![0];
+        }
+        let told = used
+            .iter()
+            .filter_map(|at| facts.get(*at))
+            // The weather has a rule of its own.
+            .filter(|fact| fact.key != WEATHER)
+            .map(|fact| fact.key.clone())
+            .collect();
         let made = Made::new(account, spoken);
         let one = made.one.clone();
         let mut studio = studio();
@@ -696,7 +714,8 @@ async fn speak(
             leave,
             at: Instant::now(),
             text: one.text.clone(),
-            lead,
+            facts: told,
+            angle,
             weather,
         });
         studio.keep(between, made);
@@ -715,7 +734,7 @@ async fn gather(
     history: bool,
     host: &View,
     (last, next): (Option<&Song>, &Song),
-    leads: &[Option<String>],
+    before: &HashSet<String>,
     dry: bool,
 ) -> sqlx::Result<(FixedOffset, Vec<facts::Fact>)> {
     let weather = match (&host.place, host.spot) {
@@ -732,13 +751,7 @@ async fn gather(
     {
         known.push(fact(WEATHER, 10, weather.text));
     }
-    let told: HashSet<String> = leads
-        .iter()
-        .flatten()
-        .filter(|lead| *lead != WEATHER)
-        .cloned()
-        .collect();
-    Ok((clock, facts::choose(known, &told, || OsRng.next_u32())))
+    Ok((clock, facts::choose(known, before, || OsRng.next_u32())))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -861,6 +874,7 @@ impl SampleKey {
         .await?;
         Ok(row.map(|(text, duration_ms, sound)| Spoken {
             text,
+            used: Vec::new(),
             duration_ms,
             sound: sound.into(),
         }))
@@ -945,6 +959,7 @@ mod tests {
     fn spoken() -> Spoken {
         Spoken {
             text: "Hi".into(),
+            used: Vec::new(),
             duration_ms: None,
             sound: Bytes::new(),
         }
@@ -999,7 +1014,8 @@ mod tests {
             leave: String::new(),
             at: now,
             text: String::new(),
-            lead: None,
+            facts: Vec::new(),
+            angle: 0,
             weather,
         };
         let may = |told: &[Told], later| may_have_weather(told.iter(), now + later);
@@ -1023,7 +1039,8 @@ mod tests {
                 leave: "a".into(),
                 at: now,
                 text: n.to_string(),
-                lead: None,
+                facts: Vec::new(),
+                angle: 0,
                 weather: false,
             });
         }
