@@ -112,12 +112,12 @@ async fn keep(
          INSERT INTO metadata_undo AS u (batch_id,root_id,entity_id,account_id,choice_key,had_row,
              match_state,provider_entity_key,language,refreshed_at,attempts,next_retry_at,
              last_error,review_choice_key,dismissed_fingerprint,document_key,lookup_request_key,
-             refresh_request_key,evidence_fingerprint,review_group,review_group_key,no_year)
+             refresh_request_key,evidence_fingerprint,review_group,review_group_key,no_year,year)
          SELECT $1,$3,ids.id,$2,$4,m.entity_id IS NOT NULL,
              m.match_state,m.provider_entity_key,m.language,m.refreshed_at,m.attempts,m.next_retry_at,
              m.last_error,m.review_choice_key,m.dismissed_fingerprint,m.document_key,
              m.lookup_request_key,m.refresh_request_key,m.evidence_fingerprint,m.review_group,
-             m.review_group_key,e.year IS NULL
+             m.review_group_key,e.year IS NULL,e.year
          FROM ids JOIN entities e ON e.id=ids.id
          LEFT JOIN entity_metadata m ON m.entity_id=ids.id
          WHERE ids.id=$3 OR m.match_state IS DISTINCT FROM 'ready'
@@ -133,7 +133,7 @@ async fn keep(
              refresh_request_key=excluded.refresh_request_key,
              evidence_fingerprint=excluded.evidence_fingerprint,
              review_group=excluded.review_group,review_group_key=excluded.review_group_key,
-             no_year=excluded.no_year
+             no_year=excluded.no_year,year=excluded.year
          WHERE u.undone_at IS NOT NULL",
     )
     .bind(batch)
@@ -440,9 +440,11 @@ async fn restore(
     .execute(&mut **tx)
     .await?;
     sqlx::query(
-        "UPDATE entities e SET year=NULL,changed_at=now() FROM metadata_undo u
-         WHERE u.batch_id=$1 AND u.root_id=$2 AND u.entity_id=$3 AND u.no_year
-           AND e.id=$3 AND e.year IS NOT NULL",
+        "UPDATE entities e SET year=u.year,changed_at=now() FROM metadata_undo u
+         WHERE u.batch_id=$1 AND u.root_id=$2 AND u.entity_id=$3 AND e.id=$3
+           -- Rows of an older version know only that there was no year.
+           AND (u.no_year OR u.year IS NOT NULL) AND e.year IS DISTINCT FROM u.year
+           AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=$3 AND o.key='year')",
     )
     .bind(batch)
     .bind(root)

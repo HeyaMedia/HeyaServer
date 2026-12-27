@@ -658,6 +658,14 @@ async fn an_accepted_album_comes_back_whole() {
         .unwrap();
 
     let ids = [&songs[..], &[album]].concat();
+    // The folder names a later edition than the first release of 2001. One
+    // song has no year.
+    sqlx::query("UPDATE entities SET year=2005 WHERE id=ANY($1) AND id<>$2")
+        .bind(&ids)
+        .bind(songs[0])
+        .execute(&db)
+        .await
+        .unwrap();
     let before = chosen(&db, &ids).await;
     let batch = Uuid::now_v7();
     let answer = api
@@ -672,6 +680,12 @@ async fn an_accepted_album_comes_back_whole() {
     let worker = service.start("worker").await;
     published(&db, &ids).await;
     worker.stop().await;
+    let accepted: Option<i32> = sqlx::query_scalar("SELECT year FROM entities WHERE id=$1")
+        .bind(album)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(accepted, Some(2001));
     let report = api
         .request(
             Method::POST,
