@@ -166,6 +166,41 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 
 use crate::rights::age_open;
 
+/// What `GET /v1/browse` answers to this question, for the tools.
+pub(in crate::http) async fn page_of(
+    session: &Session,
+    pool: &PgPool,
+    question: Value,
+) -> Result<Value, ApiError> {
+    let question = serde_json::from_value(question).map_err(|_| invalid())?;
+    let Json(page) = browse(session.clone(), State(pool.clone()), Query(question)).await?;
+    serde_json::to_value(page).map_err(ApiError::unavailable)
+}
+
+/// What `GET /v1/profile/stats` answers to this question, for the tools.
+pub(in crate::http) async fn stats_of(
+    session: &Session,
+    pool: &PgPool,
+    question: Value,
+) -> Result<Value, ApiError> {
+    let question = serde_json::from_value(question).map_err(|_| invalid())?;
+    let Json(stats) = stats::read(session.clone(), State(pool.clone()), Query(question)).await?;
+    serde_json::to_value(stats).map_err(ApiError::unavailable)
+}
+
+/// The songs that these rules of a smart playlist pick, for the tools.
+pub(in crate::http) async fn songs_by_rules(
+    session: &Session,
+    pool: &PgPool,
+    rules: &Value,
+) -> Result<Vec<Uuid>, ApiError> {
+    let question = Browse {
+        rules: Some(rules.to_string()),
+        ..Browse::default()
+    };
+    playlist_files::ruled_songs(session, pool, &session.rights.libraries, question).await
+}
+
 async fn browse(
     session: Session,
     State(pool): State<PgPool>,

@@ -114,6 +114,8 @@ pub(super) struct Session {
     pub digest: Vec<u8>,
     /// The bearer token is a personal API token, not a sign-in.
     pub api_token: bool,
+    /// The token may read and change nothing.
+    pub read_only: bool,
 }
 /// A session that came from a password sign-in. Take this, not [`Session`],
 /// for anything that manages credentials, so that an API token cannot.
@@ -151,6 +153,11 @@ impl FromRequestParts<PgPool> for Session {
             .await
             .map_err(ApiError::unavailable)?
             .ok_or_else(unauthorized)?;
+        // The one check for all routes: a token that may only read gets no
+        // further with a request that changes something.
+        if bearer.read_only && !only_reads(&parts.method, parts.uri.path()) {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "read_only"));
+        }
         if let Some(asker) = parts.extensions.get::<super::events::Asker>() {
             asker.is(bearer.rights.account);
         }
@@ -161,9 +168,24 @@ impl FromRequestParts<PgPool> for Session {
             username: bearer.username,
             digest,
             api_token: bearer.api_token,
+            read_only: bearer.read_only,
             rights: bearer.rights,
         })
     }
+}
+
+/// Whether a request changes nothing. These ask with a body, and the tools of
+/// MCP look at the token themselves.
+fn only_reads(method: &axum::http::Method, path: &str) -> bool {
+    method.is_safe()
+        || matches!(
+            path,
+            "/v1/browse/resolve"
+                | "/v1/artwork/palettes"
+                | "/v1/music/query"
+                | "/v1/music/mix/preview"
+                | super::mcp::PATH
+        )
 }
 
 pub(super) fn protected(op: TransformOperation<'_>) -> TransformOperation<'_> {
@@ -868,7 +890,7 @@ pub(super) use artwork::{
     address_source, cover_address, poster_address, slot_address, still_address, still_text_address,
 };
 pub(super) use browse::{SmartRules, SongPage, album_copies, queue_page};
-pub(in crate::http) use browse::{left_out, listed_songs};
+pub(in crate::http) use browse::{left_out, listed_songs, page_of, songs_by_rules, stats_of};
 pub(super) use compat::{
     Picture, PictureFormat, artwork_of, next_episodes, picture, portrait_picture,
 };

@@ -41,7 +41,10 @@ use super::{
 use entry::Section;
 pub(super) use lists::named_id;
 use media::Media;
-pub(super) use ops::{PlaylistEdit, create_playlist, delete_playlist, edit_playlist, set_loved};
+pub(super) use ops::{
+    PlaylistEdit, create_playlist, delete_playlist, edit_playlist, new_playlist, queue_songs,
+    set_loved,
+};
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()

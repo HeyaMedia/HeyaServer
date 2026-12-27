@@ -12,6 +12,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 - Music has collections: series of albums, such as "Vol. 1" to "Vol. 95" of one name. The server finds them by the titles of the albums. Editions of a volume take one place, and special editions have a shelf of their own. MusicBrainz adds the volumes that are missing and series by several artists. A collection plays as a radio, as a trip through its years or volume by volume.
 - Each song of a mix says why it is there, such as a song that it sounds like or the year in which it was last played.
 - A mix for the time of the day, from the genre that the account often plays then. It appears only with such a habit.
+- AI apps such as Claude can use Heya through MCP: find music, films and shows, read your playlists and statistics, make and change playlists, and play songs in a running Heya app. It is off until an administrator turns it on. Each account can turn it off for itself, and an administrator can turn it off for an account. See [AI apps](docs/ai-apps.md).
+- A personal token can be read only. The server then refuses every change with it.
 
 ### Fixed
 

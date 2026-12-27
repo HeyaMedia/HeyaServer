@@ -33,7 +33,8 @@ macro_rules! columns {
              nullif(last_seen_at, created_at) AS last_used_at,
              nullif(expires_at, ",
             no_expiry!(),
-            ") AS expires_at"
+            ") AS expires_at,
+             read_only, used_by AS app"
         )
     };
 }
@@ -47,6 +48,10 @@ pub(super) struct ApiToken {
     last_used_at: Option<crate::Timestamp>,
     /// Null when the token does not expire.
     expires_at: Option<crate::Timestamp>,
+    /// The token reads, and every change is refused with `403` and `read_only`.
+    read_only: bool,
+    /// What the last app that used MCP with this token calls itself.
+    app: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -56,6 +61,10 @@ pub(super) struct NewApiToken {
     name: String,
     /// Days until the token expires, 1 to 3650. Omit it for no expiry.
     days: Option<i32>,
+    /// The token may read and change nothing. Without it the token may do what
+    /// the account may.
+    #[serde(default)]
+    read_only: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -122,8 +131,8 @@ pub(super) async fn create(
         return Err(ApiError::new(StatusCode::CONFLICT, "token_limit"));
     }
     let details = sqlx::query_as(concat!(
-        "INSERT INTO account_sessions(token_hash,account_id,device_name,api_token,expires_at)
-         VALUES($1,$2,$3,true,coalesce(now()+make_interval(days=>$4),",
+        "INSERT INTO account_sessions(token_hash,account_id,device_name,api_token,read_only,expires_at)
+         VALUES($1,$2,$3,true,$5,coalesce(now()+make_interval(days=>$4),",
         no_expiry!(),
         ")) RETURNING ",
         columns!(),
@@ -132,6 +141,7 @@ pub(super) async fn create(
     .bind(session.user)
     .bind(name)
     .bind(input.days)
+    .bind(input.read_only)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

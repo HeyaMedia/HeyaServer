@@ -460,6 +460,59 @@ async fn perform(
         })
 }
 
+/// A new playlist of these songs, for the tools. It gives the ID.
+pub(in crate::http) async fn new_playlist(
+    pool: &PgPool,
+    user: Uuid,
+    name: String,
+    songs: &[Uuid],
+    description: Option<String>,
+) -> Result<Uuid, ApiError> {
+    if !describable(description.as_deref(), None) {
+        return Err(invalid());
+    }
+    let action = Action::Create {
+        name: Some(name),
+        items: songs.iter().map(Uuid::to_string).collect(),
+        rules: None,
+        description,
+        tags: None,
+    };
+    perform(pool, user, Section::Playlists, action)
+        .await?
+        .collection_id
+        .and_then(|id| lists::named_id(&id, "playlist"))
+        .ok_or_else(|| ApiError::unavailable("a new playlist has no ID"))
+}
+
+/// Play these songs in place of the queue of the account, or after it, for the tools.
+pub(in crate::http) async fn queue_songs(
+    pool: &PgPool,
+    user: Uuid,
+    songs: &[Uuid],
+    replace: bool,
+) -> Result<(), ApiError> {
+    let items = songs.iter().map(Uuid::to_string).collect();
+    let action = if replace {
+        Action::Replace {
+            song_page: None,
+            items,
+            index: 0,
+            purpose: None,
+            files: Vec::new(),
+        }
+    } else {
+        Action::Append {
+            items,
+            files: Vec::new(),
+        }
+    };
+    perform(pool, user, Section::Queue, action).await?;
+    crate::http::players::queue_changed(user);
+    super::dj::follow(pool, user);
+    Ok(())
+}
+
 /// Love a song, an album or an artist, or stop.
 pub(in crate::http) async fn set_loved(
     pool: &PgPool,

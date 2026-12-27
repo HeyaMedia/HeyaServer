@@ -11,6 +11,13 @@ use super::{Item, Session, display, progress};
 use crate::http::ApiError;
 
 impl Session {
+    /// A sign-in that opens nothing.
+    #[cfg(test)]
+    pub(in crate::http) fn nobody() -> Self {
+        let rights = crate::rights::Rights::nothing();
+        Self::of_app(rights, Uuid::nil(), String::new(), Vec::new())
+    }
+
     /// The sign-in of an app for the functions behind Heya's own routes. It can
     /// play and mark, and has no power of an administrator or an editor.
     pub(in crate::http) fn of_app(
@@ -30,6 +37,7 @@ impl Session {
             username,
             digest,
             api_token: false,
+            read_only: false,
         }
     }
 

@@ -35,11 +35,14 @@ Send it as a bearer token, like a session token. The server stores only its dige
 | Request | Behavior |
 | --- | --- |
 | `GET /v1/account/tokens` | Lists your live tokens, newest first |
-| `POST /v1/account/tokens` | Creates a token from `name` and optional `days`. Returns HTTP 201. |
+| `POST /v1/account/tokens` | Creates a token from `name`, optional `days` and optional `read_only`. Returns HTTP 201. |
 | `DELETE /v1/account/tokens/{id}` | Revokes a token and its file tickets. Returns HTTP 204. |
 
 The server removes surrounding spaces from `name`. The name must have 1 to 80 characters.
 Set `days` from 1 to 3650. If you omit `days` or send `null`, the token does not expire.
+A read only token gets `403 read_only` for every request that changes something.
+[AI apps](ai-apps.md) sign in with these tokens. `app` names the AI app that used a token last.
+
 An account can have 50 live tokens.
 
 Each token object has the following fields.
@@ -51,6 +54,8 @@ Each token object has the following fields.
 | `created_at` | UTC timestamp |
 | `last_used_at` | UTC timestamp, or `null` before the first use. Updates occur at most once a minute. |
 | `expires_at` | UTC timestamp, or `null` for a token without expiry |
+| `read_only` | Whether the token can only read |
+| `app` | What the last AI app with this token calls itself, or `null` |
 
 The `POST` response also has `token`. No later request returns this secret.
 

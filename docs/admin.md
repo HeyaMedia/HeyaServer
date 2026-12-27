@@ -493,6 +493,7 @@ Sending `library_ids` turns it off.
 | `may_fetch_subtitles` | On | Download [subtitles from online](subtitles-and-events.md#subtitle-lookup) |
 | `may_share_playing` | On without an age limit | Show others outside this server what it plays, as in Discord. A new age limit turns it off until an administrator turns it on. Left out of `permissions`, it stays as it is |
 | `may_use_ai` | Off | Use the features that ask an [AI provider](#ai-provider), which cost money. Left out of `permissions`, it stays as it is |
+| `may_use_mcp` | On | Let [AI apps](ai-apps.md) use the server as this account. Left out of `permissions`, it stays as it is |
 
 The server has no connection to Discord. It reports `may_share_playing`, and the client keeps to it.
 

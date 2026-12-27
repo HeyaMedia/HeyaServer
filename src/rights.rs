@@ -31,6 +31,31 @@ pub(crate) struct Rights {
 }
 
 impl Rights {
+    /// An account that may do nothing.
+    #[cfg(test)]
+    pub(crate) fn nothing() -> Self {
+        Self {
+            account: Uuid::nil(),
+            admin: false,
+            libraries: Vec::new(),
+            permissions: Permissions {
+                may_download: false,
+                may_edit_metadata: false,
+                may_see_activity: false,
+                may_translate: false,
+                may_fetch_subtitles: false,
+                may_share_playing: false,
+                may_use_ai: false,
+                may_use_mcp: false,
+            },
+            limits: Limits::NONE,
+            age: Age::default(),
+            max_streams: None,
+            outside: Outside::default(),
+            from_outside: false,
+        }
+    }
+
     /// The rights for a request from outside the home networks, or from home.
     pub(crate) fn seen_from(mut self, outside: bool) -> Self {
         if outside && !self.from_outside {
@@ -239,6 +264,7 @@ macro_rules! account_columns {
          (a.is_admin OR a.may_fetch_subtitles) AS may_fetch_subtitles,
          (a.is_admin OR a.may_use_ai) AS may_use_ai,
          (a.is_admin OR coalesce(a.may_share_playing,a.max_age IS NULL)) AS may_share_playing,
+         (a.is_admin OR a.may_use_mcp) AS may_use_mcp,
          ARRAY(SELECT g.library_id FROM library_access g
                JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
                WHERE g.account_id=a.id ORDER BY g.library_id) AS libraries"
@@ -537,6 +563,8 @@ pub(crate) struct Permissions {
     pub may_share_playing: bool,
     /// Use what asks an AI provider, which costs the owner of the server money.
     pub may_use_ai: bool,
+    /// Let AI apps use the server through MCP with its personal tokens.
+    pub may_use_mcp: bool,
 }
 
 /// What an administrator sets of [`Permissions`].
@@ -552,6 +580,8 @@ pub(crate) struct SetPermissions {
     pub may_share_playing: Option<bool>,
     /// Left out, it stays as it is.
     pub may_use_ai: Option<bool>,
+    /// Left out, it stays as it is.
+    pub may_use_mcp: Option<bool>,
 }
 
 pub(crate) async fn set_permissions(
@@ -562,7 +592,7 @@ pub(crate) async fn set_permissions(
     sqlx::query(
         "UPDATE accounts SET may_download=$2,may_edit_metadata=$3,may_see_activity=$4,
              may_translate=$5,may_fetch_subtitles=$6,
-             may_use_ai=coalesce($7,may_use_ai) WHERE id=$1",
+             may_use_ai=coalesce($7,may_use_ai),may_use_mcp=coalesce($8,may_use_mcp) WHERE id=$1",
     )
     .bind(account)
     .bind(permissions.may_download)
@@ -571,6 +601,7 @@ pub(crate) async fn set_permissions(
     .bind(permissions.may_translate)
     .bind(permissions.may_fetch_subtitles)
     .bind(permissions.may_use_ai)
+    .bind(permissions.may_use_mcp)
     .execute(conn)
     .await?;
     Ok(())
@@ -634,6 +665,8 @@ pub(crate) struct Bearer {
     pub username: String,
     /// The token is a personal API token, not a sign-in.
     pub api_token: bool,
+    /// The token may read and change nothing.
+    pub read_only: bool,
     #[sqlx(flatten)]
     pub rights: Rights,
 }
@@ -649,7 +682,7 @@ impl Bearer {
 macro_rules! living_sign_in {
     () => {
         concat!(
-            "SELECT s.id AS session,a.username,s.api_token,",
+            "SELECT s.id AS session,a.username,s.api_token,s.read_only,",
             columns!(),
             " FROM account_sessions s JOIN accounts a ON a.id=s.account_id
             WHERE s.token_hash=$1 AND NOT a.disabled AND s.revoked_at IS NULL

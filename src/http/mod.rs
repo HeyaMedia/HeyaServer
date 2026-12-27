@@ -34,6 +34,7 @@ mod files;
 mod health;
 mod jellyfin;
 mod listen;
+mod mcp;
 mod music_collections;
 mod network;
 pub(crate) use network::follow as follow_networks;
@@ -56,6 +57,7 @@ mod services;
 mod sign_in;
 mod sonic;
 mod subsonic;
+mod tools;
 mod traffic;
 pub(crate) use traffic::{browsing, give_way};
 mod upcoming;
@@ -145,6 +147,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(server::routes())
         .merge(reach::routes())
         .merge(ai::routes())
+        .merge(mcp::routes())
         .layer(middleware::from_fn(|request: Request, next: Next| {
             // An answer to the clean-up looks for each file once more, which takes
             // longer than other changes on a slow share. A link of a list talks
@@ -213,6 +216,7 @@ pub fn router(pool: PgPool, web: Option<Web>) -> Router {
     let told = pool.clone();
     api.with_state(pool.clone())
         .route("/openapi.json", description(&spec))
+        .merge(mcp::door(pool.clone()))
         .merge(docs)
         .method_not_allowed_fallback(|| async {
             ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")

@@ -73,6 +73,8 @@ mod lyrics;
 mod markers;
 #[path = "service/match_undo.rs"]
 mod match_undo;
+#[path = "service/mcp.rs"]
+mod mcp;
 #[path = "service/media_marks.rs"]
 mod media_marks;
 #[path = "service/metadata_tree.rs"]

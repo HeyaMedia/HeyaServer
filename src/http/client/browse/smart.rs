@@ -762,7 +762,6 @@ impl Page {
         libs: &[Uuid],
         f: &Browse,
     ) -> Result<(), ApiError> {
-        let kept = f.list.is_some();
         let rules = match self.smart.take() {
             Some(rules) => rules,
             None => SmartRules::of(pool, user, f).await?,
@@ -784,6 +783,39 @@ impl Page {
             self.smart = Some(rules);
             return Ok(());
         }
+        let songs = rules.songs(pool, user, libs, f).await?;
+        let limit = f.limit.unwrap_or(60).clamp(1, 100);
+        let end = f.offset.saturating_add(limit);
+        self.total = i64::try_from(songs.len()).ok();
+        if f.offset == 0 {
+            self.duration_ms = Some(songs.iter().filter_map(|(_, length)| *length).sum());
+        }
+        self.next_offset = (songs.len() > end as usize).then_some(end);
+        self.put(
+            "results",
+            songs
+                .iter()
+                .skip(f.offset as usize)
+                .take(limit as usize)
+                .map(|(id, _)| *id)
+                .collect(),
+        );
+        self.smart = Some(rules);
+        Ok(())
+    }
+}
+
+impl SmartRules {
+    /// The songs that the rules pick, in their order, with the length of each.
+    pub(super) async fn songs(
+        &self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        f: &Browse,
+    ) -> Result<Vec<(Uuid, Option<i64>)>, ApiError> {
+        let rules = self;
+        let kept = f.list.is_some();
         let mut scores = HashMap::<Uuid, f32>::new();
         let mut found = Vec::with_capacity(rules.rules.len());
         for rule in &rules.rules {
@@ -938,25 +970,7 @@ impl Page {
         let mut tx = pool.begin().await?;
         let songs: Vec<(Uuid, Option<i64>)> = sql.build_query_as().fetch_all(&mut *tx).await?;
         tx.commit().await?;
-
-        let limit = f.limit.unwrap_or(60).clamp(1, 100);
-        let end = f.offset.saturating_add(limit);
-        self.total = i64::try_from(songs.len()).ok();
-        if f.offset == 0 {
-            self.duration_ms = Some(songs.iter().filter_map(|(_, length)| *length).sum());
-        }
-        self.next_offset = (songs.len() > end as usize).then_some(end);
-        self.put(
-            "results",
-            songs
-                .iter()
-                .skip(f.offset as usize)
-                .take(limit as usize)
-                .map(|(id, _)| *id)
-                .collect(),
-        );
-        self.smart = Some(rules);
-        Ok(())
+        Ok(songs)
     }
 }
 

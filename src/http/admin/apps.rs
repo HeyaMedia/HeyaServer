@@ -3,7 +3,7 @@
 use aide::axum::routing::ApiMethodRouter;
 
 use super::*;
-use crate::http::{apps::Switch, jellyfin, subsonic};
+use crate::http::{apps::Switch, jellyfin, mcp, subsonic};
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -22,6 +22,10 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 "Subsonic",
                 ["adminSubsonic", "adminSetSubsonic"],
             ),
+        )
+        .api_route(
+            "/v1/admin/apps/mcp",
+            route(&mcp::SWITCH, "MCP", ["adminMcp", "adminSetMcp"]),
         )
 }
 
@@ -50,7 +54,8 @@ fn route(switch: &'static Switch, name: &str, ids: [&'static str; 2]) -> ApiMeth
 #[derive(Serialize, JsonSchema)]
 struct CompatibleApps {
     enabled: bool,
-    /// Apps that are signed in now.
+    /// Apps that are signed in now. For MCP, the personal tokens that an app has
+    /// used with it.
     sign_ins: i64,
 }
 
@@ -67,7 +72,8 @@ async fn read(
 ) -> Result<Json<CompatibleApps>> {
     let sign_ins = sqlx::query_scalar(
         "SELECT count(*) FROM account_sessions
-         WHERE app=$1 AND revoked_at IS NULL AND expires_at>now()",
+         WHERE (app=$1 OR ($1='mcp' AND api_token AND used_by IS NOT NULL))
+           AND revoked_at IS NULL AND expires_at>now()",
     )
     .bind(switch.app)
     .fetch_one(&pool)
@@ -89,6 +95,8 @@ async fn change(
     let action = match (switch.app, input.enabled) {
         ("jellyfin", true) => "jellyfin.enabled",
         ("jellyfin", false) => "jellyfin.disabled",
+        ("mcp", true) => "mcp.enabled",
+        ("mcp", false) => "mcp.disabled",
         (_, true) => "subsonic.enabled",
         (_, false) => "subsonic.disabled",
     };

@@ -97,27 +97,33 @@ pub(in crate::http::client) async fn smart_songs(
     libs: &[Uuid],
     id: String,
 ) -> Result<Vec<Uuid>, ApiError> {
-    let mut f = Browse {
-        view: View::Smart,
+    let list = Browse {
         list: Some(id),
-        limit: Some(100),
-        age: session.rights.age,
         ..Browse::default()
     };
-    f.copies = copies::Copies::load(pool, libs, &f).await?;
-    let mut tracks = Vec::new();
-    loop {
-        let mut page = Page::default();
-        page.smart_page(pool, session.user, libs, &f).await?;
-        tracks.extend(page.shelves.remove("results").unwrap_or_default());
-        match page.next_offset {
-            Some(next) if tracks.len() < MAX_ENTRIES => f.offset = next,
-            _ => {
-                tracks.truncate(MAX_ENTRIES);
-                return Ok(tracks);
-            }
-        }
+    ruled_songs(session, pool, libs, list).await
+}
+
+/// The songs that the rules in `f.rules`, or those of the list `f.list`, pick now.
+pub(super) async fn ruled_songs(
+    session: &Session,
+    pool: &PgPool,
+    libs: &[Uuid],
+    mut f: Browse,
+) -> Result<Vec<Uuid>, ApiError> {
+    f.view = View::Smart;
+    f.age = session.rights.age;
+    let rules = SmartRules::of(pool, session.user, &f).await?;
+    if rules.titles_only() {
+        return Err(invalid());
     }
+    f.copies = copies::Copies::load(pool, libs, &f).await?;
+    let songs = rules.songs(pool, session.user, libs, &f).await?;
+    Ok(songs
+        .into_iter()
+        .map(|(id, _)| id)
+        .take(MAX_ENTRIES)
+        .collect())
 }
 
 async fn export(
