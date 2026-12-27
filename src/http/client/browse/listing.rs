@@ -539,15 +539,10 @@ impl Page {
         let merge_hits = !saved && !f.copies.hidden().is_empty() && filtered;
         // A whole group in some order. Its totals are read apart, and its page
         // in the order of an index where there is one.
-        let whole = !saved
-            && !filtered
-            && !history
-            && !sequence
-            && sort != "plays"
-            && f.id.is_none()
-            && f.role.is_none();
+        let whole =
+            !saved && !filtered && !history && !sequence && f.id.is_none() && f.role.is_none();
         // The indexes start with the library, so each has an order of its own.
-        let by_library = whole && libs.len() > 1;
+        let by_library = whole && libs.len() > 1 && sort != "plays";
         sql.push(if saved {
             "visible AS ("
         } else if merge_hits {
@@ -764,6 +759,13 @@ impl Page {
             ",true"
         });
         let rows = async {
+            if let ([kind @ ("track" | "album" | "artist")], "plays", Direction::Desc, None, true) =
+                (selected.as_slice(), sort, order, f.after, whole)
+                && let Some(ids) =
+                    by_plays::page(pool, user, libs, kind, &f.copies, f.offset, limit).await?
+            {
+                return Ok((ids, None, None, None, true));
+            }
             let rows: LibraryRows = if f.filters.is_some() {
                 let mut tx = filters::transaction(pool).await?;
                 let rows = sql.build_query_as().fetch_one(&mut *tx).await?;

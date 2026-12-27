@@ -255,7 +255,7 @@ impl MusicAlbumShelf {
         match self {
             Self::MostPlayed => picks::most_played(pool, user, libs).await,
             Self::MoreBy => picks::more_by(pool, user, libs, copies).await,
-            Self::MoreInGenre => picks::more_in_genre(pool, user, libs, copies).await,
+            Self::MoreInGenre => picks::more_in_genre(pool, user, libs).await,
             Self::MoreFromLabel => picks::more_from_label(pool, user, libs, copies).await,
             _ => Ok(None),
         }
@@ -963,6 +963,48 @@ mod album_plays_tests {
         }
         assert_eq!(both[0].len(), 2);
         assert_eq!(both[0], both[1]);
+
+        // The lists by plays start with what was heard, and end with it.
+        let ids = async |keys: &[&str]| -> sqlx::Result<Vec<Uuid>> {
+            sqlx::query_scalar(
+                "SELECT md5(k)::uuid FROM unnest($1::text[]) WITH ORDINALITY u(k,n) ORDER BY n",
+            )
+            .bind(keys)
+            .fetch_all(&pool)
+            .await
+        };
+        let copies = copies::Copies::default();
+        let page = async |kind, limit| {
+            by_plays::page(&pool, me, &libs, kind, &copies, 0, limit)
+                .await
+                .ok()
+                .expect("a page")
+        };
+        assert_eq!(page("track", 1).await, Some(ids(&["3", "1"]).await?));
+        assert_eq!(page("track", 2).await, None);
+        assert_eq!(page("album", 1).await, Some(ids(&["b", "a"]).await?));
+        assert_eq!(page("artist", 0).await, Some(ids(&["artist"]).await?));
+        let elsewhere = by_plays::page(&pool, me, &[me], "track", &copies, 0, 0).await;
+        assert_eq!(elsewhere.ok(), Some(None));
+
+        // A genre of the artist brings all albums, one of an album only that one.
+        run(
+            &pool,
+            "INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+               SELECT md5(k)::uuid,md5('l')::uuid,k,k,k,k,'album',md5('artist')::uuid
+               FROM unnest(ARRAY['c','d']) k;
+             INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES
+               (md5('b')::uuid,'genre',0,'house'),(md5('artist')::uuid,'genre',0,'trance')",
+        )
+        .await?;
+        let pick = picks::more_in_genre(&pool, me, &libs)
+            .await?
+            .expect("a genre");
+        assert_eq!(pick.title.title, "More in trance");
+        let (mut found, mut all) = (pick.ids, ids(&["a", "b", "c", "d"]).await?);
+        found.sort();
+        all.sort();
+        assert_eq!(found, all);
 
         // Two writers on the same albums, while a third reads.
         let write = async |song: &'static str, account: &'static str| -> anyhow::Result<()> {

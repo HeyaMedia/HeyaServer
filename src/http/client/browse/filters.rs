@@ -434,11 +434,16 @@ impl LibraryFilters {
     }
 
     fn years(&self, sql: &mut QueryBuilder<Postgres>) {
-        for (column, values) in [(YEAR, &self.year), (DECADE, &self.decade)] {
-            if !values.is_empty() {
-                let values: Vec<i32> = values.iter().filter_map(|v| v.parse().ok()).collect();
+        let numbers = |values: &[String]| -> Vec<i32> {
+            values.iter().filter_map(|v| v.parse().ok()).collect()
+        };
+        for (asked, values) in [
+            (&self.year, numbers(&self.year)),
+            (&self.decade, decade_years(&numbers(&self.decade))),
+        ] {
+            if !asked.is_empty() {
                 sql.push(" AND ")
-                    .push(column)
+                    .push(YEAR)
                     .push("=ANY(")
                     .push_bind(values)
                     .push(")");

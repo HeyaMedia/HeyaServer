@@ -195,11 +195,15 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
         Ok::<_, sqlx::Error>(row)
     };
     // Each of these reads much of a large table, so they run side by side.
-    let (mut metadata, fingerprints, stats) = tokio::try_join!(
-        synchronization,
-        crate::metadata::fingerprint_summary(&pool),
-        crate::stats::read(&pool),
-    )?;
+    let sums = async {
+        tokio::try_join!(
+            synchronization,
+            crate::metadata::fingerprint_summary(&pool),
+            crate::stats::read(&pool),
+        )
+    };
+    let (sums, queues) = tokio::join!(sums, operations::queues(&pool));
+    let (mut metadata, fingerprints, stats) = sums?;
     metadata.fingerprints = fingerprints;
     let imports = sqlx::query_as(
         "SELECT a.username,i.source,(i.counts->>'total')::bigint AS total,
@@ -218,7 +222,7 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
         processes,
         database,
         counts,
-        queues: operations::queues(&pool).await?,
+        queues: queues?,
         metadata,
         activity: recent(&pool, None, 15, 0).await?,
     }))

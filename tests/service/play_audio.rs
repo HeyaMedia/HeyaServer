@@ -296,6 +296,10 @@ async fn audio_sequences_and_private_play_counts() {
             .find(|row| row["id"] == *top)
             .unwrap();
         assert_eq!(row["play_count"], if group == "songs" { 2 } else { 3 });
+        // A short page is found from the plays alone, and names the same titles.
+        let short = clients.second.get(&format!("{path}&limit=1")).await;
+        assert_eq!(short["shelves"]["results"], json!([top]));
+        assert_eq!(short["total"], page["total"]);
         assert!(row["last_played_at"].as_str().is_some());
         if group == "songs" {
             assert_eq!(top, tracks[0]);

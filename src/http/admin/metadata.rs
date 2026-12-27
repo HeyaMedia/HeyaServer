@@ -634,7 +634,8 @@ async fn review_page(
             "{CATALOG}{selected}{issues}{REVIEW_QUEUE}{duplicates}, buckets AS MATERIALIZED (
             SELECT q.id, q.status, q.local_kind, q.review_group, {bucket} AS bucket,
                    coalesce(({scope}), false) AS scoped
-            FROM review_queue q
+            -- The fence finds a status once, not at each place that asks for it.
+            FROM (SELECT * FROM review_queue OFFSET 0) q
         ), page AS (
             SELECT q.id, q.bucket, row_number() OVER (ORDER BY {order}) AS place
             FROM buckets q WHERE q.scoped

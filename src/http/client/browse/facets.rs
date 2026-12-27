@@ -888,10 +888,13 @@ pub(super) fn library_filters(
     if let Some(condition) = quick {
         sql.push(" AND (").push(condition).push(")");
     }
-    for (column, value) in [(YEAR, f.year), (DECADE, f.decade)] {
-        if let Some(value) = value {
-            sql.push(" AND ").push(column).push("=").push_bind(value);
-        }
+    if let Some(year) = f.year {
+        sql.push(" AND b.year=").push_bind(year);
+    }
+    if let Some(decade) = f.decade {
+        sql.push(" AND b.year=ANY(")
+            .push_bind(decade_years(&[decade]))
+            .push(")");
     }
     if let Some(value) = f.content_rating.as_deref() {
         if value.is_empty() || value.len() > 256 {

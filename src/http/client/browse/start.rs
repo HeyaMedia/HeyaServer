@@ -212,16 +212,17 @@ async fn rated(
 ) -> sqlx::Result<Vec<Uuid>> {
     let mut sql = QueryBuilder::new("WITH begun AS (");
     sql.push(
-        "SELECT CASE WHEN b.kind='episode' THEN season.parent_id ELSE b.id END AS id
-         FROM entity_progress p JOIN entities b ON b.id=p.entity_id
-         LEFT JOIN entities season ON b.kind='episode' AND season.id=b.parent_id
-         WHERE (p.finished OR p.position>0) AND b.kind IN ('movie','episode') AND ",
+        "SELECT coalesce(season.parent_id,p.title) AS id FROM (
+             -- One row for a season, not one for each episode.
+             SELECT DISTINCT p.season_id,CASE WHEN p.season_id IS NULL THEN p.entity_id END AS title
+             FROM entity_progress p
+             WHERE NOT p.of_song AND (p.finished OR p.position>0) AND ",
     )
     .push_bind(unbegun)
     .push(" AND p.account_id=")
     .push_bind(user)
     .push(
-        ") SELECT x.id FROM libraries l CROSS JOIN unnest(ARRAY['movie','series']) k(kind)
+        ") p LEFT JOIN entities season ON season.id=p.season_id) SELECT x.id FROM libraries l CROSS JOIN unnest(ARRAY['movie','series']) k(kind)
          CROSS JOIN LATERAL (
              SELECT b.id FROM entities b
              WHERE b.library_id=l.id AND b.kind=k.kind AND b.available AND b.rating IS NOT NULL",
@@ -254,27 +255,27 @@ async fn not_heard(
     hidden: &[Uuid],
     seed: i64,
 ) -> sqlx::Result<Vec<Uuid>> {
+    media::fold_plays(pool, user).await?;
+    // The albums in the day's order, asked one by one until the row is full.
     let mut sql = QueryBuilder::new(
-        "SELECT b.id FROM (
-             SELECT t.parent_id AS id FROM entity_progress p
-             JOIN entities t ON t.id=p.entity_id AND t.kind='track'
-             WHERE p.last_played_at IS NOT NULL AND p.position_unit='ms'
-               AND (p.finished OR p.play_count>0) AND p.account_id=",
+        "SELECT heard.id FROM (
+             SELECT h.album_id AS id FROM account_album_plays h
+             WHERE h.plays>0 AND h.last_played_at<now()-interval '6 months' AND h.account_id=",
     );
     sql.push_bind(user)
+        .push(" AND h.album_id NOT IN (SELECT unnest(")
+        .push_bind(hidden)
+        .push("::uuid[])) ORDER BY hashtextextended(h.album_id::text,")
+        .push_bind(seed)
         .push(
-            " GROUP BY 1 HAVING max(p.last_played_at)<now()-interval '6 months') heard
-             JOIN entities b ON b.id=heard.id AND b.kind='album' AND b.available
-             WHERE b.library_id=ANY(",
+            ") OFFSET 0) heard
+             CROSS JOIN LATERAL (SELECT FROM entities b
+                 WHERE b.id=heard.id AND b.kind='album' AND b.available AND b.library_id=ANY(",
         )
         .push_bind(libs)
         .push(")")
         .push(age.condition("b"))
-        .push(" AND b.id NOT IN (SELECT unnest(")
-        .push_bind(hidden)
-        .push("::uuid[])) ORDER BY hashtextextended(b.id::text,")
-        .push_bind(seed)
-        .push(") LIMIT ")
+        .push(" OFFSET 0) b LIMIT ")
         .push_bind(CARDS);
     sql.build_query_scalar().fetch_all(pool).await
 }

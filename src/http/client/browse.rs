@@ -3,6 +3,7 @@
 
 // Few items have an edited year. Asking for the edit of each item would cost
 // more than the rest of a list of every song.
+mod by_plays;
 mod copies;
 pub(in crate::http) use copies::{left_out, left_out_titles};
 mod dashboard;
@@ -43,7 +44,14 @@ use std::collections::{BTreeMap, HashSet};
 use titles::*;
 
 const YEAR: &str = "b.year";
-const DECADE: &str = concat!("(", "b.year", "/10*10)");
+/// The years of these decades, each named by its first year. An index has the
+/// years, and not a decade reckoned from them.
+fn decade_years(decades: &[i32]) -> Vec<i32> {
+    (decades.iter())
+        .filter(|decade| *decade % 10 == 0)
+        .flat_map(|decade| *decade..decade.saturating_add(10))
+        .collect()
+}
 const COLLECTION_KEY: &str = "coalesce(l.collection_key,l.id::text)";
 /// Leave out a collection `l` whose titles are all in one with viewing orders,
 /// so that Star Wars is there once.

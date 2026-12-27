@@ -125,10 +125,13 @@ pub(super) async fn more_by(
     }))
 }
 
-/// Up to this many albums and artists under a genre, its albums are found from
-/// those entries. Each costs some ten blocks, while asking the albums in turn
-/// costs a few thousand for a common genre and all of them for a rare one.
-const RARE_GENRE: i64 = 400;
+/// The albums that tell an account's genres. Later plays weigh more, so those
+/// behind them change nothing among the first five.
+const TELLING: i64 = 1_000;
+
+/// So many entries of a genre are drawn for a shelf. Some belong to films, or to
+/// albums that are not here.
+const DRAWN: i64 = 800;
 
 /// One of the account's five favorite genres. An album has the genres on itself
 /// and on its artist.
@@ -136,21 +139,21 @@ pub(super) async fn more_in_genre(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
-    copies: &copies::Copies,
 ) -> sqlx::Result<Option<Pick>> {
-    let heard = listened(pool, user, libs, copies).await?;
-    // An artist's genres count once for each played album, so its taste is
-    // summed first and they are looked up once.
-    let mut taste = HashMap::new();
-    for heard in heard.iter().filter(|heard| heard.plays > 0) {
-        for id in [Some(heard.album), heard.artist].into_iter().flatten() {
-            *taste.entry(id).or_insert(0.0) += heard.taste;
-        }
-    }
-    let (ids, taste): (Vec<Uuid>, Vec<f64>) = taste.into_iter().unzip();
-    let mut genres: Vec<String> = sqlx::query_scalar(
-        "WITH played AS (
-            SELECT * FROM unnest($1::uuid[],$2::float8[]) AS p(id,n)
+    fold_plays(pool, user).await?;
+    let genres: Vec<String> = sqlx::query_scalar(
+        "WITH albums AS MATERIALIZED (
+            SELECT album.id,album.parent_id,h.taste FROM (
+                SELECT album_id,taste FROM account_album_plays
+                WHERE account_id=$1 AND plays>0 ORDER BY taste DESC,album_id LIMIT $3) h
+            CROSS JOIN LATERAL (SELECT b.id,b.parent_id FROM entities b
+                WHERE b.id=h.album_id AND b.available AND b.library_id=ANY($2) OFFSET 0) album
+         ), played AS (
+            -- An artist's genres count once for each played album, so its taste
+            -- is summed first and they are looked up once.
+            SELECT id,taste AS n FROM albums
+            UNION ALL
+            SELECT parent_id,sum(taste) FROM albums WHERE parent_id IS NOT NULL GROUP BY 1
          ), top AS (
             -- Sum first: the names are few, the albums that have them are many.
             SELECT g.value FROM (
@@ -164,54 +167,40 @@ pub(super) async fn more_in_genre(
             WHERE g.value !~ '^[0-9]+s?$'
               AND g.value NOT IN ('unknown','misc','miscellaneous','other','seen live')
             ORDER BY g.n DESC,g.value LIMIT 5
-         ) SELECT value FROM top ORDER BY hashtextextended(value,$3)",
+         ) SELECT value FROM top ORDER BY hashtextextended(value,$4)",
     )
-    .bind(ids)
-    .bind(taste)
+    .bind(user)
+    .bind(libs)
+    .bind(TELLING)
     .bind(today() as i64)
     .fetch_all(pool)
     .await?;
-    for genre in genres.drain(..) {
-        let tagged: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM (SELECT FROM entities_details
-             WHERE key='genre' AND octet_length(value)<=2500 AND value=$1 LIMIT $2) x",
-        )
-        .bind(&genre)
-        .bind(RARE_GENRE + 1)
-        .fetch_one(pool)
-        .await?;
-        let ids: Vec<Uuid> = sqlx::query_scalar(if tagged <= RARE_GENRE {
-            // From the genre's own entries to their albums.
-            "WITH g AS MATERIALIZED (
+    for genre in genres {
+        // Drawn from the genre's own entries: a common one has tens of
+        // thousands, but only the drawn ones are looked up. An artist gives
+        // three albums before any gives more.
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "WITH drawn AS MATERIALIZED (
                 SELECT entity_id FROM entities_details
                 WHERE key='genre' AND octet_length(value)<=2500 AND value=$1
-             )
-             SELECT a.id FROM entities a
-             WHERE a.id IN (
-                    SELECT entity_id FROM g
-                    UNION ALL
-                    SELECT b.id FROM g JOIN entities b
-                        ON b.parent_id=g.entity_id AND b.kind='album')
-                AND a.kind='album' AND a.available AND a.library_id=ANY($2)
-             ORDER BY hashtextextended(a.id::text,$3) LIMIT $4"
-        } else {
-            // The albums in the day's order, asked one by one until the shelf
-            // is full. A genre that much is filed under is soon found.
-            "SELECT x.id FROM (
-                SELECT a.id,a.parent_id FROM entities a
-                WHERE a.kind='album' AND a.available AND a.library_id=ANY($2)
-                ORDER BY hashtextextended(a.id::text,$3) OFFSET 0
-             ) x CROSS JOIN LATERAL (
-                SELECT FROM entities_details d
-                WHERE d.entity_id IN (x.id,x.parent_id) AND d.key='genre'
-                    AND octet_length(d.value)<=2500 AND d.value=$1
-                LIMIT 1
-             ) tagged LIMIT $4"
-        })
+                ORDER BY uuid_hash_extended(entity_id,$3) LIMIT $5
+             ), found AS (
+                SELECT a.id,1::bigint AS place FROM drawn CROSS JOIN LATERAL (
+                    SELECT b.id FROM entities b WHERE b.id=drawn.entity_id
+                        AND b.kind='album' AND b.available AND b.library_id=ANY($2) OFFSET 0) a
+                UNION ALL
+                SELECT a.id,a.place FROM drawn CROSS JOIN LATERAL (
+                    SELECT b.id,row_number() OVER (ORDER BY uuid_hash_extended(b.id,$3)) AS place
+                    FROM entities b WHERE b.parent_id=drawn.entity_id
+                        AND b.kind='album' AND b.available AND b.library_id=ANY($2)) a
+             ) SELECT id FROM found GROUP BY id
+               ORDER BY min(place)>3,uuid_hash_extended(id,$3) LIMIT $4",
+        )
         .bind(&genre)
         .bind(libs)
         .bind(today() as i64)
         .bind(MOST)
+        .bind(DRAWN)
         .fetch_all(pool)
         .await?;
         if ids.len() as i64 >= HISTORY_MIN {

@@ -11,6 +11,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- Lists of songs, albums and artists by plays start from what was played, not from the whole library. With 374,000 songs, a page takes about 20 ms, not 540. The albums of a decade are found by an index in 10 ms, not 170.
+- **More in** a genre, the start page of the search, the review of matches and the admin overview read less. The genre row draws at most three albums of an artist before it takes more of them.
 - Home, the TV page and the lists of shows by watch state read much less. Each watched episode knows its season, and each season knows how many episodes it has and when the newest came. Triggers keep both up to date.
 - The music analysis reads each song from a share once, two songs at a time, and measures its loudness in the same decode as its sound. On a NAS this took 19 % less processor time for the decoding of six songs. The results are the same. A song counts toward the memory limit with its whole file, and a file larger than a quarter of the limit is read in place.
 - All background work runs at a lower priority than playback: skip marks, loudness, fingerprints, the reading of new files and previews. Before, only the FFmpeg programs of the music analysis did. It also gives way: two programs at most while somebody plays, and fewer while the disks or the processor are busy, also with the work of other programs.
