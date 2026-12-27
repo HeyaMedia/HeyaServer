@@ -14,6 +14,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - The upcoming episodes find the shows that the account began from its watched seasons, not from every episode.
 - The cards of shows read only the season that holds the next episode, and count the others from what is kept.
 - Music by date added, music by plays for people with few plays, and the search for one or two letters read far less of the library.
+- Pages with shows read how far the account is beside the other facts of the titles, not before them.
 
 ## 0.1.14 - 2026-12-27
 

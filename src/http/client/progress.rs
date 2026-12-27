@@ -8,7 +8,7 @@ mod video;
 use super::*;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 #[derive(Serialize, JsonSchema)]
 #[serde(untagged)]
@@ -31,7 +31,7 @@ pub(super) struct NextEpisode {
 }
 
 #[derive(sqlx::FromRow)]
-struct Summary {
+pub(super) struct Summary {
     root: Uuid,
     total: i64,
     watched: i64,
@@ -45,7 +45,6 @@ struct Summary {
 
 pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> sqlx::Result<()> {
     video::decorate(pool, user, items).await?;
-    let mut groups = HashMap::new();
     for row in items {
         if matches!(row.kind.as_str(), "tv" | "anime" | "season") {
             row.playable = Some(false);
@@ -54,7 +53,6 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
             row.total_count = Some(0);
             row.watched_count = Some(0);
             row.started_count = Some(0);
-            groups.insert(row.id, row);
         } else if row.watch_state.is_some() {
             let done = row.finished.unwrap_or(false);
             let position = row.position.unwrap_or_default();
@@ -88,8 +86,14 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
             };
         }
     }
-    if groups.is_empty() {
-        return Ok(());
+    Ok(())
+}
+
+/// How far the account is in these shows and seasons, and the next episode of
+/// each. It needs only the IDs, so a page reads it beside its other parts.
+pub(super) async fn shows(pool: &PgPool, user: Uuid, ids: &[Uuid]) -> sqlx::Result<Vec<Summary>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
     }
     // Many shows of a list were never begun. For those the first episode and
     // the number of episodes say it all, so only the others are read whole.
@@ -157,15 +161,21 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
                   AND (p.finished OR p.position>0 OR p.reading_progression>0) OFFSET 0) p ON true
             WHERE te.id=i.id OFFSET 0) m"
     );
-    let rows = sqlx::query_as::<_, Summary>(sql)
+    sqlx::query_as::<_, Summary>(sql)
         .bind(user)
-        .bind(groups.keys().copied().collect::<Vec<_>>())
+        .bind(ids)
         .fetch_all(pool)
-        .await?;
-    for summary in rows {
-        let Some(row) = groups.remove(&summary.root) else {
-            continue;
-        };
+        .await
+}
+
+impl Summary {
+    pub(super) fn show(&self) -> Uuid {
+        self.root
+    }
+
+    /// Fill in the show or season after `decorate`.
+    pub(super) fn fill(self, row: &mut Item) {
+        let summary = self;
         let done = summary.total == summary.watched;
         row.finished = Some(done);
         row.watch_state = Some(
@@ -188,7 +198,6 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
         row.playable = Some(summary.next.playable);
         row.next = Some(NextItem::Episode(summary.next));
     }
-    Ok(())
 }
 
 // Keep the shelf and its counts in one snapshot, including the next unseen

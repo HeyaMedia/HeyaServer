@@ -1371,6 +1371,11 @@ pub(super) async fn decorate_selection(
         of(&["episode"])
     };
     let tracks = of(&["track"]);
+    let shows = if pictures {
+        Vec::new()
+    } else {
+        of(&["tv", "anime", "season"])
+    };
     let titles: Vec<_> = items
         .iter()
         .filter(|i| !pictures && matches!(i.kind.as_str(), "track" | "album"))
@@ -1430,8 +1435,21 @@ pub(super) async fn decorate_selection(
         let (art, identities) = local_artwork(pool, &sources).await?;
         Ok::<_, sqlx::Error>((sources, art, identities))
     };
-    let ((mut index, downloaded), counts, numbers, lyrics, names, (sources, art, identities)) =
-        tokio::try_join!(filled, counts, numbers, lyrics, names, pictured)?;
+    let watched = super::progress::shows(pool, user, &shows);
+    let (
+        (mut index, downloaded),
+        watched,
+        counts,
+        numbers,
+        lyrics,
+        names,
+        (sources, art, identities),
+    ) = tokio::try_join!(filled, watched, counts, numbers, lyrics, names, pictured)?;
+    for summary in watched {
+        if let Some(row) = index.get_mut(&summary.show()) {
+            summary.fill(row);
+        }
+    }
     for (id, name) in names {
         if let Some(row) = index.get_mut(&id) {
             row.display.known_as = Some(name);
