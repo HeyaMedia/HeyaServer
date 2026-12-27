@@ -7,26 +7,26 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
-- A radio host can speak a few sentences between two songs, every 5 to 8 songs, in a voice made by AI. It is off until the person turns it on, and uses only what Heya knows about the songs.
-- **Fix matches** can ask the AI provider about the titles that its rules leave. It suggests matches, and an administrator takes them or not. It never renames a file.
-- The AI provider can paint a cover for a playlist from its name, its genres and a wish. The picture is seen first, and kept only when the person wants it.
-- "Previously on …" tells what happened in a show up to the last watched episode, and nothing of what comes later.
-- "What are we watching tonight?" suggests films and shows for one or two accounts, for the time that is left and a wish in own words. Only titles that both can open.
-- "What was that film with …?" finds films and shows from a vague description, first those in the library.
-- An assistant answers questions about the own library, such as "a calm playlist for half an hour". It shows titles that are really there and proposes playlists, which are saved only when the person wants it. It needs an AI provider.
-- Playlists come from a file: the account data of Spotify, a Google Takeout with YouTube Music, CSV and M3U. A preview shows what was found, and missing songs take their places when they arrive.
-- An administrator can enter the key of an AI provider, with a monthly limit in dollars and a model for each task. It is off at first, and each account needs a permission and has a switch of its own.
 - Music has collections: series of albums, such as "Vol. 1" to "Vol. 95" of one name. The server finds them by the titles of the albums. Editions of a volume take one place, and special editions have a shelf of their own. MusicBrainz adds the volumes that are missing and series by several artists. A collection plays as a radio, as a trip through its years or volume by volume.
-- New and coming releases of the artists that an account plays or loves, for the last 90 days and ahead.
-- Each song of a mix says why it is there, such as a song that it sounds like or the year in which it was last played.
-- A mix for the time of the day, from the genre that the account often plays then. It appears only with such a habit.
+- Playlists for several people: the owner adds accounts of the server, to listen or also to change. Each song shows who added it. Everyone sees only the songs of their own libraries, and how many are hidden.
+- Two accounts can share a daily mix of what both play, once both have agreed. Each song says whose it is.
+- An assistant answers questions about the own library, such as "a calm playlist for half an hour". It shows titles that are really there and proposes playlists, which are saved only when the person wants it.
+- "What was that film with …?" finds films and shows from a vague description, first those in the library.
+- "What are we watching tonight?" suggests films and shows for one or two accounts, for the time that is left and a wish in own words. Only titles that both can open.
+- "Previously on …" tells what happened in a show up to the last watched episode, and nothing of what comes later.
+- A radio host can speak a few sentences between two songs, every 5 to 8 songs, in a voice made by AI. It is off until the person turns it on, and uses only what Heya knows about the songs.
+- The AI provider can paint a cover for a playlist from its name, its genres and a wish. The picture is seen first, and kept only when the person wants it.
+- **Fix matches** can ask the AI provider about the titles that its rules leave. It suggests matches, and an administrator takes them or not. It never renames a file.
+- These AI features need an AI provider. An administrator enters its key, a monthly limit in dollars and a model for each feature, and can turn off each one. AI is off at first. Each account needs a permission and has a switch of its own.
 - AI apps such as Claude can use Heya through MCP: find music, films and shows, read your playlists and statistics, make and change playlists, and play songs in a running Heya app. It is off until an administrator turns it on. Each account can turn it off for itself, and an administrator can turn it off for an account. See [AI apps](docs/ai-apps.md).
 - A personal token can be read only. The server then refuses every change with it.
-- Two accounts can share a daily mix of what both play, once both have agreed. Each song says whose it is.
-- A smart playlist can draw from several sources in shares, such as favorites and songs never played, and keep its songs until a chosen day.
 - The server can say which of the cast is on screen, for the title that somebody started. It compares faces with the photos of that title's cast, on the server itself, and leaves out everybody it is not sure of. Each library has a switch. The first use fetches two models of 39 MB together.
+- A list of new and coming releases of the artists that an account plays or loves, for the last 90 days and ahead.
+- Playlists come from a file: the account data of Spotify, a Google Takeout with YouTube Music, CSV and M3U. A preview shows what was found, and missing songs take their places when they arrive.
+- A smart playlist can draw from several sources in shares, such as favorites and songs never played, and keep its songs until a chosen day.
+- Each song of a mix says why it is there, such as a song that it sounds like or the year in which it was last played.
+- A mix for the time of the day, from the genre that the account often plays then. It appears only with such a habit.
 - "Do not learn from this" for a song or a playlist: its plays stay in the history but no longer shape the mixes and the suggested albums.
-- Playlists for several people: the owner adds accounts of the server, to listen or also to change. Each song shows who added it. Everyone sees only the songs of their own libraries, and how many are hidden.
 
 ### Fixed
 
