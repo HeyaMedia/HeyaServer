@@ -99,12 +99,12 @@ impl<'name> Key<'name> {
             (
                 Server,
                 "scan_schedule" | "cleanup_schedule" | "clean_up_schedule" | "metadata_schedule"
-                | "sonic_schedule",
+                | "sonic_schedule" | "edges_schedule",
             ) => ScanSchedule,
             (
                 Server,
                 "scan_enabled" | "cleanup_enabled" | "clean_up_enabled" | "metadata_enabled"
-                | "sonic_enabled",
+                | "sonic_enabled" | "edges_enabled",
             ) => Bool,
             (Server, "video_cache_bytes") => VideoCacheBytes,
             (Server, "video_jobs") => VideoJobs,

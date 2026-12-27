@@ -192,6 +192,9 @@ async fn print(bytes: Vec<u8>) -> Result<Vec<u8>> {
 impl Measurement {
     /// A concurrent inference or sibling measurement owns the other columns.
     pub(crate) async fn save(self, conn: &mut PgConnection, id: Uuid) -> Result<()> {
+        if let Some(meter) = &self.meter {
+            meter.edges.save(conn, id).await?;
+        }
         let (mix, blocks) = self.meter.map(|meter| (meter.mix, meter.blocks)).unzip();
         sqlx::query(
             "INSERT INTO sonic_analysis AS s (file_id, model_version, loudness_lufs, true_peak_dbtp,

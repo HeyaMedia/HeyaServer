@@ -65,6 +65,9 @@ pub(super) struct PreparedSong {
     gapless: Option<loudness::Gapless>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audible: Option<Audible>,
+    /// How the song begins and ends, where that is measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edges: Option<crate::sonic::edges::Known>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -144,6 +147,7 @@ struct Planned {
     loudness: loudness::Loudness,
     gapless: loudness::Gapless,
     audible: Audible,
+    edges: Option<crate::sonic::edges::Known>,
 }
 
 async fn plan_song(
@@ -198,12 +202,20 @@ async fn plan_song(
     } else {
         Audible::default()
     };
+    let edges = if one_mix {
+        crate::sonic::edges::known(pool, &[file_id])
+            .await?
+            .remove(&file_id)
+    } else {
+        None
+    };
     Ok(Planned {
         selection,
         candidate,
         loudness,
         gapless,
         audible,
+        edges,
     })
 }
 
@@ -221,6 +233,7 @@ async fn download(
         loudness,
         mut gapless,
         audible,
+        edges,
     } = planned;
     let file_id = candidate.file_id;
     let stamp = candidate.source.file.stamp.clone();
@@ -231,6 +244,7 @@ async fn download(
         file_id: Some(file_id),
         duration_ms: Some(duration_ms),
         audible: Some(audible),
+        edges,
         ..PreparedSong::default()
     };
     // Over the account's music limit, only a smaller copy may be kept.

@@ -267,6 +267,25 @@ The server keeps a tag unless it differs from the measurement by more than 10 dB
 `measured` and `measured_album` give the raw loudness in LUFS and true peak in dBTP.
 Album playback takes the album level. `gain_source` is `replay_gain`, `r128` or `original_mix` for a measurement.
 
+### How a song begins and ends
+
+`edges` describes the first and the last minute of a song, so that a player can let the next one begin while it fades.
+The answers of `POST /v1/play/audio`, `POST /v1/play/audio/prepare` and `POST /v1/songs/analyze` have it. It is left out until it is measured, and for files with several audio streams.
+
+All times are milliseconds from the first sample.
+
+| Field | Value |
+| --- | --- |
+| `length_ms` | Length of the decoded sound |
+| `sound_start_ms`, `sound_end_ms` | First and last sound above -60 dBFS. Null for silence |
+| `fade_in_end_ms`, `fade_out_start_ms` | The recording's own fade. Null without one |
+| `opening` | Loudness of each tenth of a second, at most 600 numbers from 0 to 255. Half of a number, less 70, is the level in LUFS |
+| `ending` | The same for the last minute |
+| `ending_start_ms` | Where `ending` begins |
+
+The analysis measures new songs. The task `song_edges` reads only the two minutes of songs from before, except for MP3 files, which it reads whole.
+It waits while music analysis has work. It measures two songs at once, or one while something plays.
+
 ### Text subtitles
 
 The default `subtitle_delivery` value is `webvtt`.

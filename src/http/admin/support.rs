@@ -21,6 +21,8 @@ const SERVER_SETTINGS: &[&str] = &[
     "cleanup_schedule",
     "clean_up_schedule",
     "clean_up_enabled",
+    "edges_schedule",
+    "edges_enabled",
     "missing_days",
     "cleanup_enabled",
     "metadata_schedule",

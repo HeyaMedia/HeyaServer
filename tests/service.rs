@@ -162,6 +162,8 @@ mod shared_mixes;
 mod shared_playlists;
 #[path = "service/skip_times.rs"]
 mod skip_times;
+#[path = "service/song_edges.rs"]
+mod song_edges;
 #[path = "service/song_join.rs"]
 mod song_join;
 #[path = "service/song_resume.rs"]

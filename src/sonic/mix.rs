@@ -30,6 +30,7 @@ pub(crate) struct Meter {
     pub mix: Mix,
     /// See [`super::album`].
     pub blocks: Vec<i32>,
+    pub edges: super::edges::Edges,
 }
 
 /// The true peak of audio in the AU format with 32-bit floats, as it arrives.
@@ -41,6 +42,10 @@ struct Peak {
     rest: Vec<u8>,
     meter: Option<(EbuR128, usize)>,
     samples: Vec<f32>,
+    edges: super::edges::Follower,
+    rate: u32,
+    /// Only the curve. The true peak costs more than all else.
+    light: bool,
 }
 
 impl Peak {
@@ -60,7 +65,17 @@ impl Peak {
                 return Some(());
             }
             self.rest.drain(..offset as usize);
-            let meter = EbuR128::new(channels, rate, Mode::TRUE_PEAK).ok()?;
+            let meter = EbuR128::new(
+                channels,
+                rate,
+                if self.light {
+                    Mode::M
+                } else {
+                    Mode::TRUE_PEAK | Mode::M
+                },
+            )
+            .ok()?;
+            self.rate = rate;
             self.meter = Some((meter, channels as usize));
         }
         let (meter, channels) = self.meter.as_mut()?;
@@ -74,7 +89,17 @@ impl Peak {
                 .map(|&bytes| f32::from_be_bytes(bytes)),
         );
         self.rest.drain(..whole);
-        meter.add_frames_f32(&self.samples).ok()
+        // The meter knows only the latest sound, so it stops at each tenth of a
+        // second for the curve.
+        let mut rest = &self.samples[..];
+        while !rest.is_empty() {
+            let frames = self.edges.left(self.rate).min(rest.len() / *channels);
+            let (now, later) = rest.split_at(frames * *channels);
+            meter.add_frames_f32(now).ok()?;
+            self.edges.add(now, *channels, self.rate, meter);
+            rest = later;
+        }
+        Some(())
     }
 
     /// In dBTP. Digital silence has none.
@@ -89,8 +114,11 @@ impl Peak {
 }
 
 /// Read all of the sound that a program writes.
-fn peak(mut sound: impl std::io::Read) -> Option<Peak> {
-    let mut peak = Peak::default();
+fn peak(mut sound: impl std::io::Read, light: bool) -> Option<Peak> {
+    let mut peak = Peak {
+        light,
+        ..Peak::default()
+    };
     // About a second of music.
     let mut bytes = vec![0; 256 << 10];
     loop {
@@ -119,6 +147,7 @@ fn read(peak: &Peak, log: &[u8]) -> Option<Meter> {
             true_peak_dbtp: peak.level()?,
         },
         blocks,
+        edges: peak.edges.edges(peak.rate),
     })
 }
 
@@ -221,7 +250,7 @@ pub(super) async fn measure(
         let mut log = Vec::new();
         // All of the decoded song, so not on the threads that answer requests.
         // It ends with the program, also when nobody waits for it any more.
-        let sound = crate::background::compute(move || peak(stdout));
+        let sound = crate::background::compute(move || peak(stdout, false));
         let (peak, err) = tokio::join!(sound, stderr.read_to_end(&mut log));
         let peak = peak.ok()??;
         err.ok()?;
@@ -232,6 +261,51 @@ pub(super) async fn measure(
             return None;
         }
         read(&peak, &log)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// How a part of a song begins and ends, by its curve alone. `from` is a whole
+/// tenth of a second, `most` the seconds to read.
+pub(super) async fn follow(
+    input: &MediaInput,
+    from_ms: i32,
+    most: Option<u32>,
+) -> Option<super::edges::Edges> {
+    let mut ffmpeg = crate::background::tool("ffmpeg");
+    // Old files have a name tag behind the music that reads as a broken packet.
+    ffmpeg.args(["-max_error_rate", super::DAMAGED, "-nostdin", "-v", "error"]);
+    ffmpeg.args(["-protocol_whitelist", input.protocols()]);
+    ffmpeg.args(["-format_whitelist", probe::FORMATS, "-threads", "1"]);
+    if from_ms > 0 {
+        ffmpeg.args(["-ss", &format!("{:.1}", f64::from(from_ms) / 1000.0)]);
+    }
+    if let Some(most) = most {
+        ffmpeg.args(["-t", &most.to_string()]);
+    }
+    ffmpeg.arg("-i").arg(input);
+    ffmpeg.args(["-map", "0:a:0", "-map_metadata", "-1", "-c:a", "pcm_f32be"]);
+    ffmpeg.args(["-f", "au", "pipe:1"]);
+    let _turn = crate::background::turn(Duration::from_secs(90)).await;
+    let mut child = ffmpeg
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    #[cfg(unix)]
+    let stdout = std::fs::File::from(stdout.into_owned_fd().ok()?);
+    #[cfg(windows)]
+    let stdout = std::fs::File::from(stdout.into_owned_handle().ok()?);
+    timeout(Duration::from_secs(600), async {
+        let sound = crate::background::compute(move || peak(stdout, true));
+        let peak = sound.await.ok()??;
+        child.wait().await.ok()?.success().then_some(())?;
+        peak.meter.is_some().then(|| peak.edges.edges(peak.rate))
     })
     .await
     .ok()

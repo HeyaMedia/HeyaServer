@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- The server measures how every song begins and ends: its silence, its own fade and the loudness of the first and last minute. A player gets this as `edges` with the song that it prepares, and can let the next one begin at the right moment. New songs get it with their analysis. The new task `song_edges` reads two minutes of each song from before, once an hour, after the analysis and behind playback. Songs that are about to play come first.
+
 ## 0.1.16 (2026-12-27)
 
 ### Added

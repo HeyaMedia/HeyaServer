@@ -139,6 +139,9 @@ struct AudioPlay {
     gapless: loudness::Gapless,
     /// Where a track is audible. Chapters have no values.
     audible: Audible,
+    /// How the song begins and ends, where that is measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edges: Option<crate::sonic::edges::Known>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -1014,6 +1017,11 @@ async fn issue(
     } else {
         Audible::default()
     };
+    let edges = if chapter.is_none() && one_mix {
+        crate::sonic::ends::known_or_soon(pool, file_id, &stamp).await?
+    } else {
+        None
+    };
     let duration = chapter
         .as_ref()
         .and_then(|c| c.duration_ms)
@@ -1084,6 +1092,7 @@ async fn issue(
             loudness,
             gapless,
             audible,
+            edges,
         }),
     ))
 }

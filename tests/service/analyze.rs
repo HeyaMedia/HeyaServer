@@ -208,6 +208,18 @@ async fn songs_that_are_about_to_play_are_analyzed() {
     .await;
     assert!(!measured["loudness"]["gain_db"].is_null(), "{measured}");
     assert!(!measured["audible"]["start_ms"].is_null(), "{measured}");
+    // The same decode gives the edges.
+    let edges = &measured["edges"];
+    let points = edges["opening"].as_array().unwrap();
+    assert!(
+        points
+            .iter()
+            .skip(5)
+            .all(|n| (90..105).contains(&n.as_i64().unwrap())),
+        "{edges}"
+    );
+    assert_eq!(edges["fade_out_start_ms"], Value::Null);
+    assert_eq!(edges["sound_end_ms"], edges["length_ms"]);
     let complete: bool = sqlx::query_scalar(
         "SELECT p.analyzed_ms IS NOT NULL AND p.loudness_lufs IS NOT NULL
              AND p.tempo_bpm IS DISTINCT FROM 0 AND p.waveform_summary IS NOT NULL

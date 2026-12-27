@@ -138,6 +138,7 @@ fn classify(kind: &str) -> (&'static str, &'static str) {
         "missing_files" => ("missing_files", "job"),
         "unused_data" => ("unused_data", "job"),
         "vacuum" => ("vacuum", "job"),
+        "song_edges" => ("song_edges", "audio"),
         _ => ("job", "job"),
     }
 }

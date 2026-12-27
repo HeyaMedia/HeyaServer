@@ -1,6 +1,8 @@
 pub(crate) mod album;
 pub(crate) mod basics;
 mod dsp;
+pub(crate) mod edges;
+pub(crate) mod ends;
 mod inference;
 pub(crate) use inference::on_processor;
 mod mix;
