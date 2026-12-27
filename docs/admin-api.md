@@ -87,6 +87,7 @@ The samples do not include FFmpeg processes.
 | `GET /scans` | Lists scans. Filters are `library_id`, `job_id` and `active`. |
 | `GET /libraries/{id}/unread` | Lists what the last scan could not read |
 | `GET /libraries/{id}/issues` | Lists missing files, unknown names and inspection errors. `scope` is `all`, `missing`, `inspection` or `unresolved`. |
+| `GET /inventory` | Reads all files of `library_id` with their titles, for a program that keeps its own list. Pages of up to 2000: pass `next` as `after`. Missing files are left out. |
 | `POST /libraries/{id}/probes` | Queues the inspection of files that wait for it |
 | `POST /libraries/{id}/markers` | Queues the [detection of intros and credits](playback.md#skip-markers) |
 | `POST /libraries/{id}/sonic` | Queues missing [music analyses](sonic.md). Accepts `scheduled` and `retry`. |

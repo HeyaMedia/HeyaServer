@@ -78,4 +78,32 @@ async fn a_show_is_read_by_season_and_a_season_by_episode() {
     let one = episodes["episodes"][0]["id"].as_str().unwrap();
     let one = api.get(&format!("/v1/admin/metadata/{one}/files")).await;
     assert_eq!(one["total"], 1);
+
+    // The same, for a program that takes the whole library page by page.
+    let library: Uuid = sqlx::query_scalar("SELECT id FROM libraries")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let whole = format!("/v1/admin/inventory?library_id={library}&limit=1");
+    let first = api.get(&whole).await;
+    let next = first["next"].as_str().unwrap();
+    let second = api.get(&format!("{whole}&after={next}")).await;
+    let mut paths = Vec::new();
+    for page in [&first, &second] {
+        let file = &page["files"][0];
+        assert_eq!((&file["read"], &file["height"]), (&true.into(), &64.into()));
+        let item = &file["items"][0];
+        assert_eq!(
+            (&item["kind"], &item["season"]),
+            (&"series".into(), &1.into())
+        );
+        assert_eq!(item["title_id"], series.to_string());
+        let ending = format!("E0{}.mkv", item["number"]);
+        assert!(file["path"].as_str().unwrap().ends_with(&ending));
+        paths.push(file["path"].clone());
+    }
+    assert_ne!(paths[0], paths[1]);
+    let last = second["next"].as_str().unwrap();
+    let end = api.get(&format!("{whole}&after={last}")).await;
+    assert_eq!(end, serde_json::json!({"files": [], "next": null}));
 }

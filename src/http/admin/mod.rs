@@ -16,6 +16,7 @@ mod domain;
 mod engine;
 mod folders;
 mod history;
+mod inventory;
 mod libraries;
 mod metadata;
 mod network;
@@ -373,6 +374,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(apps::routes())
         .merge(cards::routes())
         .merge(history::routes())
+        .merge(inventory::routes())
         .merge(libraries::routes())
         .merge(operations::routes())
         .merge(sample::routes())
