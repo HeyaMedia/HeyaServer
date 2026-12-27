@@ -1,5 +1,5 @@
-//! The order inside a batch of songs that is already chosen: songs that a player
-//! can mix follow each other. No song comes in or goes out for it.
+//! The order of songs that are already chosen: those that a player can mix follow
+//! each other. A listed mix also prefers such songs for its last places.
 use std::collections::{HashMap, HashSet};
 
 use sqlx::PgConnection;
@@ -8,10 +8,17 @@ use uuid::Uuid;
 use super::{
     super::ApiError,
     mixes::{self, Track},
+    same_song::Song,
 };
 
 /// Songs that a small request chooses, to have an order to pick from.
 pub(super) const BATCH: usize = 10;
+/// The most songs that are looked at as a whole. It takes a moment to compute.
+const WHOLE: usize = 64;
+/// More candidates than places, so that a list can prefer songs that fit.
+pub(super) const fn candidates(size: usize) -> usize {
+    size + size / 2
+}
 /// A player stretches a song by up to 6 %. The measured tempo has steps of
 /// about 3 BPM, so a little more counts as fitting.
 const TEMPO: f32 = 1.07;
@@ -37,6 +44,15 @@ impl Beat {
             steps.min(12 - steps) <= 1
         });
         (!tempo, !key)
+    }
+
+    /// How far a change of the tempo goes, from 0 to 4. The nearest song is the
+    /// best one where none fits.
+    fn leap(self, other: Self) -> u32 {
+        self.tempo.zip(other.tempo).map_or(2, |(a, b)| {
+            let octaves = (a / b).log2();
+            ((octaves - octaves.round()).abs() * 8.0) as u32
+        })
     }
 }
 
@@ -66,8 +82,92 @@ fn fifths(name: &str) -> Option<u8> {
     Some(major * 7 % 12)
 }
 
-/// Put the songs in an order that a player can mix, from `after` on, the song
-/// that plays before them. Without it the first song stays the first.
+/// What the order of a list needs to know about its songs.
+pub(super) struct Flow(HashMap<Uuid, Known>);
+
+struct Known {
+    song: Song,
+    artist: Uuid,
+    beat: Beat,
+}
+
+impl Flow {
+    pub(super) async fn of<'a>(
+        conn: &mut PgConnection,
+        tracks: impl IntoIterator<Item = &'a Track>,
+    ) -> Result<Self, ApiError> {
+        let tracks: Vec<_> = tracks.into_iter().collect();
+        let files: Vec<_> = tracks.iter().map(|track| track.file_id).collect();
+        // A tag names the tempo more often right than the measurement, which can
+        // be half or two thirds of it.
+        let beats: HashMap<Uuid, Beat> = sqlx::query_as::<_, (Uuid, Option<f32>, Option<String>)>(
+            "SELECT x.id,coalesce(t.bpm::real,p.tempo_bpm),p.musical_key
+             FROM unnest($1::uuid[]) x(id)
+             LEFT JOIN file_tempo t ON t.file_id=x.id
+             LEFT JOIN sonic_analysis p ON p.file_id=x.id",
+        )
+        .bind(files)
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(|(file, tempo, key)| {
+            let key = key.as_deref().and_then(fifths);
+            (file, Beat { tempo, key })
+        })
+        .collect();
+        Ok(Self(
+            tracks
+                .into_iter()
+                .map(|track| {
+                    let known = Known {
+                        song: track.song.clone(),
+                        artist: track.artist,
+                        beat: beats.get(&track.file_id).copied().unwrap_or_default(),
+                    };
+                    (track.id, known)
+                })
+                .collect(),
+        ))
+    }
+
+    /// The songs of a list from more candidates, the best first. Most places go
+    /// to the best. The last third goes to those of the next ones that can be
+    /// mixed with songs that have the fewest others to be mixed with, so no
+    /// list becomes one of a single tempo.
+    pub(super) fn choose(&self, ids: Vec<Uuid>, size: usize) -> Vec<Uuid> {
+        choose(ids, size, |id| {
+            self.0.get(id).map(|known| known.beat).unwrap_or_default()
+        })
+    }
+
+    /// Put the songs in an order that a player can mix, from `after` on, the
+    /// song that plays before them. Without it the first song stays the first.
+    pub(super) fn order(&self, after: Option<Uuid>, ids: Vec<Uuid>) -> Vec<Uuid> {
+        if ids.len() + usize::from(after.is_some()) < 3
+            || ids.iter().any(|id| !self.0.contains_key(id))
+        {
+            return ids;
+        }
+        // As when they were chosen: neither the same people twice in a row, nor
+        // a cover beside the original.
+        let apart = |a: &Uuid, b: &Uuid| match (self.0.get(a), self.0.get(b)) {
+            (Some(a), Some(b)) => !a.song.same_title(&b.song) && !a.song.shares_people(&b.song),
+            _ => true,
+        };
+        let beat = |id: &Uuid| self.0.get(id).map(|known| known.beat);
+        let artist = |id: &Uuid| self.0.get(id).map_or(*id, |known| known.artist);
+        let order = chain(after, ids, beat, apart, artist);
+        // Of a small batch only the beginning may play, so there each next song
+        // is the best one. A whole list is better looked at as a whole.
+        if (BATCH + 1..=WHOLE).contains(&order.len()) {
+            smooth(after, order, beat, apart, artist)
+        } else {
+            order
+        }
+    }
+}
+
+/// The order of songs of which only the IDs are known.
 pub(super) async fn ordered(
     conn: &mut PgConnection,
     user: Uuid,
@@ -78,39 +178,130 @@ pub(super) async fn ordered(
         return Ok(ids);
     }
     let wanted: Vec<_> = after.into_iter().chain(ids.iter().copied()).collect();
-    let tracks: HashMap<Uuid, Track> = mixes::tracks(conn, user, &wanted)
-        .await?
-        .into_iter()
-        .map(|track| (track.id, track))
-        .collect();
-    if ids.iter().any(|id| !tracks.contains_key(id)) {
-        return Ok(ids);
+    let tracks = mixes::tracks(conn, user, &wanted).await?;
+    Ok(Flow::of(conn, &tracks).await?.order(after, ids))
+}
+
+fn choose(ids: Vec<Uuid>, size: usize, beat: impl Fn(&Uuid) -> Beat) -> Vec<Uuid> {
+    if ids.len() <= size {
+        return ids;
     }
-    let files: Vec<_> = tracks.values().map(|track| track.file_id).collect();
-    let beats: HashMap<Uuid, Beat> = sqlx::query_as::<_, (Uuid, Option<f32>, Option<String>)>(
-        "SELECT file_id,tempo_bpm,musical_key FROM sonic_analysis WHERE file_id=ANY($1)",
-    )
-    .bind(files)
-    .fetch_all(conn)
-    .await?
-    .into_iter()
-    .map(|(file, tempo, key)| {
-        let key = key.as_deref().and_then(fifths);
-        (file, Beat { tempo, key })
-    })
-    .collect();
-    let beat = |id: &Uuid| {
-        let track = tracks.get(id)?;
-        Some(beats.get(&track.file_id).copied().unwrap_or_default())
+    let mut chosen = ids;
+    let mut next = chosen.split_off(size - size / 3);
+    let mut partners = vec![0_u32; chosen.len()];
+    for at in 1..chosen.len() {
+        for other in 0..at {
+            if beat(&chosen[at]).apart(beat(&chosen[other])) == (false, false) {
+                partners[at] += 1;
+                partners[other] += 1;
+            }
+        }
+    }
+    while chosen.len() < size {
+        let fits = |id: &Uuid, other: &Uuid| beat(id).apart(beat(other)) == (false, false);
+        let gain = |id: &Uuid| -> f32 {
+            let with = chosen.iter().zip(&partners);
+            with.filter(|(other, _)| fits(id, other))
+                .map(|(_, partners)| 1.0 / (1 + partners * partners) as f32)
+                .sum()
+        };
+        // Of equals the better song stays before the others.
+        let mut best = (0, 0.0);
+        for (at, id) in next.iter().enumerate() {
+            let gain = gain(id);
+            if gain > best.1 {
+                best = (at, gain);
+            }
+        }
+        let id = next.remove(best.0);
+        let mut own = 0;
+        for (other, partners) in chosen.iter().zip(&mut partners) {
+            if fits(&id, other) {
+                *partners += 1;
+                own += 1;
+            }
+        }
+        chosen.push(id);
+        partners.push(own);
+    }
+    chosen
+}
+
+/// Better the order as a whole, by moving and turning parts of it. The first
+/// song stays, or the one before them.
+fn smooth(
+    after: Option<Uuid>,
+    ids: Vec<Uuid>,
+    beat: impl Fn(&Uuid) -> Option<Beat>,
+    apart: impl Fn(&Uuid, &Uuid) -> bool,
+    artist: impl Fn(&Uuid) -> Uuid,
+) -> Vec<Uuid> {
+    let songs: Vec<Uuid> = after.into_iter().chain(ids).collect();
+    let artists: Vec<Uuid> = songs.iter().map(&artist).collect();
+    // What stands between two songs, and whether a player can mix them.
+    let joins: Vec<Vec<(u32, bool)>> = songs
+        .iter()
+        .map(|a| {
+            songs
+                .iter()
+                .map(|b| {
+                    let (x, y) = (beat(a).unwrap_or_default(), beat(b).unwrap_or_default());
+                    let (tempo, key) = x.apart(y);
+                    let tempos = if tempo { 10 + x.leap(y) } else { 0 };
+                    let beside = if a != b && !apart(a, b) { 1000 } else { 0 };
+                    (beside + tempos + u32::from(key) * 4, !tempo)
+                })
+                .collect()
+        })
+        .collect();
+    let cost = |path: &[usize]| {
+        let mut sum = 0;
+        let mut clashes = 0;
+        for (at, two) in path.windows(2).enumerate() {
+            let (join, fits) = joins[two[0]][two[1]];
+            sum += join;
+            clashes = if fits { 0 } else { clashes + 1 };
+            // Songs that fit nowhere are spread, not left in a heap.
+            if clashes > 3 {
+                sum += 15;
+            }
+            if at > 0 && artists[path[at - 1]] == artists[two[1]] {
+                sum += 6;
+            }
+        }
+        sum
     };
-    // As when they were chosen: neither the same people twice in a row, nor a
-    // cover beside the original.
-    let apart = |a: &Uuid, b: &Uuid| match (tracks.get(a), tracks.get(b)) {
-        (Some(a), Some(b)) => !a.song.same_title(&b.song) && !a.song.shares_people(&b.song),
-        _ => true,
-    };
-    let artist = |id: &Uuid| tracks[id].artist;
-    Ok(chain(after, ids, beat, apart, artist))
+    let mut path: Vec<usize> = (0..songs.len()).collect();
+    let mut least = cost(&path);
+    let mut tried = path.clone();
+    for _ in 0..12 {
+        let before = least;
+        let mut attempt = |change: &dyn Fn(&mut [usize]), path: &mut Vec<usize>| {
+            tried.copy_from_slice(path);
+            change(&mut tried);
+            let found = cost(&tried);
+            if found < least {
+                least = found;
+                path.copy_from_slice(&tried);
+            }
+        };
+        for from in 1..path.len() {
+            for to in from + 1..path.len() {
+                attempt(&|path| path[from..=to].reverse(), &mut path);
+                for part in 1..=3.min(to - from) {
+                    attempt(&|path| path[from..=to].rotate_left(part), &mut path);
+                    attempt(&|path| path[from..=to].rotate_right(part), &mut path);
+                }
+            }
+        }
+        if least == before {
+            break;
+        }
+    }
+    path.into_iter()
+        .map(|at| songs[at])
+        .skip(usize::from(after.is_some()))
+        .collect()
 }
 
 fn chain(
@@ -239,5 +430,58 @@ mod tests {
         let mut all = found.clone();
         all.sort_unstable();
         assert_eq!(all, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn songs_that_fit_nowhere_are_not_left_in_a_heap() {
+        // Six of each tempo, and six songs that were not measured.
+        let songs: Vec<_> = (0..18)
+            .map(|n| {
+                let tempo = [100.0, 118.0, 0.0][n % 3];
+                (tempo, "C major", n)
+            })
+            .collect();
+        let at = |id: &Uuid| songs[id.as_u128() as usize - 1];
+        let beat = |id: &Uuid| {
+            let (tempo, key, _) = at(id);
+            Some(Beat {
+                tempo: Some(tempo).filter(|tempo| *tempo > 0.0),
+                key: fifths(key),
+            })
+        };
+        let heaped = order(None, &songs).into_iter().map(id).collect();
+        let found: Vec<usize> = smooth(None, heaped, beat, |a, b| a != b, |id| *id)
+            .into_iter()
+            .map(|id| id.as_u128() as usize - 1)
+            .collect();
+        assert_eq!(found[0], 0);
+        let unknown: Vec<bool> = found.iter().map(|&n| songs[n].0 == 0.0).collect();
+        assert!(unknown.windows(5).all(|five| five.contains(&false)));
+        let fits = found
+            .windows(2)
+            .filter(|two| songs[two[0]].0 == songs[two[1]].0);
+        assert!(fits.filter(|two| songs[two[0]].0 > 0.0).count() >= 7);
+        let mut all = found;
+        all.sort_unstable();
+        assert_eq!(all, (0..18).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_last_places_go_to_songs_that_fit() {
+        // The best six stay. Of the next ones the lonely 90 gets a partner
+        // before the 128 gets a sixth.
+        let tempos = [
+            128.0, 128.0, 90.0, 128.0, 128.0, 128.0, 150.0, 128.0, 91.0, 70.0,
+        ];
+        let beat = |id: &Uuid| Beat {
+            tempo: Some(tempos[id.as_u128() as usize - 1]),
+            key: Some(0),
+        };
+        let found = choose((0..10).map(id).collect(), 8, beat);
+        assert_eq!(found[..6], [0, 1, 2, 3, 4, 5].map(id));
+        assert_eq!(found.len(), 8);
+        assert!(found.contains(&id(8)));
+        let few: Vec<_> = (0..5).map(id).collect();
+        assert_eq!(choose(few.clone(), 8, beat), few);
     }
 }

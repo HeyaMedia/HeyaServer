@@ -8,7 +8,9 @@ use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 
 use super::{
-    draw, lists,
+    draw,
+    flow::Flow,
+    lists,
     made::{self, Made, MixKind},
     mixes,
     reasons::Reason,
@@ -349,14 +351,17 @@ async fn drawn(pool: &PgPool, user: Uuid, pair: Pair) -> Result<Option<lists::Li
         .into_iter()
         .collect();
     let tracks = mixes::tracks(&mut read, user, &ids).await?;
+    let flow = Flow::of(&mut read, &tracks).await?;
     read.commit().await?;
     // Both listeners draw with the same chance, so they mostly get the same songs.
     let order = pair.id.as_u64_pair().1 ^ (now.timestamp() / 86_400) as u64;
     let picked = pick(tracks, &mine, &theirs, order);
-    let why: Vec<_> = picked
+    let sides: HashMap<Uuid, Side> = picked.iter().copied().collect();
+    let songs = flow.order(None, picked.into_iter().map(|(id, _)| id).collect());
+    let why: Vec<_> = songs
         .iter()
-        .map(|(_, side)| {
-            Some(match side {
+        .map(|id| {
+            Some(match sides[id] {
                 Side::Both => Reason::one("song_both_play", pair.name.clone()),
                 Side::Mine => Reason::plain("song_you_play"),
                 Side::Theirs => Reason::one("song_from_person", pair.name.clone()),
@@ -377,7 +382,7 @@ async fn drawn(pool: &PgPool, user: Uuid, pair: Pair) -> Result<Option<lists::Li
         revision: 1,
         turn: 0,
         libraries,
-        songs: picked.into_iter().map(|(id, _)| id).collect(),
+        songs,
     };
     let mut tx = pool.begin().await?;
     // One of the two may have ended it meanwhile.

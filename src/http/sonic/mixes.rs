@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::{
     ApiError, VERSION,
+    flow::Flow,
     made::{self, Made, MixKind},
     reasons::{self, Heard, Reason},
     same_song::{Song, Songs, nobody, performers},
@@ -788,12 +789,26 @@ pub(super) async fn queue(
     let (ranked, _) = rank(conn, user, mix, seed.as_ref()).await?;
     let excluded: Vec<_> = seed.iter().map(|seed| seed.id).collect();
     let blocked = blocked_recordings(conn, user, &excluded, false).await?;
-    let ids = select(ranked, limit, blocked, None);
     if mix != Mix::Radio {
-        return Ok(ids);
+        return listed(conn, ranked, limit, blocked).await;
     }
+    let ids = select(ranked, limit, blocked, None);
     let first = seed.filter(|seed| seed.kind == search::Kind::Track);
     super::flow::ordered(conn, user, first.map(|seed| seed.id), ids).await
+}
+
+/// The songs of a list that stays: chosen by taste, in an order that a player
+/// can mix.
+pub(super) async fn listed(
+    conn: &mut PgConnection,
+    mut ranked: Vec<(Track, f32)>,
+    size: usize,
+    mut blocked: Recordings,
+) -> Result<Vec<Uuid>, ApiError> {
+    let flow = Flow::of(conn, ranked.iter().map(|(track, _)| track)).await?;
+    let more = super::flow::candidates(size);
+    let ids = select_steps(&mut ranked, more, &mut blocked, None, |_, _, score| score);
+    Ok(flow.order(None, flow.choose(ids, size)))
 }
 
 /// One radio from several seeds. The seeds take turns, so each part of a

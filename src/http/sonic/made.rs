@@ -21,7 +21,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    ApiError, VERSION, lists, mixes,
+    ApiError, VERSION,
+    flow::{self, Flow},
+    lists, mixes,
     reasons::{Heard, Reason},
     same_song::nobody,
     search, snapshot,
@@ -38,7 +40,7 @@ const MIN_ARTISTS: usize = 3;
 /// Songs one artist may hold in a mix of many artists.
 const PER_ARTIST: usize = 5;
 /// Songs considered for one mix before files and duplicates are checked.
-const POOL: usize = 160;
+const POOL: usize = 200;
 /// Songs whose sound describes the listener, or a sample of the library.
 const TASTE_SONGS: usize = 240;
 
@@ -1562,6 +1564,7 @@ async fn build(
         .into_iter()
         .map(|track| (track.id, track))
         .collect();
+    let flow = Flow::of(conn, playable.values()).await?;
     let (day_end, week_end) = ends(now);
     let mut made: Vec<Made> = kept;
     for draft in drafts {
@@ -1571,7 +1574,7 @@ async fn build(
         let mut songs = Vec::new();
         let mut why = HashMap::new();
         for &n in &draft.pool {
-            if songs.len() == SIZE {
+            if songs.len() == flow::candidates(SIZE) {
                 break;
             }
             let row = &library.rows[n];
@@ -1591,8 +1594,12 @@ async fn build(
             songs.push((row.id, track.artist));
             why.insert(row.id, draft.reason(n, row, now));
         }
-        let enough = artists.values().filter(|&&count| count > 0).count() >= draft.min_artists;
-        let songs = spread(songs);
+        let by: HashMap<Uuid, Uuid> = songs.iter().copied().collect();
+        let songs = flow.choose(songs.into_iter().map(|(id, _)| id).collect(), SIZE);
+        let songs = spread(songs.into_iter().map(|id| (id, by[&id])).collect());
+        let artists: HashSet<Uuid> = songs.iter().map(|id| by[id]).collect();
+        let enough = artists.len() >= draft.min_artists;
+        let songs = flow.order(None, songs);
         if enough && songs.len() >= MIN_SONGS {
             made.push(Made {
                 id: draft.id,

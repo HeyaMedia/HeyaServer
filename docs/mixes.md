@@ -77,11 +77,14 @@ Use a placeholder when no cover is listed or the artwork request fails.
 
 `GET /v1/music/mixes?utc_offset=60` begins with a mix for this time of the day, with the ID `moment`. `utc_offset` is the number of minutes that the listener's clock is ahead of UTC. The mix takes the genre that the account finished on at least four days of the last 90 in the same part of the day: night from 0, morning from 5, afternoon from 12 or evening from 17 o'clock. Without such a habit there is no mix. It stays until that part of the day ends. `POST /v1/music/mixes/refresh` takes `utc_offset` too.
 
-### Order of a radio
+### Order of the songs
 
-The songs of a radio, a [station](#library-stations) and a [guest DJ](#guest-djs) come in an order that a player can mix. First the tempos are at most 7 % apart, also as half or double tempo. Then the keys are the same or neighbors on the circle of fifths. A song without a measured tempo or key counts as one that does not fit.
-The order changes nothing about which songs are chosen, and the same artist does not play twice in a row for it.
-Listed mixes, albums, deep cuts, `journey`, the DJs `voyage` and `encore`, and the `trip` through a collection keep an order of their own.
+The songs of a listed mix, a radio, a [station](#library-stations) and a [guest DJ](#guest-djs) come in an order that a player can mix. First the tempos are at most 7 % apart, also as half or double tempo. Then the keys are the same or neighbors on the circle of fifths. The tempo comes from the file's tag, or else from the [sonic analysis](sonic.md), as the key does. A song without a known tempo or key counts as one that does not fit.
+Where no song fits, the nearest tempo comes next. Songs that fit nowhere are spread, and the same artist does not play twice in a row for a better order.
+
+A listed mix begins with its strongest song. Two thirds of it are chosen by taste alone. For the last third the server looks at half as many songs again as a mix holds, and prefers those that go with songs that few others go with. So a mix does not become one of a single tempo. The page shows the order that plays, and it stays until the mix ends. Shared mixes and radios get an order only: it changes nothing about which songs they have.
+
+Albums, deep cuts, `journey`, the DJs `voyage` and `encore`, and the `trip` through a collection keep an order of their own.
 
 ### Mixes of two accounts
 
@@ -93,7 +96,7 @@ Two accounts can share a mix of what they both play. It shows each of them what 
 - `DELETE /v1/music/blends/{id}` declines, takes the question back or ends the mix. It is gone for both at once.
 
 All four answer with the same list, and both accounts hear of a change over the websocket.
-The mix is in the list of mixes with the kind `blend` and changes daily. Songs that both play come first, then songs of each side in turn, with at most three songs of one artist. Recent plays count more, and songs marked "Do not learn from this" do not count.
+The mix is in the list of mixes with the kind `blend` and changes daily. Up to half of it are songs that both play, the rest comes from each side in turn, with at most three songs of one artist. Recent plays count more, and songs marked "Do not learn from this" do not count.
 The library access and the age limit of the listener decide which songs appear. There is no mix while one side has fewer than five such songs.
 
 Plays of songs and playlists marked with ["Do not learn from this"](profile.md#operations) do not shape these mixes. The mark counts when a mix is next drawn.

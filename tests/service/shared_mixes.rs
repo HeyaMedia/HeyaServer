@@ -138,15 +138,15 @@ async fn two_accounts_share_a_mix_while_both_agree() {
     for artist in 0..9 {
         assert_eq!(numbers.iter().filter(|n| *n / 6 == artist).count(), 3);
     }
-    // What both play comes first, and each song says whose it is.
-    for (at, (id, n)) in list.iter().zip(&numbers).enumerate() {
+    // It begins with what both play, and each song says whose it is.
+    assert!((18..24).contains(&numbers[0]), "{numbers:?}");
+    for (id, n) in list.iter().zip(&numbers) {
         let code = match n {
             18..24 => "song_both_play",
             0..18 => "song_you_play",
             _ => "song_from_person",
         };
         assert_eq!(hers["reasons"][id.to_string()]["code"], code, "{n}");
-        assert_eq!(at < 3, (18..24).contains(n), "{numbers:?}");
     }
     assert_eq!(songs(&ada.get(&page).await), list);
     // Rights that change count at once: a library that opens to her and closes.

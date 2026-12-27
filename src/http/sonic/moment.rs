@@ -215,8 +215,8 @@ pub(super) async fn current(
         })
         .collect();
     let blocked = mixes::blocked_recordings(&mut read, user, &[], false).await?;
+    let songs = mixes::listed(&mut read, ranked, SIZE, blocked).await?;
     read.commit().await?;
-    let songs = mixes::select(ranked, SIZE, blocked, None);
     if songs.len() < MIN_SONGS {
         return Ok(None);
     }

@@ -12,6 +12,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- The mixes at the top of Music come in an order that a player can mix, as radios do: the tempo fits first, then the key. Their last songs are chosen a little for it, the others by taste as before. A mix gets the new order when it is next drawn.
 - The radio host no longer says that it is an AI voice. The app still shows it. Samples of voices are made anew.
 
 ## 0.1.20 (2026-12-27)
