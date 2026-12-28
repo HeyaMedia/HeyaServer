@@ -116,6 +116,19 @@ async fn credit_places_covers_and_labels_follow_the_viewers_grants() {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,
+                                  content_stamp,status,inspection_pending,library_id)
+         SELECT e.id,p.id,e.entity_key||'.flac','primary',123,now(),e.entity_key,'ok',false,e.library_id
+         FROM entities e JOIN library_paths p ON p.library_id=e.library_id WHERE e.kind='track';
+         INSERT INTO entity_files(entity_id,file_id,part_number,library_id)
+         SELECT id,id,1,library_id FROM entities WHERE kind='track';
+         INSERT INTO music_labels(album_id,label,ordinal,name)
+         VALUES (md5('Restricted')::uuid,'00000000-0000-4000-8000-000000000105',1,'Private Label');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let account = service.account("viewer", "Music").await;
     let server = service.start("serve").await;
     let api = Api::login(&service, &server, &account).await;
@@ -147,4 +160,25 @@ async fn credit_places_covers_and_labels_follow_the_viewers_grants() {
         let rows: Value = api.get(&format!("/v1/items?fact={fact}")).await;
         assert_eq!(rows.as_array().unwrap().len(), count, "{fact}");
     }
+
+    for fact in [
+        format!("person:{PERSON}:producer"),
+        format!("label:{LABEL}"),
+        format!("place:{PLACE}"),
+    ] {
+        let ids = api
+            .get(&format!("/v1/music/queue?mix=radio&limit=1&fact={fact}"))
+            .await;
+        let ids = ids.as_array().unwrap();
+        assert_eq!(ids.len(), 1, "{fact}");
+        assert!(ids[0] == song.to_string() || ids[0] == cover.to_string());
+    }
+    let covers = api
+        .get("/v1/music/queue?mix=radio&limit=1&fact=covers:owned")
+        .await;
+    assert_eq!(covers, serde_json::json!([cover]));
+    let hidden = api
+        .get("/v1/music/queue?mix=radio&fact=label:00000000-0000-4000-8000-000000000105")
+        .await;
+    assert_eq!(hidden, serde_json::json!([]));
 }

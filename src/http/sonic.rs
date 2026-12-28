@@ -475,6 +475,8 @@ struct QueueQuery {
     seed_id: Option<Uuid>,
     /// Up to eight songs, albums or artists that share one radio, separated by commas.
     seed_ids: Option<String>,
+    /// A music fact from the item list, such as `covers:owned`.
+    fact: Option<String>,
     limit: Option<usize>,
 }
 
@@ -485,11 +487,12 @@ async fn mix_queue(
 ) -> Result<Json<Vec<Uuid>>, ApiError> {
     let limit = input.limit.unwrap_or(50);
     let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid_input");
-    let seeded = input.seed_id.is_some() || input.seed_ids.is_some();
+    let seed_count = usize::from(input.seed_id.is_some())
+        + usize::from(input.seed_ids.is_some())
+        + usize::from(input.fact.is_some());
     if !(1..=100).contains(&limit)
-        || (input.mix == Mix::Radio) != seeded
+        || seed_count != usize::from(input.mix == Mix::Radio)
         || (input.mix == Mix::Made) != input.mix_id.is_some()
-        || (input.seed_id.is_some() && input.seed_ids.is_some())
     {
         return Err(invalid());
     }
@@ -512,12 +515,23 @@ async fn mix_queue(
     let listed = input
         .mix_id
         .clone()
-        .or_else(|| (input.mix != Mix::Radio && !seeded).then(|| input.mix.id().to_string()));
+        .or_else(|| (input.mix != Mix::Radio).then(|| input.mix.id().to_string()));
     if let Some(id) = listed {
         return Ok(Json(lists::queue(&pool, session.user, &id).await?));
     }
     let _slot = search_slot()?;
     let mut tx = snapshot(&pool).await?;
+    if let Some(fact) = input.fact {
+        let fact = super::client::music_fact_filter::Filter::parse(&fact)?;
+        let ids = fact.seeds(&mut tx, session.user).await?;
+        let mut seeds = Vec::with_capacity(ids.len());
+        for id in ids {
+            seeds.push(search::seed(&mut tx, session.user, id).await?);
+        }
+        let queue = mixes::fact_radio(&mut tx, session.user, &seeds, limit).await?;
+        tx.commit().await?;
+        return Ok(Json(queue));
+    }
     if let Some(ids) = shared {
         let mut seeds = Vec::with_capacity(ids.len());
         for id in ids {

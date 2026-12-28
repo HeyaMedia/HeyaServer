@@ -8,6 +8,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Added
 
 - Music facts show credits, studios, labels, band members and related recordings. Open the songs and albums in your library from those facts.
+- Start a radio from a songwriter, producer, label, studio, or the covers of songs you own.
 
 ## 0.1.40 (2026-12-28)
 

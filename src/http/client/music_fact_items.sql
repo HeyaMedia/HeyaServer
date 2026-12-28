@@ -1,20 +1,22 @@
-SELECT album_id AS id FROM music_labels WHERE $10='label' AND label=$11
+SELECT l.album_id AS id FROM music_labels l JOIN fact_input f ON f.kind='label' AND l.label=f.id
 UNION ALL
-SELECT entity_id FROM music_places WHERE $10='place' AND place=$11
+SELECT p.entity_id FROM music_places p JOIN fact_input f ON f.kind='place' AND p.place=f.id
 UNION ALL
-SELECT entity_id FROM music_contributors WHERE $10='person' AND musicbrainz_key=$11 AND role=$12
+SELECT c.entity_id FROM music_contributors c
+JOIN fact_input f ON f.kind='person' AND c.musicbrainz_key=f.id AND c.role=f.role
 UNION ALL
 SELECT c.track_id FROM music_covers c
 JOIN entities cover ON cover.id=c.track_id AND cover.available
 JOIN music_albums album ON album.id=cover.parent_id
-WHERE $10='covers_owned' AND EXISTS (
+JOIN fact_input f ON f.kind='covers_owned'
+WHERE EXISTS (
     SELECT FROM music_works w
     JOIN entities song ON song.id=w.entity_id AND song.available
-    JOIN library_access a ON a.library_id=song.library_id AND a.account_id=$1
+    JOIN library_access a ON a.library_id=song.library_id AND a.account_id=f.account
     JOIN libraries l ON l.id=song.library_id AND l.removed_at IS NULL
     JOIN music_albums owned ON owned.id=song.parent_id
     WHERE w.musicbrainz_key=c.work AND owned.primary_artist_id<>album.primary_artist_id
-        AND coalesce(song.min_age,age_unrated($1))<=age_ceiling($1)
+        AND coalesce(song.min_age,age_unrated(f.account))<=age_ceiling(f.account)
         AND NOT EXISTS (
             SELECT FROM entities_details d
             JOIN entities_details other ON other.entity_id=owned.primary_artist_id

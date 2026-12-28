@@ -60,7 +60,7 @@ mod concerts;
 mod facts;
 mod music_artist;
 mod music_detail;
-mod music_fact_filter;
+pub(in crate::http) mod music_fact_filter;
 mod music_files;
 mod music_lookup;
 mod music_releases;
@@ -1106,9 +1106,10 @@ async fn items(
         AND ($4='' OR i.search_terms ILIKE $4 ESCAPE '!' OR i.display_title ILIKE $4 ESCAPE '!')
         AND ($5 IS NULL OR CASE WHEN i.kind='series'
             THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END=$5)
-        AND ($10::text IS NULL OR i.id IN (SELECT id FROM (",
+        AND ($10::text IS NULL OR i.id IN (
+            WITH fact_input(account,kind,id,role) AS (VALUES ($1::uuid,$10::text,$11::uuid,$12::text)) ",
         include_str!("client/music_fact_items.sql"),
-        ") fact_items))
+        "))
         AND (NOT $6 OR ((p.position>0 OR p.reading_progression>0) AND i.kind<>'track'
             AND NOT p.finished AND NOT p.continue_hidden
             AND (i.kind NOT IN ('movie','episode') OR p.position>=",

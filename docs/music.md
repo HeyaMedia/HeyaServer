@@ -261,6 +261,10 @@ For a link with `held` greater than zero and a `key`, send `GET /v1/items?fact=<
 | `label:<MusicBrainz ID>` | Albums released by that label |
 | `covers:owned` | Marked covers of works that a different artist performs in the account's library |
 
+Use the same filter as `fact` in `GET /v1/music/queue?mix=radio` to play a radio from the list.
+Send `fact` by itself as the seed. The queue starts on a matching song when one can play.
+The radio uses several examples from the list when they are available.
+
 ## Artist popular songs and releases
 
 `GET /v1/music/artists/{id}/catalog` matches an artist's published chart and releases to the account's songs.

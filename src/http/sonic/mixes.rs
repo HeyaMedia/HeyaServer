@@ -819,6 +819,33 @@ pub(super) async fn shared_radio(
     seeds: &[search::Seed],
     limit: usize,
 ) -> Result<Vec<Uuid>, ApiError> {
+    radio_from(conn, user, seeds, limit, None).await
+}
+
+/// Start on the fact, then let its examples take turns as radio seeds.
+pub(super) async fn fact_radio(
+    conn: &mut PgConnection,
+    user: Uuid,
+    seeds: &[search::Seed],
+    limit: usize,
+) -> Result<Vec<Uuid>, ApiError> {
+    let Some(first) = seeds.first().filter(|_| limit > 0) else {
+        return Ok(Vec::new());
+    };
+    let mut songs = vec![first.id];
+    if limit > 1 {
+        songs.extend(radio_from(conn, user, seeds, limit - 1, Some(first.id)).await?);
+    }
+    Ok(songs)
+}
+
+async fn radio_from(
+    conn: &mut PgConnection,
+    user: Uuid,
+    seeds: &[search::Seed],
+    limit: usize,
+    after: Option<Uuid>,
+) -> Result<Vec<Uuid>, ApiError> {
     let mut places = HashMap::<Uuid, (Track, usize)>::new();
     for seed in seeds {
         let (mut ranked, _) = rank(conn, user, Mix::Radio, Some(seed)).await?;
@@ -837,7 +864,7 @@ pub(super) async fn shared_radio(
     let excluded: Vec<_> = seeds.iter().map(|seed| seed.id).collect();
     let blocked = blocked_recordings(conn, user, &excluded, false).await?;
     let ids = select(ranked, limit, blocked, None);
-    super::flow::ordered(conn, user, None, ids).await
+    super::flow::ordered(conn, user, after, ids).await
 }
 
 pub(super) async fn rank(
