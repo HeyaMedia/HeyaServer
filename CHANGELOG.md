@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.35 (2026-12-28)
+
 ### Added
 
 - A container can **start without a person**: an empty server takes its first administrator, its name and its libraries from the environment, passwords also from files. [Start without a browser](docs/install.md#start-without-a-browser)
