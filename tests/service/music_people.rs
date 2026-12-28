@@ -180,8 +180,48 @@ async fn music_people_and_works_follow_identity_and_grants() {
     let share = |id: Value| format!("/v1/items/{}/share", id.as_str().unwrap());
     let shared = api.get(&share(id(&db, "a").await)).await;
     assert_eq!(shared["url"], format!("https://heya.media/share/{WORK}"));
+    // It names what the song belongs to, also what has no page.
+    assert_eq!(
+        shared["links"],
+        json!([
+            {"kind": "track", "title": "a", "url": shared["url"]},
+            {"kind": "album", "title": "First", "url": null},
+            {"kind": "artist", "title": "Band", "url": null}
+        ])
+    );
+    // The record knows each artist of the song.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO artist_credit_reads(record,entity_id) VALUES('{WORK}',md5('a')::uuid);
+         INSERT INTO artist_credits(record,position,artist_record,name,featured)
+           VALUES('{WORK}',0,'{BACH}','Band',false),('{WORK}',1,'{WILLIAMS}','Guest',true)"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+    let shared = api.get(&share(id(&db, "a").await)).await;
+    assert_eq!(
+        shared["links"][3],
+        json!({"kind": "artist", "title": "Guest", "url": format!("https://heya.media/share/{WILLIAMS}")})
+    );
     let alone = api.get(&share(id(&db, "b").await)).await;
     assert_eq!(alone["url"], Value::Null);
+    // So has a film.
+    entity(&db, "Music", "Film", "movie", None).await;
+    sqlx::query(
+        "INSERT INTO entity_metadata(entity_id,kind,match_state,provider_entity_key)
+         VALUES(md5('Film')::uuid,'movie','ready',$1::uuid)
+         ON CONFLICT(entity_id) DO UPDATE SET match_state='ready',provider_entity_key=$1::uuid",
+    )
+    .bind(OTHER_WILLIAMS)
+    .execute(&db)
+    .await
+    .unwrap();
+    let film = api.get(&share(id(&db, "Film").await)).await;
+    assert_eq!(
+        film["url"],
+        format!("https://heya.media/share/{OTHER_WILLIAMS}")
+    );
+    assert_eq!(film["links"].as_array().unwrap().len(), 1);
     let hidden = share(id(&db, "s").await);
     assert_eq!(api.answer(Method::GET, &hidden).await.0, 404);
     let anna = "name:anna / nameless";

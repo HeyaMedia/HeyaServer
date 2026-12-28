@@ -269,7 +269,7 @@ pub fn routes() -> ApiRouter<PgPool> {
             .summary("Choose, hide or shift the lyrics of a track for this account")
             .response::<200,Json<lyrics::Sheet>>().response::<400,Json<Problem>>().response::<503,Json<Problem>>()))
         .api_route("/v1/items/{id}/share",get_with(share::read,|op|protected(op).id("shareLink").tag("Library")
-            .summary("Read the public address of a song, an album or an artist at heya.media")
+            .summary("Read the public address of music, a film or a part of a series at heya.media")
             .response::<200,Json<share::ShareLink>>().response::<404,Json<Problem>>()))
         .api_route("/v1/items/{id}/waveform",get_with(waveform::read,|op|protected(op).id("trackWaveform").tag("Playback")
             .summary("Read the loudness shape of a granted track; 202 while the server reads it")
