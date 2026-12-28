@@ -231,9 +231,9 @@ impl Songs<'_> {
             sql += " LEFT JOIN song_beats b ON b.file_id=p.file_id
                 LEFT JOIN file_tempo w ON w.file_id=p.file_id";
         }
-        sql += " WHERE p.model_version=$2";
+        sql += " WHERE cardinality(p.styles)>0";
         if !words.is_empty() {
-            sql += " AND p.styles && $3::text[]";
+            sql += " AND p.styles && $2::text[]";
         }
         for tag in &self.filters.tags {
             sql += &format!(" AND {}>=0.5", tagged(tag));
@@ -243,13 +243,13 @@ impl Songs<'_> {
         }
         let tempo = sonic::beats::tempo!("b", "w", "p");
         if self.filters.lower.is_some() {
-            sql += &format!(" AND {tempo}>=$4");
+            sql += &format!(" AND {tempo}>=$3");
         }
         if self.filters.upper.is_some() {
-            sql += &format!(" AND {tempo}<=$5");
+            sql += &format!(" AND {tempo}<=$4");
         }
         if self.filters.key.is_some() {
-            sql += " AND (lower(p.musical_key)=$6 OR split_part(lower(p.musical_key),' ',2)=$6)";
+            sql += " AND (lower(p.musical_key)=$5 OR split_part(lower(p.musical_key),' ',2)=$5)";
         }
         sql + more
     }
@@ -267,12 +267,10 @@ impl Songs<'_> {
         // Only names and numbers of this program are written into the text.
         sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(self.user)
-            .bind(VERSION)
             .bind(labels(words))
             .bind(self.filters.lower)
             .bind(self.filters.upper)
             .bind(&self.filters.key)
-            .bind(sonic::CLAP_VERSION)
             .bind(vector)
             .fetch_all(conn)
             .await
@@ -318,7 +316,7 @@ impl Songs<'_> {
         query: &sonic::text::Query,
         near: i64,
     ) -> sqlx::Result<Vec<(Uuid, Uuid, i64)>> {
-        const SOUND: &str = " AND p.clap_version=$7 AND p.clap_embedding IS NOT NULL";
+        const SOUND: &str = " AND p.clap_embedding IS NOT NULL";
         let revision = "p.xmin::text::bigint AS revision";
         let columns = "p.file_id,p.revision";
         if sonic::index::ready(conn).await? {
@@ -327,7 +325,7 @@ impl Songs<'_> {
             let count: Vec<(i64,)> = self.ask(&mut *conn, words, None, some).await?;
             if count.first().is_some_and(|c| c.0 > FEW) {
                 let nearest = format!(
-                    "{SOUND} ORDER BY p.clap_embedding::halfvec(512) <=> ($8::real[])::halfvec(512)
+                    "{SOUND} ORDER BY p.clap_embedding::halfvec(512) <=> ($6::real[])::halfvec(512)
                      LIMIT {near}"
                 );
                 let fits = self.fits(words, revision, &nearest);
@@ -363,7 +361,7 @@ impl Songs<'_> {
         if !words.is_empty() {
             score.push(
                 "(SELECT max(score) FROM unnest(p.styles,p.style_scores) AS label(name,score)
-                  WHERE name=ANY($3::text[]))"
+                  WHERE name=ANY($2::text[]))"
                     .to_owned(),
             );
         }
@@ -381,7 +379,7 @@ impl Songs<'_> {
             score.push("0".into());
         }
         let score = format!("({})::real AS score", score.join("+"));
-        let sound = " AND (p.clap_embedding IS NULL OR p.clap_version IS DISTINCT FROM $7)";
+        let sound = " AND p.clap_embedding IS NULL";
         let sound = if silent { sound } else { "" };
         for limit in [format!("LIMIT {BEST}"), String::new()] {
             let more = format!("{sound} ORDER BY score DESC,p.file_id {limit}");
@@ -677,7 +675,7 @@ async fn many_songs_are_searched_by_their_sound() -> anyhow::Result<()> {
     crate::db::migrate(&pool).await?;
     // The sound of song n lies at an angle of n: the first ones are nearest to
     // the text. Every second one is rock, and every tenth of these is slow.
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+    sqlx::raw_sql(
         "INSERT INTO accounts(id,username,password_hash) VALUES (md5('me')::uuid,'me','x'),
              (md5('guest')::uuid,'guest','x');
          INSERT INTO libraries(id,name,kind) VALUES (md5('l')::uuid,'l','music');
@@ -700,17 +698,16 @@ async fn many_songs_are_searched_by_their_sound() -> anyhow::Result<()> {
              SELECT md5('t'||n)::uuid,md5('f'||n)::uuid FROM generate_series(1,12000) n;
          INSERT INTO file_streams(file_id,stream_index,kind,codec)
              SELECT md5('f'||n)::uuid,0,'audio','flac' FROM generate_series(1,12000) n;
-         INSERT INTO sonic_analysis(file_id,model_version,clap_version,clap_embedding,tempo_bpm,
+         INSERT INTO sonic_analysis(file_id,embedding,clap_embedding,tempo_bpm,
                  styles,style_scores,tags,tag_scores)
-             SELECT md5('f'||n)::uuid,'{VERSION}','{}',
+             SELECT md5('f'||n)::uuid,array_fill(0.1::real,ARRAY[1280]),
                  ARRAY[cos(n/8000.),sin(n/8000.)]::real[]||array_fill(0::real,ARRAY[510]),
                  CASE WHEN n%20=0 THEN 80 ELSE 120 END,
                  ARRAY[CASE WHEN n%2=0 THEN 'Rock---Grunge' ELSE 'Jazz---Bop' END],ARRAY[n/12000.]::real[],
                  ARRAY['mood_relaxed','voice'],ARRAY[1-n/24000.,0.1]::real[]
              FROM generate_series(1,12000) n;
          ANALYZE;",
-        sonic::CLAP_VERSION
-    )))
+    )
     .execute(&pool)
     .await?;
     sonic::index::keep(pool.clone()).await;

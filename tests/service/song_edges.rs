@@ -115,6 +115,7 @@ async fn two_minutes_of_a_song_show_its_ends() {
         for wish in [
             "DELETE FROM river_job WHERE queue='sonic'",
             "DELETE FROM song_edges",
+            "DELETE FROM file_steps WHERE step='edges'",
         ] {
             sqlx::query(wish).execute(&db).await.unwrap();
         }
@@ -132,7 +133,6 @@ async fn two_minutes_of_a_song_show_its_ends() {
     let path = "/v1/admin/queues/sonic";
     api.request(Method::PUT, path, Some(&json!({"paused": false})), 204)
         .await;
-    service.cli(&["cron", "run", "song_edges"]).await;
     let light = eventually_within(
         DECODED,
         Duration::from_millis(250),
@@ -270,8 +270,9 @@ async fn real_beats_of_a_song() {
     // As if the analysis had been here before the beats were measured.
     for wish in [
         "DELETE FROM river_job WHERE queue IN ('sonic','sonic_now')",
-        "INSERT INTO sonic_analysis(file_id,model_version,loudness_blocks)
-         SELECT id,'before','{}' FROM library_files",
+        "INSERT INTO sonic_analysis(file_id,loudness_blocks) SELECT id,'{}' FROM library_files",
+        "INSERT INTO file_steps(file_id,step,version,stamp,state)
+         SELECT id,'loudness','1',content_stamp,'done' FROM library_files",
     ] {
         sqlx::query(wish).execute(&db).await.unwrap();
     }
@@ -279,9 +280,11 @@ async fn real_beats_of_a_song() {
     let path = "/v1/admin/queues/sonic";
     api.request(Method::PUT, path, Some(&json!({"paused": false})), 204)
         .await;
-    service.cli(&["cron", "run", "song_edges"]).await;
-    let rows: Vec<(String, f32, f64, f64, i32, i32, i32)> =
-        eventually("the beats of all songs", async || {
+    let rows: Vec<(String, f32, f64, f64, i32, i32, i32)> = eventually_within(
+        DECODED,
+        Duration::from_millis(250),
+        "the beats of all songs",
+        async || {
             let rows = sqlx::query_as(
                 "SELECT f.container,b.tempo_bpm,b.start_bar_ms,b.end_bar_ms,b.start_from_ms,
                         b.end_to_ms,octet_length(b.end_low)
@@ -291,8 +294,9 @@ async fn real_beats_of_a_song() {
             .await
             .unwrap();
             (rows.len() == KINDS.len()).then_some(rows)
-        })
-        .await;
+        },
+    )
+    .await;
     let bar = 4.0 * 60_000.0 / 124.0;
     for row in &rows {
         assert!((row.1 - 124.0).abs() < 0.05, "{rows:?}");
@@ -309,6 +313,34 @@ async fn real_beats_of_a_song() {
     }
     assert_eq!(page["state"], "done");
     assert!(page["per_hour"].as_i64().unwrap() >= 3, "{page}");
+    // The same in the list of steps, and the songs behind a number.
+    let steps = api.get("/v1/admin/music-analysis").await["steps"].clone();
+    let steps = steps.as_array().unwrap();
+    let step = |name: &str| steps.iter().find(|step| step["name"] == name).unwrap();
+    for name in ["edges", "beats"] {
+        let found = step(name);
+        assert_eq!((&found["done"], &found["missing"]), (&json!(3), &json!(0)));
+        assert_eq!(found["unknown"], 0, "{found}");
+    }
+    assert_eq!(step("clap")["missing"], 3);
+    assert!(step("acoustid")["missing"].is_null());
+    let songs = "/v1/admin/music-analysis/steps";
+    let done = api
+        .get(&format!("{songs}/beats/songs?state=done&limit=2"))
+        .await;
+    assert_eq!(done["songs"].as_array().unwrap().len(), 2, "{done}");
+    assert_eq!(done["more"], true);
+    assert_eq!(done["songs"][0]["artist"], "Alpha");
+    assert_eq!(done["songs"][0]["version"], "1");
+    let missing = api.get(&format!("{songs}/clap/songs?state=missing")).await;
+    assert_eq!(missing["songs"].as_array().unwrap().len(), 3);
+    assert!(missing["songs"][0]["version"].is_null());
+    for state in ["nothing", "old", "unfit", "failed", "waiting"] {
+        let none = api.get(&format!("{songs}/beats/songs?state={state}")).await;
+        assert_eq!(none, json!({"songs": [], "more": false}));
+    }
+    let wrong = format!("{songs}/colour/songs?state=done");
+    api.request(Method::GET, &wrong, None, 404).await;
     worker.stop().await;
     server.stop().await;
 }

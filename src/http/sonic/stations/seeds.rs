@@ -348,7 +348,7 @@ pub(in super::super) async fn labels<T: std::borrow::Borrow<mixes::Track>>(
         .unzip();
     Ok(sqlx::query_as(
         "WITH kinds AS (SELECT kind FROM (VALUES ('genre'),('style'),('mood')) k(kind)
-                 WHERE $4::text IS NULL OR kind = $4), tags AS (
+                 WHERE $3::text IS NULL OR kind = $3), tags AS (
              SELECT t.id, k.kind, d.value FROM unnest($1::uuid[]) x(id)
              JOIN entities t ON t.id = x.id JOIN entities a ON a.id = t.parent_id
              CROSS JOIN kinds k CROSS JOIN LATERAL (
@@ -363,19 +363,18 @@ pub(in super::super) async fn labels<T: std::borrow::Borrow<mixes::Track>>(
              CROSS JOIN LATERAL regexp_split_to_table(d.value, '[,;]') v(value)
              UNION ALL
              SELECT x.id, 'style', replace(s.name, '---', ' / ') FROM unnest($1::uuid[], $2::uuid[]) x(id, file_id)
-             JOIN sonic_analysis a ON a.file_id = x.file_id AND a.model_version = $3
+             JOIN sonic_analysis a ON a.file_id = x.file_id
              CROSS JOIN LATERAL unnest(a.styles, a.style_scores) s(name, score)
-             WHERE ($4 IS NULL OR $4 = 'style') AND s.score > 0
+             WHERE ($3 IS NULL OR $3 = 'style') AND s.score > 0
              UNION ALL
              SELECT x.id, 'mood', substr(s.name, 6) FROM unnest($1::uuid[], $2::uuid[]) x(id, file_id)
-             JOIN sonic_analysis a ON a.file_id = x.file_id AND a.model_version = $3
+             JOIN sonic_analysis a ON a.file_id = x.file_id
              CROSS JOIN LATERAL unnest(a.tags, a.tag_scores) s(name, score)
-             WHERE ($4 IS NULL OR $4 = 'mood') AND starts_with(s.name, 'mood_') AND s.score >= 0.5
+             WHERE ($3 IS NULL OR $3 = 'mood') AND starts_with(s.name, 'mood_') AND s.score >= 0.5
          ) SELECT id, kind, btrim(value) FROM tags WHERE octet_length(btrim(value)) BETWEEN 1 AND 200",
     )
     .bind(ids)
     .bind(files)
-    .bind(VERSION)
     .bind(kind.map(MusicLabelKind::name))
     .fetch_all(conn)
     .await?)

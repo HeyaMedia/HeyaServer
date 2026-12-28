@@ -390,11 +390,9 @@ async fn calm(
     let relaxed: std::collections::HashMap<Uuid, f32> = sqlx::query_as::<_, (Uuid, f32)>(
         "SELECT p.file_id, tag.score FROM sonic_analysis p
          CROSS JOIN LATERAL unnest(p.tags, p.tag_scores) AS tag(name, score)
-         WHERE p.file_id = ANY($1) AND p.model_version = $2
-           AND tag.name = 'mood_relaxed' AND tag.score >= $3",
+         WHERE p.file_id = ANY($1) AND tag.name = 'mood_relaxed' AND tag.score >= $2",
     )
     .bind(files)
-    .bind(VERSION)
     .bind(RELAXED)
     .fetch_all(&mut *conn)
     .await?

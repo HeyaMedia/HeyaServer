@@ -220,10 +220,10 @@ async fn read(pool: &PgPool, session: &Session, songs: &[Song]) -> Result<Vec<Fo
     let stored: Vec<Stored> = sqlx::query_as(source_access!(
         many "SELECT f.id,f.content_stamp AS stamp,f.duration_ms,
             p.analyzed_ms,p.active_start_ms,p.active_end_ms,p.waveform_summary,
-            CASE WHEN p.model_version IN ($4,$5) AND f.class='primary' AND NOT f.inspection_pending
+            CASE WHEN f.class='primary' AND NOT f.inspection_pending
                 AND NOT f.rescan_needed AND NOT f.verification_needed
                 THEN p.loudness_lufs END AS loudness_lufs,
-            CASE WHEN p.model_version IN ($4,$5) AND f.class='primary' AND NOT f.inspection_pending
+            CASE WHEN f.class='primary' AND NOT f.inspection_pending
                 AND NOT f.rescan_needed AND NOT f.verification_needed
                 THEN p.true_peak_dbtp END AS true_peak_dbtp",
         "LEFT JOIN sonic_analysis p ON p.file_id=f.id"
@@ -231,8 +231,6 @@ async fn read(pool: &PgPool, session: &Session, songs: &[Song]) -> Result<Vec<Fo
     .bind(&files)
     .bind(session.id)
     .bind(&session.digest)
-    .bind(crate::sonic::VERSION)
-    .bind(crate::sonic::basics::VERSION)
     .fetch_all(pool)
     .await?;
     let stored: HashMap<_, _> = stored.into_iter().map(|row| (row.id, row)).collect();

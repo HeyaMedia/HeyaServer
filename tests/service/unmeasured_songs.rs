@@ -94,8 +94,9 @@ async fn songs_that_cannot_be_measured_are_noted_once() {
     .await;
     assert_eq!(jobs("(state='discarded' OR attempt>1)").await, 0);
     let noted: Vec<(String, String, Vec<String>)> = sqlx::query_as(
-        "SELECT substr(split_part(f.path,'/',3),6,5),u.result,u.parts FROM unmeasured_songs u
-         JOIN library_files f ON f.id=u.file_id ORDER BY f.path",
+        "SELECT substr(split_part(f.path,'/',3),6,5),u.result,
+             ARRAY(SELECT s.step FROM file_steps s WHERE s.file_id=f.id AND s.state='unfit' ORDER BY 1)
+         FROM unmeasured_songs u JOIN library_files f ON f.id=u.file_id ORDER BY f.path",
     )
     .fetch_all(&db)
     .await
@@ -110,10 +111,14 @@ async fn songs_that_cannot_be_measured_are_noted_once() {
     assert!(measured);
     assert_eq!(
         noted[0],
-        ("Pause".into(), "silent".into(), vec!["loudness".into()])
+        (
+            "Pause".into(),
+            "silent".into(),
+            ["beats", "edges", "loudness"].map(Into::into).to_vec()
+        )
     );
     // One look is enough: the second job did not try it again.
-    assert_eq!((noted[1].1.as_str(), noted[1].2.len()), ("unreadable", 1));
+    assert_eq!((noted[1].1.as_str(), noted[1].2.len()), ("unreadable", 7));
 
     let library: Uuid = sqlx::query_scalar("SELECT id FROM libraries")
         .fetch_one(&db)

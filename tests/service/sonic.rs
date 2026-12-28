@@ -594,13 +594,18 @@ async fn queue_capacity(check: &Check<'_>, first: &Path) {
             .fetch_one(check.db)
             .await
             .unwrap();
-    sqlx::query("INSERT INTO sonic_analysis(file_id,model_version,styles,style_scores,clap_embedding,clap_version)
-        SELECT file_id,'discogs-1-mel96-v1',ARRAY['Jazz---Bop'],ARRAY[0.9]::real[],array_fill(1::real,ARRAY[512]),
-            'larger-clap-music-speech-v1'
+    sqlx::query(
+        "INSERT INTO sonic_analysis(file_id,styles,style_scores,clap_embedding)
+        SELECT file_id,ARRAY['Jazz---Bop'],ARRAY[0.9]::real[],array_fill(1::real,ARRAY[512])
         FROM entity_files WHERE entity_id=$1
         -- The loudness of the song may be there already, in the same row.
-        ON CONFLICT(file_id) DO UPDATE SET model_version=excluded.model_version,styles=excluded.styles,
-            style_scores=excluded.style_scores,clap_embedding=excluded.clap_embedding,clap_version=excluded.clap_version").bind(id).execute(check.db).await.unwrap();
+        ON CONFLICT(file_id) DO UPDATE SET styles=excluded.styles,
+            style_scores=excluded.style_scores,clap_embedding=excluded.clap_embedding",
+    )
+    .bind(id)
+    .execute(check.db)
+    .await
+    .unwrap();
     let response = check
         .viewer
         .request(
@@ -821,7 +826,9 @@ async fn analyze(check: &Check<'_>, music: &Path, first: &Path) {
     // Simulate a completed job from before the CLAP migration. Check every
     // other stored field, including the original profiling timestamp.
     let before: Value = sqlx::query_scalar(
-        "UPDATE sonic_analysis AS s SET clap_embedding=NULL,clap_version=NULL
+        "WITH forgotten AS (DELETE FROM file_steps d USING entity_files f
+            WHERE d.step='clap' AND d.file_id=f.file_id AND f.entity_id=$1)
+        UPDATE sonic_analysis AS s SET clap_embedding=NULL
         FROM entity_files f WHERE s.file_id=f.file_id AND f.entity_id=$1
         RETURNING to_jsonb(s) - 'clap_embedding' - 'clap_version'",
     )
@@ -839,7 +846,8 @@ async fn analyze(check: &Check<'_>, music: &Path, first: &Path) {
     assert_eq!(before, after);
     assert_eq!(check.coverage().await["analyzed"], 3);
     assert_eq!(check.cli_queue("music").await, 0);
-    sqlx::query("UPDATE sonic_analysis s SET loudness_lufs=NULL,true_peak_dbtp=NULL FROM entity_files f WHERE s.file_id=f.file_id AND f.entity_id=$1").bind(check.track).execute(check.db).await.unwrap();
+    sqlx::query("WITH forgotten AS (DELETE FROM file_steps d USING entity_files f WHERE d.step='loudness' AND d.file_id=f.file_id AND f.entity_id=$1)
+        UPDATE sonic_analysis s SET loudness_lufs=NULL,true_peak_dbtp=NULL FROM entity_files f WHERE s.file_id=f.file_id AND f.entity_id=$1").bind(check.track).execute(check.db).await.unwrap();
     let repair = check
         .service
         .json(&["sonic", "queue", "music", "--retry"])

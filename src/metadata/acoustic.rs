@@ -3,6 +3,8 @@
 //! track keeps its state until a candidate passes or needs a review.
 mod rules;
 
+use crate::sonic::steps::{self, State};
+
 use super::{Tx, acoustid, documents, evidence, hierarchy, items, snapshots, work, work::Job};
 use anyhow::Result;
 use heya_metadata_client::{
@@ -84,8 +86,8 @@ const WANTED: &str = wanted!("", "unmatched");
 const SILENT: &str = wanted!(
     ", silent AS MATERIALIZED (
     SELECT u.id FROM unmatched u WHERE NOT EXISTS (SELECT FROM entity_files y
-        JOIN sonic_analysis s ON s.file_id=y.file_id
-        WHERE y.entity_id=u.id AND octet_length(s.fingerprint)>0))",
+        JOIN file_steps s ON s.file_id=y.file_id AND s.step='fingerprint' AND s.state='done'
+        WHERE y.entity_id=u.id))",
     "silent"
 );
 
@@ -96,10 +98,11 @@ const USABLE: &str = "f.status='ok' AND f.class='primary' AND NOT f.rescan_neede
 /// The current version of a file of track `w` has a final answer.
 const TRIED: &str = "EXISTS (SELECT FROM entity_files x
     JOIN library_files g ON g.id=x.file_id
-    JOIN sonic_analysis s ON s.file_id=g.id AND s.acoustid_stamp=g.content_stamp
-    WHERE x.entity_id=w.id AND s.acoustid_outcome IS NOT NULL
+    JOIN file_steps s ON s.file_id=g.id AND s.step='acoustid' AND s.stamp=g.content_stamp
+    LEFT JOIN sonic_analysis o ON o.file_id=g.id
+    WHERE x.entity_id=w.id AND s.state IN ('done','nothing')
       -- A review needs its candidates. Without them the song is asked again.
-      AND (s.acoustid_outcome<>'review'
+      AND (o.acoustid_outcome IS DISTINCT FROM 'review'
         OR EXISTS (SELECT FROM acoustid_answers n WHERE n.file_id=s.file_id)))";
 
 #[derive(sqlx::FromRow)]
@@ -160,7 +163,9 @@ pub(crate) async fn summary(pool: &PgPool) -> sqlx::Result<FingerprintSummary> {
             -- Few songs have an answer, so they are read once and not looked for
             -- behind each unmatched song. The same condition as TRIED.
             SELECT DISTINCT x.entity_id FROM sonic_analysis s
-            JOIN library_files g ON g.id=s.file_id AND g.content_stamp=s.acoustid_stamp
+            JOIN library_files g ON g.id=s.file_id
+            JOIN file_steps d ON d.file_id=g.id AND d.step='acoustid' AND d.stamp=g.content_stamp
+                AND d.state IN ('done','nothing')
             JOIN entity_files x ON x.file_id=g.id
             WHERE s.acoustid_outcome IS NOT NULL AND (s.acoustid_outcome<>'review'
                 OR EXISTS (SELECT FROM acoustid_answers n WHERE n.file_id=s.file_id))
@@ -168,10 +173,10 @@ pub(crate) async fn summary(pool: &PgPool) -> sqlx::Result<FingerprintSummary> {
          coalesce((SELECT CASE state WHEN 'refused' THEN 'refused' WHEN 'waiting' THEN 'not_connected' END
             FROM acoustid_connection),
          CASE WHEN NOT EXISTS (SELECT FROM acoustid_connection) THEN 'not_connected' END,
-         (SELECT CASE acoustid_error WHEN 'provider_disabled' THEN 'not_configured'
+         (SELECT CASE reason WHEN 'provider_disabled' THEN 'not_configured'
                 WHEN 'credentials_rejected' THEN 'refused' WHEN 'provider_paused' THEN 'paused' ELSE 'working' END
-            FROM sonic_analysis WHERE acoustid_checked_at IS NOT NULL
-            ORDER BY acoustid_checked_at DESC LIMIT 1),'unknown') AS status,
+            FROM file_steps WHERE step='acoustid' AND done_at IS NOT NULL
+            ORDER BY done_at DESC LIMIT 1),'unknown') AS status,
          (SELECT count(*) FROM wanted w WHERE w.id NOT IN (SELECT entity_id FROM asked)) AS waiting,
          (SELECT count(*) FROM asked a JOIN entities e ON e.id=a.entity_id AND e.available) AS tried,
          (SELECT count(*) FROM entity_metadata m JOIN entities e ON e.id=m.entity_id AND e.available
@@ -257,24 +262,33 @@ pub(super) async fn asked(pool: &PgPool, file: Uuid, state: &LookupState) -> sql
         LookupState::NoMatch => "no_match",
         _ => return Ok(()),
     };
-    sqlx::query(
-        "UPDATE sonic_analysis a SET acoustid_stamp=f.content_stamp,acoustid_outcome=$2,
-            acoustid_key=NULL,acoustid_retry_at=NULL,acoustid_error=NULL
-         FROM library_files f WHERE a.file_id=$1 AND f.id=a.file_id",
-    )
-    .bind(file)
-    .bind(outcome)
-    .execute(pool)
-    .await?;
+    let mut tx = pool.begin().await?;
+    end(&mut tx, file, outcome).await?;
+    tx.commit().await?;
     Ok(())
+}
+
+/// Keep the final answer for a file, whose row the caller may hold.
+async fn end(conn: &mut PgConnection, file: Uuid, outcome: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE sonic_analysis SET acoustid_outcome=$2 WHERE file_id=$1")
+        .bind(file)
+        .bind(outcome)
+        .execute(&mut *conn)
+        .await?;
+    let state = if outcome == "no_match" {
+        State::Nothing
+    } else {
+        State::Done
+    };
+    steps::note(conn, file, &[(&steps::ACOUSTID, state)]).await
 }
 
 /// Ordinary lookups come first. A problem with the key or the server pauses
 /// all fingerprint lookups.
 async fn may_submit(pool: &PgPool) -> sqlx::Result<bool> {
     let sql = format!(
-        "SELECT NOT EXISTS (SELECT FROM sonic_analysis
-                WHERE acoustid_retry_at>now() AND acoustid_error=ANY($1))
+        "SELECT NOT EXISTS (SELECT FROM file_steps
+                WHERE step='acoustid' AND retry_at>now() AND reason=ANY($1))
            AND NOT EXISTS (SELECT FROM entity_metadata m {active} WHERE e.available
                 AND m.match_state='queued' AND (m.next_retry_at<=now()
                   OR (m.last_error IN ('queue_full','lookup_rate_limited') AND m.next_retry_at>now())))
@@ -292,6 +306,10 @@ async fn may_submit(pool: &PgPool) -> sqlx::Result<bool> {
 /// track, so it fills the queue again only once few jobs wait. A paused queue,
 /// for example outside work hours, gets no more jobs.
 async fn prepare(pool: &PgPool) -> Result<bool> {
+    // Until then nobody knows which songs have a fingerprint.
+    if !steps::ready(pool).await? {
+        return Ok(false);
+    }
     let free: i64 = sqlx::query_scalar(
         "SELECT CASE WHEN EXISTS (SELECT FROM river_queue
                 WHERE name='audio_preparation' AND paused_at IS NOT NULL) THEN 0::bigint
@@ -324,17 +342,15 @@ async fn prepare(pool: &PgPool) -> Result<bool> {
          JOIN entity_files ef ON ef.entity_id=w.id
          JOIN library_files f ON f.id=ef.file_id
          JOIN libraries l ON l.id=f.library_id AND l.kind='music'
-         LEFT JOIN sonic_analysis a ON a.file_id=f.id
          WHERE e.duration_ms BETWEEN 1000 AND 86400000 AND f.status='ok' AND f.class='primary'
            AND f.probed_at IS NOT NULL AND NOT f.rescan_needed AND NOT f.inspection_pending
-           AND NOT f.verification_needed AND coalesce(octet_length(a.fingerprint),0)=0
+           AND NOT f.verification_needed
            AND EXISTS (SELECT FROM file_streams t WHERE t.file_id=f.id AND t.kind='audio'
                AND t.source='embedded')
            AND NOT EXISTS (SELECT FROM river_job j WHERE j.kind='track_fingerprint'
                AND j.args @> jsonb_build_object('item_id',f.id,'stamp',f.content_stamp))
-           AND NOT EXISTS (SELECT FROM unmeasured_songs u WHERE u.file_id=f.id
-               AND u.stamp=f.content_stamp
-               AND (u.result='unreadable' OR 'fingerprint'=ANY(u.parts)))
+           AND NOT EXISTS (SELECT FROM file_steps d WHERE d.file_id=f.id AND d.step='fingerprint'
+               AND d.stamp=f.content_stamp AND d.state<>'failed')
          ORDER BY w.id,f.id LIMIT $1"
     );
     let files: Vec<(Uuid, Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
@@ -363,24 +379,23 @@ pub(super) async fn pass(
         return Ok(queued);
     }
     let open: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM sonic_analysis
-         WHERE acoustid_retry_at>now()-interval '1 hour' AND acoustid_error='pending'",
+        "SELECT count(*) FROM file_steps
+         WHERE step='acoustid' AND state='waiting' AND retry_at>now()-interval '1 hour'",
     )
     .fetch_one(pool)
     .await?;
     let sql = format!(
         "{WANTED}, chosen AS (
             SELECT DISTINCT ON (w.id) w.id AS track,f.id AS file,f.content_stamp AS stamp,
-                CASE WHEN a.acoustid_stamp=f.content_stamp THEN a.acoustid_key END AS key,
-                CASE WHEN a.acoustid_stamp=f.content_stamp THEN a.acoustid_attempts ELSE 0 END AS attempts,
-                CASE WHEN a.acoustid_stamp=f.content_stamp THEN a.acoustid_error END AS error,
-                CASE WHEN a.acoustid_stamp=f.content_stamp THEN a.acoustid_retry_at END AS retry_at
+                d.request_key AS key,coalesce(d.tries,0) AS attempts,d.reason AS error,d.retry_at
             FROM wanted w JOIN entities e ON e.id=w.id AND e.duration_ms BETWEEN 1000 AND 86400000
             JOIN entity_files ef ON ef.entity_id=w.id
             JOIN library_files f ON f.id=ef.file_id
             JOIN sonic_analysis a ON a.file_id=f.id
+            LEFT JOIN file_steps d ON d.file_id=f.id AND d.step='acoustid'
+                AND d.stamp=f.content_stamp
             WHERE {USABLE} AND NOT {TRIED}
-            ORDER BY w.id,(a.acoustid_stamp=f.content_stamp) DESC NULLS LAST,f.id
+            ORDER BY w.id,d.file_id IS NULL,f.id
          ) SELECT track,file,stamp,key,attempts,error FROM chosen
          WHERE retry_at<=now() OR (retry_at IS NULL AND $1)
          ORDER BY retry_at NULLS LAST,track LIMIT 2"
@@ -481,14 +496,18 @@ async fn look(
 ) -> Result<bool> {
     let key = attempt.key.unwrap_or_else(Uuid::now_v7);
     let started = sqlx::query(
-        "UPDATE sonic_analysis a SET acoustid_stamp=$2,acoustid_key=$3,acoustid_attempts=$4,
-            acoustid_outcome=NULL FROM library_files f
-         WHERE a.file_id=$1 AND f.id=a.file_id AND f.content_stamp=$2",
+        "INSERT INTO file_steps(file_id,step,version,stamp,state,tries,request_key)
+         SELECT id,$5,$6,content_stamp,'waiting',$4,$3 FROM library_files
+         WHERE id=$1 AND content_stamp=$2
+         ON CONFLICT(file_id,step) DO UPDATE SET version=excluded.version,stamp=excluded.stamp,
+             state=excluded.state,tries=excluded.tries,request_key=excluded.request_key",
     )
     .bind(attempt.file)
     .bind(&attempt.stamp)
     .bind(key)
     .bind(attempt.attempts)
+    .bind(steps::ACOUSTID.name)
+    .bind(steps::ACOUSTID.version())
     .execute(pool)
     .await?;
     if started.rows_affected() != 1 {
@@ -500,16 +519,18 @@ async fn look(
     let step = decide(pool, client, cache, &attempt, key, &sound).await?;
     match step {
         Step::Done(outcome) => {
-            sqlx::query(
-                "UPDATE sonic_analysis SET acoustid_outcome=$3,acoustid_retry_at=NULL,
-                    acoustid_error=NULL,acoustid_checked_at=now()
-                 WHERE file_id=$1 AND acoustid_stamp=$2",
+            let mut tx = pool.begin().await?;
+            let same: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM library_files WHERE id=$1 AND content_stamp=$2 FOR UPDATE",
             )
             .bind(attempt.file)
             .bind(&attempt.stamp)
-            .bind(outcome)
-            .execute(pool)
+            .fetch_optional(&mut *tx)
             .await?;
+            if same.is_some() {
+                end(&mut tx, attempt.file, outcome).await?;
+            }
+            tx.commit().await?;
             Ok(true)
         }
         Step::Later {
@@ -527,12 +548,12 @@ async fn look(
             let checked = GATES.contains(&error.as_str()) && error != "lookup_rate_limited";
             let go = error == "pending";
             sqlx::query(
-                "UPDATE sonic_analysis SET acoustid_error=$3,
-                    acoustid_retry_at=now()+make_interval(secs=>$4),
-                    acoustid_key=CASE WHEN $5 THEN NULL ELSE acoustid_key END,
-                    acoustid_attempts=least(acoustid_attempts,30)+1,
-                    acoustid_checked_at=CASE WHEN $6 THEN now() ELSE acoustid_checked_at END
-                 WHERE file_id=$1 AND acoustid_stamp=$2",
+                "UPDATE file_steps SET reason=$3,retry_at=now()+make_interval(secs=>$4),
+                    state=CASE WHEN $3='pending' THEN 'waiting' ELSE 'failed' END,
+                    request_key=CASE WHEN $5 THEN NULL ELSE request_key END,
+                    tries=least(tries,30)+1,
+                    done_at=CASE WHEN $6 THEN now() ELSE done_at END
+                 WHERE file_id=$1 AND step='acoustid' AND stamp=$2",
             )
             .bind(attempt.file)
             .bind(&attempt.stamp)

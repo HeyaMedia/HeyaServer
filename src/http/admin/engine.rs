@@ -718,6 +718,8 @@ struct MusicAnalysis {
     libraries: Vec<sonic::TextCoverage>,
     /// The beats and the tempo of all music, which follow the analysis.
     beats: sonic::ends::Progress,
+    /// How far each model and measurement is, in the order to show them.
+    steps: Vec<sonic::steps::counts::Progress>,
 }
 
 async fn music_analysis(_: Admin, State(pool): State<PgPool>) -> Result<Json<MusicAnalysis>> {
@@ -736,6 +738,9 @@ async fn music_analysis(_: Admin, State(pool): State<PgPool>) -> Result<Json<Mus
             .await
             .map_err(ApiError::unavailable)?,
         beats: sonic::ends::progress(&pool, finder)
+            .await
+            .map_err(ApiError::unavailable)?,
+        steps: sonic::steps::counts::progress(&pool)
             .await
             .map_err(ApiError::unavailable)?,
     }))

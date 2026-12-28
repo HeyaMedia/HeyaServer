@@ -7,7 +7,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{
-    ApiError, VERSION,
+    ApiError,
     flow::Flow,
     made::{self, Made, MixKind},
     reasons::{self, Heard, Reason},
@@ -254,7 +254,7 @@ macro_rules! tracks_with {
          FROM lists l JOIN list_items li ON li.list_id = l.id AND li.entity_id = i.id
          WHERE l.account_id = $1 AND l.type IN ('loved', 'liked', 'disliked')
      ) reaction
-     LEFT JOIN sonic_analysis sp ON sp.file_id = active.file_id AND sp.model_version = ", $version, "
+     LEFT JOIN sonic_analysis sp ON sp.file_id = active.file_id AND sp.embedding IS NOT NULL
      WHERE i.available AND i.kind = 'track'
        AND a.library_id = i.library_id AND a.available AND a.kind = 'album'
        AND r.library_id = i.library_id AND r.available AND r.kind = 'artist'
@@ -303,7 +303,6 @@ async fn evidence(conn: &mut PgConnection, user: Uuid, mix: Mix) -> Result<Vec<T
             .bind(user)
             .bind(mix.id())
             .bind(RECENT_SAMPLES)
-            .bind(VERSION)
             .fetch_all(conn)
             .await?,
     ))
@@ -319,7 +318,6 @@ pub(super) async fn tracks(
         sqlx::query_as(query)
             .bind(user)
             .bind(ids)
-            .bind(VERSION)
             .fetch_all(conn)
             .await?,
     ))
@@ -350,10 +348,9 @@ pub(super) async fn embeddings(
 ) -> Result<Vec<(Uuid, Vec<f32>)>, ApiError> {
     Ok(sqlx::query_as(
         "SELECT file_id, embedding FROM sonic_analysis
-         WHERE file_id = ANY($1) AND model_version = $2 AND embedding IS NOT NULL ORDER BY file_id",
+         WHERE file_id = ANY($1) AND embedding IS NOT NULL ORDER BY file_id",
     )
     .bind(files)
-    .bind(VERSION)
     .fetch_all(conn)
     .await?)
 }
@@ -492,10 +489,9 @@ pub(super) async fn options(
     let discovery = !files.is_empty()
         && sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM sonic_analysis
-                            WHERE file_id = ANY($1) AND model_version = $2 AND embedding IS NOT NULL)",
+                            WHERE file_id = ANY($1) AND embedding IS NOT NULL)",
         )
         .bind(files)
-        .bind(VERSION)
         .fetch_one(conn)
         .await?;
     Ok([
@@ -1207,8 +1203,8 @@ pub(super) async fn blocked_recordings(
            JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = t.library_id
            LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id = t.id
          AND key = 'musicbrainz' ORDER BY ordinal DESC LIMIT 1) recording ON true
-           LEFT JOIN sonic_analysis p ON p.file_id = f.id AND p.model_version = $4"
-    )).bind(user).bind(excluded).bind(recent).bind(VERSION).fetch_all(conn).await?;
+           LEFT JOIN sonic_analysis p ON p.file_id = f.id"
+    )).bind(user).bind(excluded).bind(recent).fetch_all(conn).await?;
     let mut blocked = Recordings::default();
     for row in rows {
         blocked.stamps.insert(row.stamp);

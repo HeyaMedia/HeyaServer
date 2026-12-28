@@ -79,6 +79,38 @@ Nine classifier heads estimate voice, danceability, and moods.
 Treat predictions as suggestions.
 The client API excludes embeddings, fingerprints, and device timings.
 
+## What was done to each song
+
+The table `file_steps` has one row for a file and a step. It alone says what a song still needs.
+
+| Step | What it finds | It reads |
+| --- | --- | --- |
+| `loudness` | Loudness, true peak and gating blocks | The whole song |
+| `levels` | Audible part, key, tempo and waveform | The whole song |
+| `fingerprint` | The Chromaprint fingerprint | The whole song |
+| `styles` | Genres and moods (EffNet) | The whole song |
+| `clap` | Search by description (CLAP2) | The whole song |
+| `edges` | How the song begins and ends | Both ends |
+| `beats` | Steady beats at both ends | Both ends |
+| `acoustid` | The answer of AcoustID, only for songs without a match | Nothing |
+
+`version` is that of the model or the rule. Another version, or a file with other content, needs the step again.
+A step is `done`, found `nothing`, or is `unfit`: too short, silent or damaged. One that `failed` is tried again after an hour, and then twice as long each time, up to a week. `waiting` means that AcoustID has not answered yet.
+
+The analysis does all steps of a song from one reading. The other songs get `edges` and `beats` from a pass that reads only the ends, loved and often played songs first.
+It runs as long as a song lacks one. Then it waits for the task `song_edges`, which looks for new songs each hour. It stops while the queue `sonic` is paused or has work, and while the task is off.
+
+After the update that brings the table, the server fills it once from its older tables, in the background. Until then a song that is not in it counts as `unknown`, and only songs that are played are analyzed.
+
+`GET /v1/admin/music-analysis` counts the songs of each step in `steps`. The counts are up to a minute old. `GET /v1/admin/music-analysis/steps/{step}/songs?state=` lists the songs behind a number.
+
+### Add a model or a new version
+
+Add an entry to [the list of steps](../src/sonic/steps.rs). Write its result and call `steps::note` in one transaction. A step that reads both ends belongs in `ends.rs`, one that reads the whole song in `queue.rs`.
+
+For most steps, raise the version. Each song uses its new result at once.
+The vectors of `styles` and `clap` are compared between songs, so two versions must not mix. Give the new vectors a place of their own before you raise the version. The server takes them into use when 98 of 100 songs have them. `version_in_use` shows which one that is.
+
 ## Songs that are played
 
 A played or loaded-ahead song, and each song sent to `POST /v1/songs/analyze`, gets what it lacks without waiting for the background run.
@@ -136,11 +168,8 @@ The HTTP process reads verified files from disk. It never downloads models durin
 The CLAP model is [CLAP2 small](https://huggingface.co/laion/clap2-small-audioxl-s1B) from LAION, converted to half precision.
 The server downloads the converted files from [HeyaModels](https://github.com/HeyaMedia/HeyaModels), with the other models.
 That repository also holds the script that converts them.
-Each vector is stored with the name of its model in `clap_version`.
+The step `clap` names the model that made the vector of a song.
 The limits for a search by words were set with 200 songs and 18 genre words, so they are estimates.
-Search by words reads only vectors of the present model, and a song with an older one counts as not analyzed.
-The next run then makes its CLAP vector again, and nothing else.
-The beats of a song and its tempo are found right behind its analysis when no other song waits for one. The task `song_edges` finds them for all other songs. It stops while the queue `sonic` is paused.
 The tempo that people see is that of steady beats, then that of the tags, and last the estimate of the analysis. The filters and lists by tempo leave the estimate out.
 The beats come from the small model of [Beat This!](https://github.com/CPJKU/beat_this).
 The tokenizer adds special tokens. The encoder reads up to 256 tokens.
@@ -207,6 +236,7 @@ The server writes a warning to its log and does not change the file. A file that
 - [CLAP audio windows](../src/sonic/semantic.rs)
 - [Text inference and ranking](../src/sonic/text.rs)
 - [CLAP storage](../migrations/0008_sonic_clap.sql) and [its version](../migrations/0107_clap_version.sql)
+- [The list of steps](../src/sonic/steps.rs)
 - [Queue and recovery](../src/sonic/queue.rs)
 - [Acceptance tests](../tests/service/sonic.rs)
 - [Recommendation tests](../tests/service/sonic_recommendations.rs)

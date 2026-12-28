@@ -106,7 +106,7 @@ pub(crate) const LIMITS: [Limit; 20] = limits![
     "clean_up": Some(12 * 3600),
     "missing_files": Some(3600),
     "unused_data": Some(3600),
-    // It stops by itself before this.
+    // It only tells the steps of songs to look for new ones.
     "song_edges": Some(3600),
 ];
 

@@ -4,21 +4,25 @@
 use std::process::Stdio;
 
 use anyhow::{Context, Result};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use uuid::Uuid;
 
-use super::{enough, reached};
+use super::{
+    enough, reached,
+    steps::{self, ALL, Sound, Step},
+};
 use crate::library::{
     inventory::Source,
     probe,
     volume::{self, MediaInput, Purpose},
 };
 
-/// The work that asks.
-pub(crate) const LOUDNESS: &str = "loudness";
-pub(crate) const FINGERPRINT: &str = "fingerprint";
-pub(crate) const ANALYSIS: &str = "analysis";
+/// What gets nothing either when one of these does: the ends of a song start
+/// from its loudness.
+pub(crate) const LOUDNESS: &[&Step] = &[&steps::LOUDNESS, &steps::EDGES, &steps::BEATS];
+pub(crate) const FINGERPRINT: &[&Step] = &[&steps::FINGERPRINT];
+pub(crate) const ANALYSIS: &[&Step] = &[&steps::LEVELS, &steps::STYLES, &steps::CLAP];
 
 const RATE: usize = 16_000;
 /// The part of a song that is looked at, in seconds. The analysis reads as much.
@@ -64,31 +68,13 @@ impl Verdict {
     }
 }
 
-/// Whether the work is known to get nothing from this content.
-pub(crate) async fn known(
-    conn: &mut PgConnection,
-    file: Uuid,
-    stamp: &str,
-    part: &str,
-) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM unmeasured_songs WHERE file_id=$1 AND stamp=$2
-             AND (result='unreadable' OR $3=ANY(parts)))",
-    )
-    .bind(file)
-    .bind(stamp)
-    .bind(part)
-    .fetch_one(conn)
-    .await
-}
-
 /// Take a failure that the sound of the file explains as the result of the
 /// work. False: nothing explains it, so it stays a failure.
 pub(crate) async fn explains(
     pool: &PgPool,
     file: Uuid,
     stamp: &str,
-    part: &str,
+    part: &[&Step],
     error: &anyhow::Error,
 ) -> Result<bool> {
     if !of_the_sound(error) {
@@ -118,24 +104,34 @@ pub(crate) async fn explains(
     let reason = matches!(verdict, Verdict::Partly | Verdict::Unreadable)
         .then(|| words(&look.said))
         .flatten();
+    let mut tx = pool.begin().await?;
     let noted = sqlx::query(
-        "INSERT INTO unmeasured_songs AS u (file_id,stamp,result,parts,decoded_ms,reason)
-         SELECT id,content_stamp,$3,ARRAY[$4],$5,$6 FROM library_files
+        "INSERT INTO unmeasured_songs (file_id,stamp,result,decoded_ms,reason)
+         SELECT id,content_stamp,$3,$4,$5 FROM library_files
          WHERE id=$1 AND content_stamp=$2
          ON CONFLICT (file_id) DO UPDATE SET stamp=excluded.stamp,result=excluded.result,
-             decoded_ms=excluded.decoded_ms,reason=excluded.reason,noted_at=now(),
-             parts=CASE WHEN u.stamp=excluded.stamp
-                 THEN array_remove(u.parts,$4)||excluded.parts ELSE excluded.parts END",
+             decoded_ms=excluded.decoded_ms,reason=excluded.reason,noted_at=now()",
     )
     .bind(file)
     .bind(stamp)
     .bind(verdict.name())
-    .bind(part)
     .bind((look.sound.len() * 1000 / RATE) as i64)
     .bind(&reason)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    tracing::info!(file_id=%file, part, result=verdict.name(), reason, "nothing to measure");
+    // Too little of the song is left for any other step.
+    let sound: Vec<&Step> = ALL
+        .into_iter()
+        .filter(|step| step.sound != Sound::None)
+        .collect();
+    let steps = if verdict == Verdict::Unreadable {
+        &sound[..]
+    } else {
+        part
+    };
+    steps::unfit(&mut tx, file, stamp, steps).await?;
+    tx.commit().await?;
+    tracing::info!(file_id=%file, step=part[0].name, result=verdict.name(), reason, "nothing to measure");
     Ok(noted.rows_affected() == 1)
 }
 

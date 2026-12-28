@@ -93,11 +93,11 @@ pub async fn report(pool: &PgPool) -> sqlx::Result<SupportReport> {
         (SELECT count(*) FROM entity_metadata m WHERE match_state IN ('queued','pending')
             AND (SELECT e.available FROM entities e WHERE e.id=m.entity_id)) pending_snapshots,
         (SELECT count(*) FROM entity_metadata WHERE match_state='failed') failed_snapshots,
-        (SELECT count(*) FROM sonic_analysis WHERE model_version=$1 AND embedding IS NOT NULL) sonic_profiles,
+        (SELECT count(*) FROM sonic_analysis WHERE embedding IS NOT NULL) sonic_profiles,
         (SELECT count(*) FROM river_job WHERE kind='sonic_analysis' AND state='discarded') sonic_errors,
         max(resident_bytes) peak_resident_bytes,max(cpu_percent) peak_cpu_percent
         FROM service_status WHERE last_heartbeat_at>=now()-interval '20 seconds'")
-        .bind(crate::sonic::VERSION).fetch_one(pool).await?;
+        .fetch_one(pool).await?;
     let stats = crate::stats::read(pool).await?;
     let (ffmpeg, ffprobe, devices, database) = tokio::join!(
         installed("ffmpeg"),

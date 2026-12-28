@@ -178,12 +178,11 @@ pub(super) async fn sounds(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<
          FROM entity_files s JOIN library_files f ON f.id=s.file_id AND f.status='ok'
          LEFT JOIN file_tempo t ON t.file_id=s.file_id
          LEFT JOIN song_beats b ON b.file_id=s.file_id
-         LEFT JOIN sonic_analysis p ON p.file_id=s.file_id AND p.model_version=$2
+         LEFT JOIN sonic_analysis p ON p.file_id=s.file_id
          WHERE s.entity_id=ANY($1)
          ORDER BY s.entity_id,p.tags IS NULL,t.bpm IS NULL,s.file_id"
     ))
     .bind(ids)
-    .bind(sonic::VERSION)
     .fetch_all(pool)
     .await?;
     Ok(rows

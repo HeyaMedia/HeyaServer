@@ -112,17 +112,17 @@ pub(super) async fn heard(
         let found: Vec<(Uuid, f32)> = sqlx::query_as(
             "WITH heard AS MATERIALIZED (
                  SELECT a.file_id,s.score
-                 FROM sonic_analysis a TABLESAMPLE SYSTEM ($5) REPEATABLE ($6)
+                 FROM sonic_analysis a TABLESAMPLE SYSTEM ($4) REPEATABLE ($5)
                  CROSS JOIN LATERAL (
-                     SELECT 1::real AS score WHERE $3::text IS NULL
+                     SELECT 1::real AS score WHERE $2::text IS NULL
                      UNION ALL
                      SELECT max(x.score) FROM unnest(a.styles,a.style_scores) x(name,score)
-                     WHERE $3='style' AND x.score>0 AND replace(lower(x.name),'---',' / ')=$4
+                     WHERE $2='style' AND x.score>0 AND replace(lower(x.name),'---',' / ')=$3
                      UNION ALL
                      SELECT max(x.score) FROM unnest(a.tags,a.tag_scores) x(name,score)
-                     WHERE $3='mood' AND x.score>=0.5 AND lower(x.name)='mood_'||$4
+                     WHERE $2='mood' AND x.score>=0.5 AND lower(x.name)='mood_'||$3
                  ) s
-                 WHERE a.model_version=$2 AND a.embedding IS NOT NULL AND s.score IS NOT NULL
+                 WHERE a.embedding IS NOT NULL AND s.score IS NOT NULL
              )
              SELECT t.id,h.score FROM heard h
              CROSS JOIN LATERAL (
@@ -132,10 +132,9 @@ pub(super) async fn heard(
              ) t
              JOIN library_access g ON g.library_id=t.library_id AND g.account_id=$1
              JOIN libraries l ON l.id=t.library_id AND l.kind='music' AND l.removed_at IS NULL
-             ORDER BY h.score DESC,t.id LIMIT $7",
+             ORDER BY h.score DESC,t.id LIMIT $6",
         )
         .bind(user)
-        .bind(VERSION)
         .bind(kind)
         .bind(&key)
         .bind(percent as f32)

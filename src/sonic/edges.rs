@@ -168,10 +168,10 @@ impl Edges {
 
     pub(super) async fn save(&self, conn: &mut PgConnection, file_id: Uuid) -> sqlx::Result<()> {
         sqlx::query(
-            "INSERT INTO song_edges(file_id,version,length_ms,sound_start_ms,sound_end_ms,
+            "INSERT INTO song_edges(file_id,length_ms,sound_start_ms,sound_end_ms,
                  fade_in_end_ms,fade_out_start_ms,opening,ending,ending_start_ms)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(file_id) DO UPDATE SET
-                 version=excluded.version,length_ms=excluded.length_ms,
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(file_id) DO UPDATE SET
+                 length_ms=excluded.length_ms,
                  sound_start_ms=excluded.sound_start_ms,sound_end_ms=excluded.sound_end_ms,
                  fade_in_end_ms=excluded.fade_in_end_ms,
                  fade_out_start_ms=excluded.fade_out_start_ms,
@@ -179,7 +179,6 @@ impl Edges {
                  ending_start_ms=excluded.ending_start_ms",
         )
         .bind(file_id)
-        .bind(VERSION)
         .bind(self.length_ms)
         .bind(self.sound_ms.map(|sound| sound.0))
         .bind(self.sound_ms.map(|sound| sound.1))

@@ -87,6 +87,7 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
         result = guarded("engine settings", || tune(&client, &pool, tracks, limits)) => result,
         result = guarded("background load", || crate::background::adapt(&pool)) => result,
         result = guarded("sonic queue maintain", || crate::sonic::queue::maintain(&pool)) => result,
+        result = guarded("steps of songs", || crate::background::job(crate::sonic::ends::maintain(&pool))) => result,
         result = guarded("media maintain", || media::maintain(&pool)) => result,
         result = guarded("media artwork maintain", || media::artwork::maintain(&pool)) => result,
         result = guarded("metadata consume", || crate::metadata::consume(&pool)) => result,

@@ -205,11 +205,9 @@ impl Query {
             } else {
                 sqlx::query_as(
                     "SELECT file_id, xmin::text::bigint, array_send(clap_embedding)
-                                FROM sonic_analysis WHERE file_id = ANY($1) AND clap_version = $2
-                                    AND clap_embedding IS NOT NULL",
+                                FROM sonic_analysis WHERE file_id = ANY($1) AND clap_embedding IS NOT NULL",
                 )
                 .bind(&missing)
-                .bind(models::CLAP_VERSION)
                 .fetch_all(&mut *conn)
                 .await?
             };
@@ -266,19 +264,15 @@ async fn clap_cache_at_100k() -> Result<()> {
     let (_, pool) = pg.database("vectors").await;
     let mut conn = pool.acquire().await?;
     sqlx::query(
-        "CREATE TEMP TABLE sonic_analysis(file_id uuid PRIMARY KEY, clap_embedding real[],
-                                          clap_version text)",
+        "CREATE TEMP TABLE sonic_analysis(file_id uuid PRIMARY KEY, clap_embedding real[])",
     )
     .execute(&mut *conn)
     .await?;
     let vector = semantic::normalize((0..semantic::WIDTH).map(|i| (i as f32).sin()).collect())?;
-    sqlx::query(
-        "INSERT INTO sonic_analysis SELECT uuidv7(), $1, $2 FROM generate_series(1,100000)",
-    )
-    .bind(&vector)
-    .bind(models::CLAP_VERSION)
-    .execute(&mut *conn)
-    .await?;
+    sqlx::query("INSERT INTO sonic_analysis SELECT uuidv7(), $1 FROM generate_series(1,100000)")
+        .bind(&vector)
+        .execute(&mut *conn)
+        .await?;
     sqlx::query("ANALYZE sonic_analysis")
         .execute(&mut *conn)
         .await?;

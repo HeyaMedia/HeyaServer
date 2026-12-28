@@ -264,7 +264,8 @@ Equal or malformed times return 400 with `invalid_input`. The scheduler must run
 | `GET`, `PUT /video-cache` | The size limit of the video cache |
 | `DELETE /video-cache` | Removes cached video that nobody plays |
 | `GET`, `PUT /previews` | When Heya makes seek-bar pictures |
-| `GET`, `PUT /music-analysis` | How many songs are analyzed at once |
+| `GET`, `PUT /music-analysis` | How many songs are analyzed at once, and how far each [step](sonic.md#what-was-done-to-each-song) is |
+| `GET /music-analysis/steps/{step}/songs?state=` | The songs behind a number of a step |
 | `POST /music-analysis/models` | Downloads the missing models |
 | `GET`, `PUT /age-ratings` | The country of the age ratings |
 | `GET`, `PUT /markers`, `/lyrics` | Which online services give skip times and lyrics |

@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    ApiError, VERSION,
+    ApiError,
     flow::{self, Flow},
     lists, mixes,
     reasons::{Heard, Reason},
@@ -768,9 +768,8 @@ async fn load(
     let analyzed: Vec<(Uuid, Vec<String>, Vec<f32>, Option<String>)> = sqlx::query_as(
         "SELECT s.entity_id, p.tags, p.tag_scores, p.styles[1]
          FROM sonic_analysis p JOIN entity_files s ON s.file_id = p.file_id
-         WHERE p.model_version = $1 AND cardinality(p.tags) > 0",
+         WHERE cardinality(p.tags) > 0",
     )
-    .bind(VERSION)
     .fetch_all(&mut *conn)
     .await?;
     let mut moods = HashMap::new();
@@ -1351,11 +1350,10 @@ async fn sounds(
     let found: Vec<(Uuid, Vec<f32>)> = sqlx::query_as(
         "SELECT DISTINCT ON (s.entity_id) s.entity_id, p.embedding
          FROM entity_files s JOIN sonic_analysis p ON p.file_id = s.file_id
-         WHERE s.entity_id = ANY($1) AND p.model_version = $2 AND p.embedding IS NOT NULL
+         WHERE s.entity_id = ANY($1) AND p.embedding IS NOT NULL
          ORDER BY s.entity_id, s.part_number, s.file_id",
     )
     .bind(&ids)
-    .bind(VERSION)
     .fetch_all(&mut *conn)
     .await?;
     let (songs, vectors): (Vec<usize>, Vec<Vec<f32>>) = found

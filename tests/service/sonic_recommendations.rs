@@ -17,16 +17,6 @@ struct Track {
     album: Uuid,
 }
 
-fn version() -> &'static str {
-    include_str!("../../src/sonic/models.rs")
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("pub const VERSION: &str = \"")
-                .and_then(|value| value.strip_suffix("\";"))
-        })
-        .expect("sonic model version")
-}
-
 fn embedding(phase: f64, frequency: f64) -> Vec<f32> {
     (1..=1280)
         .map(|n| (f64::from(n) * frequency + phase).sin() as f32)
@@ -36,8 +26,13 @@ fn embedding(phase: f64, frequency: f64) -> Vec<f32> {
 async fn publish(db: &PgPool, file: Uuid, phase: f64, frequency: f64) {
     let embedding = embedding(phase, frequency);
     let bands = projection::bands(&embedding);
-    sqlx::query("INSERT INTO sonic_analysis(file_id,model_version,embedding,projection_bands) VALUES($1,$2,$3,$4)")
-        .bind(file).bind(version()).bind(embedding).bind(bands).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO sonic_analysis(file_id,embedding,projection_bands) VALUES($1,$2,$3)")
+        .bind(file)
+        .bind(embedding)
+        .bind(bands)
+        .execute(db)
+        .await
+        .unwrap();
 }
 
 async fn library(db: &PgPool, name: &str) -> Uuid {
@@ -450,13 +445,12 @@ async fn distractors(db: &PgPool, visible: Uuid, count: i64) {
     // distant vector. The real close matches should outrank these collisions.
     let probes = projection::probes(&projection::bands(&embedding(0.0, 0.07)));
     let count_inserted = sqlx::query(
-        "INSERT INTO sonic_analysis(file_id,model_version,embedding,projection_bands)
-        SELECT id,$2,array_fill(1::real,ARRAY[1280]),
-               ARRAY[($3::integer[])[1 + (substr(entity_key,7)::bigint % cardinality($3))::int]]
+        "INSERT INTO sonic_analysis(file_id,embedding,projection_bands)
+        SELECT id,array_fill(1::real,ARRAY[1280]),
+               ARRAY[($2::integer[])[1 + (substr(entity_key,7)::bigint % cardinality($2))::int]]
         FROM entities WHERE parent_id=$1",
     )
     .bind(album)
-    .bind(version())
     .bind(probes)
     .execute(db)
     .await

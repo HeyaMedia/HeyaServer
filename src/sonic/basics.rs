@@ -1,5 +1,9 @@
 //! Per-track measurements that need neither a model nor an embedding.
-use super::{Mix, album, dsp, mix, unmeasured};
+use super::{
+    Mix, album, dsp, mix,
+    steps::{self, EDGES, FINGERPRINT, LOUDNESS, State},
+    unmeasured,
+};
 use crate::library::{
     inventory::Source,
     probe,
@@ -8,8 +12,6 @@ use crate::library::{
 use anyhow::{Context, Result, ensure};
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgAdvisoryLock};
 use uuid::Uuid;
-
-pub(crate) const VERSION: &str = "measurements-v1";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Task {
@@ -25,15 +27,19 @@ pub(crate) async fn prepare(
     stamp: &str,
     task: Task,
 ) -> Result<Option<Mix>> {
-    let part = match task {
-        Task::Loudness => unmeasured::LOUDNESS,
-        Task::Fingerprint => unmeasured::FINGERPRINT,
+    let (step, part) = match task {
+        Task::Loudness => (&LOUDNESS, unmeasured::LOUDNESS),
+        Task::Fingerprint => (&FINGERPRINT, unmeasured::FINGERPRINT),
     };
-    if unmeasured::known(&mut *pool.acquire().await?, id, stamp, part).await? {
+    if steps::is_unfit(pool, id, step).await? {
         return Ok(None);
     }
     match measure(pool, id, stamp, task).await {
         Err(error) if unmeasured::explains(pool, id, stamp, part, &error).await? => Ok(None),
+        Err(error) => {
+            steps::failed(pool, id, stamp, &[step], &error).await?;
+            Err(error)
+        }
         result => result,
     }
 }
@@ -48,13 +54,10 @@ async fn measure(pool: &PgPool, id: Uuid, stamp: &str, task: Task) -> Result<Opt
     struct Saved {
         loudness_lufs: Option<f32>,
         true_peak_dbtp: Option<f32>,
-        metered: bool,
-        printed: bool,
         duration_ms: Option<i64>,
     }
     let row: Option<Saved> = sqlx::query_as(
-        "SELECT s.loudness_lufs,s.true_peak_dbtp,s.loudness_blocks IS NOT NULL metered,
-                coalesce(octet_length(s.fingerprint)>0,false) printed,f.duration_ms
+        "SELECT s.loudness_lufs,s.true_peak_dbtp,f.duration_ms
          FROM library_files f JOIN libraries l ON l.id=f.library_id
          LEFT JOIN sonic_analysis s ON s.file_id=f.id
          WHERE f.id=$1 AND f.content_stamp=$2 AND l.kind='music' AND l.removed_at IS NULL
@@ -68,8 +71,10 @@ async fn measure(pool: &PgPool, id: Uuid, stamp: &str, task: Task) -> Result<Opt
     .await?;
     let Some(row) = row else { return Ok(None) };
     let saved = Mix::from_levels(row.loudness_lufs, row.true_peak_dbtp);
-    let metered = row.metered && saved.is_some();
-    if (levels && metered) || (!levels && row.printed) {
+    let lacks = steps::missing(pool, id, &[&LOUDNESS, &FINGERPRINT]).await?;
+    let metered = !lacks.iter().any(|step| step.is(&LOUDNESS));
+    let printed = !lacks.iter().any(|step| step.is(&FINGERPRINT));
+    if (levels && metered) || (!levels && printed) {
         return Ok(saved);
     }
     let Some(source) = Source::load(&mut conn, id)
@@ -82,9 +87,7 @@ async fn measure(pool: &PgPool, id: Uuid, stamp: &str, task: Task) -> Result<Opt
     let input = file.input().await?;
     let mut result = Measurement::default();
     if !metered {
-        let pcm = (!row.printed)
-            .then(tempfile::NamedTempFile::new)
-            .transpose()?;
+        let pcm = (!printed).then(tempfile::NamedTempFile::new).transpose()?;
         let path = pcm.as_ref().map(|file| (file.path(), PRINTED as u32));
         result.meter = mix::measure(&input, None, row.duration_ms, path).await;
         input.whole()?;
@@ -208,27 +211,32 @@ async fn print(bytes: Vec<u8>) -> Result<Vec<u8>> {
 impl Measurement {
     /// A concurrent inference or sibling measurement owns the other columns.
     pub(crate) async fn save(self, conn: &mut PgConnection, id: Uuid) -> Result<()> {
+        let mut ended = Vec::new();
         if let Some(meter) = &self.meter {
             meter.edges.save(conn, id).await?;
+            ended.extend([(&LOUDNESS, State::Done), (&EDGES, State::Done)]);
+        }
+        if self.fingerprint.as_ref().is_some_and(|it| !it.is_empty()) {
+            ended.push((&FINGERPRINT, State::Done));
         }
         let (mix, blocks) = self.meter.map(|meter| (meter.mix, meter.blocks)).unzip();
         sqlx::query(
-            "INSERT INTO sonic_analysis AS s (file_id, model_version, loudness_lufs, true_peak_dbtp,
+            "INSERT INTO sonic_analysis AS s (file_id, loudness_lufs, true_peak_dbtp,
                                              fingerprint, loudness_blocks)
-             VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (file_id) DO UPDATE SET
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT (file_id) DO UPDATE SET
              loudness_lufs=coalesce(excluded.loudness_lufs,s.loudness_lufs),
              true_peak_dbtp=coalesce(excluded.true_peak_dbtp,s.true_peak_dbtp),
              fingerprint=coalesce(excluded.fingerprint,s.fingerprint),
              loudness_blocks=coalesce(excluded.loudness_blocks,s.loudness_blocks)",
         )
         .bind(id)
-        .bind(VERSION)
         .bind(mix.map(|value| value.integrated_lufs as f32))
         .bind(mix.map(|value| value.true_peak_dbtp as f32))
         .bind(self.fingerprint)
         .bind(blocks)
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
+        steps::note(conn, id, &ended).await?;
         Ok(())
     }
 }

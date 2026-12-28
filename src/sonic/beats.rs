@@ -36,11 +36,11 @@ pub(crate) use tempo;
 pub(super) async fn save(found: &Beats, conn: &mut PgConnection, file: Uuid) -> sqlx::Result<()> {
     let (start, end) = (found.start.as_ref(), found.end.as_ref());
     sqlx::query(
-        "INSERT INTO song_beats(file_id,version,tempo_bpm,
+        "INSERT INTO song_beats(file_id,tempo_bpm,
              start_beat_ms,start_bar_ms,start_from_ms,start_low,start_all,
              end_beat_ms,end_bar_ms,end_to_ms,end_low,end_all)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(file_id) DO UPDATE SET
-             version=excluded.version,tempo_bpm=excluded.tempo_bpm,measured_at=now(),
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(file_id) DO UPDATE SET
+             tempo_bpm=excluded.tempo_bpm,measured_at=now(),
              start_beat_ms=excluded.start_beat_ms,start_bar_ms=excluded.start_bar_ms,
              start_from_ms=excluded.start_from_ms,
              start_low=excluded.start_low,start_all=excluded.start_all,
@@ -49,7 +49,6 @@ pub(super) async fn save(found: &Beats, conn: &mut PgConnection, file: Uuid) -> 
              end_low=excluded.end_low,end_all=excluded.end_all",
     )
     .bind(file)
-    .bind(VERSION)
     .bind(found.tempo_bpm)
     .bind(start.map(|side| side.beat_ms))
     .bind(start.map(|side| side.bar_ms))

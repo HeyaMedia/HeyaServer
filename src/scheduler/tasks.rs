@@ -139,7 +139,10 @@ async fn execute(pool: &PgPool, name: &str, requested: bool, job: i64) -> Result
                 .context("schedule metadata refresh")
         }
         "sonic_analysis" => crate::sonic::queue::scheduled(pool, requested).await,
-        crate::sonic::ends::TASK => crate::sonic::ends::run(pool).await,
+        crate::sonic::ends::TASK => {
+            crate::sonic::ends::wake();
+            Ok(0)
+        }
         "library_scan" => crate::library::scheduled(pool, requested).await,
         "cleanup" => {
             // Lost workers and jobs pruned by River cannot finalize their run rows.

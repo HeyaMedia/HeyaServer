@@ -150,8 +150,8 @@ async fn an_ai_app_uses_the_library_with_a_token() {
 
     // Finding and reading. What the account cannot open is not there.
     sqlx::query(
-        "INSERT INTO sonic_analysis(file_id,model_version,tags,tag_scores)
-         SELECT f.id,'discogs-1-mel96-v1',ARRAY['mood_aggressive','mood_party','mood_relaxed'],
+        "INSERT INTO sonic_analysis(file_id,tags,tag_scores)
+         SELECT f.id,ARRAY['mood_aggressive','mood_party','mood_relaxed'],
              ARRAY[t.track_number*0.3,0.3,0.3]::real[]
          FROM library_files f JOIN entity_files s ON s.file_id=f.id
          JOIN music_tracks t ON t.id=s.entity_id",
@@ -183,9 +183,9 @@ async fn an_ai_app_uses_the_library_with_a_token() {
     );
     // Steady beats go before the tag.
     sqlx::query(
-        "INSERT INTO song_beats(file_id,version,tempo_bpm,start_beat_ms,start_bar_ms,
+        "INSERT INTO song_beats(file_id,tempo_bpm,start_beat_ms,start_bar_ms,
              start_from_ms,start_low,start_all)
-         SELECT file_id,1,127.8,469.5,0,0,'\\x01','\\x01' FROM file_tempo",
+         SELECT file_id,127.8,469.5,0,0,'\\x01','\\x01' FROM file_tempo",
     )
     .execute(&db)
     .await

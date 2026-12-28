@@ -5,7 +5,7 @@ use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{ApiError, VERSION, hidden};
+use super::{ApiError, hidden};
 
 const DIMENSIONS: usize = 1280;
 const SHORTLIST: i64 = 512;
@@ -105,13 +105,13 @@ async fn centers(
                      SELECT f.content_stamp AS stamp, p.embedding FROM entity_files s
                      JOIN library_files f ON f.id = s.file_id
                      JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = g.library_id
-                     JOIN sonic_analysis p ON p.file_id = f.id AND p.model_version = $3
+                     JOIN sonic_analysis p ON p.file_id = f.id
                      WHERE s.entity_id = t.id AND p.embedding IS NOT NULL
                        AND f.class = 'primary' AND f.status = 'ok'
                        AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed
                        AND EXISTS (SELECT FROM file_streams a WHERE a.file_id = f.id AND a.kind = 'audio')
                      ORDER BY s.part_number, f.id LIMIT 1
-                 ) p LIMIT $4) p"
+                 ) p LIMIT $3) p"
             )
         };
     }
@@ -138,7 +138,6 @@ async fn centers(
     let profiles: Vec<(Uuid, String, Vec<f32>)> = sqlx::query_as(query)
         .bind(ids)
         .bind(libraries)
-        .bind(VERSION)
         .bind(samples)
         .fetch_all(conn)
         .await?;
@@ -175,8 +174,8 @@ fn band_score() -> String {
     (1..=crate::sonic::projection::BANDS)
         .map(|band| {
             format!(
-                "coalesce((projection_bands[{band}]=ANY($3::integer[]))::int
-                     +(projection_bands[{band}]=ANY($5::integer[]))::int,0)"
+                "coalesce((projection_bands[{band}]=ANY($2::integer[]))::int
+                     +(projection_bands[{band}]=ANY($4::integer[]))::int,0)"
             )
         })
         .collect::<Vec<_>>()
@@ -208,8 +207,8 @@ pub(super) async fn neighbors(
     let nearest = if hnsw {
         "SELECT file_id FROM sonic_analysis
          WHERE embedding IS NOT NULL AND cardinality(embedding)=1280
-           AND model_version=$2 AND (SELECT count(*) FROM few)>$4
-         ORDER BY embedding::halfvec(1280) <=> ($7::real[])::halfvec(1280) LIMIT $4"
+           AND (SELECT count(*) FROM few)>$3
+         ORDER BY embedding::halfvec(1280) <=> ($6::real[])::halfvec(1280) LIMIT $3"
     } else {
         "SELECT NULL::uuid AS file_id WHERE false"
     };
@@ -227,7 +226,7 @@ pub(super) async fn neighbors(
              JOIN library_paths r ON r.id = f.library_path_id
              JOIN libraries l ON l.id = r.library_id AND l.kind = 'music' AND l.removed_at IS NULL
              JOIN library_access g ON g.library_id = r.library_id AND g.account_id = $1
-             WHERE p.model_version = $2 AND p.embedding IS NOT NULL
+             WHERE p.embedding IS NOT NULL
                AND f.class = 'primary' AND f.status = 'ok'
                AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed
                AND EXISTS (SELECT FROM file_streams a WHERE a.file_id = f.id AND a.kind = 'audio')
@@ -242,11 +241,11 @@ pub(super) async fn neighbors(
              -- puts all playable tracks together first.
              SELECT p.* FROM (
                  SELECT file_id FROM sonic_analysis
-                 WHERE model_version = $2 AND embedding IS NOT NULL OFFSET 0
+                 WHERE embedding IS NOT NULL OFFSET 0
              ) a CROSS JOIN LATERAL (
                  SELECT file_id, library_id, stamp FROM playable
                  WHERE playable.file_id = a.file_id LIMIT 1
-             ) p LIMIT $4 + 1
+             ) p LIMIT $3 + 1
          ), nearest AS MATERIALIZED ({nearest}), vector_hits AS MATERIALIZED (
              SELECT p.* FROM nearest n CROSS JOIN LATERAL (
                  SELECT file_id, library_id, stamp FROM playable
@@ -254,9 +253,9 @@ pub(super) async fn neighbors(
              ) p
          ), ranked AS MATERIALIZED (
              SELECT file_id, {score} AS score FROM sonic_analysis
-             WHERE (SELECT count(*) FROM few) > $4 AND (SELECT count(*) FROM vector_hits) < 128
-               AND model_version = $2 AND embedding IS NOT NULL AND projection_bands && $3::integer[]
-             ORDER BY score DESC, file_id LIMIT $6
+             WHERE (SELECT count(*) FROM few) > $3 AND (SELECT count(*) FROM vector_hits) < 128
+               AND embedding IS NOT NULL AND projection_bands && $2::integer[]
+             ORDER BY score DESC, file_id LIMIT $5
          ), best AS MATERIALIZED (
              SELECT p.* FROM (SELECT * FROM ranked ORDER BY score DESC, file_id) r
              CROSS JOIN LATERAL (
@@ -265,41 +264,41 @@ pub(super) async fn neighbors(
              ) p
              WHERE NOT EXISTS (SELECT FROM vector_hits h WHERE h.file_id = r.file_id)
              ORDER BY r.score DESC, r.file_id
-             LIMIT $4 - (SELECT count(*) FROM vector_hits)
+             LIMIT $3 - (SELECT count(*) FROM vector_hits)
          ), complete AS MATERIALIZED (
-             SELECT (SELECT count(*) FROM best) >= $4 - (SELECT count(*) FROM vector_hits)
-                    OR (SELECT count(*) FROM ranked) < $6 AS ok
+             SELECT (SELECT count(*) FROM best) >= $3 - (SELECT count(*) FROM vector_hits)
+                    OR (SELECT count(*) FROM ranked) < $5 AS ok
          ), indexed AS MATERIALIZED (
              SELECT * FROM best WHERE (SELECT ok FROM complete)
              UNION ALL (
                  SELECT file_id, library_id, stamp FROM playable
-                 WHERE NOT (SELECT ok FROM complete) AND projection_bands && $3::integer[]
+                 WHERE NOT (SELECT ok FROM complete) AND projection_bands && $2::integer[]
                    AND NOT EXISTS (SELECT FROM vector_hits h WHERE h.file_id=playable.file_id)
                  ORDER BY {score} DESC, file_id
-                 LIMIT $4 - (SELECT count(*) FROM vector_hits)
+                 LIMIT $3 - (SELECT count(*) FROM vector_hits)
              )
          ), candidates AS MATERIALIZED (
              SELECT * FROM vector_hits UNION ALL SELECT * FROM indexed
          ), shortlist AS MATERIALIZED (
              SELECT * FROM candidates
              UNION ALL (
-                 SELECT * FROM few WHERE (SELECT count(*) FROM few) <= $4
+                 SELECT * FROM few WHERE (SELECT count(*) FROM few) <= $3
                  ORDER BY file_id
              )
              UNION ALL (
                  -- A large catalog with few matches is filled from its first files.
                  SELECT * FROM (
                      SELECT file_id, library_id, stamp FROM playable
-                     WHERE (SELECT count(*) FROM few) > $4
+                     WHERE (SELECT count(*) FROM few) > $3
                        AND (SELECT count(*) FROM candidates) < 128
-                     ORDER BY file_id LIMIT $4 + 1
+                     ORDER BY file_id LIMIT $3 + 1
                  ) s
                  WHERE NOT EXISTS (SELECT FROM candidates c WHERE c.file_id=s.file_id)
-                 ORDER BY file_id LIMIT $4 - (SELECT count(*) FROM candidates)
+                 ORDER BY file_id LIMIT $3 - (SELECT count(*) FROM candidates)
              )
          )
          SELECT t.*, s.library_id, s.stamp, p.embedding,
-                (SELECT count(*) FROM few) > $4 AS approximate
+                (SELECT count(*) FROM few) > $3 AS approximate
          FROM shortlist s JOIN sonic_analysis p ON p.file_id = s.file_id
          CROSS JOIN LATERAL (
              SELECT i.id, i.display_title AS title, a.id AS album, a.display_title AS album_title,
@@ -318,7 +317,6 @@ pub(super) async fn neighbors(
     );
     let query = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(user)
-        .bind(VERSION)
         .bind(probes)
         .bind(SHORTLIST)
         .bind(exact)

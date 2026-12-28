@@ -226,7 +226,7 @@ Times are in Coordinated Universal Time (UTC). Change them on the **Activity** p
 | `library_scan` | Minute 37 of each hour | Off | Scans the libraries with scheduled scans |
 | `metadata_refresh` | Minute 23 of each hour | Off | Asks again for metadata that is older than the interval of its library. The first library with an interval turns it on. |
 | `sonic_analysis` | Minute 43 of each hour | Off | Queues new songs for [music analysis](sonic.md) in the libraries that have it |
-| `song_edges` | Minute 23 of each hour | On | Measures how songs begin and end, and their beats |
+| `song_edges` | Minute 23 of each hour | On | Looks for songs whose beginning, end or beats are still to be [measured](sonic.md#what-was-done-to-each-song). When it is off, none are measured |
 | `cleanup` | Minute 17 of each hour | On | Removes expired sign-ins and records older than 30 days |
 | `clean_up` | 03:30 each day | On | Runs the nightly [clean-up](operations.md#clean-up) |
 

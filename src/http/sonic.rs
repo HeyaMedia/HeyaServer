@@ -259,7 +259,6 @@ async fn details(
 ) -> Result<Json<TrackAnalysis>, ApiError> {
     #[derive(sqlx::FromRow)]
     struct Analysis {
-        model: String,
         analyzed_ms: i64,
         active_start_ms: i64,
         active_end_ms: i64,
@@ -277,7 +276,7 @@ async fn details(
     }
 
     let data: Analysis = sqlx::query_as(
-        concat!("SELECT p.model_version AS model, p.analyzed_ms, p.active_start_ms, p.active_end_ms,
+        concat!("SELECT p.analyzed_ms, p.active_start_ms, p.active_end_ms,
                 p.mono_lufs, p.mono_true_peak, p.loudness_lufs, p.true_peak_dbtp,
                 coalesce(p.waveform_summary, '{}') AS waveform, ",
                 crate::sonic::beats::tempo!("b", "w", "p"), " AS bpm,
@@ -288,7 +287,7 @@ async fn details(
          JOIN entity_files s ON s.entity_id = t.id
          JOIN library_files f ON f.id = s.file_id
          JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = t.library_id
-         JOIN sonic_analysis p ON p.file_id = f.id AND p.model_version = $3
+         JOIN sonic_analysis p ON p.file_id = f.id AND p.embedding IS NOT NULL
          LEFT JOIN song_beats b ON b.file_id = f.id
          LEFT JOIN file_tempo w ON w.file_id = f.id
          WHERE t.id = $1 AND t.kind = 'track' AND t.available
@@ -300,11 +299,10 @@ async fn details(
     )
     .bind(id)
     .bind(session.user)
-    .bind(VERSION)
     .fetch_one(&pool)
     .await?;
     Ok(Json(TrackAnalysis {
-        model: data.model,
+        model: VERSION.into(),
         analyzed_ms: data.analyzed_ms as u64,
         active_start_ms: data.active_start_ms as u64,
         active_end_ms: data.active_end_ms as u64,

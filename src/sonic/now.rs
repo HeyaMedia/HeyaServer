@@ -1,6 +1,9 @@
 //! Analysis of the songs that somebody plays or is about to play. Two queues
 //! of their own, so that the loudness of a song never waits for a model.
-use super::{CLAP_VERSION, VERSION, queue::Analyze};
+use super::{
+    queue::Analyze,
+    steps::{self, CLAP, LEVELS as LEVELS_STEP, LOUDNESS, STYLES, Step},
+};
 use anyhow::Result;
 use riverqueue::{Client, InsertOpts, jiff::Timestamp};
 use sqlx::PgPool;
@@ -25,15 +28,20 @@ struct Lacks {
     file_id: Uuid,
     stamp: String,
     library_id: Uuid,
-    loudness: bool,
-    levels: bool,
-    models: bool,
+    /// The steps that it lacks.
+    lacks: Vec<String>,
     loudness_queued: bool,
     levels_queued: bool,
     /// A job ended without them: this file cannot be measured.
     loudness_hopeless: bool,
     levels_hopeless: bool,
     models_queued: bool,
+}
+
+impl Lacks {
+    fn step(&self, step: &Step) -> bool {
+        self.lacks.iter().any(|name| name == step.name)
+    }
 }
 
 /// River takes the lowest priority first, and then the earliest time. A time
@@ -69,6 +77,8 @@ async fn queue(pool: &PgPool, wanted: &[Wanted], at: Option<Timestamp>) -> Resul
         .filter(|w| w.playing)
         .map(|w| w.file_id)
         .collect();
+    steps::learn(pool, &files).await?;
+    let (names, versions) = steps::wanted(&[&LOUDNESS, &LEVELS_STEP, &STYLES, &CLAP]);
     let mut tx = pool.begin().await?;
     // Not the dispatch lock: filling the background queue can read a whole
     // library, and a song that starts must not wait for that.
@@ -77,10 +87,10 @@ async fn queue(pool: &PgPool, wanted: &[Wanted], at: Option<Timestamp>) -> Resul
         .await?;
     let found: Vec<Lacks> = sqlx::query_as(
         "SELECT f.id AS file_id, f.content_stamp AS stamp, f.library_id,
-             p.loudness_lufs IS NULL OR p.true_peak_dbtp IS NULL AS loudness,
-             p.analyzed_ms IS NULL AS levels,
-             p.model_version IS DISTINCT FROM $2 OR p.embedding IS NULL
-                 OR p.clap_version IS DISTINCT FROM $3 AS models,
+             ARRAY(SELECT w.step FROM unnest($2::text[],$3::text[]) w(step,version)
+                 WHERE NOT EXISTS (SELECT FROM file_steps d WHERE d.file_id=f.id
+                     AND d.step=w.step AND d.version=w.version AND d.stamp=f.content_stamp
+                     AND d.state<>'failed')) AS lacks,
              EXISTS (SELECT FROM river_job j WHERE j.kind = 'sonic_analysis' AND j.queue = $4
                  AND j.state IN ('available', 'scheduled', 'running', 'retryable', 'pending')
                  AND j.args @> jsonb_build_object('target',
@@ -107,14 +117,13 @@ async fn queue(pool: &PgPool, wanted: &[Wanted], at: Option<Timestamp>) -> Resul
                  AND j.args @> jsonb_build_object('target', jsonb_build_object('file_id', f.id))
                  AND j.args#>>'{target,stamp}' = f.content_stamp) AS models_queued
          FROM library_files f JOIN libraries l ON l.id = f.library_id
-         LEFT JOIN sonic_analysis p ON p.file_id = f.id
          WHERE f.id = ANY($1) AND l.kind = 'music' AND l.removed_at IS NULL
            AND f.class = 'primary' AND f.status = 'ok' AND NOT f.rescan_needed
            AND f.probed_at IS NOT NULL",
     )
     .bind(&files)
-    .bind(VERSION)
-    .bind(CLAP_VERSION)
+    .bind(names)
+    .bind(versions)
     .bind(LEVELS)
     .bind(MODELS)
     .fetch_all(&mut *tx)
@@ -144,8 +153,8 @@ async fn queue(pool: &PgPool, wanted: &[Wanted], at: Option<Timestamp>) -> Resul
         else {
             continue;
         };
-        let needs_loudness = found.loudness && !found.loudness_hopeless;
-        let needs_levels = found.levels && !found.levels_hopeless;
+        let needs_loudness = found.step(&LOUDNESS) && !found.loudness_hopeless;
+        let needs_levels = found.step(&LEVELS_STEP) && !found.levels_hopeless;
         if needs_loudness || needs_levels {
             waiting.push(found.file_id);
         }
@@ -171,7 +180,7 @@ async fn queue(pool: &PgPool, wanted: &[Wanted], at: Option<Timestamp>) -> Resul
             (
                 // The models start from what the levels job stores, and it
                 // queues them when it is done.
-                !needs_levels && found.models && !found.models_queued,
+                !needs_levels && (found.step(&STYLES) || found.step(&CLAP)) && !found.models_queued,
                 MODELS,
                 if wanted.playing { 3 } else { 4 },
                 Analyze::now(found.library_id, found.file_id, found.stamp.clone()),

@@ -19,6 +19,7 @@ mod history;
 mod inventory;
 mod libraries;
 mod metadata;
+mod music_steps;
 mod network;
 pub(crate) use metadata::{accept_sure, remember_rule, sort_reviews};
 pub(crate) use system::measure_folders;
@@ -388,6 +389,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(acoustid::routes())
         .merge(support::routes())
         .merge(metadata::routes())
+        .merge(music_steps::routes())
         .merge(network::routes())
         .merge(addresses::routes())
         .merge(casting::routes())

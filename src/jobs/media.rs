@@ -254,6 +254,14 @@ impl Task {
         if video && library.is_none() && !super::settings::prepare_all() {
             return Ok(Vec::new());
         }
+        let step = if self == Self::Loudness {
+            &crate::sonic::steps::LOUDNESS
+        } else {
+            &crate::sonic::steps::FINGERPRINT
+        };
+        if !video && !crate::sonic::steps::ready(pool).await? {
+            return Ok(Vec::new());
+        }
         let mut tx = pool.begin().await?;
         // The planner expects few files and would sort every unfinished one.
         // Walk them in ID order and stop at the limit. A read of all of them
@@ -272,19 +280,15 @@ impl Task {
                AND c.key='share_type' AND c.library_path_id IS NOT NULL
              CROSS JOIN LATERAL (
                SELECT f.library_id,f.id item_id,f.content_stamp stamp
-               FROM library_files f LEFT JOIN sonic_analysis a ON NOT $5 AND a.file_id=f.id
+               FROM library_files f
                WHERE f.library_id=l.id AND f.library_path_id=c.library_path_id AND f.id>$1
                  AND ($3::uuid IS NULL OR f.id=$3) AND f.status='ok' AND f.class='primary'
                  AND f.probed_at IS NOT NULL AND NOT f.rescan_needed
                  AND NOT f.inspection_pending AND NOT f.verification_needed
                  AND CASE WHEN $5 THEN f.duration_ms>0
-                     ELSE $2::uuid IS NOT NULL OR CASE WHEN $6 THEN
-                       a.loudness_lufs IS NULL OR a.true_peak_dbtp IS NULL
-                         OR a.loudness_blocks IS NULL
-                       ELSE coalesce(octet_length(a.fingerprint),0)=0 END END
-                 AND ($5 OR NOT EXISTS (SELECT FROM unmeasured_songs u WHERE u.file_id=f.id
-                       AND u.stamp=f.content_stamp AND (u.result='unreadable'
-                         OR CASE WHEN $6 THEN 'loudness' ELSE 'fingerprint' END=ANY(u.parts))))
+                     ELSE NOT EXISTS (SELECT FROM file_steps d WHERE d.file_id=f.id AND d.step=$6
+                       AND d.version=$7 AND d.stamp=f.content_stamp AND (d.state='unfit'
+                         OR $2::uuid IS NULL AND d.state<>'failed')) END
                  AND EXISTS (SELECT FROM file_streams s WHERE s.file_id=f.id AND s.source='embedded'
                        AND s.kind=CASE WHEN $5 THEN 'video' ELSE 'audio' END)
                ORDER BY f.id LIMIT $4
@@ -298,7 +302,8 @@ impl Task {
         .bind(item)
         .bind(limit)
         .bind(video)
-        .bind(self == Self::Loudness)
+        .bind(step.name)
+        .bind(step.version())
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;

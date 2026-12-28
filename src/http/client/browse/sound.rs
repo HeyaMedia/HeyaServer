@@ -1,7 +1,6 @@
 //! The moods of a song's sound and its tempo. Smart rules, song
 //! filters and the browse facets share these conditions.
 use super::*;
-use crate::sonic::VERSION;
 
 /// Mood IDs and labels, in the order a page offers them. A label mix takes the
 /// same IDs, except for instrumental.
@@ -54,10 +53,9 @@ pub(super) fn mood_condition(sql: &mut QueryBuilder<Postgres>, mood: &str) {
     let (name, below) = tag(mood);
     sql.push(
         "EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id AND f.status='ok'
-            JOIN sonic_analysis p ON p.file_id=f.id AND p.model_version=",
+            JOIN sonic_analysis p ON p.file_id=f.id
+            CROSS JOIN LATERAL unnest(p.tags,p.tag_scores) v(name,score) WHERE s.entity_id=b.id AND v.name=",
     )
-    .push_bind(VERSION)
-    .push(" CROSS JOIN LATERAL unnest(p.tags,p.tag_scores) v(name,score) WHERE s.entity_id=b.id AND v.name=")
     .push_bind(name)
     .push(" AND (v.score<")
     .push_bind(SCORE)
@@ -155,10 +153,8 @@ pub(super) async fn facets(
     } else {
         sql.push(
             "s.file_id IN (SELECT file_id FROM sonic_analysis
-                WHERE tags IS NOT NULL AND model_version=",
-        )
-        .push_bind(VERSION)
-        .push(") AND ");
+                WHERE tags IS NOT NULL) AND ",
+        );
     }
     sql.push(
         "coalesce(c.shown,s.entity_id) NOT IN (SELECT entity_id FROM (
@@ -196,10 +192,9 @@ pub(super) async fn facets(
     } else {
         sql.push(
             "SELECT files.id,v.name,v.score FROM files JOIN sonic_analysis p
-                ON p.file_id=files.file_id AND p.model_version=",
-        )
-        .push_bind(VERSION)
-        .push(" CROSS JOIN LATERAL unnest(p.tags,p.tag_scores) v(name,score)");
+                ON p.file_id=files.file_id
+                CROSS JOIN LATERAL unnest(p.tags,p.tag_scores) v(name,score)",
+        );
         let (mut names, mut below) = (Vec::new(), Vec::new());
         for &(id, label) in MOODS {
             let (name, low) = tag(id);

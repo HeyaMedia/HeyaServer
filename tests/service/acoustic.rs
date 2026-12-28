@@ -360,9 +360,14 @@ impl Fixture {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO sonic_analysis(file_id,model_version,fingerprint)
-             SELECT file_id,'fixture',$2 FROM entity_files WHERE entity_id=$1
-             ON CONFLICT(file_id) DO UPDATE SET fingerprint=excluded.fingerprint",
+            "WITH printed AS (INSERT INTO sonic_analysis(file_id,fingerprint)
+                 SELECT file_id,$2 FROM entity_files WHERE entity_id=$1
+                 ON CONFLICT(file_id) DO UPDATE SET fingerprint=excluded.fingerprint
+                 RETURNING file_id)
+             INSERT INTO file_steps(file_id,step,version,stamp,state)
+             SELECT f.id,'fingerprint','1',f.content_stamp,'done'
+             FROM printed p JOIN library_files f ON f.id=p.file_id
+             ON CONFLICT(file_id,step) DO UPDATE SET state='done'",
         )
         .bind(track)
         .bind(vec![number as u8; 128])
@@ -383,8 +388,10 @@ impl Fixture {
 
     async fn outcome(&self, number: i64) -> (Option<String>, Option<String>) {
         sqlx::query_as(
-            "SELECT a.acoustid_outcome,a.acoustid_error FROM sonic_analysis a
-             JOIN entity_files f ON f.file_id=a.file_id WHERE f.entity_id=$1",
+            "SELECT CASE WHEN s.state IN ('done','nothing') THEN a.acoustid_outcome END,s.reason
+             FROM sonic_analysis a JOIN entity_files f ON f.file_id=a.file_id
+             LEFT JOIN file_steps s ON s.file_id=a.file_id AND s.step='acoustid'
+             WHERE f.entity_id=$1",
         )
         .bind(self.track(number).await)
         .fetch_one(&self.db)
@@ -407,7 +414,7 @@ impl Fixture {
     /// Let the next pass retry at once.
     async fn elapse(&self) {
         sqlx::query(
-            "UPDATE sonic_analysis SET acoustid_retry_at=now() WHERE acoustid_retry_at IS NOT NULL",
+            "UPDATE file_steps SET retry_at=now() WHERE step='acoustid' AND retry_at IS NOT NULL",
         )
         .execute(&self.db)
         .await
@@ -686,8 +693,8 @@ async fn fingerprint_failures_are_not_misses() {
     fixture.analyze(1, 300).await;
     let status = || async {
         sqlx::query_scalar::<_, Option<String>>(
-            "SELECT acoustid_error FROM sonic_analysis WHERE acoustid_checked_at IS NOT NULL
-             ORDER BY acoustid_checked_at DESC LIMIT 1",
+            "SELECT reason FROM file_steps WHERE step='acoustid' AND done_at IS NOT NULL
+             ORDER BY done_at DESC LIMIT 1",
         )
         .fetch_optional(&fixture.db)
         .await

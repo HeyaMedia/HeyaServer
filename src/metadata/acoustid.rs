@@ -195,9 +195,8 @@ pub(crate) async fn settle(pool: &PgPool) -> Result<Connection> {
             if done.rows_affected() == 1 {
                 // Nobody waits any longer for what a refusal held back.
                 sqlx::query(
-                    "UPDATE sonic_analysis SET acoustid_retry_at=now(),acoustid_error=NULL,
-                         acoustid_key=NULL,acoustid_attempts=0
-                     WHERE acoustid_retry_at IS NOT NULL",
+                    "UPDATE file_steps SET retry_at=now(),reason=NULL,request_key=NULL,tries=0
+                     WHERE step='acoustid' AND retry_at IS NOT NULL",
                 )
                 .execute(&mut *tx)
                 .await?;

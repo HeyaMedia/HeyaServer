@@ -314,14 +314,12 @@ pub(crate) async fn tick_in(
                 .insert(Task { name: name.clone() })
                 .opts(
                     InsertOpts::default()
-                        // These take long, and that queue has one worker.
-                        .with_queue(
-                            if [clean_up::ALL, crate::sonic::ends::TASK].contains(&name.as_str()) {
-                                "default"
-                            } else {
-                                "maintenance"
-                            },
-                        )
+                        // This takes long, and that queue has one worker.
+                        .with_queue(if name == clean_up::ALL {
+                            "default"
+                        } else {
+                            "maintenance"
+                        })
                         // A restart can cut it off, and it can start over.
                         .with_max_attempts(if name == "cleanup" { 3 } else { 1 }),
                 )

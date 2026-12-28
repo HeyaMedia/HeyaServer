@@ -509,10 +509,10 @@ mod tests {
                SELECT md5('f'||n)::uuid,md5('l')::uuid,md5('p')::uuid,n::text,1,now(),'primary','s','ok'
                FROM generate_series(1,5) n;
              -- Silence is no fault, and the last file was replaced since.
-             INSERT INTO unmeasured_songs(file_id,stamp,result,parts,decoded_ms)
+             INSERT INTO unmeasured_songs(file_id,stamp,result,decoded_ms)
                SELECT md5('f'||n)::uuid,CASE n WHEN 5 THEN 'old' ELSE 's' END,
                  CASE n WHEN 1 THEN 'silent' WHEN 2 THEN 'partly' ELSE 'unreadable' END,
-                 ARRAY['loudness'],0 FROM generate_series(1,5) n;",
+                 0 FROM generate_series(1,5) n;",
         )
         .execute(&pool)
         .await?;

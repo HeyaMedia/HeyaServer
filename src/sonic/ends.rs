@@ -1,17 +1,19 @@
-//! The light pass: how songs begin and end, and the beats at both ends. It reads
-//! a little more than the first and the last minute of a file. New songs get
-//! both right behind their analysis. This finds them for all others.
-use super::{beats, edges, inference, mix, models};
+//! The steps that read a little more than the first and the last minute of a
+//! file: how songs begin and end, and the beats at both ends. New songs get them
+//! with their analysis, from the same reading. A pass does them for all others.
+use super::{
+    beats, edges, inference, mix, models,
+    steps::{self, ALL, BEATS, Due, EDGES, Sound, State as Ended, Step},
+};
 use crate::{
     background,
     jobs::settings,
     library::{
         inventory::Source,
-        volume::{File, MediaInput, Purpose},
+        volume::{self, File, MediaInput, Purpose},
     },
 };
 use anyhow::{Context, Result, ensure};
-use beats::Sound;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -25,50 +27,35 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::Notify;
 use uuid::Uuid;
 
-/// The scheduled task.
+/// The scheduled task. It looks for new songs once all others are through.
 pub(crate) const TASK: &str = "song_edges";
-/// A run ends before the next one is due.
-const RUN: Duration = Duration::from_secs(55 * 60);
-/// Songs between two looks at what else the server does.
-const BATCH: i64 = 24;
+/// The time between two looks at what else the server does.
+const LOOK: Duration = Duration::from_secs(20);
+/// Songs in one question for what they lack.
+const PAGE: usize = 1000;
+/// Songs in a row whose storage is away until a pass leaves their library out.
+const AWAY: usize = 5;
 /// Songs at once while somebody plays something. Else as many as the analysis
 /// takes, and [`background::turn`] lets fewer read when the machine is busy.
 const GIVING_WAY: usize = 2;
-/// Songs that somebody loves or plays, which a run looks at before all others.
+/// Songs that somebody loves or plays, which a pass looks at before all others.
 const FIRST: i64 = 20_000;
 /// Seconds of the beginning, and the least of the end: as much as the beats
 /// need, and a little more for a length in the tags that is a little off.
 const HEAD: u32 = beats::WINDOW;
 const TAIL_MS: i64 = (beats::WINDOW as i64 + 5) * 1000;
 
-/// The last run left no song that it can measure.
+/// No song is left that can be measured.
 static THROUGH: AtomicBool = AtomicBool::new(false);
-
-/// Music files without the edges, or without the beats if they are asked for.
-macro_rules! missing {
-    ($from:literal, $order:literal) => {
-        concat!(
-            "SELECT f.id,f.content_stamp FROM ",
-            $from,
-            " JOIN library_files f ON f.id=s.file_id
-             JOIN libraries l ON l.id=f.library_id AND l.removed_at IS NULL AND l.kind='music'
-             WHERE s.loudness_blocks IS NOT NULL
-               AND f.class='primary' AND f.status='ok' AND NOT f.rescan_needed
-               AND (NOT EXISTS (SELECT FROM song_edges e
-                        WHERE e.file_id=s.file_id AND e.version=$1)
-                    OR $2::smallint IS NOT NULL AND NOT EXISTS (SELECT FROM song_beats b
-                        WHERE b.file_id=s.file_id AND b.version=$2))
-             ORDER BY ",
-            $order
-        )
-    };
-}
+/// The scheduled task looks for new songs with it.
+static WAKE: Notify = Notify::const_new();
 
 /// Songs that somebody loves, and then those that are played most.
-async fn wanted(pool: &PgPool, finder: bool) -> sqlx::Result<Vec<(Uuid, String)>> {
-    let query = concat!(
+async fn wanted(pool: &PgPool) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
         "WITH songs AS MATERIALIZED (
              SELECT entity_id,sum(rank) AS rank FROM (
                  SELECT li.entity_id,1000000 AS rank FROM lists l
@@ -76,104 +63,188 @@ async fn wanted(pool: &PgPool, finder: bool) -> sqlx::Result<Vec<(Uuid, String)>
                  UNION ALL
                  SELECT entity_id,count(*) FROM play_events WHERE kind='track' GROUP BY entity_id
              ) x GROUP BY entity_id
-         ), files AS MATERIALIZED (
-             SELECT ef.file_id,max(songs.rank) AS rank FROM songs
-             JOIN entity_files ef ON ef.entity_id=songs.entity_id GROUP BY ef.file_id
-         ) ",
-        missing!(
-            "files JOIN sonic_analysis s ON s.file_id=files.file_id",
-            "files.rank DESC,s.file_id LIMIT $3"
-        )
-    );
-    sqlx::query_as(query)
-        .bind(edges::VERSION)
-        .bind(finder.then_some(beats::VERSION))
-        .bind(FIRST)
-        .fetch_all(pool)
-        .await
+         )
+         SELECT ef.file_id FROM songs JOIN entity_files ef ON ef.entity_id=songs.entity_id
+         GROUP BY ef.file_id ORDER BY max(songs.rank) DESC,ef.file_id LIMIT $1",
+    )
+    .bind(FIRST)
+    .fetch_all(pool)
+    .await
 }
 
-/// Measure songs until none is left, the time is up or the analysis has work.
-pub(crate) async fn run(pool: &PgPool) -> Result<i64> {
+/// The steps that read only the ends of a song and that are switched on.
+async fn switched_on(pool: &PgPool) -> Result<Vec<&'static Step>> {
+    let enabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM config
+             WHERE account_id IS NULL AND key='edges_enabled' AND value='true')",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(if enabled {
+        measurable().await
+    } else {
+        Vec::new()
+    })
+}
+
+/// Without its model there are no beats to look for.
+async fn measurable() -> Vec<&'static Step> {
+    let finder = models::beats().await.is_some();
+    let ends = ALL.into_iter().filter(|step| step.sound == Sound::Ends);
+    ends.filter(|step| finder || !step.is(&BEATS)).collect()
+}
+
+/// Look for new songs now.
+pub(crate) fn wake() {
+    WAKE.notify_one();
+}
+
+/// Do for each song what the list says that it lacks, for as long as the server
+/// runs. The analysis does all steps of a song from one reading, so this is for
+/// songs from before a step, and reads only their ends.
+pub(crate) async fn maintain(pool: &PgPool) -> Result<()> {
+    /// The pause while something else goes first, or the storage is away.
+    const HELD: Duration = Duration::from_secs(30);
+    // A pass that something held up goes on where it was.
+    let mut from = Uuid::nil();
+    loop {
+        let run = async {
+            steps::fill(pool).await?;
+            pass(pool, &mut from).await
+        };
+        let through = run.await.unwrap_or_else(|error| {
+            tracing::warn!(error=%format!("{error:#}"), "could not go on with the steps of songs");
+            false
+        });
+        if through {
+            from = Uuid::nil();
+            WAKE.notified().await;
+            THROUGH.store(false, Ordering::Relaxed);
+        } else {
+            tokio::time::sleep(HELD).await;
+        }
+    }
+}
+
+/// The songs of a pass: first those that people love or play, and then all.
+struct Line {
+    first: VecDeque<Uuid>,
+    after: Uuid,
+}
+
+impl Line {
+    /// The next songs that lack a step. None behind the last song. A page is
+    /// small, so that no question reads all songs.
+    async fn next(&mut self, pool: &PgPool, steps: &[&Step]) -> Result<Option<Vec<Due>>> {
+        let files: Vec<Uuid> = if self.first.is_empty() {
+            let page: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM library_files WHERE class='primary' AND status<>'missing' AND id>$1
+                 ORDER BY id LIMIT $2",
+            )
+            .bind(self.after)
+            .bind(PAGE as i64)
+            .fetch_all(pool)
+            .await?;
+            let Some(last) = page.last() else {
+                return Ok(None);
+            };
+            self.after = *last;
+            page
+        } else {
+            self.first.drain(..self.first.len().min(PAGE)).collect()
+        };
+        Ok(Some(steps::due(pool, &files, steps).await?))
+    }
+}
+
+/// Measure songs until none is left, which is true, or until something else
+/// goes first.
+async fn pass(pool: &PgPool, from: &mut Uuid) -> Result<bool> {
     let lock = PgAdvisoryLock::new("heya:song-edges");
     let Some(_guard) = lock.try_acquire(pool.acquire().await?).await?.left() else {
-        return Ok(0);
+        return Ok(false);
     };
+    let steps = switched_on(pool).await?;
+    if steps.is_empty() || analyzing(pool).await? {
+        return Ok(false);
+    }
     let started = Instant::now();
     let mut done = 0;
-    if analyzing(pool).await? {
-        return Ok(0);
-    }
-    let finder = models::beats().await.is_some();
-    let mut first = wanted(pool, finder).await?;
-    // A file that cannot be read gets its next try with the next run.
-    let mut after = Uuid::nil();
-    let mut waiting: VecDeque<(Uuid, String)> = VecDeque::new();
+    // How many songs in a row failed for each library whose storage is away.
+    let mut away: HashMap<Uuid, usize> = HashMap::new();
+    let mut line = Line {
+        first: wanted(pool).await?.into(),
+        after: *from,
+    };
+    let mut waiting: VecDeque<Due> = VecDeque::new();
     let mut running = FuturesUnordered::new();
-    let (mut open, mut width) = (true, GIVING_WAY);
+    let (mut open, mut through, mut width) = (true, false, GIVING_WAY);
+    let mut looked: Option<Instant> = None;
     loop {
-        if open && waiting.is_empty() {
-            if started.elapsed() >= RUN || analyzing(pool).await? {
-                open = false;
-            } else if first.is_empty() {
-                let query = missing!(
-                    "(SELECT * FROM sonic_analysis WHERE file_id>$3) s",
-                    "s.file_id LIMIT $4"
-                );
-                waiting = sqlx::query_as(query)
-                    .bind(edges::VERSION)
-                    .bind(finder.then_some(beats::VERSION))
-                    .bind(after)
-                    .bind(BATCH)
-                    .fetch_all(pool)
-                    .await?
-                    .into();
-                match waiting.back() {
-                    Some((last, _)) => after = *last,
-                    None => {
-                        THROUGH.store(true, Ordering::Relaxed);
-                        open = false;
-                    }
-                }
-            } else {
-                waiting = first.drain(..first.len().min(BATCH as usize)).collect();
-            }
+        if open && looked.is_none_or(|at| at.elapsed() >= LOOK) {
+            looked = Some(Instant::now());
+            open = !analyzing(pool).await? && !switched_on(pool).await?.is_empty();
             width = if crate::http::playing(pool, false).await? > 0 {
                 GIVING_WAY
             } else {
                 settings::load(pool).await?.sonic_tracks.max(GIVING_WAY)
             };
         }
+        if open && waiting.is_empty() {
+            *from = line.after;
+            match line.next(pool, &steps).await? {
+                Some(files) => waiting = files.into(),
+                None => (open, through) = (false, true),
+            }
+        }
         // The next song begins when one is through, and not when all of them are.
-        while running.len() < width
-            && let Some((file, stamp)) = waiting.pop_front()
+        while open
+            && running.len() < width
+            && let Some(song) = waiting.pop_front()
         {
-            running.push(async move {
-                match measure(pool, file, &stamp).await {
-                    Ok(saved) => saved,
-                    Err(error) => {
-                        tracing::debug!(%file, error=%format!("{error:#}"), "could not read the ends of a song");
-                        false
-                    }
-                }
-            });
+            // Storage that is away would fail for every song.
+            if away.get(&song.library).is_none_or(|songs| *songs < AWAY) {
+                let library = song.library;
+                running
+                    .push(async move { (library, measured(pool, song.file, &song.stamp).await) });
+            }
         }
         match running.next().await {
-            Some(saved) => done += i64::from(saved),
+            Some((library, Some(saved))) => {
+                away.remove(&library);
+                done += i64::from(saved);
+            }
+            Some((library, None)) => *away.entry(library).or_default() += 1,
             None if open => {}
             None => break,
         }
     }
     if done > 0 {
         let seconds = started.elapsed().as_secs();
-        tracing::info!(
-            songs = done,
-            seconds,
-            beats = finder,
-            "measured how songs begin and end"
-        );
+        tracing::info!(songs = done, seconds, "measured how songs begin and end");
     }
-    Ok(done)
+    if through {
+        THROUGH.store(away.is_empty(), Ordering::Relaxed);
+    }
+    Ok(through)
+}
+
+/// Whether a song was saved. None when its storage is away. A failure of the
+/// song itself is noted, and it gets its next try later.
+async fn measured(pool: &PgPool, file: Uuid, stamp: &str) -> Option<bool> {
+    let error = match measure(pool, file, stamp).await {
+        Ok(saved) => return Some(saved),
+        Err(error) => error,
+    };
+    tracing::debug!(%file, error=%format!("{error:#}"), "could not read the ends of a song");
+    if volume::unreachable(&error) {
+        return None;
+    }
+    let steps = measurable().await;
+    if let Err(error) = steps::failed(pool, file, stamp, &steps, &error).await {
+        tracing::warn!(%error, "could not note a song that failed");
+    }
+    Some(false)
 }
 
 /// The analysis reads whole songs and comes first. Who pauses it wants no
@@ -210,7 +281,7 @@ pub(crate) struct Progress {
 enum State {
     /// Songs without beats are looked at now.
     Running,
-    /// The analysis of songs goes first, or the next hourly run begins soon.
+    /// The analysis of songs goes first.
     Waiting,
     /// Music analysis is paused.
     Paused,
@@ -222,44 +293,32 @@ enum State {
 
 /// The counts may be a minute old.
 pub(crate) async fn progress(pool: &PgPool, installed: bool) -> Result<Progress> {
-    let counts = super::tallies(pool).await?;
-    let sum = |of: fn(&super::Tally) -> i64| counts.iter().map(of).sum::<i64>();
-    let (tracks, measured) = (sum(|one| one.long), sum(|one| one.measured));
-    let steady = sum(|one| one.steady);
-    // Less than five minutes say little about an hour.
-    let per_hour: Option<i64> = sqlx::query_scalar(
-        "SELECT CASE WHEN count(*)>0 THEN (count(*)*3600
-             /greatest(300,extract(epoch FROM now()-min(measured_at))))::bigint END
-         FROM song_beats WHERE measured_at>now()-interval '1 hour'",
-    )
-    .fetch_one(pool)
-    .await?;
-    let (enabled, paused, running): (bool, bool, bool) = sqlx::query_as(
+    let count = steps::counts::sum(&steps::counts::all(pool).await?, &BEATS);
+    let (enabled, paused, working): (bool, bool, bool) = sqlx::query_as(
         "SELECT EXISTS(SELECT FROM config
                  WHERE account_id IS NULL AND key='edges_enabled' AND value='true'),
              EXISTS(SELECT FROM river_queue WHERE name='sonic' AND paused_at IS NOT NULL),
-             EXISTS(SELECT FROM river_job
-                 WHERE kind='maintenance' AND state='running' AND args->>'name'=$1)",
+             EXISTS(SELECT FROM file_steps WHERE done_at>now()-interval '2 minutes' AND step=$1)",
     )
-    .bind(TASK)
+    .bind(BEATS.name)
     .fetch_one(pool)
     .await?;
     let state = if !enabled || !installed {
         State::Off
     } else if paused {
         State::Paused
-    } else if measured >= tracks || THROUGH.load(Ordering::Relaxed) {
+    } else if count.missing + count.old + count.unknown == 0 || THROUGH.load(Ordering::Relaxed) {
         State::Done
-    } else if running && !analyzing(pool).await? {
+    } else if working {
         State::Running
     } else {
         State::Waiting
     };
     Ok(Progress {
-        tracks,
-        measured,
-        steady,
-        per_hour,
+        tracks: count.able(),
+        measured: count.measured(),
+        steady: count.done,
+        per_hour: steps::counts::pace(pool, &BEATS).await?,
         state,
     })
 }
@@ -339,10 +398,9 @@ pub(crate) fn soon(pool: &PgPool, file: Uuid, stamp: &str) {
     let (pool, stamp) = (pool.clone(), stamp.to_owned());
     tokio::spawn(background::job(async move {
         let _slot = SLOTS.acquire().await;
-        if !lacking(&pool, file).await.unwrap_or(false) {
-            // Nothing is missing.
-        } else if let Err(error) = measure(&pool, file, &stamp).await {
-            tracing::debug!(%file, error=%format!("{error:#}"), "could not read the ends of a song");
+        let lacks = steps::due(&pool, &[file], &measurable().await).await;
+        if lacks.is_ok_and(|found| !found.is_empty()) {
+            measured(&pool, file, &stamp).await;
         }
         NOW.lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -350,25 +408,8 @@ pub(crate) fn soon(pool: &PgPool, file: Uuid, stamp: &str) {
     }));
 }
 
-/// Whether edges or beats are still to be found. A song without beats has a row
-/// that says so.
-async fn lacking(pool: &PgPool, file: Uuid) -> sqlx::Result<bool> {
-    let finder = models::beats().await.is_some();
-    sqlx::query_scalar(
-        "SELECT NOT EXISTS (SELECT FROM song_edges WHERE file_id=$1 AND version=$2)
-             OR $3::smallint IS NOT NULL
-                AND NOT EXISTS (SELECT FROM song_beats WHERE file_id=$1 AND version=$3)",
-    )
-    .bind(file)
-    .bind(edges::VERSION)
-    .bind(finder.then_some(beats::VERSION))
-    .fetch_one(pool)
-    .await
-}
-
-/// Right behind the analysis of a song, from the file that it has open. While
-/// other songs wait for theirs, `run` does it later: the beats take longer. The
-/// analysis is saved and stays good when this fails.
+/// With the analysis of a song, from the file that it has open. The analysis is
+/// saved and stays good when this fails.
 pub(super) async fn behind(
     pool: &PgPool,
     id: Uuid,
@@ -376,37 +417,38 @@ pub(super) async fn behind(
     file: &File,
     input: &MediaInput,
 ) -> Result<()> {
-    let wanted: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
-        "SELECT f.duration_ms,f.container FROM library_files f
-         JOIN sonic_analysis s ON s.file_id=f.id AND s.loudness_blocks IS NOT NULL
-         WHERE f.id=$1 AND EXISTS (SELECT FROM config
-             WHERE account_id IS NULL AND key='edges_enabled' AND value='true')
-           AND NOT EXISTS (SELECT FROM river_job WHERE queue='sonic' AND state='available')",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    if let Some((length, container)) = wanted
-        && lacking(pool, id).await?
-    {
-        keep(pool, id, source, file, input, length, container.as_deref()).await?;
+    let steps = switched_on(pool).await?;
+    if steps::due(pool, &[id], &steps).await?.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let Some((length, container)) = about(pool, id, &source.stamp).await? else {
+        return Ok(());
+    };
+    let saved = keep(pool, id, source, file, input, length, container.as_deref()).await;
+    if let Err(error) = &saved {
+        steps::failed(pool, id, &source.stamp, &steps, error).await?;
+    }
+    saved.map(|_| ())
 }
 
-/// False when the file is no longer the one that was asked for, or its loudness
-/// is still to be measured, which gives the edges as well.
-async fn measure(pool: &PgPool, id: Uuid, stamp: &str) -> Result<bool> {
-    let row: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
-        "SELECT f.duration_ms,f.container FROM library_files f
-         JOIN sonic_analysis s ON s.file_id=f.id AND s.loudness_blocks IS NOT NULL
-         WHERE f.id=$1 AND f.content_stamp=$2",
+/// The length and the container of a file that is still the same.
+async fn about(
+    pool: &PgPool,
+    id: Uuid,
+    stamp: &str,
+) -> sqlx::Result<Option<(Option<i64>, Option<String>)>> {
+    sqlx::query_as(
+        "SELECT duration_ms,container FROM library_files WHERE id=$1 AND content_stamp=$2",
     )
     .bind(id)
     .bind(stamp)
     .fetch_optional(pool)
-    .await?;
-    let Some((length, container)) = row else {
+    .await
+}
+
+/// False when the file is no longer the one that was asked for.
+async fn measure(pool: &PgPool, id: Uuid, stamp: &str) -> Result<bool> {
+    let Some((length, container)) = about(pool, id, stamp).await? else {
         return Ok(false);
     };
     let source = {
@@ -461,9 +503,19 @@ async fn keep(
         return Ok(false);
     }
     found.edges.save(&mut tx, id).await?;
+    let mut ended = vec![(&EDGES, Ended::Done)];
     if let Some(beats) = beats {
         beats::save(&beats, &mut tx, id).await?;
+        let state = if beats.start.is_some() || beats.end.is_some() {
+            Ended::Done
+        } else if found.edges.length_ms < beats::SHORTEST_MS {
+            Ended::Unfit
+        } else {
+            Ended::Nothing
+        };
+        ended.push((&BEATS, state));
     }
+    steps::note(&mut tx, id, &ended).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -472,8 +524,8 @@ async fn keep(
 async fn count(
     dir: PathBuf,
     edges: &edges::Edges,
-    first: Sound,
-    last: Sound,
+    first: beats::Sound,
+    last: beats::Sound,
 ) -> Result<beats::Beats> {
     let Some(loud) = edges
         .loud()

@@ -1,7 +1,8 @@
 use super::{
     Mix, Profile, ProviderTiming, analyze, inference,
-    models::{CLAP_VERSION, VERSION},
+    models::VERSION,
     projection,
+    steps::{self, ANALYSIS, CLAP, FINGERPRINT, LEVELS, LOUDNESS, STYLES, State, lacks},
 };
 use crate::{
     keys::{Key, Scope},
@@ -196,6 +197,10 @@ async fn fill(
     retry_before: Option<i64>,
     folders: bool,
 ) -> Result<(i64, bool)> {
+    // Until the list is complete, nobody knows which songs lack something.
+    if !steps::ready(pool).await? {
+        return Ok((0, true));
+    }
     // Where the last search in whole folders ended. Their songs have IDs from
     // all over the library, so the jobs do not tell it.
     static NEXT: Mutex<BTreeMap<Uuid, Uuid>> = Mutex::new(BTreeMap::new());
@@ -225,13 +230,17 @@ async fn fill(
     // planner may read the jobs of every open song before it sorts them.
     const PAGE: i64 = WINDOW + 1;
     const CANDIDATES: &str = concat!(
-        "WITH eligible AS NOT MATERIALIZED (", eligible_files!("$5"), "),
+        "WITH eligible AS NOT MATERIALIZED (",
+        eligible_files!("$5"),
+        "),
          page AS MATERIALIZED (
-             SELECT f.file_id,f.content_stamp,p.file_id IS NULL AS unanalyzed FROM eligible f
-             LEFT JOIN sonic_analysis p ON p.file_id=f.file_id AND p.model_version=$2 AND p.file_id >= $5
-                 AND p.clap_version = $6 AND p.clap_embedding IS NOT NULL
-             WHERE f.library_id=$1
-               AND (p.file_id IS NULL OR ($3::bigint IS NOT NULL AND (p.loudness_lufs IS NULL OR p.true_peak_dbtp IS NULL)))
+             SELECT f.file_id,f.content_stamp,x.unanalyzed FROM eligible f
+             CROSS JOIN LATERAL (SELECT ",
+        lacks!("f.file_id", "f.content_stamp", "$6", "$7", at once),
+        " AS unanalyzed) x
+             WHERE f.library_id=$1 AND (x.unanalyzed OR ($3::bigint IS NOT NULL AND ",
+        lacks!("f.file_id", "f.content_stamp", "$8", "$9", at once),
+        "))
              ORDER BY f.file_id LIMIT $4
          )
          SELECT f.file_id,f.content_stamp,
@@ -256,6 +265,8 @@ async fn fill(
         last.and_then(|key| Uuid::parse_str(&key).ok())
     }
     .unwrap_or_default();
+    let (names, versions) = steps::wanted(&ANALYSIS);
+    let (loudness, measured) = steps::wanted(&[&LOUDNESS]);
     let mut from_start = lower.is_nil();
     let mut files = Vec::new();
     while files.len() as i64 <= room {
@@ -265,7 +276,10 @@ async fn fill(
             .bind(retry_before)
             .bind(PAGE)
             .bind(lower)
-            .bind(CLAP_VERSION)
+            .bind(&names)
+            .bind(&versions)
+            .bind(&loudness)
+            .bind(&measured)
             .fetch_all(&mut **tx)
             .await?;
         let next = page
@@ -362,10 +376,9 @@ async fn neighbours(
         eligible_files!(),
         // Song by song: a join reads every song of the server for a few.
         ") f WHERE f.file_id=w.id OFFSET 0) f
-             WHERE f.library_id=$1 AND (w.id=ANY($4) OR NOT EXISTS (
-                 SELECT FROM sonic_analysis p WHERE p.file_id=w.id AND p.model_version=$2
-                   AND p.clap_version=$3 AND p.clap_embedding IS NOT NULL
-             ) AND NOT EXISTS (
+             WHERE f.library_id=$1 AND (w.id=ANY($4) OR ",
+        lacks!("w.id", "f.content_stamp", "$3", "$7", at once),
+        " AND NOT EXISTS (
                  SELECT FROM river_job WHERE queue='sonic' AND kind='sonic_analysis'
                    AND args->>'id'=$1::uuid::text AND args->>'version'=$2
                    AND args#>>'{target,scope}'='file'
@@ -375,13 +388,15 @@ async fn neighbours(
          )
          SELECT file_id,content_stamp,n FROM open WHERE place-track<$5 ORDER BY place LIMIT $6"
     );
+    let (names, versions) = steps::wanted(&ANALYSIS);
     Ok(sqlx::query_as(NEAR)
         .bind(id)
         .bind(VERSION)
-        .bind(CLAP_VERSION)
+        .bind(names)
         .bind(seeds)
         .bind(ENOUGH)
         .bind(MOST)
+        .bind(versions)
         .fetch_all(&mut **tx)
         .await?)
 }
@@ -408,10 +423,9 @@ async fn wanted(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Vec<(Uui
                  JOIN list_items i ON i.list_id=l.id WHERE l.type='loved'
              ) w JOIN entity_files m ON m.entity_id=w.entity_id GROUP BY 1
          ), open AS MATERIALIZED (
-             SELECT w.* FROM wanted w WHERE NOT EXISTS (
-                 SELECT FROM sonic_analysis p WHERE p.file_id=w.file_id AND p.model_version=$2
-                   AND p.clap_version=$3 AND p.clap_embedding IS NOT NULL)
-         ), eligible AS NOT MATERIALIZED (",
+             SELECT w.* FROM wanted w JOIN library_files x ON x.id=w.file_id WHERE ",
+        lacks!("x.id", "x.content_stamp", "$3", "$5", at once),
+        "), eligible AS NOT MATERIALIZED (",
         eligible_files!(),
         "), page AS MATERIALIZED (
              SELECT f.file_id,f.content_stamp,w.at FROM open w
@@ -428,11 +442,13 @@ async fn wanted(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Vec<(Uui
          )
          ORDER BY f.at DESC NULLS LAST,f.file_id"
     );
+    let (names, versions) = steps::wanted(&ANALYSIS);
     let files: Vec<(Uuid, String)> = sqlx::query_as(WANTED)
         .bind(id)
         .bind(VERSION)
-        .bind(CLAP_VERSION)
+        .bind(names)
         .bind(MOST)
+        .bind(versions)
         .fetch_all(&mut **tx)
         .await?;
     if files.is_empty() {
@@ -516,7 +532,7 @@ pub async fn request_models(pool: &PgPool, tx: &mut Transaction<'_, Postgres>) -
 pub async fn maintain(pool: &PgPool) -> Result<()> {
     // So that the first look at the page of Music analysis does not wait.
     tokio::time::sleep(Duration::from_secs(20)).await;
-    if let Err(error) = super::tallies(pool).await {
+    if let Err(error) = steps::counts::all(pool).await {
         tracing::warn!(%error, "could not count the analyzed songs");
     }
     let mut timer = tokio::time::interval(Duration::from_secs(10));
@@ -582,18 +598,17 @@ async fn store(
         errors.push(timing.error);
     }
     let bands = projection::bands(&profile.vector);
+    let printed = !profile.fingerprint.is_empty();
     sqlx::query(
         "INSERT INTO sonic_analysis (
-             file_id, model_version, fingerprint, tempo_bpm, musical_key, loudness_lufs,
+             file_id, fingerprint, tempo_bpm, musical_key, loudness_lufs,
              waveform_summary, embedding, tags, tag_scores, styles, style_scores,
              analyzed_ms, active_start_ms, active_end_ms, mono_lufs, mono_true_peak,
              true_peak_dbtp, elapsed_ms, provider_name, timing_providers, timing_verified,
-             timing_us, timing_cosine, timing_errors, projection_bands, clap_embedding,
-             clap_version
+             timing_us, timing_cosine, timing_errors, projection_bands, clap_embedding
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                   $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
+                   $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
          ON CONFLICT (file_id) DO UPDATE SET
-             model_version = excluded.model_version,
              fingerprint = coalesce(nullif(excluded.fingerprint, ''::bytea), sonic_analysis.fingerprint),
              tempo_bpm = excluded.tempo_bpm, musical_key = excluded.musical_key,
              loudness_lufs = coalesce(excluded.loudness_lufs, sonic_analysis.loudness_lufs),
@@ -608,11 +623,9 @@ async fn store(
              timing_providers = excluded.timing_providers, timing_verified = excluded.timing_verified,
              timing_us = excluded.timing_us, timing_cosine = excluded.timing_cosine,
              timing_errors = excluded.timing_errors, projection_bands = excluded.projection_bands,
-             clap_embedding = excluded.clap_embedding,
-             clap_version = excluded.clap_version",
+             clap_embedding = excluded.clap_embedding",
     )
     .bind(file_id)
-    .bind(VERSION)
     .bind(profile.fingerprint)
     .bind(data.bpm)
     .bind(data.key)
@@ -638,20 +651,24 @@ async fn store(
     .bind(errors)
     .bind(bands)
     .bind(profile.clap)
-    .bind(CLAP_VERSION)
     .execute(&mut **tx)
     .await?;
+    let mut ended = vec![
+        (&LEVELS, State::Done),
+        (&STYLES, State::Done),
+        (&CLAP, State::Done),
+    ];
+    if printed {
+        ended.push((&FINGERPRINT, State::Done));
+    }
+    steps::note(tx, file_id, &ended).await?;
+    steps::old_columns(tx, file_id, true).await?;
     Ok(())
 }
 
 async fn loudness(pool: &PgPool, file_id: Uuid, stamp: &str) -> Result<WorkOutcome> {
     super::basics::prepare(pool, file_id, stamp, super::basics::Task::Loudness).await?;
-    let done: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM sonic_analysis WHERE file_id=$1 AND analyzed_ms IS NOT NULL)",
-    )
-    .bind(file_id)
-    .fetch_one(pool)
-    .await?;
+    let done = steps::missing(pool, file_id, &[&LEVELS]).await?.is_empty();
     crate::http::notify_measured(pool, file_id, done).await?;
     Ok(WorkOutcome::Complete)
 }
@@ -665,14 +682,9 @@ async fn levels(
     priority: i16,
     at: Timestamp,
 ) -> Result<WorkOutcome> {
+    let known = steps::missing(pool, file_id, &[&LEVELS]).await?.is_empty();
     let source = {
         let mut conn = pool.acquire().await?;
-        let known: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM sonic_analysis WHERE file_id=$1 AND analyzed_ms IS NOT NULL)",
-        )
-        .bind(file_id)
-        .fetch_one(&mut *conn)
-        .await?;
         if known || !eligible(&mut conn, library_id, file_id, stamp).await? {
             None
         } else {
@@ -693,21 +705,17 @@ async fn levels(
                 .fetch_optional(&mut *tx)
                 .await?;
         if current.as_deref() == Some(stamp) {
-            // A row without a model keeps the version of the measurements, so
-            // that the whole analysis still finds the file.
             sqlx::query(
-                "INSERT INTO sonic_analysis AS s (file_id, model_version, tempo_bpm, musical_key,
+                "INSERT INTO sonic_analysis (file_id, tempo_bpm, musical_key,
                      waveform_summary, analyzed_ms, active_start_ms, active_end_ms, mono_lufs,
                      mono_true_peak)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (file_id) DO UPDATE SET
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (file_id) DO UPDATE SET
                      tempo_bpm=excluded.tempo_bpm, musical_key=excluded.musical_key,
                      waveform_summary=excluded.waveform_summary, analyzed_ms=excluded.analyzed_ms,
                      active_start_ms=excluded.active_start_ms, active_end_ms=excluded.active_end_ms,
-                     mono_lufs=excluded.mono_lufs, mono_true_peak=excluded.mono_true_peak
-                 WHERE s.analyzed_ms IS NULL",
+                     mono_lufs=excluded.mono_lufs, mono_true_peak=excluded.mono_true_peak",
             )
             .bind(file_id)
-            .bind(super::basics::VERSION)
             .bind(data.bpm)
             .bind(data.key)
             .bind(data.waveform)
@@ -718,6 +726,7 @@ async fn levels(
             .bind(data.mono_true_peak)
             .execute(&mut *tx)
             .await?;
+            steps::note(&mut tx, file_id, &[(&LEVELS, State::Done)]).await?;
         }
         tx.commit().await?;
     }
@@ -815,49 +824,39 @@ async fn process(
     stamp: &str,
 ) -> Result<WorkOutcome> {
     let started = Instant::now();
-    let (source, existing, metered, known) = {
+    let lacking = steps::missing(
+        pool,
+        file_id,
+        &[&LOUDNESS, &LEVELS, &FINGERPRINT, &STYLES, &CLAP],
+    )
+    .await?;
+    let lacks = |step: &steps::Step| lacking.iter().any(|one| one.is(step));
+    if !lacks(&LOUDNESS) && !lacks(&STYLES) && !lacks(&CLAP) {
+        return Ok(WorkOutcome::Complete);
+    }
+    let (source, analyzed_ms, known) = {
         let mut conn = pool.acquire().await?;
         if !eligible(&mut conn, library_id, file_id, stamp).await? {
             return Ok(WorkOutcome::Complete);
         }
-        let existing = sqlx::query_as::<_, (i64, bool, bool)>(
-            "SELECT coalesce(analyzed_ms, 0),
-                    clap_embedding IS NULL OR clap_version IS DISTINCT FROM $3,
-                    loudness_lufs IS NULL OR true_peak_dbtp IS NULL
-             FROM sonic_analysis WHERE file_id=$1 AND model_version=$2",
-        )
-        .bind(file_id)
-        .bind(VERSION)
-        .bind(CLAP_VERSION)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let metered: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM sonic_analysis WHERE file_id=$1
-                AND loudness_blocks IS NOT NULL AND loudness_lufs IS NOT NULL)",
-        )
-        .bind(file_id)
-        .fetch_one(&mut *conn)
-        .await?;
-        let known = sqlx::query_as::<_, (Value, bool)>(
-            "SELECT jsonb_build_object('analyzed_ms', analyzed_ms,
+        let known: Option<(i64, Value)> = sqlx::query_as(
+            "SELECT coalesce(analyzed_ms,0),
+                 jsonb_build_object('analyzed_ms', analyzed_ms,
                     'active_start_ms', active_start_ms, 'active_end_ms', active_end_ms,
                     'mono_lufs', mono_lufs, 'mono_true_peak', mono_true_peak,
-                    'waveform', waveform_summary, 'bpm', tempo_bpm, 'key', musical_key),
-                coalesce(octet_length(fingerprint) > 0, false)
-             FROM sonic_analysis WHERE file_id=$1 AND model_version=$2
-               AND analyzed_ms IS NOT NULL AND active_start_ms IS NOT NULL
-               AND active_end_ms IS NOT NULL AND mono_true_peak IS NOT NULL
-               AND cardinality(waveform_summary) > 0",
+                    'waveform', waveform_summary, 'bpm', tempo_bpm, 'key', musical_key)
+             FROM sonic_analysis WHERE file_id=$1",
         )
         .bind(file_id)
-        .bind(super::basics::VERSION)
         .fetch_optional(&mut *conn)
         .await?;
+        let (analyzed_ms, known) = known.unzip();
         (
             Source::load(&mut conn, file_id).await?,
-            existing,
-            metered,
-            known,
+            analyzed_ms.unwrap_or_default(),
+            known
+                .filter(|_| !lacks(&LEVELS))
+                .map(|known| (known, !lacks(&FINGERPRINT))),
         )
     };
     let Some(source) = source.filter(|source| source.stamp == stamp) else {
@@ -888,11 +887,11 @@ async fn process(
             "analysis parts"
         );
     }
-    // A legacy profile already has Discogs, fingerprint and timing data.
-    // Only decode the missing features. Do not refresh its analysis timestamp.
+    // Where the styles are there, only what is missing is decoded. The time of
+    // the analysis stays.
     let (mut profile, mut clap, mut mix) = (None, None, None);
-    if let Some((duration, missing_clap, missing_mix)) = existing {
-        if missing_clap {
+    if !lacks(&STYLES) {
+        if lacks(&CLAP) {
             let dir = if inference::audio_loaded() {
                 super::models::directory()?
             } else {
@@ -900,14 +899,14 @@ async fn process(
                     .await
                     .context("model_setup_failed")?
             };
-            clap = Some(super::semantic::audio(&file, &input, duration as u64, dir).await?);
+            clap = Some(super::semantic::audio(&file, &input, analyzed_ms as u64, dir).await?);
         }
-        if missing_mix {
+        if lacks(&LOUDNESS) {
             mix = super::mix::measure(&input, None, None, None).await;
             input.whole()?;
         }
     } else {
-        profile = Some(analyze(&file, &input, duration, metered, known).await?);
+        profile = Some(analyze(&file, &input, duration, !lacks(&LOUDNESS), known).await?);
     }
     let current = source
         .checked(pool, Purpose::Playback)
@@ -940,16 +939,13 @@ async fn process(
             .await?;
         }
         if let Some(vector) = clap {
-            sqlx::query(
-                "UPDATE sonic_analysis SET clap_embedding=$3, clap_version=$4
-                WHERE file_id=$1 AND model_version=$2",
-            )
-            .bind(file_id)
-            .bind(VERSION)
-            .bind(vector)
-            .bind(CLAP_VERSION)
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query("UPDATE sonic_analysis SET clap_embedding=$2 WHERE file_id=$1")
+                .bind(file_id)
+                .bind(vector)
+                .execute(&mut *tx)
+                .await?;
+            steps::note(&mut tx, file_id, &[(&CLAP, State::Done)]).await?;
+            steps::old_columns(&mut tx, file_id, false).await?;
         }
         if let Some(mix) = mix {
             super::basics::Measurement {
@@ -1080,6 +1076,11 @@ impl Worker<Analyze> for Analyzer {
             if explains(&self.0, *file_id, stamp, ANALYSIS, error).await? {
                 return Ok(WorkOutcome::Complete);
             }
+            let failed: &[&steps::Step] = match &job.args.target {
+                Target::Levels { .. } => &[&LEVELS],
+                _ => ANALYSIS,
+            };
+            steps::failed(&self.0, *file_id, stamp, failed, error).await?;
             result
         };
         let run = super::FILE.scope(
