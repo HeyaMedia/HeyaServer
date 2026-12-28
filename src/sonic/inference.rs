@@ -177,9 +177,41 @@ pub(super) fn session(
     Ok(builder.commit_from_file(path)?)
 }
 
-/// A small model that the processor runs fast enough, for other modules.
-pub(crate) fn on_processor(path: &Path) -> Result<Session> {
-    session(environment()?, path, None)
+/// A small model for other modules: on the processor, and on a graphics chip
+/// with its name if one is faster and gives the same numbers for a `sample`.
+pub(crate) fn small(
+    path: &Path,
+    sample: impl Fn(&mut Session) -> Result<Vec<f32>>,
+) -> Result<(Session, Option<(String, Session)>)> {
+    let env = environment()?;
+    let mut cpu = session(env, path, None)?;
+    let time = |session: &mut Session| -> Result<(Vec<f32>, Duration)> {
+        // The first run also prepares the device.
+        sample(session)?;
+        let mut best = Duration::MAX;
+        let mut numbers = Vec::new();
+        for _ in 0..3 {
+            let start = Instant::now();
+            numbers = sample(session)?;
+            best = best.min(start.elapsed());
+        }
+        Ok((numbers, best))
+    };
+    let (wanted, mut best) = time(&mut cpu)?;
+    let mut chip = None;
+    for (name, provider) in providers() {
+        let Ok(mut candidate) = session(env, path, Some(provider)) else {
+            continue;
+        };
+        let Ok((numbers, took)) = time(&mut candidate) else {
+            continue;
+        };
+        if numbers.len() == wanted.len() && cosine(&wanted, &numbers) >= 0.995 && took < best {
+            best = took;
+            chip = Some((name, candidate));
+        }
+    }
+    Ok((cpu, chip))
 }
 
 fn predict(session: &mut Session, input: &[f32]) -> Result<Output> {

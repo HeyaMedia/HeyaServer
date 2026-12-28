@@ -7,8 +7,14 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- **Who is on screen** shows a first, rough list soon after the start, from the seek-bar pictures. While you watch an episode, the server already looks at the next one.
+- With the right to edit, you can say who somebody on screen really is. It goes for the whole film or show, and stays when you replace a file.
 - Accounts can request films, series, seasons and albums that the libraries lack. An administrator connects HeyArr once and gives `may_request` to the accounts that may: see [Requests](docs/requests.md).
 - **Administration** warns when the last good backup is older than two days, and shows its date under **Storage**. Your backup script tells Heya about each good copy: see [Back up](docs/operations.md#back-up).
+
+### Changed
+
+- **Who is on screen** finds more people: a face from the side gets the name of the same person seen from the front. The work can run on the graphics chip.
 
 ## 0.1.31 (2026-12-28)
 

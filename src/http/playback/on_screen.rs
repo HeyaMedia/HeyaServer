@@ -1,28 +1,37 @@
-//! Which of the cast is on screen, for the title that somebody plays. Its key
-//! frames are read once, a little after the start and from the position of the
-//! player on, and the times are kept for as long as the file stays the same.
-//! Nothing is looked at ahead.
+//! Which of the cast is on screen, for the title that somebody plays. The
+//! pictures of the seek bar give a rough list first. Then the key frames are
+//! read once, from the position of the player on, and the times are kept for as
+//! long as the file stays the same. While an episode plays, the next one is
+//! looked at ahead.
 use std::{collections::HashMap, time::Duration};
 
-use aide::axum::{ApiRouter, routing::get_with};
+use aide::axum::{
+    ApiRouter,
+    routing::{get_with, put_with},
+};
 use anyhow::{Context, ensure};
 use axum::{
     Json,
     extract::{Path, Query, State},
+    http::StatusCode,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
-use super::{Identity, Problem, Profile, Session, plan, prepared, protected, render, tracks};
+use super::{
+    ApiError, Identity, Problem, Profile, Session, hidden, plan, prepared, protected, render,
+    tracks,
+};
 use crate::{
-    faces::{self, Models, Person, Seen},
+    faces::{self, Models, Person, Said, Seen},
     http::client::{self, PictureFormat},
     library::{
         inventory::{Source, facts},
         probe,
+        trickplay::Sheets,
         volume::{MediaInput, Purpose},
     },
 };
@@ -62,21 +71,40 @@ macro_rules! switched_on {
 }
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new().api_route(
-        "/v1/items/{id}/on-screen",
-        get_with(read, |op| {
-            protected(op)
-                .id("onScreen")
-                .tag("Playback")
-                .summary("Say when the cast of a film or an episode is on screen")
-                .description(
-                    "One answer for the whole file. Faces are compared with the photos of the \
+    ApiRouter::new()
+        .api_route(
+            "/v1/items/{id}/on-screen",
+            get_with(read, |op| {
+                protected(op)
+                    .id("onScreen")
+                    .tag("Playback")
+                    .summary("Say when the cast of a film or an episode is on screen")
+                    .description(
+                        "One answer for the whole file. Faces are compared with the photos of the \
                      title's own cast. Somebody who is not sure enough is left out.",
-                )
-                .response::<200, Json<OnScreen>>()
-                .response::<422, Json<Problem>>()
-        }),
-    )
+                    )
+                    .response::<200, Json<OnScreen>>()
+                    .response::<422, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/items/{id}/on-screen/name",
+            put_with(correct, |op| {
+                protected(op)
+                    .id("nameOnScreen")
+                    .tag("Playback")
+                    .summary("Say who somebody on screen really is")
+                    .description(
+                        "Needs the right to edit. It goes for that face in the whole film or show, \
+                     and stays when a file is replaced. The answer `409` with `not_ready` says \
+                     that the file is still being looked at.",
+                    )
+                    .response::<204, ()>()
+                    .response::<403, Json<Problem>>()
+                    .response::<409, Json<Problem>>()
+                    .response::<422, Json<Problem>>()
+            }),
+        )
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -123,6 +151,18 @@ struct Shown {
     /// The same as `[from, to]`, joined where the person is gone for up to 30
     /// seconds.
     scenes: Vec<[i64; 2]>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "OnScreenName")]
+struct Correction {
+    file_id: Uuid,
+    /// The person that the list names, and a time at which it does.
+    person_id: Uuid,
+    at_ms: i64,
+    /// Who it is: somebody of the cast. Null for nobody of the cast.
+    is: Option<Uuid>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -191,6 +231,171 @@ async fn read(
     }))
 }
 
+async fn correct(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+    Json(input): Json<Correction>,
+) -> super::Result<StatusCode> {
+    if !session.rights.permissions.may_edit_metadata {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "edit_not_allowed"));
+    }
+    if !crate::rights::may_edit(&pool, &session.rights, id).await? {
+        return Err(hidden());
+    }
+    let file = tracks::item::file(&pool, session.user, id, Some(input.file_id)).await?;
+    if let Some(person) = input.is {
+        let cast: bool = sqlx::query_scalar(concat!(
+            titles!(),
+            "SELECT EXISTS (SELECT FROM titles t JOIN credits c ON c.entity_id=t.id
+                 WHERE c.role='cast' AND c.person_id=$2)"
+        ))
+        .bind(file)
+        .bind(person)
+        .fetch_one(&pool)
+        .await?;
+        if !cast {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_in_the_cast",
+            ));
+        }
+    }
+    let face: Option<Vec<f32>> = sqlx::query_scalar(
+        "SELECT g.face FROM on_screen_files o JOIN on_screen_times s ON s.file_id=o.file_id
+         JOIN on_screen_groups g ON g.file_id=s.file_id AND g.face_group=s.face_group
+         WHERE o.file_id=$1 AND o.state='ready' AND s.person_id=$2 AND s.from_ms<=$3 AND s.to_ms>$3",
+    )
+    .bind(file)
+    .bind(input.person_id)
+    .bind(input.at_ms.clamp(0, i64::from(i32::MAX)) as i32)
+    .fetch_optional(&pool)
+    .await?;
+    let Some(face) = face.as_deref().and_then(faces::stored) else {
+        return Err(ApiError::new(StatusCode::CONFLICT, "not_ready"));
+    };
+    let mut tx = pool.begin().await?;
+    say(&mut tx, file, face, input.is).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Keep who a face is for the film or the show, and name the groups like it in
+/// all files that were looked at.
+async fn say(
+    conn: &mut PgConnection,
+    file: Uuid,
+    face: faces::Face,
+    person: Option<Uuid>,
+) -> sqlx::Result<()> {
+    let word = [Said { face, person }];
+    // A second word about the same face takes the place of the first.
+    let before: Vec<(Uuid, Vec<f32>)> = sqlx::query_as(concat!(
+        titles!(),
+        "SELECT n.id,n.face FROM titles t JOIN named_faces n ON n.entity_id=t.id
+         WHERE n.model=$2"
+    ))
+    .bind(file)
+    .bind(faces::VERSION)
+    .fetch_all(&mut *conn)
+    .await?;
+    let like = |stored: &[f32]| {
+        faces::stored(stored).is_some_and(|stored| faces::said(&stored, &word).is_some())
+    };
+    let old: Vec<Uuid> = before
+        .iter()
+        .filter(|(_, face)| like(face))
+        .map(|(id, _)| *id)
+        .collect();
+    sqlx::query("DELETE FROM named_faces WHERE id=ANY($1)")
+        .bind(old)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(concat!(
+        titles!(),
+        "INSERT INTO named_faces(entity_id,person_id,model,face)
+         SELECT e.id,$2,$3,$4 FROM titles t JOIN entities e ON e.id=t.id
+         WHERE e.kind IN ('movie','series') ORDER BY t.far DESC LIMIT 1"
+    ))
+    .bind(file)
+    .bind(person)
+    .bind(faces::VERSION)
+    .bind(face.as_slice())
+    .execute(&mut *conn)
+    .await?;
+    // What the wrong name taught must not teach on.
+    let taught: Vec<(Uuid, Vec<f32>)> = sqlx::query_as(concat!(
+        titles!(),
+        "SELECT k.id,k.face FROM titles t JOIN known_faces k ON k.series_id=t.id
+         WHERE k.person_id IS DISTINCT FROM $2"
+    ))
+    .bind(file)
+    .bind(person)
+    .fetch_all(&mut *conn)
+    .await?;
+    let wrong: Vec<Uuid> = taught
+        .iter()
+        .filter(|(_, face)| like(face))
+        .map(|(id, _)| *id)
+        .collect();
+    sqlx::query("DELETE FROM known_faces WHERE id=ANY($1)")
+        .bind(wrong)
+        .execute(&mut *conn)
+        .await?;
+
+    let groups: Vec<(Uuid, i32, Vec<f32>)> = sqlx::query_as(concat!(
+        titles!(),
+        ", files AS (
+             SELECT x.file_id FROM titles t JOIN entity_files x ON x.entity_id=t.id
+             UNION SELECT x.file_id FROM titles t JOIN entities s ON s.parent_id=t.id AND s.kind='season'
+                 JOIN entities e ON e.parent_id=s.id JOIN entity_files x ON x.entity_id=e.id
+         ) SELECT g.file_id,g.face_group,g.face FROM files JOIN on_screen_groups g USING (file_id)"
+    ))
+    .bind(file)
+    .fetch_all(&mut *conn)
+    .await?;
+    let (files, numbers): (Vec<Uuid>, Vec<i32>) = groups
+        .iter()
+        .filter(|(_, _, face)| like(face))
+        .map(|(file, number, _)| (*file, *number))
+        .unzip();
+    sqlx::query(
+        "WITH g AS (SELECT * FROM unnest($1::uuid[],$2::integer[]) g(file_id,face_group))
+         UPDATE on_screen_groups o SET person_id=$3 FROM g
+         WHERE o.file_id=g.file_id AND o.face_group=g.face_group",
+    )
+    .bind(&files)
+    .bind(&numbers)
+    .bind(person)
+    .execute(&mut *conn)
+    .await?;
+    // The word goes before a name that Heya gave somebody else at that moment.
+    sqlx::query(
+        "DELETE FROM on_screen_times s USING unnest($1::uuid[],$2::integer[]) g(file_id,face_group)
+         WHERE s.file_id=g.file_id AND (s.face_group=g.face_group
+             OR s.person_id=$3 AND EXISTS (SELECT FROM on_screen_faces f
+                 WHERE f.file_id=g.file_id AND f.face_group=g.face_group AND f.from_ms=s.from_ms))",
+    )
+    .bind(&files)
+    .bind(&numbers)
+    .bind(person)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO on_screen_times(file_id,person_id,from_ms,to_ms,x,face_group)
+         SELECT f.file_id,$3,f.from_ms,f.to_ms,f.x,f.face_group
+         FROM unnest($1::uuid[],$2::integer[]) g(file_id,face_group)
+         JOIN on_screen_faces f USING (file_id,face_group)
+         WHERE $3::uuid IS NOT NULL ON CONFLICT DO NOTHING",
+    )
+    .bind(&files)
+    .bind(&numbers)
+    .bind(person)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 fn people(rows: Vec<Row>) -> Vec<Shown> {
     let mut people: Vec<Shown> = Vec::new();
     for row in rows {
@@ -224,7 +429,8 @@ fn people(rows: Vec<Row>) -> Vec<Shown> {
 
 /// Whether the file that somebody started has yet to be looked at. Drawn
 /// titles are left out: the models know real faces only. A look that failed is
-/// tried again after some days, when the cast can have other photos.
+/// tried again after some days, when the cast can have other photos. Times
+/// without groups are from before there were any, so nobody could correct them.
 pub(crate) async fn wanted(pool: &PgPool, file: Uuid, stamp: &str) -> sqlx::Result<bool> {
     sqlx::query_scalar(concat!(
         titles!(),
@@ -235,7 +441,9 @@ pub(crate) async fn wanted(pool: &PgPool, file: Uuid, stamp: &str) -> sqlx::Resu
                AND",
         switched_on!(),
         "AND NOT EXISTS (SELECT FROM on_screen_files o WHERE o.file_id=f.id AND o.stamp=$2
-                   AND (o.state='ready' OR o.state='failed' AND o.at>now()-interval '3 days')))
+                   AND (o.state='ready' AND NOT EXISTS (SELECT FROM on_screen_times s
+                            WHERE s.file_id=o.file_id AND s.face_group IS NULL)
+                        OR o.state='failed' AND o.at>now()-interval '3 days')))
          AND EXISTS (SELECT FROM titles)
          AND NOT EXISTS (SELECT FROM titles t JOIN entities_details d ON d.entity_id=t.id
              WHERE d.key='genre' AND lower(d.value) IN ('animation','anime'))"
@@ -243,6 +451,36 @@ pub(crate) async fn wanted(pool: &PgPool, file: Uuid, stamp: &str) -> sqlx::Resu
     .bind(file)
     .bind(stamp)
     .fetch_one(pool)
+    .await
+}
+
+/// The file of the episode after this one, for while somebody watches this one.
+/// Specials stand by themselves. Of several files, the one most like this.
+pub(crate) async fn following(
+    pool: &PgPool,
+    file: Uuid,
+) -> sqlx::Result<Option<(Uuid, Uuid, String)>> {
+    sqlx::query_as(
+        "WITH here AS (
+             SELECT s.parent_id AS show,n.season_number AS season,t.episode_number AS number,
+                 f.size_bytes
+             FROM entity_files x JOIN library_files f ON f.id=x.file_id
+             JOIN entities e ON e.id=x.entity_id JOIN tv_episodes t ON t.id=e.id
+             JOIN entities s ON s.id=e.parent_id JOIN tv_seasons n ON n.id=s.id
+             WHERE x.file_id=$1 AND n.season_number>0 AND EXISTS (SELECT FROM playback_sessions p
+                 WHERE p.file_id=$1 AND p.expires_at>now())
+             ORDER BY season DESC,number DESC LIMIT 1
+         ) SELECT f.library_id,f.id,f.content_stamp
+         FROM here h JOIN entities s ON s.parent_id=h.show AND s.kind='season'
+         JOIN tv_seasons n ON n.id=s.id
+         JOIN entities e ON e.parent_id=s.id AND e.kind='episode' AND e.available
+         JOIN tv_episodes t ON t.id=e.id JOIN entity_files x ON x.entity_id=e.id
+         JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
+         WHERE (n.season_number,t.episode_number)>(h.season,h.number) AND f.id<>$1
+         ORDER BY n.season_number,t.episode_number,abs(f.size_bytes-h.size_bytes),f.id LIMIT 1",
+    )
+    .bind(file)
+    .fetch_optional(pool)
     .await
 }
 
@@ -255,10 +493,11 @@ struct Moment {
 /// Somebody in the picture, from one time to another.
 #[derive(Debug, PartialEq)]
 struct Span {
-    person: Uuid,
+    person: Option<Uuid>,
     from_ms: i64,
     to_ms: i64,
     x: i16,
+    group: usize,
 }
 
 /// Look at the file and keep who is on screen when. A cast without photos is
@@ -343,6 +582,7 @@ async fn run(pool: &PgPool, id: Uuid, stamp: &str) -> anyhow::Result<()> {
     if let Some(series) = series {
         recall(pool, series, &mut people).await?;
     }
+    let words = words(pool, id).await?;
 
     let file = source.checked(pool, Purpose::Scan).await?;
     let extension = file
@@ -362,12 +602,32 @@ async fn run(pool: &PgPool, id: Uuid, stamp: &str) -> anyhow::Result<()> {
     let stream = plan.video.context("no video").context(prepared::Unfit)?;
     let input = file.input().await?;
     begin(pool, id, stamp, "working").await?;
+    let video = prepared::Video::new(id, stamp, stream, plan.duration_ms);
+    let sheets = match Sheets::find(pool, id).await {
+        Ok(Some(sheets)) => Some(sheets),
+        // Without them the list only comes later.
+        _ => video.sheets().await,
+    };
+    if let Some(sheets) = sheets {
+        let found;
+        (models, found) = roughly(pool, models, &sheets).await?;
+        let (spans, _) = spans(&found, &people, &words);
+        keep(pool, id, stamp, &spans, Part::Rough).await?;
+        tracing::info!(
+            file_id=%id,
+            pictures = found.len(),
+            ms = started.elapsed().as_millis() as u64,
+            "a rough list of who is on screen"
+        );
+    }
 
     let parts = (plan.duration_ms as u64).div_ceil(PART_MS as u64).max(1) as usize;
     let mut done = vec![false; parts];
     let mut moments: Vec<Moment> = Vec::new();
+    let (mut reading, mut looking) = (Duration::ZERO, Duration::ZERO);
     while let Some(part) = next(&done, position(pool, id).await?) {
         let from_ms = part as i64 * PART_MS;
+        let begun = std::time::Instant::now();
         let folder = match frames(&input, stream, &plan.workload, from_ms).await {
             Ok(folder) => folder,
             Err(error) => {
@@ -381,17 +641,21 @@ async fn run(pool: &PgPool, id: Uuid, stamp: &str) -> anyhow::Result<()> {
                 });
             }
         };
+        reading += begun.elapsed();
+        let begun = std::time::Instant::now();
         let mut found;
         (models, found) = crate::background::compute(move || {
             let found = faces_in(&mut models, folder.path(), from_ms);
             found.map(|found| (models, found))
         })
         .await??;
-        keep(pool, id, stamp, &spans(&found, &people), false).await?;
+        looking += begun.elapsed();
+        let (spans, _) = spans(&found, &people, &words);
+        keep(pool, id, stamp, &spans, Part::From(from_ms)).await?;
         moments.append(&mut found);
         done[part] = true;
     }
-    drop(models);
+    faces::keep(models);
     let current = source.checked(pool, Purpose::Scan).await?;
     ensure!(current.target() == file.target(), "source changed");
 
@@ -412,17 +676,78 @@ async fn run(pool: &PgPool, id: Uuid, stamp: &str) -> anyhow::Result<()> {
     for (person, own) in people.iter_mut().zip(own) {
         person.known.extend(own);
     }
-    let spans = spans(&moments, &people);
-    keep(pool, id, stamp, &spans, true).await?;
+    let (moments, spans, groups) = crate::background::compute(move || {
+        let (spans, groups) = spans(&moments, &people, &words);
+        (moments, spans, groups)
+    })
+    .await?;
+    keep(pool, id, stamp, &spans, Part::All(&groups)).await?;
     tracing::info!(
         file_id=%id,
         pictures = moments.len(),
         faces = moments.iter().map(|moment| moment.seen.len()).sum::<usize>(),
-        named = spans.len(),
+        named = spans.iter().filter(|span| span.person.is_some()).count(),
+        groups = groups.len(),
+        reading_ms = reading.as_millis() as u64,
+        looking_ms = looking.as_millis() as u64,
         seconds = started.elapsed().as_secs(),
         "looked who is on screen"
     );
     Ok(())
+}
+
+/// The faces in the pictures of the seek bar.
+async fn roughly(
+    pool: &PgPool,
+    mut models: Models,
+    sheets: &Sheets,
+) -> anyhow::Result<(Models, Vec<Moment>)> {
+    let mut moments = Vec::new();
+    for number in 0..sheets.count() {
+        let pictures = match sheets.sheet(pool, number).await {
+            Ok(pictures) => pictures,
+            Err(error) => {
+                tracing::debug!("cannot read a sheet of seek-bar pictures: {error:#}");
+                break;
+            }
+        };
+        let mut found;
+        (models, found) = crate::background::compute(move || {
+            let found = pictures
+                .into_iter()
+                .map(|(at_ms, picture)| {
+                    let seen = models.read_from(&picture, faces::SMALLEST_ROUGH)?;
+                    Ok(Moment { at_ms, seen })
+                })
+                .collect::<anyhow::Result<Vec<_>>>();
+            found.map(|found| (models, found))
+        })
+        .await??;
+        moments.append(&mut found);
+    }
+    Ok((models, moments))
+}
+
+/// What people said about faces of this film or show.
+async fn words(pool: &PgPool, file: Uuid) -> sqlx::Result<Vec<Said>> {
+    let rows: Vec<(Option<Uuid>, Vec<f32>)> = sqlx::query_as(concat!(
+        titles!(),
+        "SELECT n.person_id,n.face FROM titles t JOIN named_faces n ON n.entity_id=t.id
+         WHERE n.model=$2 ORDER BY n.id"
+    ))
+    .bind(file)
+    .bind(faces::VERSION)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(person, face)| {
+            Some(Said {
+                face: faces::stored(&face)?,
+                person,
+            })
+        })
+        .collect())
 }
 
 /// The photos of the cast as faces. Somebody whose photo cannot be read or
@@ -543,10 +868,13 @@ fn faces_in(
     Ok(found)
 }
 
-/// Each picture stands for the time until the next one.
-fn spans(moments: &[Moment], people: &[Person]) -> Vec<Span> {
+/// Each picture stands for the time until the next one. Also gives the middle
+/// and the name of each group of faces.
+fn spans(moments: &[Moment], people: &[Person], words: &[Said]) -> (Vec<Span>, Vec<Group>) {
+    let pictures: Vec<&[Seen]> = moments.iter().map(|m| m.seen.as_slice()).collect();
+    let named = faces::name(&pictures, people, words);
     let mut spans = Vec::new();
-    for (at, moment) in moments.iter().enumerate() {
+    for (at, (moment, names)) in moments.iter().zip(named.faces).enumerate() {
         let end = moments
             .get(at + 1)
             .map_or(i64::MAX, |next| next.at_ms)
@@ -554,21 +882,29 @@ fn spans(moments: &[Moment], people: &[Person]) -> Vec<Span> {
         if end <= moment.at_ms {
             continue;
         }
-        for (name, seen) in faces::names(&moment.seen, people)
-            .into_iter()
-            .zip(&moment.seen)
-        {
-            if let Some(person) = name {
-                spans.push(Span {
-                    person: people[person].id,
-                    from_ms: moment.at_ms,
-                    to_ms: end,
-                    x: (seen.x * 1000.).round() as i16,
-                });
-            }
+        for ((person, group), seen) in names.into_iter().zip(&moment.seen) {
+            spans.push(Span {
+                person,
+                from_ms: moment.at_ms,
+                to_ms: end,
+                x: (seen.x * 1000.).round() as i16,
+                group,
+            });
         }
     }
-    spans
+    (spans, named.groups)
+}
+
+type Group = (faces::Face, Option<Uuid>);
+
+/// What a look has seen of the file.
+enum Part<'a> {
+    /// All of it, in the pictures of the seek bar.
+    Rough,
+    /// The key frames of the part from this time on.
+    From(i64),
+    /// All key frames.
+    All(&'a [Group]),
 }
 
 async fn begin(pool: &PgPool, file: Uuid, stamp: &str, state: &str) -> sqlx::Result<()> {
@@ -586,14 +922,19 @@ async fn begin(pool: &PgPool, file: Uuid, stamp: &str, state: &str) -> sqlx::Res
     tx.commit().await
 }
 
-/// Add what a part showed, or put the final times in the place of all parts.
+/// Put what a part showed in the place of what was known of it, and tell those
+/// who watch the file.
 async fn keep(
     pool: &PgPool,
     file: Uuid,
     stamp: &str,
     spans: &[Span],
-    last: bool,
+    part: Part<'_>,
 ) -> anyhow::Result<()> {
+    let (from, to) = match part {
+        Part::From(from) => (from, from + PART_MS),
+        _ => (0, i64::MAX),
+    };
     let mut tx = pool.begin().await?;
     let current = sqlx::query(
         "UPDATE on_screen_files o SET state=CASE WHEN $3 THEN 'ready' ELSE state END,at=now()
@@ -601,31 +942,66 @@ async fn keep(
     )
     .bind(file)
     .bind(stamp)
-    .bind(last)
+    .bind(matches!(part, Part::All(_)))
     .execute(&mut *tx)
     .await?;
     ensure!(current.rows_affected() == 1, "source changed");
-    if last {
-        sqlx::query("DELETE FROM on_screen_times WHERE file_id=$1")
+    sqlx::query("DELETE FROM on_screen_times WHERE file_id=$1 AND from_ms>=$2 AND from_ms<$3")
+        .bind(file)
+        .bind(from)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+    let last = if let Part::All(groups) = part {
+        // Somebody can have been joined with another record meanwhile.
+        for (number, (face, person)) in groups.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO on_screen_groups(file_id,face_group,person_id,face)
+                 VALUES ($1,$2,(SELECT id FROM people WHERE id=$3),$4)",
+            )
             .bind(file)
+            .bind(number as i32)
+            .bind(person)
+            .bind(face.as_slice())
             .execute(&mut *tx)
             .await?;
-    }
+        }
+        true
+    } else {
+        false
+    };
     let column = |value: fn(&Span) -> i64| spans.iter().map(value).collect::<Vec<_>>();
-    // Somebody can have been joined with another record meanwhile.
     sqlx::query(
-        "INSERT INTO on_screen_times(file_id,person_id,from_ms,to_ms,x)
-         SELECT $1,s.person,s.from_ms,s.to_ms,s.x
-         FROM unnest($2::uuid[],$3::bigint[],$4::bigint[],$5::bigint[]) s(person,from_ms,to_ms,x)
-         JOIN people p ON p.id=s.person ON CONFLICT DO NOTHING",
+        "WITH s AS MATERIALIZED (
+             SELECT * FROM unnest($2::uuid[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[])
+                 s(person,from_ms,to_ms,x,face_group)
+         ), faces AS (
+             INSERT INTO on_screen_faces(file_id,face_group,from_ms,to_ms,x)
+             SELECT $1,face_group,from_ms,to_ms,x FROM s WHERE $7 ON CONFLICT DO NOTHING
+         ) INSERT INTO on_screen_times(file_id,person_id,from_ms,to_ms,x,face_group)
+         SELECT $1,s.person,s.from_ms,s.to_ms,s.x,CASE WHEN $7 THEN s.face_group END
+         FROM s JOIN people p ON p.id=s.person ON CONFLICT DO NOTHING",
     )
     .bind(file)
     .bind(spans.iter().map(|span| span.person).collect::<Vec<_>>())
     .bind(column(|span| span.from_ms))
     .bind(column(|span| span.to_ms))
     .bind(column(|span| i64::from(span.x)))
+    .bind(column(|span| span.group as i64))
+    .bind(last)
     .execute(&mut *tx)
     .await?;
+    let watching: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT account_id,entity_id FROM playback_sessions
+         WHERE file_id=$1 AND expires_at>now()",
+    )
+    .bind(file)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (account, item) in watching {
+        let of = format!("/v1/items/{item}/on-screen");
+        crate::http::note_change(&mut tx, Some(account), &of).await?;
+    }
     tx.commit().await?;
     Ok(())
 }

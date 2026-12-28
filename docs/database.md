@@ -31,7 +31,7 @@ An entity points to its parent with `parent_id`: an episode to its season, and a
 | Music analysis | `sonic_analysis`, `song_edges`, `song_beats`, `file_tempo`, `music_mix_lists`, `music_mix_songs`, `music_blends`, `smart_rounds` |
 | Musicians and editions | `music_contributors`, `music_works`, `album_editions`, `music_credit_names`, `music_collections`, `artist_releases` |
 | Lyrics and subtitles | `song_lyrics`, `lyrics_translations`, `subtitle_downloads` |
-| People on screen | `on_screen_files`, `on_screen_times`, `known_faces` |
+| People on screen | `on_screen_files`, `on_screen_times`, `on_screen_groups`, `on_screen_faces`, `known_faces`, `named_faces` |
 | Prepared media | `video_made`, `trickplay_sets`, `saved_files`, `playback_plans` |
 | Rooms | `rooms`, `room_items`, `room_members`, `room_outputs`, `room_messages` |
 | Radio and podcasts | `radio_stations`, `radio_directory`, `podcast_feeds`, `podcast_episodes`, `podcast_state` |

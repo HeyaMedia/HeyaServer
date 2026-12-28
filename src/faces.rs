@@ -1,11 +1,17 @@
-//! Who is in a picture. Two small models run on the processor: YuNet finds
+//! Who is in a picture. Two small models run on the graphics chip where that is
+//! faster and nothing is converted, or else on the processor: YuNet finds
 //! faces and SFace turns each one into 128 numbers, which are close for two
 //! pictures of one person. A face is only ever compared with the cast of its
 //! own title. Anybody who is not sure enough stays without a name.
 //!
 //! Both models come from OpenCV Zoo: YuNet under the MIT license, SFace under
 //! Apache 2.0. The files of SFace do not say with which photos it was trained.
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use image::{RgbImage, imageops};
@@ -38,6 +44,8 @@ const FOUND: f32 = 0.8;
 const SAME: f32 = 0.3;
 /// Smaller faces say too little. In parts of the picture's width.
 const SMALLEST: f32 = 40. / 960.;
+/// The same in the small pictures of the seek bar.
+pub(crate) const SMALLEST_ROUGH: f32 = 32. / 320.;
 
 pub(crate) const WIDTH: usize = 128;
 /// One face as SFace sees it, with the length 1.
@@ -85,9 +93,61 @@ pub(crate) struct Seen {
     size: f32,
 }
 
+/// A model on the processor, and on a graphics chip that is faster.
+struct Net {
+    processor: Session,
+    chip: Option<(String, Session)>,
+}
+
+impl Net {
+    fn load(path: &Path, sample: impl Fn(&mut Session) -> Result<Vec<f32>>) -> Result<Self> {
+        let (processor, chip) = crate::sonic::small(path, sample)?;
+        Ok(Self { processor, chip })
+    }
+
+    fn device(&self) -> &str {
+        self.chip.as_ref().map_or("cpu", |(name, _)| name)
+    }
+
+    /// Conversions go first on the chip. One that fails is not asked again.
+    fn run<T>(&mut self, work: impl Fn(&mut Session) -> Result<T>) -> Result<T> {
+        if let Some((name, chip)) = &mut self.chip
+            && crate::accelerator::active_jobs() == 0
+        {
+            match work(chip) {
+                Ok(done) => return Ok(done),
+                Err(error) => {
+                    tracing::warn!(device = name, %error, "faces go on on the processor");
+                    self.chip = None;
+                }
+            }
+        }
+        work(&mut self.processor)
+    }
+}
+
 pub(crate) struct Models {
-    finder: Session,
-    reader: Session,
+    finder: Net,
+    reader: Net,
+}
+
+/// The models of the last look, for the next one.
+static KEPT: Mutex<Option<(Instant, Models)>> = Mutex::new(None);
+
+/// Give the models back after a look.
+pub(crate) fn keep(models: Models) {
+    *KEPT.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), models));
+}
+
+/// Let the models go when nobody has asked for a while.
+pub(crate) fn unload() {
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if kept
+        .as_ref()
+        .is_some_and(|(at, _)| at.elapsed() > Duration::from_secs(900))
+    {
+        *kept = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,20 +161,47 @@ struct Found {
 
 impl Models {
     pub(crate) fn load(dir: &Path) -> Result<Self> {
-        let open = |name| crate::sonic::on_processor(&dir.join(name));
-        Ok(Self {
-            finder: open(MODELS[0].0)?,
-            reader: open(MODELS[1].0)?,
-        })
+        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((_, models)) = kept {
+            return Ok(models);
+        }
+        // Something soft with edges, to compare a chip with the processor.
+        let sample = |side: u32| {
+            let picture = RgbImage::from_fn(side, side, |x, y| {
+                let near = x.abs_diff(side / 2) + y.abs_diff(side / 2) < side / 4;
+                image::Rgb([
+                    (x * 255 / side) as u8,
+                    (y * 255 / side) as u8,
+                    200 * u8::from(near),
+                ])
+            });
+            planes(&picture, side as usize, false)
+        };
+        let (large, small) = (sample(SIDE), sample(STRAIGHT));
+        let models = Self {
+            finder: Net::load(&dir.join(MODELS[0].0), |net| all(net, SIDE, &large))?,
+            reader: Net::load(&dir.join(MODELS[1].0), |net| all(net, STRAIGHT, &small))?,
+        };
+        tracing::info!(
+            finder = models.finder.device(),
+            reader = models.reader.device(),
+            "face models are ready"
+        );
+        Ok(models)
     }
 
     /// Every face of a picture that is large enough to compare.
     pub(crate) fn read(&mut self, picture: &RgbImage) -> Result<Vec<Seen>> {
+        self.read_from(picture, SMALLEST)
+    }
+
+    /// The same for faces from another size on, in parts of the picture's width.
+    pub(crate) fn read_from(&mut self, picture: &RgbImage, smallest: f32) -> Result<Vec<Seen>> {
         let (width, height) = (picture.width() as f32, picture.height() as f32);
         ensure!(width > 0. && height > 0., "empty picture");
         self.find(picture)?
             .into_iter()
-            .filter(|found| found.area[3] >= SMALLEST * width)
+            .filter(|found| found.area[3] >= smallest * width)
             .map(|found| {
                 let [left, _, wide, high] = found.area;
                 Ok(Seen {
@@ -145,74 +232,92 @@ impl Models {
             imageops::FilterType::Triangle,
         );
         let side = SIDE as usize;
-        // Blue, green, red, each a plane of its own. The rest stays black.
-        let mut input = vec![0_f32; 3 * side * side];
-        for (x, y, pixel) in small.enumerate_pixels() {
-            let at = y as usize * side + x as usize;
-            for plane in 0..3 {
-                input[plane * side * side + at] = f32::from(pixel[2 - plane]);
-            }
-        }
-        let tensor = TensorRef::from_array_view(([1, 3, side, side], input.as_slice()))?;
-        let out = self.finder.run(ort::inputs![tensor])?;
-        let mut found = Vec::new();
-        for stride in [8_usize, 16, 32] {
-            let read = |kind: &str, per: usize| -> Result<&[f32]> {
-                let values = out
-                    .get(format!("{kind}_{stride}"))
-                    .context("missing face output")?
-                    .try_extract_tensor::<f32>()?
-                    .1;
-                let cells = side / stride;
-                ensure!(values.len() == cells * cells * per, "invalid face output");
-                Ok(values)
-            };
-            let (class, object) = (read("cls", 1)?, read("obj", 1)?);
-            let (areas, marks) = (read("bbox", 4)?, read("kps", 10)?);
-            let step = stride as f32;
-            for at in 0..class.len() {
-                let score = (class[at].clamp(0., 1.) * object[at].clamp(0., 1.)).sqrt();
-                if score.is_nan() || score < FOUND {
-                    continue;
+        let input = planes(&small, side, true);
+        self.finder.run(|finder| {
+            let tensor = TensorRef::from_array_view(([1, 3, side, side], input.as_slice()))?;
+            let out = finder.run(ort::inputs![tensor])?;
+            let mut found = Vec::new();
+            for stride in [8_usize, 16, 32] {
+                let read = |kind: &str, per: usize| -> Result<&[f32]> {
+                    let values = out
+                        .get(format!("{kind}_{stride}"))
+                        .context("missing face output")?
+                        .try_extract_tensor::<f32>()?
+                        .1;
+                    let cells = side / stride;
+                    ensure!(values.len() == cells * cells * per, "invalid face output");
+                    Ok(values)
+                };
+                let (class, object) = (read("cls", 1)?, read("obj", 1)?);
+                let (areas, marks) = (read("bbox", 4)?, read("kps", 10)?);
+                let step = stride as f32;
+                for at in 0..class.len() {
+                    let score = (class[at].clamp(0., 1.) * object[at].clamp(0., 1.)).sqrt();
+                    if score.is_nan() || score < FOUND {
+                        continue;
+                    }
+                    let (column, row) =
+                        ((at % (side / stride)) as f32, (at / (side / stride)) as f32);
+                    let area = &areas[at * 4..][..4];
+                    let (wide, high) = (area[2].exp() * step, area[3].exp() * step);
+                    let points = &marks[at * 10..][..10];
+                    found.push(Found {
+                        area: [
+                            ((column + area[0]) * step - wide / 2.) / scale,
+                            ((row + area[1]) * step - high / 2.) / scale,
+                            wide / scale,
+                            high / scale,
+                        ],
+                        marks: std::array::from_fn(|n| {
+                            [
+                                (points[2 * n] + column) * step / scale,
+                                (points[2 * n + 1] + row) * step / scale,
+                            ]
+                        }),
+                        score,
+                    });
                 }
-                let (column, row) = ((at % (side / stride)) as f32, (at / (side / stride)) as f32);
-                let area = &areas[at * 4..][..4];
-                let (wide, high) = (area[2].exp() * step, area[3].exp() * step);
-                let points = &marks[at * 10..][..10];
-                found.push(Found {
-                    area: [
-                        ((column + area[0]) * step - wide / 2.) / scale,
-                        ((row + area[1]) * step - high / 2.) / scale,
-                        wide / scale,
-                        high / scale,
-                    ],
-                    marks: std::array::from_fn(|n| {
-                        [
-                            (points[2 * n] + column) * step / scale,
-                            (points[2 * n + 1] + row) * step / scale,
-                        ]
-                    }),
-                    score,
-                });
             }
-        }
-        Ok(apart(found))
+            Ok(apart(found))
+        })
     }
 
     fn describe(&mut self, face: &RgbImage) -> Result<Face> {
         let side = STRAIGHT as usize;
-        let mut input = vec![0_f32; 3 * side * side];
-        for (x, y, pixel) in face.enumerate_pixels() {
-            let at = y as usize * side + x as usize;
-            for plane in 0..3 {
-                input[plane * side * side + at] = f32::from(pixel[plane]);
-            }
-        }
-        let tensor = TensorRef::from_array_view(([1, 3, side, side], input.as_slice()))?;
-        let out = self.reader.run(ort::inputs![tensor])?;
-        let values = out[0].try_extract_tensor::<f32>()?.1;
-        unit(values).context("invalid face numbers")
+        let input = planes(face, side, false);
+        self.reader.run(|reader| {
+            let tensor = TensorRef::from_array_view(([1, 3, side, side], input.as_slice()))?;
+            let out = reader.run(ort::inputs![tensor])?;
+            let values = out[0].try_extract_tensor::<f32>()?.1;
+            unit(values).context("invalid face numbers")
+        })
     }
+}
+
+/// The colors of a picture, each a plane of its own, or blue first. What the
+/// picture does not fill stays black.
+fn planes(picture: &RgbImage, side: usize, blue_first: bool) -> Vec<f32> {
+    let mut input = vec![0_f32; 3 * side * side];
+    for (x, y, pixel) in picture.enumerate_pixels() {
+        let at = y as usize * side + x as usize;
+        for plane in 0..3 {
+            let color = if blue_first { 2 - plane } else { plane };
+            input[plane * side * side + at] = f32::from(pixel[color]);
+        }
+    }
+    input
+}
+
+/// Everything that a model says of a picture.
+fn all(net: &mut Session, side: u32, input: &[f32]) -> Result<Vec<f32>> {
+    let side = side as usize;
+    let tensor = TensorRef::from_array_view(([1, 3, side, side], input))?;
+    let out = net.run(ort::inputs![tensor])?;
+    let mut numbers = Vec::new();
+    for (_, value) in out.iter() {
+        numbers.extend_from_slice(value.try_extract_tensor::<f32>()?.1);
+    }
+    Ok(numbers)
 }
 
 /// The same numbers with the length 1.
@@ -374,7 +479,240 @@ fn matched(
     }
 }
 
-pub(crate) fn names(seen: &[Seen], people: &[Person]) -> Vec<Option<usize>> {
+/// Two faces this alike are the start of a group.
+const PAIR: f32 = 0.55;
+/// All faces of two groups must be this alike on average to become one.
+const WHOLE: f32 = 0.45;
+/// How many of its nearest faces each face is tried with.
+const NEAREST: usize = 8;
+/// A face that somebody named is found again from this likeness on.
+const AGAIN: f32 = 0.6;
+
+/// Faces of a title that are surely one person.
+#[derive(Clone)]
+pub(crate) struct Group {
+    sum: Face,
+    count: usize,
+    /// The pictures it is in. Nobody is twice in one.
+    pictures: HashSet<usize>,
+}
+
+impl Group {
+    /// The middle of its faces.
+    pub(crate) fn face(&self) -> Face {
+        unit(&self.sum).unwrap_or(self.sum)
+    }
+
+    fn joins(&self, other: &Self) -> bool {
+        let (few, many) = if self.pictures.len() < other.pictures.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        alike(&self.sum, &other.sum) >= WHOLE * (self.count * other.count) as f32
+            && few.pictures.is_disjoint(&many.pictures)
+    }
+
+    fn take(&mut self, other: Self) {
+        for (all, one) in self.sum.iter_mut().zip(other.sum) {
+            *all += one;
+        }
+        self.count += other.count;
+        self.pictures.extend(other.pictures);
+    }
+}
+
+/// Join the faces of all pictures into groups. Gives the group of each face of
+/// each picture, and the groups.
+pub(crate) fn groups(pictures: &[&[Seen]]) -> (Vec<Vec<usize>>, Vec<Group>) {
+    let faces: Vec<(usize, &Face)> = pictures
+        .iter()
+        .enumerate()
+        .flat_map(|(at, seen)| seen.iter().map(move |one| (at, &one.face)))
+        .collect();
+    let mut groups: Vec<Option<Group>> = faces
+        .iter()
+        .map(|(at, face)| {
+            Some(Group {
+                sum: **face,
+                count: 1,
+                pictures: HashSet::from([*at]),
+            })
+        })
+        .collect();
+    // Where a group went, and at the end of the way the group itself.
+    let mut into: Vec<usize> = (0..faces.len()).collect();
+    let mut pairs = Vec::new();
+    for (one, (picture, face)) in faces.iter().enumerate() {
+        let mut near: Vec<(f32, usize)> = faces
+            .iter()
+            .enumerate()
+            .filter(|(_, (other, _))| other != picture)
+            .map(|(other, (_, with))| (alike(face, with), other))
+            .filter(|(like, _)| *like >= PAIR)
+            .collect();
+        near.sort_by(|a, b| b.0.total_cmp(&a.0));
+        pairs.extend(
+            near.into_iter()
+                .take(NEAREST)
+                .map(|(like, other)| (like, one, other)),
+        );
+    }
+    join(pairs, &mut groups, &mut into);
+    // The nearest faces of a face are often those beside it in time, so one
+    // person can still be several groups.
+    let left: Vec<(usize, Face)> = groups
+        .iter()
+        .enumerate()
+        .filter_map(|(at, group)| Some((at, group.as_ref().filter(|g| g.count > 1)?.face())))
+        .collect();
+    let mut pairs = Vec::new();
+    for (at, (one, face)) in left.iter().enumerate() {
+        for (other, with) in &left[at + 1..] {
+            let like = alike(face, with);
+            if like >= PAIR {
+                pairs.push((like, *one, *other));
+            }
+        }
+    }
+    join(pairs, &mut groups, &mut into);
+
+    let mut numbers = vec![usize::MAX; faces.len()];
+    let mut kept = Vec::new();
+    for (at, group) in groups.into_iter().enumerate() {
+        if let Some(group) = group {
+            numbers[at] = kept.len();
+            kept.push(group);
+        }
+    }
+    let mut face = 0;
+    let of = pictures
+        .iter()
+        .map(|seen| {
+            seen.iter()
+                .map(|_| {
+                    face += 1;
+                    numbers[end(&mut into, face - 1)]
+                })
+                .collect()
+        })
+        .collect();
+    (of, kept)
+}
+
+fn end(into: &mut [usize], mut at: usize) -> usize {
+    while into[at] != at {
+        into[at] = into[into[at]];
+        at = into[at];
+    }
+    at
+}
+
+/// Join the surest pairs first.
+fn join(mut pairs: Vec<(f32, usize, usize)>, groups: &mut [Option<Group>], into: &mut [usize]) {
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, one, other) in pairs {
+        let (one, other) = (end(into, one), end(into, other));
+        if one == other {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (&groups[one], &groups[other])
+            && a.joins(b)
+            && let Some(gone) = groups[other].take()
+            && let Some(stays) = &mut groups[one]
+        {
+            stays.take(gone);
+            into[other] = one;
+        }
+    }
+}
+
+/// A face that a person gave a name, or said to be nobody of the cast.
+#[derive(Clone, Debug)]
+pub(crate) struct Said {
+    pub face: Face,
+    pub person: Option<Uuid>,
+}
+
+/// What a person said about the face of a group.
+pub(crate) fn said<'a>(face: &Face, said: &'a [Said]) -> Option<&'a Said> {
+    said.iter()
+        .map(|one| (alike(&one.face, face), one))
+        .filter(|(like, _)| *like >= AGAIN)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, one)| one)
+}
+
+/// The faces of a title with their names.
+pub(crate) struct Named {
+    /// The name and the group of each face of each picture.
+    pub faces: Vec<Vec<(Option<Uuid>, usize)>>,
+    /// The middle and the name of each group.
+    pub groups: Vec<(Face, Option<Uuid>)>,
+}
+
+/// Name whole groups, so that a turned head gets the name of the face it
+/// belongs to. A person's word counts more than a likeness. In a group that
+/// is like nobody, single faces can still be sure.
+pub(crate) fn name(pictures: &[&[Seen]], people: &[Person], words: &[Said]) -> Named {
+    let (of, groups) = groups(pictures);
+    /// How sure a name is. Someone's word is beyond any likeness.
+    const WORD: f32 = 2.;
+    let groups: Vec<(Face, Option<(Uuid, f32)>, bool)> = groups
+        .iter()
+        .map(|group| {
+            let face = group.face();
+            if let Some(said) = said(&face, words) {
+                return (face, said.person.map(|person| (person, WORD)), true);
+            }
+            let like = |_: usize, person: usize| people[person].like(&face);
+            let name = matched(1, people.len(), like, LIKE, AHEAD)[0];
+            let name = name.map(|person| (people[person].id, people[person].like(&face)));
+            (face, name, name.is_some())
+        })
+        .collect();
+    let faces = pictures
+        .iter()
+        .zip(of)
+        .map(|(seen, of)| {
+            let mut found: Vec<(Option<Uuid>, usize)> = of
+                .iter()
+                .map(|group| (groups[*group].1.map(|(person, _)| person), *group))
+                .collect();
+            // Two groups of one name in a picture: the surer one is them.
+            for one in 0..found.len() {
+                let sure = |at: usize| groups[of[at]].1.map_or(0., |(_, sure)| sure);
+                let beaten = found[one].0.is_some()
+                    && (0..found.len()).any(|other| {
+                        other != one
+                            && found[other].0 == found[one].0
+                            && (sure(other), one) > (sure(one), other)
+                    });
+                if beaten {
+                    found[one].0 = None;
+                }
+            }
+            for (at, person) in names(seen, people).into_iter().enumerate() {
+                let Some(person) = person.map(|person| people[person].id) else {
+                    continue;
+                };
+                if !groups[of[at]].2 && found.iter().all(|(name, _)| *name != Some(person)) {
+                    found[at].0 = Some(person);
+                }
+            }
+            found
+        })
+        .collect();
+    Named {
+        faces,
+        groups: groups
+            .into_iter()
+            .map(|(face, name, _)| (face, name.map(|(person, _)| person)))
+            .collect(),
+    }
+}
+
+fn names(seen: &[Seen], people: &[Person]) -> Vec<Option<usize>> {
     let like = |face: usize, person: usize| people[person].like(&seen[face].face);
     matched(seen.len(), people.len(), like, LIKE, AHEAD)
 }
@@ -457,6 +795,46 @@ mod tests {
         let mut known = Vec::new();
         assert!(learn(&mut known, sure[0].1));
         assert!(!learn(&mut known, sure[0].1));
+    }
+
+    #[test]
+    fn a_side_face_gets_the_name_of_its_group() {
+        let people = [person(0), person(1)];
+        let front = seen(&[(0, 0.8), (5, 0.6)]);
+        let half = seen(&[(0, 0.5), (5, 0.85)]);
+        // By itself it is like nobody.
+        let side = seen(&[(0, 0.2), (5, 0.95)]);
+        let stranger = seen(&[(9, 0.99)]);
+        let pictures = [
+            vec![front.clone(), stranger.clone()],
+            vec![half],
+            vec![side.clone(), stranger],
+        ];
+        let pictures: Vec<&[Seen]> = pictures.iter().map(Vec::as_slice).collect();
+        let first = Some(people[0].id);
+        let found = name(&pictures, &people, &[]);
+        assert_eq!(found.groups.len(), 2);
+        let names = |found: &Named| {
+            let names = found.faces.iter().map(|p| p.iter().map(|f| f.0).collect());
+            names.collect::<Vec<Vec<_>>>()
+        };
+        assert_eq!(
+            names(&found),
+            [vec![first, None], vec![first], vec![first, None]]
+        );
+        // A person's word goes for the whole group, also that it is nobody.
+        let second = Some(people[1].id);
+        for person in [second, None] {
+            let face = found.groups[found.faces[0][0].1].0;
+            let named = name(&pictures, &people, &[Said { face, person }]);
+            assert_eq!(
+                names(&named),
+                [vec![person, None], vec![person], vec![person, None]]
+            );
+        }
+        // Two faces in one picture are two people, however alike.
+        let twins = [front.clone(), front];
+        assert_eq!(groups(&[&twins]).1.len(), 2);
     }
 
     #[test]

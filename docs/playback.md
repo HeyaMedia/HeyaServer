@@ -357,10 +357,22 @@ An early end preserves the position and does not advance to the next part.
 - `seen` lists `[from, to, x]`: two times in milliseconds, and the middle of the face from 0 at the left edge to 1000. The times can be off by some seconds, because the server looks at key frames only.
 - `scenes` lists `[from, to]` and joins times when the person is gone for up to 30 seconds.
 
-The server looks at a file about 20 seconds after somebody first starts it, at low priority, and begins with the part being watched. It never looks ahead. The result stays until the file changes and is the same for everybody.
+The WebSocket event `changed` names this address each time the server found more, so a client does not have to ask again on a timer.
+
+The server starts a few seconds after somebody first plays a file, at low priority:
+
+1. It looks at the seek-bar pictures, if there are any. This gives a rough list soon, with large faces only.
+2. It reads the key frames, beginning with the part being watched, and replaces the rough list part by part.
+3. It joins the faces that are surely one person into groups. A group gets one name, so a face from the side gets the name too.
+
+While somebody watches an episode, the server also looks at the next one. The result stays until the file changes and is the same for everybody.
+The face models run on the graphics chip if that is faster and gives the same result. While a video is converted, they run on the processor.
 Faces are compared only with the photos of the title's own cast, on the server itself. Somebody who is not sure enough is left out, and so are people seen from behind.
 For a show, the server keeps up to 20 sure faces of each person, so that other episodes know them in other light. Only a match with the cast photo can add one. They never leave the server, and they are deleted with the show or the person.
 Animated titles and libraries of the kind `anime` are left out. The library setting `on_screen` turns it off. `state` is then `none` for every title, and what was found comes back with the setting.
+
+`PUT /v1/items/{id}/on-screen/name` corrects a wrong name. It needs the right to edit metadata. Send `file_id`, the wrong `person_id`, `at_ms` as a time when the list names that person, and `is` as the right person of the cast, or null for nobody of the cast. The correction goes for that face in the whole film or show, and stays when a file is replaced. While the file is still being looked at, the answer is `409` with `not_ready`.
+
 If the file cannot be read or no photo of the cast shows a face, the server tries again at a start three days later.
 
 ## Skip markers

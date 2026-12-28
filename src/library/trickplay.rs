@@ -320,6 +320,45 @@ impl Sheets {
         Ok(best.map(|(_, sheets)| sheets))
     }
 
+    /// How many sheets there are.
+    pub(crate) fn count(&self) -> usize {
+        self.files.len()
+    }
+
+    /// All pictures of one sheet with their times.
+    pub(crate) async fn sheet(
+        &self,
+        pool: &PgPool,
+        number: usize,
+    ) -> Result<Vec<(i64, image::RgbImage)>> {
+        let first = self.files.first().context("no sheet")?;
+        let (path, stamp) = self.files.get(number).context("no such sheet")?;
+        let data = read(pool, self.path_id, path, stamp).await?;
+        let full = if number > 0 && number + 1 == self.files.len() {
+            Some(read(pool, self.path_id, &first.0, &first.1).await?)
+        } else {
+            None
+        };
+        let (grid, every) = (self.grid, i64::from(self.interval_ms));
+        let before = number as u32 * grid.places();
+        let last = self.pictures.saturating_sub(before).min(grid.places());
+        crate::background::compute(move || {
+            let height = tile_height(full.as_deref().unwrap_or(&data), grid)?;
+            let sheet = decode(&data)?.into_rgb8();
+            let width = sheet.width() / grid.columns;
+            Ok((0..last)
+                .map(|place| (place, place / grid.columns * height))
+                .take_while(|(_, top)| top + height <= sheet.height())
+                .map(|(place, top)| {
+                    let left = place % grid.columns * width;
+                    let picture = image::imageops::crop_imm(&sheet, left, top, width, height);
+                    (i64::from(before + place) * every, picture.to_image())
+                })
+                .collect())
+        })
+        .await?
+    }
+
     /// The picture of one moment as a JPEG.
     pub(crate) async fn picture(&self, pool: &PgPool, at_ms: u64) -> Result<Vec<u8>> {
         let number = (at_ms / u64::from(self.interval_ms)).min(u64::from(self.pictures) - 1) as u32;

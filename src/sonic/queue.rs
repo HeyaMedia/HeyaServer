@@ -523,6 +523,7 @@ pub async fn maintain(pool: &PgPool) -> Result<()> {
     loop {
         timer.tick().await;
         inference::unload();
+        crate::faces::unload();
     }
 }
 

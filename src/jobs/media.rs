@@ -163,6 +163,8 @@ impl Task {
         }
         if self == Self::OnScreen {
             http::on_screen::look(pool, id, stamp).await?;
+            // Only while somebody watches, so this never runs through a show.
+            look_ahead(pool, id).await?;
             return Ok(1);
         }
         let video = matches!(self, Self::Keyframes | Self::Trickplay);
@@ -217,7 +219,7 @@ impl Task {
         // Let the start of the title go first.
         let opts = if self == Self::OnScreen {
             opts.with_scheduled_at(
-                Timestamp::now() + riverqueue::jiff::SignedDuration::from_secs(20),
+                Timestamp::now() + riverqueue::jiff::SignedDuration::from_secs(8),
             )
         } else {
             opts
@@ -329,6 +331,24 @@ pub(crate) async fn queue_fingerprints(
     Ok(())
 }
 
+/// Look who is on screen in the episode after one that somebody watches.
+async fn look_ahead(pool: &PgPool, watched: Uuid) -> Result<()> {
+    let Some((library_id, item_id, stamp)) = http::on_screen::following(pool, watched).await?
+    else {
+        return Ok(());
+    };
+    if http::on_screen::wanted(pool, item_id, &stamp).await? {
+        let client = Client::builder(pool.clone()).build()?;
+        let target = Target {
+            library_id,
+            item_id,
+            stamp,
+        };
+        Task::OnScreen.enqueue(&client, target).await?;
+    }
+    Ok(())
+}
+
 /// A played file gets both indexes, whatever is prepared ahead. Hand the work
 /// to River after the ticket commits without delaying the response.
 pub(crate) fn played(pool: &PgPool, id: Uuid, stamp: &str) {
@@ -361,6 +381,8 @@ pub(crate) fn played(pool: &PgPool, id: Uuid, stamp: &str) {
                 let client = Client::builder(pool.clone()).build()?;
                 if http::on_screen::wanted(&pool, id, &target.stamp).await? {
                     Task::OnScreen.enqueue(&client, target.clone()).await?;
+                } else {
+                    look_ahead(&pool, id).await?;
                 }
                 let first = Task::Trickplay.enqueue(&client, target.clone()).await?;
                 let second = Task::Keyframes.enqueue(&client, target).await?;

@@ -6,7 +6,7 @@ pub(crate) mod edges;
 pub(crate) mod ends;
 pub(crate) mod index;
 mod inference;
-pub(crate) use inference::on_processor;
+pub(crate) use inference::small;
 mod mix;
 pub(crate) use mix::Mix;
 mod models;
