@@ -1,4 +1,4 @@
 # The HeyaMedia/HeyaClient commit whose browser client the images carry.
 # Use a full commit SHA or a release tag. The release workflow reads the first
 # line that is not a comment.
-cd1f5e8de29d99003a902c60215243da7fcbf6ae
+e9f0d6f0038edff1af9496490285a84f4310de9e

@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.34 (2026-12-28)
+
 ### Added
 
 - Podcast episodes have their **chapters**: `GET /v1/podcasts/{id}/episodes/{episode_id}/chapters`.
