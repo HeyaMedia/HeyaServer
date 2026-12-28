@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.28 (2026-12-28)
+
 ### Changed
 
 - The browser client has its own layout on a phone, with a menu from the left, a full-screen player and sheets from below. Add it to the home screen, and it opens like an app.
