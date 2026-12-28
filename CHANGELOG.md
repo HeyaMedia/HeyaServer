@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.40 (2026-12-28)
+
 ### Added
 
 - Open the book behind a film or series by its Open Library work ID. See adjacent titles when the franchise gives their positions.
