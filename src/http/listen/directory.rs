@@ -135,27 +135,6 @@ pub(super) enum PodcastCategory {
 }
 
 impl PodcastCategory {
-    pub(super) const ALL: [Self; 18] = [
-        Self::Arts,
-        Self::Business,
-        Self::Comedy,
-        Self::Education,
-        Self::Fiction,
-        Self::Health,
-        Self::History,
-        Self::Kids,
-        Self::Leisure,
-        Self::Music,
-        Self::News,
-        Self::Religion,
-        Self::Science,
-        Self::Society,
-        Self::Sports,
-        Self::Technology,
-        Self::TrueCrime,
-        Self::TvAndFilm,
-    ];
-
     /// As feeds write it.
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -202,32 +181,6 @@ impl PodcastCategory {
             Self::TvAndFilm => 1309,
         }
     }
-}
-
-#[derive(Serialize, JsonSchema)]
-#[schemars(rename = "PodcastCategoryCount")]
-pub(super) struct Category {
-    id: PodcastCategory,
-    name: &'static str,
-    /// The account's shows in it.
-    podcasts: i64,
-}
-
-pub(super) async fn categories(
-    session: Session,
-    State(pool): State<PgPool>,
-) -> Result<Json<Vec<Category>>> {
-    let own = store::categories(&pool, session.user).await?;
-    Ok(Json(
-        PodcastCategory::ALL
-            .into_iter()
-            .map(|id| Category {
-                id,
-                name: id.name(),
-                podcasts: own.get(id.name()).copied().unwrap_or_default(),
-            })
-            .collect(),
-    ))
 }
 
 #[derive(Deserialize, JsonSchema)]

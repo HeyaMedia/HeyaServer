@@ -564,10 +564,6 @@ async fn browse(alice: &Api<'_>, bob: &Api<'_>, show: Uuid, newest: Uuid, oldest
     assert!(first["last_checked"].is_string());
     let none = alice.get("/v1/podcasts?category=comedy").await;
     assert_eq!(none["items"], json!([]));
-    let categories = alice.get("/v1/podcasts/categories").await;
-    let news = categories.as_array().unwrap().iter();
-    let news: Vec<_> = news.filter(|c| c["podcasts"] == 1).collect();
-    assert_eq!(news, [&json!({"id":"news","name":"News","podcasts":1})]);
 
     let route = format!("/v1/podcasts/{show}/episodes");
     let ids = |page: &Value| -> Vec<Value> {

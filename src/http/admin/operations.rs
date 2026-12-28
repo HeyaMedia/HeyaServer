@@ -58,22 +58,6 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
-            "/v1/admin/jobs/waiting/{kind}",
-            get_with(waiting, |op| {
-                let op = admin(op, "adminWaitingJobs")
-                    .summary("Count the waiting jobs of one kind and say what clearing them loses")
-                    .response::<200, Json<Waiting>>();
-                errors::<404>(op, &["not_found"])
-            })
-            .delete_with(clear_waiting, |op| {
-                let op = admin(op, "adminClearWaitingJobs")
-                    .summary("Remove the waiting jobs of one kind, never running ones")
-                    .response::<200, Json<Removed>>();
-                let op = errors::<404>(op, &["not_found"]);
-                errors::<409>(op, &["not_clearable"])
-            }),
-        )
-        .api_route(
             "/v1/admin/jobs/retries",
             post_with(retry_failed, |op| {
                 admin(op, "adminRetryFailedJobs")
@@ -336,107 +320,6 @@ async fn remove_finished(
     .await?;
     let removed = ids.len() as u64;
     audit(&mut tx, &actor, "job.finished_removed", removed).await?;
-    tx.commit().await?;
-    Ok(Json(Removed { removed }))
-}
-
-#[derive(Clone, Copy, PartialEq, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum Comeback {
-    /// The server queues the work again within minutes.
-    ByItself,
-    /// The next scheduled or requested run does it.
-    NextRun,
-    /// Automatic jobs come back. Jobs that a person asked for do not.
-    Partly,
-    Lost,
-    /// Clearing is refused: something would stay half done for good.
-    Refused,
-}
-
-/// What becomes of a kind's work when its waiting jobs are removed.
-fn comeback(kind: &str) -> Option<Comeback> {
-    Some(match kind {
-        // Found again from what the database still lacks.
-        "track_loudness"
-        | "track_fingerprint"
-        | "video_keyframes"
-        | "video_trickplay"
-        | "library_process"
-        | "library_identify"
-        | "listenbrainz_scrobble"
-        | "lastfm_scrobble" => Comeback::ByItself,
-        "library_scan" | "sonic_analysis" | "maintenance" => Comeback::NextRun,
-        "detect_markers" => Comeback::Partly,
-        // Artwork is still fetched when somebody first looks at it.
-        "artwork_warm" | "library_probe" | "reindex" | "probe" | "on_screen" => Comeback::Lost,
-        // Nothing else finishes the removal of a library.
-        "library_purge" => Comeback::Refused,
-        _ => return None,
-    })
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct JobKind {
-    kind: String,
-}
-
-#[derive(Serialize, JsonSchema)]
-#[schemars(rename = "WaitingJobs")]
-struct Waiting {
-    /// Jobs that have not started, or wait for another attempt.
-    waiting: i64,
-    comeback: Comeback,
-}
-
-async fn waiting(
-    _: Admin,
-    State(pool): State<PgPool>,
-    Path(JobKind { kind }): Path<JobKind>,
-) -> Result<Json<Waiting>> {
-    let comeback = comeback(&kind).ok_or_else(hidden)?;
-    let waiting = sqlx::query_scalar(
-        "SELECT count(*) FROM river_job WHERE kind=$1
-           AND state IN ('available','scheduled','retryable','pending')",
-    )
-    .bind(&kind)
-    .fetch_one(&pool)
-    .await?;
-    Ok(Json(Waiting { waiting, comeback }))
-}
-
-async fn clear_waiting(
-    actor: Admin,
-    State(pool): State<PgPool>,
-    Path(JobKind { kind }): Path<JobKind>,
-) -> Result<Json<Removed>> {
-    if comeback(&kind).ok_or_else(hidden)? == Comeback::Refused {
-        return Err(conflict("not_clearable"));
-    }
-    let mut tx = pool.begin().await?;
-    // A job that a worker takes meanwhile is running and stays.
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "DELETE FROM river_job WHERE kind=$1
-           AND state IN ('available','scheduled','retryable','pending') RETURNING id",
-    )
-    .bind(&kind)
-    .fetch_all(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE task_runs SET finished_at=greatest(clock_timestamp(),started_at),outcome='cancelled'
-         WHERE job_key=ANY($1) AND finished_at IS NULL",
-    )
-    .bind(&ids)
-    .execute(&mut *tx)
-    .await?;
-    let removed = ids.len() as u64;
-    audit(
-        &mut tx,
-        &actor,
-        "job.waiting_removed",
-        format!("{kind}:{removed}"),
-    )
-    .await?;
     tx.commit().await?;
     Ok(Json(Removed { removed }))
 }

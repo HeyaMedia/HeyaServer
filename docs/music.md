@@ -291,7 +291,6 @@ Videos come from MusicBrainz video recordings, so coverage differs between artis
 | Request | Result |
 | --- | --- |
 | `GET /v1/music/playlists/{id}/m3u8` | The playlist as an M3U8 file |
-| `POST /v1/music/playlists/import` | A new playlist from the text of an M3U or M3U8 file |
 
 The `{id}` is `playlist-<uuid>` or the bare UUID. Only the owner of a playlist can export it.
 

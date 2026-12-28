@@ -9,6 +9,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - `heya library place-episodes --undo` takes back the latest move of the seasons that the listed files came from.
 
+### Removed
+
+- Four API routes that nothing used: `/v1/admin/runtime-limits`, `/v1/admin/jobs/waiting/{kind}`, `/v1/podcasts/categories` and `/v1/music/playlists/import`. Playlist files are imported under **Settings** as before.
+
 ### Fixed
 
 - **Undo** of moved episode numbers keeps every watch mark. Before, one could be lost when the move had joined two episodes that were both watched.

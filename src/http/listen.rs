@@ -223,16 +223,6 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
-            "/v1/podcasts/categories",
-            get_with(directory::categories, |op| {
-                protected(op)
-                    .id("listPodcastCategories")
-                    .tag("Listen")
-                    .summary("List the podcast categories with the account's shows in each")
-                    .response::<200, Json<Vec<directory::Category>>>()
-            }),
-        )
-        .api_route(
             "/v1/podcasts/episodes",
             get_with(all_episodes, |op| {
                 protected(op)

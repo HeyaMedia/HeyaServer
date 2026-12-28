@@ -228,8 +228,6 @@ A listing stops after 15 seconds, and the check of a starting point after three.
 | `GET /jobs/{id}` | One job, or 404 when its history has ended |
 | `POST /jobs/{id}` | `{"action":"cancel"}` or `{"action":"retry"}` |
 | `POST /jobs/retries` | Retries all failed jobs |
-| `GET /jobs/waiting/{kind}` | Counts the waiting jobs of a kind, and says what is lost without them |
-| `DELETE /jobs/waiting/{kind}` | Removes them. Running jobs stay. |
 | `GET /history/jobs` | Finished jobs by hour and queue |
 | `GET /schedules` | [Schedules](admin.md#schedules) with their last result and next time |
 | `PUT /schedules/{name}` | Sets `enabled`, `expression` or both |
@@ -262,7 +260,6 @@ Equal or malformed times return 400 with `invalid_input`. The scheduler must run
 | Request | Behavior |
 | --- | --- |
 | `GET`, `PATCH /workers` | The number of workers of each queue |
-| `GET`, `PATCH /runtime-limits` | How long one run of a background task may take |
 | `GET`, `PATCH /conversions` | How many videos convert at once, and the preferred device |
 | `GET`, `PUT /video-cache` | The size limit of the video cache |
 | `DELETE /video-cache` | Removes cached video that nobody plays |

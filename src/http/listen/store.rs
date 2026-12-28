@@ -645,21 +645,6 @@ pub(super) async fn podcast_page(
     Ok(rows.into_iter().map(Podcast::from).collect())
 }
 
-/// How many shows the account has in each category that a feed names.
-pub(super) async fn categories(pool: &PgPool, owner: Uuid) -> Result<HashMap<String, i64>> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(concat!(
-        "SELECT name,count(*) FROM podcast_state s JOIN podcast_feeds f ON f.feed_key=s.feed_key
-         CROSS JOIN LATERAL unnest(f.categories) AS name
-         WHERE s.account_id=$1 AND s.episode_key IS NULL",
-        show_open!(),
-        "GROUP BY name"
-    ))
-    .bind(owner)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().collect())
-}
-
 /// A feed as a podcast, whether the account has it or not.
 pub(super) async fn podcast(pool: &PgPool, owner: Uuid, key: &str) -> Result<Podcast> {
     let row: PodcastRow = sqlx::query_as(concat!(
