@@ -1291,6 +1291,8 @@ async fn plex_playlist_write() {
         .execute(&db)
         .await
         .unwrap();
+    // Heya hears of a limit written past it with the next read.
+    api.get("/v1/services").await;
     run_now().await;
     assert_eq!(
         writes(&shared),
@@ -2438,6 +2440,8 @@ async fn plex_play_state() {
         .execute(&db)
         .await
         .unwrap();
+    // Heya hears of a limit written past it with the next read.
+    api.get("/v1/services").await;
     let (job, read) = preview().await;
     assert_eq!(read["state"], "ready", "{read}");
     let rows = api.get(&format!("{job}/items?filter=missing")).await;

@@ -802,6 +802,8 @@ async fn an_evening_and_a_recap_use_only_what_is_allowed() {
         .unwrap();
     ask(&owner, both).await;
     assert_eq!(offered(), ["Alpha"]);
+    // Heya hears of a limit written past it with the next read.
+    young.get(people).await;
     ask(&young, json!({"of": "films"})).await;
     assert_eq!(offered(), ["Alpha", "Long"]);
 
