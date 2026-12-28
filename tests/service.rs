@@ -105,8 +105,9 @@ mod other_names;
 mod performers;
 #[path = "service/person_redirect.rs"]
 mod person_redirect;
-#[path = "service/play_audio.rs"]
+#[path = "service/place_episodes.rs"]
 mod place_episodes;
+#[path = "service/play_audio.rs"]
 mod play_audio;
 #[path = "service/play_intent.rs"]
 mod play_intent;
