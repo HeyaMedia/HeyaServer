@@ -13,6 +13,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Fixed
 
 - When the connection breaks during a copy onto a network share, no hidden half file stays behind.
+- The reader of ZIP files, which opens books and uploads, is a newer one without the known holes of the old one.
 
 ## 0.1.27 (2026-12-27)
 

@@ -2,7 +2,7 @@
 mod mapping;
 pub(super) use mapping::Evidence;
 
-use std::{collections::HashMap, io::Read};
+use std::{borrow::Cow, collections::HashMap, io::Read};
 
 use anyhow::{Context, Result, ensure};
 use percent_encoding::percent_decode_str;
@@ -207,8 +207,10 @@ fn image(name: &str) -> bool {
 fn comic(archive: &mut ZipArchive<Blocking>) -> Result<Value> {
     let mut names: Vec<_> = archive
         .file_names()
+        // A name that no page can be opened by does not count.
+        .filter_map(Result::ok)
         .filter(|s| image(s))
-        .map(str::to_owned)
+        .map(Cow::into_owned)
         .collect();
     names.sort();
     ensure!(!names.is_empty(), "no comic pages");
@@ -235,8 +237,9 @@ fn comic(archive: &mut ZipArchive<Blocking>) -> Result<Value> {
         "sampled_pages":sizes.len(),"first_page_pixels":sizes[0],"largest_page_pixels":sizes.iter().max_by_key(|s|s[0].saturating_mul(s[1]))});
     let info_name = archive
         .file_names()
+        .filter_map(Result::ok)
         .find(|p| p.eq_ignore_ascii_case("ComicInfo.xml"))
-        .map(str::to_owned);
+        .map(Cow::into_owned);
     if let Some(name) = info_name
         && let Ok(info) = member(archive, &name)
         && let Ok(doc) = xml(&info)

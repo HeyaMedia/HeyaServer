@@ -76,7 +76,7 @@ x509-parser = "0.18"
 walkdir = "2"
 webp = { version = "0.3.1", default-features = false }
 zeroize = "1"
-zip = { version = "3", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
 resvg = { version = "0.51.0", default-features = false, features = ["raster-images"] }
 
 [target.'cfg(unix)'.dependencies]

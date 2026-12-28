@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::{borrow::Cow, io::Read};
 
 use lofty::{
     config::ParseOptions,
@@ -147,6 +147,8 @@ fn epub(archive: &mut ZipArchive<LimitedFile>, role: Role, width: u32) -> Option
 fn comic(archive: &mut ZipArchive<LimitedFile>, role: Role, width: u32) -> Option<Original> {
     let mut pages: Vec<_> = archive
         .file_names()
+        // A name that no page can be opened by does not count.
+        .filter_map(Result::ok)
         .filter(|name| {
             !name.starts_with("__MACOSX/")
                 && !name.split('/').any(|p| p.starts_with('.'))
@@ -157,13 +159,14 @@ fn comic(archive: &mut ZipArchive<LimitedFile>, role: Role, width: u32) -> Optio
                     )
                 })
         })
-        .map(str::to_owned)
+        .map(Cow::into_owned)
         .collect();
     pages.sort_unstable();
     let info = archive
         .file_names()
+        .filter_map(Result::ok)
         .find(|name| name.eq_ignore_ascii_case("ComicInfo.xml"))
-        .map(str::to_owned);
+        .map(Cow::into_owned);
     if let Some(data) = info.and_then(|name| member(archive, &name, XML_LIMIT))
         && let Some(document) = xml(&data)
         && let Some(cover) = document

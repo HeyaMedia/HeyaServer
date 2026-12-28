@@ -43,7 +43,9 @@ pub(crate) fn read(name: &str, bytes: &[u8]) -> Result<Vec<List>, Stop> {
             let Ok(file) = archive.by_index(at) else {
                 continue;
             };
-            let name = file.name().to_owned();
+            let Ok(name) = file.name().map(std::borrow::Cow::into_owned) else {
+                continue;
+            };
             let kind = name.rsplit('.').next().unwrap_or("").to_lowercase();
             if !file.is_file() || !matches!(kind.as_str(), "json" | "csv" | "m3u" | "m3u8") {
                 continue;

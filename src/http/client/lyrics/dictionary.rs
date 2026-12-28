@@ -163,8 +163,8 @@ fn unpack(zip: &Path, folder: &Path) -> anyhow::Result<PathBuf> {
         if file.is_dir() {
             continue;
         }
-        let name = file
-            .name()
+        let name = file.name()?;
+        let name = name
             .strip_prefix(NAME)
             .and_then(|name| name.strip_prefix('/'))
             .filter(|name| !name.contains(['/', '\\']) && !name.starts_with('.'))
