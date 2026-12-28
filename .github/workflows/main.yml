@@ -41,3 +41,11 @@ jobs:
           scripts/check-tree "$RUNNER_TEMP/tree"
       - name: Checksums of the shared metadata client
         run: sha256sum --check --quiet vendor/metadata/SHA256SUMS
+      - name: RustSec audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --retry 3 -fsSL https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz -o "$RUNNER_TEMP/cargo-audit.tgz"
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP" cargo-audit-x86_64-unknown-linux-gnu-v0.23.0/cargo-audit
+          "$RUNNER_TEMP/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0/cargo-audit" audit
