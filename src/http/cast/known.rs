@@ -36,15 +36,30 @@ struct Row {
 }
 
 /// Take from the report of an app what its account may use, remember it, and
-/// add the devices typed by hand when the app is at home.
+/// add the devices typed by hand.
 pub(super) async fn allowed(
     pool: &PgPool,
     account: Uuid,
     admin: bool,
     found: Vec<Device>,
-    server: &str,
-    home: bool,
 ) -> sqlx::Result<Vec<Device>> {
+    // Unknown devices may only be introduced by accounts that are permitted to
+    // cast (administrators, any account while no device restrictions exist, or
+    // accounts allowed on at least one device).
+    let may_cast: bool = sqlx::query_scalar(
+        "SELECT $2 OR NOT EXISTS (SELECT FROM cast_devices)
+             OR EXISTS (
+                 SELECT FROM cast_devices d
+                 WHERE d.everyone OR EXISTS (
+                     SELECT FROM cast_device_accounts a
+                     WHERE a.device_id=d.id AND a.account_id=$1
+                 )
+             )",
+    )
+    .bind(account)
+    .bind(admin)
+    .fetch_one(pool)
+    .await?;
     let keys: Vec<_> = found.iter().map(|d| d.key.clone()).collect();
     let ips: Vec<_> = found.iter().map(|d| d.address.ip().to_string()).collect();
     let ports: Vec<_> = found.iter().map(|d| i32::from(d.address.port())).collect();
@@ -53,7 +68,7 @@ pub(super) async fn allowed(
                 d.by_hand,$2 OR d.everyone OR EXISTS (SELECT FROM cast_device_accounts a
                     WHERE a.device_id=d.id AND a.account_id=$1) AS allowed
          FROM cast_devices d
-         WHERE d.device_key IN (SELECT unnest($3::text[])) OR $6 AND d.by_hand
+         WHERE d.device_key IN (SELECT unnest($3::text[])) OR d.by_hand
             OR (d.address,d.port) IN (SELECT a::inet,p FROM unnest($4::text[],$5::int[]) t(a,p))
          ORDER BY d.device_key",
     )
@@ -62,40 +77,61 @@ pub(super) async fn allowed(
     .bind(&keys)
     .bind(&ips)
     .bind(&ports)
-    .bind(home)
     .fetch_all(pool)
     .await?;
     let at = |row: &Row| {
         let ip: IpAddr = row.address.parse().ok()?;
         Some(SocketAddr::new(ip, u16::try_from(row.port).ok()?))
     };
-    // Another key does not open a device that the account may not use.
-    let refused = |device: &Device| {
-        known.iter().any(|row| {
-            !row.allowed && (row.device_key == device.key || at(row) == Some(device.address))
-        })
-    };
-    let mut devices: Vec<_> = found.into_iter().filter(|d| !refused(d)).collect();
-    remember(pool, &devices).await?;
-    if home {
-        for row in known.iter().filter(|row| row.by_hand && row.allowed) {
-            let Some(address) = at(row) else { continue };
-            let there = |d: &Device| d.key == row.device_key || d.address == address;
-            if !devices.iter().any(there) {
-                devices.push(Device {
-                    key: row.device_key.clone(),
-                    name: row.name.clone(),
-                    model: row.model.clone(),
-                    video: row.shows_video,
-                    state: State::Ready,
-                    repeat: Repeat::Off,
-                    dj: false,
-                    tracks: None,
-                    address,
-                    server: server.to_owned(),
-                    seen: HashMap::new(),
-                });
-            }
+    let mut devices = Vec::with_capacity(found.len());
+    let mut to_remember = Vec::new();
+    for mut device in found {
+        let matching: Vec<&Row> = known
+            .iter()
+            .filter(|row| row.device_key == device.key || at(row) == Some(device.address))
+            .collect();
+        // Another key does not open a device that the account may not use.
+        if matching.iter().any(|row| !row.allowed) {
+            continue;
+        }
+        if let Some(manual) = matching.iter().find(|row| row.by_hand) {
+            // Administrator-entered devices keep their configured address/port
+            // and are never overwritten by nearby reports.
+            let Some(address) = at(manual).filter(|addr| super::at_home(addr.ip())) else {
+                continue;
+            };
+            device.address = address;
+            devices.push(device);
+            continue;
+        }
+        if !super::standard_port(device.air(), device.address.port()) {
+            continue;
+        }
+        if matching.is_empty() && !may_cast {
+            continue;
+        }
+        to_remember.push(device.clone());
+        devices.push(device);
+    }
+    remember(pool, &to_remember).await?;
+    for row in known.iter().filter(|row| row.by_hand && row.allowed) {
+        let Some(address) = at(row).filter(|addr| super::at_home(addr.ip())) else {
+            continue;
+        };
+        let there = |d: &Device| d.key == row.device_key || d.address == address;
+        if !devices.iter().any(there) {
+            devices.push(Device {
+                key: row.device_key.clone(),
+                name: row.name.clone(),
+                model: row.model.clone(),
+                video: row.shows_video,
+                state: State::Ready,
+                repeat: Repeat::Off,
+                dj: false,
+                tracks: None,
+                address,
+                seen: HashMap::new(),
+            });
         }
     }
     Ok(devices)
@@ -107,21 +143,23 @@ async fn remember(pool: &PgPool, devices: &[Device]) -> sqlx::Result<()> {
     }
     let mut keys = std::collections::HashSet::new();
     let devices: Vec<_> = devices.iter().filter(|d| keys.insert(&d.key)).collect();
-    // Apps report every few minutes, so only news is written.
+    // Apps report every few minutes, so only news is written. Administrator-
+    // entered rows (`by_hand`) are never overwritten by app reports.
     sqlx::query(
         "INSERT INTO cast_devices AS d (device_key,name,model,address,port,shows_video)
          SELECT k,n,m,a::inet,p,v
          FROM unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::int[],$6::bool[])
               t(k,n,m,a,p,v)
          WHERE (SELECT count(*) FROM cast_devices)<$7
-            OR EXISTS (SELECT FROM cast_devices WHERE device_key=k)
+            OR EXISTS (SELECT FROM cast_devices WHERE device_key=k AND NOT by_hand)
          ORDER BY k
          ON CONFLICT (device_key) DO UPDATE SET name=excluded.name,model=excluded.model,
              address=excluded.address,port=excluded.port,shows_video=excluded.shows_video,
              seen_at=now()
-         WHERE d.seen_at<now()-interval '1 hour'
-            OR (d.name,d.model,d.address,d.port,d.shows_video) IS DISTINCT FROM
-               (excluded.name,excluded.model,excluded.address,excluded.port,excluded.shows_video)",
+         WHERE NOT d.by_hand
+           AND (d.seen_at<now()-interval '1 hour'
+             OR (d.name,d.model,d.address,d.port,d.shows_video) IS DISTINCT FROM
+                (excluded.name,excluded.model,excluded.address,excluded.port,excluded.shows_video))",
     )
     .bind(devices.iter().map(|d| d.key.clone()).collect::<Vec<_>>())
     .bind(devices.iter().map(|d| d.name.clone()).collect::<Vec<_>>())

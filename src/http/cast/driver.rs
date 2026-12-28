@@ -228,7 +228,6 @@ pub(super) async fn resume(pool: &PgPool, stop: &CancellationToken) -> sqlx::Res
         address: String,
         port: i32,
         shows_video: bool,
-        server_url: String,
         app_session: String,
         entity_id: Uuid,
         file_id: Uuid,
@@ -246,7 +245,7 @@ pub(super) async fn resume(pool: &PgPool, stop: &CancellationToken) -> sqlx::Res
     }
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT s.account_id,s.device_name AS name,c.device_key,c.model,host(c.address) AS address,
-                c.port,c.shows_video,c.server_url,c.app_session,c.entity_id,c.file_id,
+                c.port,c.shows_video,c.app_session,c.entity_id,c.file_id,
                 c.playback_id,c.is_video,c.start_ms,c.duration_ms,c.play_id,c.started_at,
                 c.repeats,c.audio_track,c.subtitle_track,c.stream_ms,c.dj_mixing
          FROM cast_playbacks c JOIN account_sessions s ON s.id=c.session_id
@@ -274,7 +273,6 @@ pub(super) async fn resume(pool: &PgPool, stop: &CancellationToken) -> sqlx::Res
             dj: row.dj_mixing,
             tracks,
             address: SocketAddr::new(ip, u16::try_from(row.port).unwrap_or_default()),
-            server: row.server_url,
             seen: Default::default(),
         };
         let mut title = Title::known(row.is_video, row.entity_id, row.file_id, row.playback_id);
@@ -493,8 +491,11 @@ impl Driver {
     }
 
     /// Whether the account gets smaller copies of its songs. Those are files, so
-    /// each one goes to the device as it is.
+    /// each one goes to the device as it is. AirPlay decodes locally anyway.
     async fn limited(&self) -> bool {
+        if self.device.air() {
+            return false;
+        }
         sqlx::query_scalar("SELECT max_music_kbps IS NOT NULL FROM accounts WHERE id=$1")
             .bind(self.account)
             .fetch_one(&self.pool)
@@ -545,7 +546,7 @@ impl Driver {
             let mut link = if self.air_video {
                 Link::air_video(&self.device)?
             } else {
-                Link::to(&self.device).await?
+                Link::to(&self.device, &self.pool).await?
             };
             let status = |body: &Value| body["type"] == "RECEIVER_STATUS";
             let ask = json!({"type": "GET_STATUS"});
@@ -607,7 +608,7 @@ impl Driver {
                 }
                 return self.restart(at.1).await;
             }
-            let Ok(mut link) = Link::to(&self.device).await else {
+            let Ok(mut link) = Link::to(&self.device, &self.pool).await else {
                 continue;
             };
             let status = json!({"type": "GET_STATUS"});
@@ -1571,12 +1572,16 @@ impl Driver {
 
     /// Load the present title on the page and wait until it has it.
     async fn put(&mut self, answer: &Value, picture: Option<String>) -> Result<(), Failed> {
-        // An app may have reported another address since the last title.
-        if let Some((_, device)) = players::device(self.id) {
-            self.device.server = device.server;
-        }
-        let base = fetch_address(&self.pool, &self.device.server).await;
-        let base = base.unwrap_or_else(|_| self.device.server.clone());
+        let local_air = self.device.air() && !self.air_video;
+        let base = if local_air {
+            String::new()
+        } else {
+            fetch_address(&self.pool)
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| Failed::Title("no server address".into()))?
+        };
         let title = self.title.as_mut().ok_or(End::Done)?;
         let (level, paused) = (title.level, title.paused);
         let mut body = if let Some(stream) = &self.stream {
@@ -1585,10 +1590,18 @@ impl Driver {
                 title.shown = json!({"item": answer["item"], "picture": picture});
             }
             let picture = title.shown["picture"].as_str();
-            let picture = picture.map(|path| format!("{base}{path}"));
+            let picture = (!local_air)
+                .then_some(picture)
+                .flatten()
+                .map(|path| format!("{base}{path}"));
             load_stream(title, answer, &address, picture)
         } else {
-            load(title, answer, &base, picture)
+            load(
+                title,
+                answer,
+                &base,
+                (!local_air).then_some(picture).flatten(),
+            )
         };
         if self.air_video {
             let part = answer["part_index"].as_u64().unwrap_or_default() as usize;
@@ -1601,6 +1614,9 @@ impl Driver {
                 })
                 .map(|ms| ms as f64 / 1000.0);
             body["media"]["duration"] = json!(duration);
+        }
+        if local_air && self.stream.is_none() {
+            body["media"]["fileId"] = title.file.to_string().into();
         }
         let address = body["media"]["contentId"].clone();
         let since = Instant::now();
@@ -1676,7 +1692,7 @@ impl Driver {
         .bind(self.device.address.ip().to_string())
         .bind(i32::from(self.device.address.port()))
         .bind(self.device.video)
-        .bind(&self.device.server)
+        .bind("")
         .bind(&page.session)
         .bind(title.item)
         .bind(title.file)

@@ -16,6 +16,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -183,6 +184,7 @@ pub(super) struct Link {
 
 impl Link {
     pub(super) async fn open(at: SocketAddr) -> Result<Self> {
+        ensure!(super::at_home(at.ip()), "not at home");
         ensure!(!outbound::blocked(&at.ip().to_string()), "offline");
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ClientConfig::builder_with_provider(provider.clone())
@@ -218,11 +220,11 @@ impl Link {
     }
 
     /// The line to a device of either kind.
-    pub(super) async fn to(device: &Device) -> Result<Self> {
+    pub(super) async fn to(device: &Device, pool: &PgPool) -> Result<Self> {
         if !device.air() {
             return Self::open(device.address).await;
         }
-        let (out, arrived) = air::open(device.address)?;
+        let (out, arrived) = air::open(device.address, pool.clone())?;
         Ok(Self {
             out,
             arrived,

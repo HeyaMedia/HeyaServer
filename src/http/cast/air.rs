@@ -8,12 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use axum::body::Bytes;
 use futures_util::StreamExt;
 use heya_airplay::{Clock, Closed, FRAMES, RATE, Remote, Sender, Song, Speaker};
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStdout, Command},
@@ -27,7 +28,11 @@ use super::{
     link::{CONNECTION, DEVICE, MEDIA, Message, RECEIVER},
     stream,
 };
-use crate::outbound;
+use crate::{
+    http::files,
+    library::{probe, volume::MediaInput},
+    outbound,
+};
 
 /// The keys of such speakers begin with this. No Chromecast has a colon there.
 pub(super) const KEY: &str = "airplay:";
@@ -60,12 +65,17 @@ pub(super) fn clock() -> Option<String> {
 }
 
 /// The two ends of a line to the speaker at this address.
-pub(super) fn open(at: SocketAddr) -> Result<(mpsc::Sender<Message>, mpsc::Receiver<Message>)> {
+pub(super) fn open(
+    at: SocketAddr,
+    pool: PgPool,
+) -> Result<(mpsc::Sender<Message>, mpsc::Receiver<Message>)> {
+    ensure!(super::at_home(at.ip()), "not at home");
     ensure!(!outbound::blocked(&at.ip().to_string()), "offline");
     let (out, asked) = mpsc::channel(32);
     let (into, arrived) = mpsc::channel(256);
     let line = Line {
         at,
+        pool,
         into,
         session: None,
         media: None,
@@ -135,6 +145,7 @@ struct Session {
 
 struct Line {
     at: SocketAddr,
+    pool: PgPool,
     into: mpsc::Sender<Message>,
     session: Option<Session>,
     media: Option<Media>,
@@ -264,7 +275,7 @@ impl Line {
                     let to = body["currentTime"].as_f64().unwrap_or_default();
                     self.rest().await?;
                     if let Some(media) = &mut self.media {
-                        media.seek(to).await?;
+                        media.seek(&self.pool, to).await?;
                     }
                 }
                 "SET_VOLUME" => {
@@ -364,9 +375,10 @@ impl Line {
         let kind = about["contentType"].as_str().unwrap_or_default();
         ensure!(!kind.starts_with("video/"), "no screen");
         let address = about["contentId"].as_str().context("no address")?;
+        let source = Source::from_load(about, address)?;
         let at = body["currentTime"].as_f64().unwrap_or_default();
         self.count += 1;
-        let mut media = Media::open(self.count, address.to_owned(), at)?;
+        let mut media = Media::open(&self.pool, self.count, address.to_owned(), source, at).await?;
         media.paused = body["autoplay"] == false;
         timeout(FIRST, media.fill()).await.context("no sound")??;
         ensure!(!media.ready.is_empty(), "no sound");
@@ -435,10 +447,37 @@ impl Line {
     }
 }
 
+/// Where AirPlay reads its audio from: always local to this server, never an
+/// arbitrary network address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Source {
+    Stream(String),
+    File(Uuid),
+}
+
+impl Source {
+    fn from_load(about: &Value, address: &str) -> Result<Self> {
+        if let Some((_, name)) = address.split_once(stream::PATH) {
+            let name = name.split('?').next().unwrap_or_default();
+            if !name.is_empty() {
+                return Ok(Self::Stream(name.to_owned()));
+            }
+        }
+        if let Some(file_id) = about["fileId"]
+            .as_str()
+            .and_then(|id| id.parse::<Uuid>().ok())
+        {
+            return Ok(Self::File(file_id));
+        }
+        bail!("airplay reads only local media")
+    }
+}
+
 /// What is loaded.
 struct Media {
     id: i64,
     address: String,
+    source: Source,
     decoder: Decoder,
     /// Bytes of a packet that is not whole.
     bytes: Vec<u8>,
@@ -462,23 +501,34 @@ struct Decoder {
     _process: Child,
     out: ChildStdout,
     _feed: Option<AbortOnDropHandle<()>>,
+    _input: Option<MediaInput>,
 }
 
 impl Decoder {
-    /// Read the address from this second on. A stream of this server does not
-    /// go over the network, and always begins at its start.
-    fn open(address: &str, at: f64) -> Result<Self> {
-        let own = address.split_once(stream::PATH);
-        let own = own.map(|(_, name)| name.split('?').next().unwrap_or_default());
+    /// Read a local stream or media file from this second on. AirPlay never
+    /// fetches external HTTP or HLS URLs via FFmpeg.
+    async fn open(pool: &PgPool, source: &Source, at: f64) -> Result<Self> {
         let mut command = Command::new("ffmpeg");
         command.args(["-nostdin", "-v", "error", "-threads", "1"]);
-        if own.is_some() {
-            command.args(["-probesize", "32", "-analyzeduration", "0", "-f", "flac"]);
-            command.args(["-i", "pipe:0"]).stdin(Stdio::piped());
-        } else {
-            command.args(["-protocol_whitelist", "http,https,tcp,tls,crypto,hls"]);
-            command.args(["-ss", &format!("{at:.3}"), "-i", address]);
-            command.stdin(Stdio::null());
+        let mut input = None;
+        match source {
+            Source::Stream(_) => {
+                command.args(["-probesize", "32", "-analyzeduration", "0", "-f", "flac"]);
+                command.args(["-i", "pipe:0"]).stdin(Stdio::piped());
+            }
+            Source::File(file_id) => {
+                let file = files::known(pool, *file_id).await?;
+                let opened = files::input(pool, &file)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("the file cannot be read"))?;
+                command.args(["-protocol_whitelist", opened.protocols()]);
+                command.args(["-format_whitelist", probe::FORMATS]);
+                command
+                    .args(["-ss", &format!("{:.3}", at.max(0.0)), "-i"])
+                    .arg(&opened);
+                command.stdin(Stdio::null());
+                input = Some(opened);
+            }
         }
         let mut process = command
             .args(["-map", "0:a:0", "-vn", "-ac", "2", "-af"])
@@ -490,8 +540,8 @@ impl Decoder {
             .kill_on_drop(true)
             .spawn()?;
         let out = process.stdout.take().context("no way out")?;
-        let feed = match (own, process.stdin.take()) {
-            (Some(name), Some(mut into)) => {
+        let feed = match (source, process.stdin.take()) {
+            (Source::Stream(name), Some(mut into)) => {
                 let mut parts = Box::pin(stream::read(name).context("the stream is gone")?);
                 let feed = tokio::spawn(async move {
                     while let Some(Ok(part)) = parts.next().await {
@@ -508,16 +558,24 @@ impl Decoder {
             _process: process,
             out,
             _feed: feed,
+            _input: input,
         })
     }
 }
 
 impl Media {
-    fn open(id: i64, address: String, at: f64) -> Result<Self> {
-        let decoder = Decoder::open(&address, at)?;
+    async fn open(
+        pool: &PgPool,
+        id: i64,
+        address: String,
+        source: Source,
+        at: f64,
+    ) -> Result<Self> {
+        let decoder = Decoder::open(pool, &source, at).await?;
         Ok(Self {
             id,
             address,
+            source,
             decoder,
             bytes: Vec::new(),
             ready: VecDeque::new(),
@@ -533,9 +591,10 @@ impl Media {
         })
     }
 
-    async fn seek(&mut self, to: f64) -> Result<()> {
+    async fn seek(&mut self, pool: &PgPool, to: f64) -> Result<()> {
         let (level, paused, song) = (self.level, self.paused, self.song);
-        *self = Self::open(self.id, std::mem::take(&mut self.address), to)?;
+        let source = self.source.clone();
+        *self = Self::open(pool, self.id, std::mem::take(&mut self.address), source, to).await?;
         (self.level, self.paused, self.song) = (level, paused, song);
         timeout(FIRST, self.fill()).await.context("no sound")?
     }
@@ -628,4 +687,36 @@ impl Media {
 /// The seconds that so many packets last.
 fn packets(count: u64) -> f64 {
     (count * FRAMES as u64) as f64 / f64::from(RATE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn airplay_accepts_only_local_streams_or_files() {
+        let external = json!({"contentId": "http://169.254.169.254/latest/meta-data"});
+        assert!(
+            Source::from_load(&external, "http://169.254.169.254/latest/meta-data").is_err(),
+            "external HTTP URL must be rejected"
+        );
+        let hls = json!({"contentId": "https://attacker.example/playlist.m3u8"});
+        assert!(
+            Source::from_load(&hls, "https://attacker.example/playlist.m3u8").is_err(),
+            "external HLS URL must be rejected"
+        );
+
+        let stream_url = format!("{}abc123?player=1", stream::PATH);
+        assert_eq!(
+            Source::from_load(&json!({}), &stream_url).unwrap(),
+            Source::Stream("abc123".into())
+        );
+
+        let file_id = Uuid::now_v7();
+        let local = json!({"fileId": file_id.to_string()});
+        assert_eq!(
+            Source::from_load(&local, "/v1/playback/1/audio.flac").unwrap(),
+            Source::File(file_id)
+        );
+    }
 }

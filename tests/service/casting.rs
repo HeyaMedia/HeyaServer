@@ -453,6 +453,7 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let mut service = Service::new(url);
+    service.setting("HEYA_TEST_CAST_STANDIN", "1");
     let (music, films) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let data = tempfile::tempdir().unwrap();
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
@@ -492,7 +493,14 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
     let away = device.report(&here, "8.8.8.8");
     let refused = api.request(Method::PUT, nearby, Some(&away), 400).await;
     assert_eq!(refused["code"], "not_a_private_address");
-    let near = device.report(&here, "127.0.0.1");
+    for forbidden in ["169.254.169.254", "fe80::1"] {
+        let bad = device.report(&here, forbidden);
+        let refused = api.request(Method::PUT, nearby, Some(&bad), 400).await;
+        assert_eq!(refused["code"], "not_a_private_address", "{forbidden}");
+    }
+    // A client-supplied server address is ignored: the device always fetches
+    // from the server's own address.
+    let near = device.report("http://10.0.0.99:9999", "127.0.0.1");
     api.request(Method::PUT, nearby, Some(&near), 204).await;
     let idle = player(&api, |_| true).await;
     let id = idle["id"].as_str().unwrap().to_owned();
@@ -730,7 +738,8 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
 async fn an_administrator_adds_a_device_and_chooses_who_may_use_it() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
-    let service = Service::new(url);
+    let mut service = Service::new(url);
+    service.setting("HEYA_TEST_CAST_STANDIN", "1");
     service.cli(&["migrate"]).await;
     let owner = service.create_account("owner", true).await;
     let guest = service.create_account("guest", false).await;
@@ -780,9 +789,14 @@ async fn an_administrator_adds_a_device_and_chooses_who_may_use_it() {
     assert_eq!(other.get("/v1/players").await["players"], json!([]));
     let mut disguised = found.clone();
     disguised["devices"][0]["key"] = "another".into();
-    for report in [&none, &found, &disguised] {
+    let unknown = json!({"server": server.url(""), "devices": [{"kind": "cast",
+        "key": "stranger", "name": "Probe", "model": "Cast", "address": "192.168.1.77",
+        "port": 8009, "video": false}]});
+    for report in [&none, &found, &disguised, &unknown] {
         assert_eq!(sees(&other, report).await, 0);
     }
+    // The restricted account could not add unknown devices or alter the manual one.
+    assert_eq!(api.get(devices).await.as_array().unwrap().len(), 1);
     assert_eq!(sees(&api, &none).await, 1);
     let account: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE username='guest'")
         .fetch_one(&db)
@@ -791,6 +805,11 @@ async fn an_administrator_adds_a_device_and_chooses_who_may_use_it() {
     let named = json!({"everyone": false, "accounts": [account]});
     api.request(Method::PUT, &path, Some(&named), 204).await;
     assert_eq!(sees(&other, &none).await, 1);
+    // A non-admin cannot overwrite an administrator-entered device's address.
+    let mut moved = found.clone();
+    moved["devices"][0]["address"] = "192.168.1.99".into();
+    assert_eq!(sees(&other, &moved).await, 1);
+    assert_eq!(api.get(devices).await[0]["address"], "127.0.0.1");
     assert_eq!(api.get(devices).await[0]["accounts"], json!([account]));
     let nobody = json!({"everyone": false, "accounts": [Uuid::now_v7()]});
     api.request(Method::PUT, &path, Some(&nobody), 400).await;
@@ -827,6 +846,7 @@ async fn songs_reach_a_chromecast_as_one_stream() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let mut service = Service::new(url);
+    service.setting("HEYA_TEST_CAST_STANDIN", "1");
     let (music, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     album(music.path()).await;
@@ -975,6 +995,7 @@ async fn a_television_that_wakes_up_starts_once_and_at_the_first_press() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let mut service = Service::new(url);
+    service.setting("HEYA_TEST_CAST_STANDIN", "1");
     let (music, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     album(music.path()).await;

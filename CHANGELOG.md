@@ -9,6 +9,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - Play films and episodes on AirPlay receivers that accept video by URL without pairing. Tested with a stand-in receiver.
 
+### Fixed
+
+- Reporting nearby Chromecasts and AirPlay speakers is now accepted only from the home network, with standard device ports and non-link-local, non-loopback addresses. Devices always fetch media from an address chosen by the server itself, and AirPlay speakers read media locally.
+
 ## 0.1.41 (2026-12-28)
 
 ### Added

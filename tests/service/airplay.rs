@@ -24,6 +24,7 @@ async fn a_speaker_plays_an_album_and_loses_nothing_in_a_pause() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let mut service = Service::new(url);
+    service.setting("HEYA_TEST_CAST_STANDIN", "1");
     let (music, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     album(music.path()).await;

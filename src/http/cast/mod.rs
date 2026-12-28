@@ -47,6 +47,8 @@ pub(super) use known::look;
 
 /// The server setting with the address that devices fetch from.
 pub(super) const ADDRESS: &str = "cast_address";
+pub(super) const CAST_PORT: u16 = 8009;
+pub(super) const AIRPLAY_PORT: u16 = 7000;
 const MOST: usize = 50;
 /// An app reports every five minutes.
 const FORGET: Duration = Duration::from_secs(15 * 60);
@@ -121,8 +123,6 @@ pub(super) struct Device {
     pub(super) dj: bool,
     pub(super) tracks: Option<Tracks>,
     address: SocketAddr,
-    /// The address of this server as the app that saw it uses it.
-    server: String,
     seen: HashMap<Uuid, Instant>,
 }
 
@@ -239,17 +239,45 @@ struct NearbyDevice {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Nearby {
-    /// The address of this server as the app uses it: scheme, host and port.
+    /// The address of this server as the app uses it (kept for compatibility;
+    /// ignored by the server, which always chooses its own address).
+    #[allow(dead_code)]
     server: String,
     /// At most 50.
     devices: Vec<NearbyDevice>,
 }
 
-/// An address at home. This computer counts only in a debug build, where a
-/// stand-in for a device runs on it.
+fn link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    }
+}
+
+/// Only debug service tests with an explicit opt-in may talk to a local
+/// stand-in on loopback and an ephemeral port.
+pub(super) fn test_standin() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("HEYA_TEST_CAST_STANDIN").is_some()
+}
+
+/// An address at home. Link-local, cloud metadata and loopback addresses are
+/// never accepted.
 pub(super) fn at_home(ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
-    private_ip(ip) && (!ip.is_loopback() || cfg!(debug_assertions))
+    if link_local(ip) {
+        return false;
+    }
+    if ip.is_loopback() {
+        return test_standin();
+    }
+    private_ip(ip)
+}
+
+/// Only the ports of Chromecast and AirPlay are accepted for discovered
+/// devices; other ports require an administrator to enter the device by hand.
+pub(super) fn standard_port(air: bool, port: u16) -> bool {
+    let expected = if air { AIRPLAY_PORT } else { CAST_PORT };
+    port == expected || test_standin()
 }
 
 async fn nearby(
@@ -258,9 +286,11 @@ async fn nearby(
     Asked(client): Asked,
     Json(input): Json<Nearby>,
 ) -> Result<StatusCode, ApiError> {
+    if !client.home {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "home_only"));
+    }
     let refused = |code| ApiError::new(StatusCode::BAD_REQUEST, code);
     let fits = |text: &str, most| (1..=most).contains(&text.trim().chars().count());
-    let server = server::plain(&input.server).ok_or_else(|| refused("invalid_input"))?;
     if input.devices.len() > MOST {
         return Err(refused("invalid_input"));
     }
@@ -289,12 +319,11 @@ async fn nearby(
             dj: false,
             tracks: None,
             address: SocketAddr::new(device.address.to_canonical(), device.port),
-            server: server.clone(),
             seen: HashMap::new(),
         });
     }
     let (user, admin) = (session.user, session.admin);
-    let found = known::allowed(&pool, user, admin, found, &server, client.home).await?;
+    let found = known::allowed(&pool, user, admin, found).await?;
     players::nearby(user, session.id, found);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -312,29 +341,43 @@ fn host_ip(url: &str) -> Option<IpAddr> {
     url.host_str()?.trim_matches(['[', ']']).parse().ok()
 }
 
-/// Where a device finds this server. It asks a public DNS server, so an IP
-/// address at home is best, and it cannot check the certificate of one.
-fn best_address(used: &str, own: Vec<String>) -> String {
+/// Where a device finds this server. Chosen strictly from the server's own
+/// addresses, never from what a client sent. A Chromecast asks a public DNS
+/// server, so an IP address at home is best, and it cannot check the
+/// certificate of one.
+fn best_address(own: Vec<String>) -> Option<String> {
     let near = |url: &String| {
-        url.starts_with("http://")
-            && host_ip(url).is_some_and(|ip| private_ip(ip) && !ip.is_loopback())
+        url.starts_with("http://") && host_ip(url).is_some_and(at_home)
     };
-    let used = used.to_owned();
-    if near(&used) {
-        return used;
+    if let Some(local) = own.iter().find(|url| near(url)) {
+        return Some(local.clone());
     }
-    own.into_iter().find(near).unwrap_or(used)
+    own.into_iter().next()
 }
 
-async fn fetch_address(pool: &PgPool, used: &str) -> sqlx::Result<String> {
+async fn fetch_address(pool: &PgPool) -> sqlx::Result<Option<String>> {
     if let Some(chosen) = chosen_address(pool).await? {
-        return Ok(chosen);
+        return Ok(Some(chosen));
     }
-    let mut own = server::own(&mut *pool.acquire().await?).await?;
-    own.retain(|address| address.place == Place::Home);
-    own.extend(server::found());
-    let own = own.into_iter().map(|address| address.url).collect();
-    Ok(best_address(used, own))
+    let configured = server::own(&mut *pool.acquire().await?).await?;
+    let mut own: Vec<String> = configured
+        .iter()
+        .filter(|address| address.place == Place::Home)
+        .map(|address| address.url.clone())
+        .collect();
+    own.extend(server::found().into_iter().map(|address| address.url));
+    if test_standin()
+        && let Some(listen) = server::listens()
+    {
+        own.push(format!("http://{listen}"));
+    }
+    own.extend(
+        configured
+            .into_iter()
+            .filter(|address| address.place != Place::Home)
+            .map(|address| address.url),
+    );
+    Ok(best_address(own))
 }
 
 /// The devices that a driver steers now.
@@ -487,7 +530,6 @@ mod tests {
             dj: false,
             tracks: None,
             address: "192.168.1.9:8009".parse().unwrap(),
-            server: "http://192.168.1.2:3070".into(),
             seen: HashMap::new(),
         }
     }
@@ -519,33 +561,61 @@ mod tests {
 
     #[test]
     fn a_device_fetches_from_an_ip_address_at_home() {
-        let home = || {
-            let all = ["https://heya.example.com", "http://192.168.1.2:3070"];
-            all.map(String::from).to_vec()
-        };
-        for (used, own, best) in [
-            ("http://10.0.0.5:3070", home(), "http://10.0.0.5:3070"),
-            (
-                "https://heya.example.com",
-                home(),
-                "http://192.168.1.2:3070",
-            ),
-            ("http://nas.local:3070", home(), "http://192.168.1.2:3070"),
-            ("http://127.0.0.1:3070", home(), "http://192.168.1.2:3070"),
-            (
-                "https://heya.example.com",
-                vec![],
-                "https://heya.example.com",
-            ),
-        ] {
-            assert_eq!(best_address(used, own), best, "{used}");
-        }
+        let home = vec![
+            "https://heya.example.com".into(),
+            "http://192.168.1.2:3070".into(),
+        ];
+        assert_eq!(
+            best_address(home).as_deref(),
+            Some("http://192.168.1.2:3070")
+        );
+        // Link-local and loopback URLs are never preferred as home addresses.
+        let unsafe_first = vec![
+            "http://169.254.169.254:80".into(),
+            "http://127.0.0.1:3070".into(),
+            "http://192.168.1.2:3070".into(),
+        ];
+        assert_eq!(
+            best_address(unsafe_first).as_deref(),
+            Some("http://192.168.1.2:3070")
+        );
+        // Without a home IP, falls back only to the server's own address, or None.
+        assert_eq!(
+            best_address(vec!["https://heya.example.com".into()]).as_deref(),
+            Some("https://heya.example.com")
+        );
+        assert_eq!(best_address(vec![]), None);
     }
 
     #[test]
     fn only_a_device_at_home_is_connected_to() {
-        assert!(at_home("192.168.1.9".parse().unwrap()));
-        assert!(!at_home("8.8.8.8".parse().unwrap()));
-        assert!(!at_home("::ffff:8.8.8.8".parse().unwrap()));
+        for good in ["192.168.1.9", "10.0.0.5", "172.16.0.5", "fd00::1"] {
+            assert!(at_home(good.parse().unwrap()), "{good}");
+        }
+        for bad in [
+            "8.8.8.8",
+            "::ffff:8.8.8.8",
+            "169.254.169.254",
+            "169.254.0.1",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!at_home(bad.parse().unwrap()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn discovered_devices_must_use_standard_ports() {
+        assert!(standard_port(false, CAST_PORT));
+        assert!(standard_port(true, AIRPLAY_PORT));
+        for port in [1, 22, 80, 443, 5432, 6379, AIRPLAY_PORT] {
+            assert!(!standard_port(false, port), "cast port {port}");
+        }
+        for port in [1, 22, 80, 443, 5432, 6379, CAST_PORT] {
+            assert!(!standard_port(true, port), "airplay port {port}");
+        }
     }
 }
