@@ -400,6 +400,11 @@ const GOES: &[&str] = &[
     "music_contributors.entity_id",
     // Holds series only.
     "known_faces.series_id",
+    // MusicBrainz says these of a recording and an album. The song that stays
+    // has its own.
+    "music_covers.track_id",
+    "music_labels.album_id",
+    "music_places.entity_id",
     // Holds albums only.
     "music_cover_choices.entity_id",
     "music_credits.entity_id",
@@ -422,8 +427,9 @@ const GOES: &[&str] = &[
     "season_counts.season_id",
     // Holds albums only.
     "music_collection_albums.album_id",
-    // Holds films and series only.
+    // Hold films and series only.
     "title_streams.title_id",
+    "video_embeddings.entity_id",
     "music_works.entity_id",
     "tv_episodes.id,kind",
     "tv_seasons.id,kind",
