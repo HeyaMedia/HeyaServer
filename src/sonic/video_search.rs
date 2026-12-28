@@ -208,7 +208,9 @@ async fn embed(text: String, worker: bool) -> Option<Vec<f32>> {
         })
         .ok()?;
     let timeout = if worker {
-        Duration::from_secs(180)
+        // Core ML can spend more than three minutes compiling the first
+        // session. The worker checks cancellation independently of this wait.
+        Duration::from_secs(600)
     } else {
         Duration::from_secs(3)
     };
