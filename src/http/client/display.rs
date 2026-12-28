@@ -343,7 +343,7 @@ pub(crate) fn choose(images: &Value, slot: &str) -> Option<String> {
             "poster" | "movieposter" | "tvposter" | "cover" | "profile" | "artistthumb"
             | "albumcover" | "entry_poster" | "front" => "poster",
             "backdrop" | "showbackground" | "moviebackground" | "artistbackground"
-            | "background" | "banner" | "wide" => "backdrop",
+            | "background" | "banner" => "backdrop",
             "hdmovielogo" | "movielogo" | "hdtvlogo" | "logo" | "clearlogo" | "hdmusiclogo"
             | "musiclogo" => "logo",
             "still" | "thumb" => "still",
@@ -375,7 +375,7 @@ pub(crate) fn choose(images: &Value, slot: &str) -> Option<String> {
         };
         let rank = (
             language_score,
-            !matches!(category, "entry_poster" | "banner" | "wide"),
+            !matches!(category, "entry_poster" | "banner"),
             // It fills gaps, and replaces nothing.
             image["source"] != "audiodb",
             image["source"] == "tmdb",
@@ -703,8 +703,8 @@ pub(crate) fn art_address(item: Uuid, slot: &str, path: &str) -> Option<String> 
 }
 
 fn stored_art(path: &str, slot: &str) -> Option<String> {
-    // An uploaded picture has a server identity instead of a provider address.
-    if path.starts_with("upload:") {
+    // An uploaded picture or an own file has a server identity instead of a provider address.
+    if path.starts_with("upload:") || path.starts_with("file:") {
         return Some(path.to_owned());
     }
     let source = if path.starts_with('/') { "tmdb" } else { "" };

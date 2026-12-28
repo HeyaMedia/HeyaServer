@@ -32,26 +32,40 @@ fn audiodb(record: &Value) -> Credit {
     }
 }
 
-/// The best picture of these categories, with most likes first.
-fn best(record: &Value, categories: &[&str]) -> Option<String> {
+/// The kinds of picture that only an artist has.
+pub(in crate::http) const FURTHER: [&str; 4] = ["cutout", "clearart", "banner", "wide"];
+
+/// Which of these kinds a picture of the record is, with its address. The page
+/// and the editor both ask this.
+pub(in crate::http) fn further(record: &Value, image: &Value) -> Option<(&'static str, String)> {
+    if record["detail"]["kind"] != "artist" {
+        return None;
+    }
+    let slot = match image["category"].as_str()? {
+        "cutout" => "cutout",
+        "clearart" | "hdclearart" => "clearart",
+        "banner" | "musicbanner" => "banner",
+        "wide" => "wide",
+        _ => return None,
+    };
+    Some((slot, image_url(image, "logo")?))
+}
+
+/// The picture of such a kind that shows without a choice: most likes first.
+pub(in crate::http) fn automatic(record: &Value, slot: &str) -> Option<String> {
     record["artwork"]
         .as_array()?
         .iter()
-        .filter(|image| {
-            image["category"]
-                .as_str()
-                .is_some_and(|category| categories.contains(&category))
-        })
         .filter_map(|image| {
-            let likes = image["likes"].as_u64().unwrap_or(0);
-            Some((likes, image_url(image, "logo")?))
+            let (_, url) = further(record, image).filter(|found| found.0 == slot)?;
+            Some((image["likes"].as_u64().unwrap_or(0), url))
         })
         .reduce(|best, next| if next.0 > best.0 { next } else { best })
         .map(|(_, url)| url)
 }
 
 /// Add them to the page of an artist, after its own choices are made.
-pub(in crate::http::client) fn add(item: &mut Item, record: &Value) {
+pub(in crate::http::client) fn add(item: &mut Item, record: &Value, edits: &Value) {
     if item.kind != "artist" {
         return;
     }
@@ -65,15 +79,21 @@ pub(in crate::http::client) fn add(item: &mut Item, record: &Value) {
             display.artwork_sources.insert(role.into(), credit);
         }
     }
-    for (role, categories) in [
-        ("cutout", &["cutout"][..]),
-        ("clearart", &["clearart", "hdclearart"]),
-        ("banner", &["banner", "musicbanner"]),
-    ] {
-        let Some(url) = best(record, categories) else {
-            continue;
+    for role in FURTHER {
+        let (url, address) = match edits[format!("artwork_{role}")].as_str() {
+            Some(chosen) => {
+                let address = crate::http::client::preview_url(item.id, role, 960, chosen);
+                (chosen.to_owned(), Some(address))
+            }
+            None => {
+                let Some(url) = automatic(record, role) else {
+                    continue;
+                };
+                let address = crate::http::client::artwork::further(item.id, role, &url);
+                (url, address)
+            }
         };
-        let Some(address) = crate::http::client::artwork::further(item.id, role, &url) else {
+        let Some(address) = address else {
             continue;
         };
         display.artwork.insert(role.into(), address);
@@ -103,6 +123,7 @@ mod tests {
         let cdn = "https://r2.theaudiodb.com/images/media/artist/cutout/paper.png";
         let record = json!({
             "ids": {"audiodb": "112233"},
+            "detail": {"kind": "artist"},
             "artwork": [
                 {"category":"banner","path":"https://assets.fanart.tv/fanart/a.jpg","likes":2},
                 {"category":"musicbanner","path":"https://assets.fanart.tv/fanart/b.jpg","likes":5},
@@ -110,10 +131,10 @@ mod tests {
                 {"category":"clearart","path":"https://elsewhere.example/c.png"}
             ]
         });
-        assert_eq!(best(&record, &["cutout"]).as_deref(), Some(cdn));
-        let banner = best(&record, &["banner", "musicbanner"]).unwrap();
+        assert_eq!(automatic(&record, "cutout").as_deref(), Some(cdn));
+        let banner = automatic(&record, "banner").unwrap();
         assert!(banner.ends_with("/b.jpg"));
-        assert_eq!(best(&record, &["clearart"]), None, "an unknown host");
+        assert_eq!(automatic(&record, "clearart"), None, "an unknown host");
         let named = credit(cdn, &record).unwrap();
         assert_eq!(named.name, "TheAudioDB");
         assert_eq!(named.url, "https://www.theaudiodb.com/artist/112233");

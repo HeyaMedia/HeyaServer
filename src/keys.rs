@@ -185,7 +185,8 @@ impl<'name> Key<'name> {
             (
                 Entity,
                 "artwork_poster" | "artwork_backdrop" | "artwork_logo" | "artwork_still"
-                | "artwork_cover" | "artwork_portrait",
+                | "artwork_cover" | "artwork_portrait" | "artwork_cutout" | "artwork_clearart"
+                | "artwork_banner" | "artwork_wide",
             ) => Text,
             (Entity, "tmdb") => Tmdb,
             (Entity, "imdb") => Imdb,

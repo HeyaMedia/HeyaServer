@@ -32,6 +32,10 @@ For movies, series, seasons and episodes, the server checks sources in this orde
 
 For music and books, a chosen or downloaded image comes before the sidecars. The server then extracts a cover from eligible audio, CBZ, or EPUB sources.
 
+An administrator can choose a picture of the catalog, a picture file in the folder of the item, or upload one. A chosen file that is gone gives its place back to the automatic picture. An artist also has the kinds `cutout`, `clearart`, `banner` and `wide`.
+
+Several backdrops can be chosen, at most 24. The first is the main one, and the others change softly in this order. Without such a choice, Heya takes all backdrops, the chosen one first.
+
 A season poster is `season01-poster` in the series folder. The specials season also accepts `season-specials-poster`. An episode still is the file name with `-thumb`.
 
 Audio covers include ID3 APIC, FLAC PICTURE, and MP4 `covr`. A CBZ uses its ComicInfo front cover or first image. An EPUB uses its package manifest's `cover-image` property or `meta name="cover"` entry.

@@ -1,6 +1,7 @@
 //! Serve authenticated artwork from the file inventory and catalog details.
 mod backdrops;
 mod cache;
+mod choice;
 mod covers;
 mod embedded;
 mod extras;
@@ -13,6 +14,7 @@ mod sources;
 mod upload;
 mod vector;
 
+pub(in crate::http) use choice::{Beside as BesideFile, beside};
 pub(in crate::http) use extras::extra_pictures;
 pub(in crate::http) use pictures::{
     PictureQuery, address_source, cover_address, credit_portraits, portrait, portrait_picture,
@@ -123,6 +125,7 @@ enum Role {
     Cutout,
     Clearart,
     Banner,
+    Wide,
 }
 
 impl Role {
@@ -137,6 +140,7 @@ impl Role {
             Self::Cutout => "cutout",
             Self::Clearart => "clearart",
             Self::Banner => "banner",
+            Self::Wide => "wide",
         }
     }
 
@@ -153,7 +157,7 @@ impl Role {
             Self::Portrait => 320,
             Self::Still | Self::Logo => 640,
             Self::Cutout | Self::Clearart => 960,
-            Self::Backdrop | Self::Banner => 1280,
+            Self::Backdrop | Self::Banner | Self::Wide => 1280,
         }
     }
 }
@@ -345,7 +349,7 @@ async fn preview(
                 None if matches!(role, Role::Backdrop) => {
                     backdrops::read(&pool, &item, id, pick, width).await?
                 }
-                None => None,
+                None => choice::read(&pool, &item, id, role, pick, width).await?,
             }
         }
         None => image_for(&pool, &item, id, role, width, &mut stale).await?,
@@ -391,7 +395,23 @@ async fn image_for(
     };
     // A choice made in Heya comes first. For movies and series, the files
     // beside the media come next, and downloaded artwork follows them.
-    let stored = item.provider(role);
+    let mut stored = item.provider(role);
+    if let Some((value, true)) = &stored
+        && value.starts_with("file:")
+    {
+        for source in item.local_sources(pool, id, role).await? {
+            if choice::value(&source) == *value {
+                let identity = source.identity();
+                let render = || source.original(pool, role, width);
+                let found = cache::get_or_render(&place, &identity, role, width, render).await;
+                if let Some(bytes) = found {
+                    return Ok(Some((bytes, identity)));
+                }
+            }
+        }
+        // The chosen file is gone or cannot be read.
+        stored = item.automatic(role);
+    }
     // Then the picture that was judged better than the provider's.
     if let Some((_, false)) = &stored {
         match judged(pool, item, id, role, width, &place).await? {
@@ -481,6 +501,10 @@ pub(crate) async fn shown(pool: &PgPool, id: Uuid) -> sqlx::Result<Vec<Shown>> {
             (Some((source, true)), _) | (_, Some(source)) | (Some((source, _)), None) => source,
             (None, None) => continue,
         };
+        // It lies there already.
+        if source.starts_with("file:") {
+            continue;
+        }
         let beside = item.local_sources(pool, id, role).await?;
         let beside = beside.iter().any(sources::Source::beside);
         let data = if source.starts_with("upload:") {

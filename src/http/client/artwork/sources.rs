@@ -65,6 +65,15 @@ impl Source {
         format!("file:{}:{}:{version}", self.id, self.size_bytes)
     }
 
+    pub(super) fn id(&self) -> Uuid {
+        self.id
+    }
+
+    /// The name of the file, without its folder.
+    pub(super) fn name(&self) -> &str {
+        self.file.path.rsplit('/').next().unwrap_or_default()
+    }
+
     /// Whether this is a picture file beside the music.
     pub(super) fn beside(&self) -> bool {
         self.asset.is_some()
@@ -163,7 +172,9 @@ impl Item {
                 SELECT key,value,-1 AS ordinal FROM entity_overrides WHERE entity_id=$1
                 UNION ALL SELECT key,value,ordinal FROM entities_details WHERE entity_id=$1
              ) images WHERE key IN ('artwork_poster','artwork_cover','artwork_portrait',
-                                    'artwork_backdrop','artwork_logo','artwork_still')
+                                    'artwork_backdrop','artwork_logo','artwork_still',
+                                    'artwork_cutout','artwork_clearart','artwork_banner',
+                                    'artwork_wide','artwork_backdrops')
              ORDER BY ordinal,key",
         )
         .bind(id)
@@ -202,8 +213,27 @@ impl Item {
 
     /// The stored image of a role, and whether someone chose it in Heya.
     pub(super) fn provider(&self, role: Role) -> Option<(String, bool)> {
+        self.stored(role, true)
+    }
+
+    /// The same without a choice.
+    pub(super) fn automatic(&self, role: Role) -> Option<(String, bool)> {
+        self.stored(role, false)
+    }
+
+    /// The backdrops that somebody chose to change softly, in their order.
+    pub(super) fn chosen_backdrops(&self) -> Vec<String> {
+        self.artwork
+            .iter()
+            .find(|(name, _, chosen)| *chosen && name == "artwork_backdrops")
+            .and_then(|(_, raw, _)| serde_json::from_str(raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn stored(&self, role: Role, choices: bool) -> Option<(String, bool)> {
         let slot = role.slot();
-        self.artwork.iter().find_map(|(name, raw, chosen)| {
+        let known = self.artwork.iter().filter(|row| choices || !row.2);
+        known.into_iter().find_map(|(name, raw, chosen)| {
             let stored_slot = match name.strip_prefix("artwork_")? {
                 "cover" | "portrait" => "poster",
                 other => other,
@@ -213,7 +243,7 @@ impl Item {
             }
             let value = Key::lookup(Scope::Entity, name).ok()?.parse(raw).ok()?;
             let path = value.public_text()?;
-            if path.starts_with("upload:") {
+            if path.starts_with("upload:") || path.starts_with("file:") {
                 return Some((path.to_owned(), *chosen));
             }
             let source = if path.starts_with('/') { "tmdb" } else { "" };

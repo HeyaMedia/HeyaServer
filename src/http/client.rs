@@ -36,17 +36,18 @@ mod artwork;
 use artwork::extra_pictures;
 #[cfg(unix)]
 pub(crate) use artwork::shown as shown_pictures;
-pub(in crate::http) use artwork::{PictureQuery, credit_portraits, portrait};
 pub(in crate::http) use artwork::{
-    PreviewQuery, cover_url, preview_url, prune_uploads, remote_poster, remote_poster_query,
-    remote_poster_source, save_upload, upload_preview,
+    BesideFile, PreviewQuery, beside, cover_url, preview_url, prune_uploads, remote_poster,
+    remote_poster_query, remote_poster_source, save_upload, upload_preview,
 };
+pub(in crate::http) use artwork::{PictureQuery, credit_portraits, portrait};
 pub(crate) use artwork::{
     in_use, item_pictures, person_portrait, sweep as sweep_artwork, warm as warm_artwork,
 };
 pub(crate) use artwork::{judge_covers, rejudge_covers, sweep_uploads};
 mod display;
 pub(in crate::http) use display::audio_label;
+pub(in crate::http) use display::extras::{automatic, further};
 mod lyrics;
 pub(crate) use lyrics::kana_spelled;
 pub(in crate::http) use lyrics::{
@@ -1255,7 +1256,7 @@ async fn detail(
         .and_then(|edition| edition.get("record"))
         .unwrap_or(&Value::Null);
     display::apply(&mut item, record, &local_edits);
-    display::extras::add(&mut item, record);
+    display::extras::add(&mut item, record, &local_edits);
     display::detail_credits(&pool, &mut item).await?;
     if let Some(Value::Object(links)) = links
         && let Some(details) = item.display.details.as_object_mut()

@@ -92,7 +92,7 @@ fn of_item(item: Uuid, role: Role, source: &str) -> Option<String> {
 
 /// The address of one of the pictures that only the page of an item shows.
 pub(in crate::http::client) fn further(item: Uuid, role: &str, source: &str) -> Option<String> {
-    let role = [Role::Cutout, Role::Clearart, Role::Banner]
+    let role = [Role::Cutout, Role::Clearart, Role::Banner, Role::Wide]
         .into_iter()
         .find(|known| known.name() == role)?;
     of_item(item, role, source)
@@ -229,6 +229,10 @@ pub(in crate::http) fn slot_address(slot: &str, source: &str) -> Option<String> 
         "backdrop" => Role::Backdrop,
         "logo" => Role::Logo,
         "still" => Role::Still,
+        "cutout" => Role::Cutout,
+        "clearart" => Role::Clearart,
+        "banner" => Role::Banner,
+        "wide" => Role::Wide,
         _ => Role::Poster,
     };
     shared(role, source)

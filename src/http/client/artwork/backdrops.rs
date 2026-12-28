@@ -17,8 +17,9 @@ use uuid::Uuid;
 
 use super::super::{Session, display, hidden, protected};
 use super::{
-    Original, Role, cache, preview_url, provider, revision,
+    Original, Role, cache, choice, preview_url, provider, revision,
     sources::{Item, Source},
+    upload,
 };
 use crate::http::{ApiError, Problem};
 
@@ -27,6 +28,7 @@ const ROLE: Role = Role::Backdrop;
 
 enum Backdrop {
     File(Source),
+    Upload(String),
     Provider(String, Option<display::extras::Credit>),
 }
 
@@ -34,7 +36,15 @@ impl Backdrop {
     fn identity(&self) -> String {
         match self {
             Self::File(source) => source.identity(),
-            Self::Provider(url, _) => url.clone(),
+            Self::Provider(url, _) | Self::Upload(url) => url.clone(),
+        }
+    }
+
+    /// The text that a choice keeps for it.
+    fn value(&self) -> String {
+        match self {
+            Self::File(source) => choice::value(source),
+            Self::Provider(value, _) | Self::Upload(value) => value.clone(),
         }
     }
 }
@@ -94,11 +104,7 @@ async fn list(pool: &PgPool, item: &Item, id: Uuid) -> Result<Vec<Backdrop>, Api
         .collect();
     images.sort_by_key(|image| {
         let likes = image["likes"].as_u64().unwrap_or(0);
-        (
-            image["source"] == "audiodb",
-            image["category"] == "wide",
-            std::cmp::Reverse(likes),
-        )
+        (image["source"] == "audiodb", std::cmp::Reverse(likes))
     });
     found.extend(images.into_iter().filter_map(|image| {
         display::choose(&Value::Array(vec![image.clone()]), ROLE.name()).map(|url| {
@@ -106,10 +112,32 @@ async fn list(pool: &PgPool, item: &Item, id: Uuid) -> Result<Vec<Backdrop>, Api
             Backdrop::Provider(url, credit)
         })
     }));
+    if let Some((main, true)) = item.provider(ROLE) {
+        found = chosen(found, main, item.chosen_backdrops());
+    }
     let mut seen = HashSet::new();
     found.retain(|backdrop| seen.insert(backdrop.identity()));
     found.truncate(LIMIT);
     Ok(found)
+}
+
+/// What somebody chose comes first. When they chose several, only those stay.
+fn chosen(found: Vec<Backdrop>, main: String, several: Vec<String>) -> Vec<Backdrop> {
+    let mut rest: Vec<_> = found.into_iter().map(Some).collect();
+    let mut take = |wanted: &str| {
+        let fits = |one: &&mut Option<Backdrop>| one.as_ref().is_some_and(|b| b.value() == wanted);
+        rest.iter_mut().find(fits).and_then(Option::take)
+    };
+    let mut first: Vec<_> = if main.starts_with("upload:") {
+        vec![Backdrop::Upload(main)]
+    } else {
+        take(&main).into_iter().collect()
+    };
+    first.extend(several.iter().filter_map(|one| take(one)));
+    if several.is_empty() || first.is_empty() {
+        first.extend(rest.into_iter().flatten());
+    }
+    first
 }
 
 async fn backdrops(
@@ -133,7 +161,7 @@ async fn backdrops(
     let sources = found
         .into_iter()
         .map(|backdrop| match backdrop {
-            Backdrop::File(_) => None,
+            Backdrop::File(_) | Backdrop::Upload(_) => None,
             Backdrop::Provider(_, credit) => credit,
         })
         .collect();
@@ -165,6 +193,9 @@ pub(super) async fn read(
         let original = match &backdrop {
             Backdrop::File(source) => source.original(pool, ROLE, width).await?,
             Backdrop::Provider(url, _) => provider::original(url, ROLE, width).await?,
+            Backdrop::Upload(value) => {
+                Original::new(upload::read(value).await?, ROLE, width, false).await?
+            }
         };
         Some(Original {
             copy: false,

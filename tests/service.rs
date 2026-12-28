@@ -46,6 +46,8 @@ mod credit_names;
 #[path = "service/dashboard.rs"]
 mod dashboard;
 
+#[path = "service/chosen_pictures.rs"]
+mod chosen_pictures;
 #[path = "service/clean_up.rs"]
 mod clean_up;
 #[path = "service/device_code.rs"]

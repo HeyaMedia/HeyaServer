@@ -22,8 +22,11 @@ pub(super) struct ReviewFields {
 pub(super) struct ReviewArtwork {
     pub(super) id: String,
     pub(super) slot: String,
-    /// The provider of the picture.
-    source: String,
+    /// The provider of the picture, or `file` for one in the item's own folder.
+    pub(super) source: String,
+    /// The name of the file, for one in the item's own folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
     pub(super) language: Option<String>,
     width: Option<u64>,
     height: Option<u64>,
@@ -35,9 +38,21 @@ pub(super) struct ReviewArtwork {
     pub(super) score: Option<f64>,
     /// The picture that the item shows now.
     pub(super) in_use: bool,
+    /// The place among several chosen backdrops, the main one is 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) position: Option<usize>,
 }
 
 impl ReviewArtwork {
+    /// What a choice of it keeps, before it is addressed.
+    pub(super) fn value(&self) -> &str {
+        if self.source == "file" {
+            &self.id
+        } else {
+            &self.preview
+        }
+    }
+
     /// The place in a list, smallest first. Fanart.tv counts upvotes. A score
     /// out of ten is weighed with its count, so that ten votes of 6 stand like
     /// six upvotes and one vote of 10 does not beat them.
@@ -48,6 +63,8 @@ impl ReviewArtwork {
         let pixels = self.width.unwrap_or(0) * self.height.unwrap_or(0);
         (
             !self.in_use,
+            self.position.unwrap_or(usize::MAX),
+            self.source != "file",
             std::cmp::Reverse((weight * 100.0) as u64),
             foreign,
             std::cmp::Reverse(pixels),
@@ -66,9 +83,12 @@ pub(super) fn artwork(record: &Value, edits: &BTreeMap<String, String>) -> Vec<R
             continue;
         };
         let single = Value::Array(vec![image.clone()]);
-        let Some((slot, preview)) = SLOTS.into_iter().find_map(|slot| {
-            crate::http::choose_artwork(&single, slot).map(|preview| (slot, preview))
-        }) else {
+        let known = crate::http::further(record, image).or_else(|| {
+            SLOTS.into_iter().find_map(|slot| {
+                crate::http::choose_artwork(&single, slot).map(|preview| (slot, preview))
+            })
+        });
+        let Some((slot, preview)) = known else {
             continue;
         };
         if !seen.insert((slot, preview.clone())) {
@@ -85,10 +105,35 @@ pub(super) fn artwork(record: &Value, edits: &BTreeMap<String, String>) -> Vec<R
             votes: image["votes"].as_u64().or_else(|| image["likes"].as_u64()),
             score: image["score"].as_f64(),
             in_use: false,
+            position: None,
+            file: None,
             preview,
         });
     }
     images
+}
+
+/// A picture file in the item's own folder, as a choice.
+pub(super) fn of_file(
+    slot: &str,
+    file: crate::http::client::BesideFile,
+    chosen: bool,
+) -> ReviewArtwork {
+    ReviewArtwork {
+        id: file.value,
+        slot: slot.into(),
+        source: "file".into(),
+        file: Some(file.name),
+        language: None,
+        width: None,
+        height: None,
+        preview: file.url,
+        selected: chosen,
+        votes: None,
+        score: None,
+        in_use: false,
+        position: None,
+    }
 }
 
 /// Name each listed picture by its address of this server. A choice is sent
@@ -238,6 +283,38 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn an_artist_has_kinds_of_picture_that_a_film_has_not() {
+        let picture = |kind: &str| {
+            json!({"id":kind,"source":"audiodb","category":kind,
+            "path":format!("https://r2.theaudiodb.com/images/{kind}.png")})
+        };
+        let all = [
+            "cutout",
+            "clearart",
+            "banner",
+            "wide",
+            "artistbackground",
+            "musiclogo",
+        ];
+        let mut record = json!({"detail":{"kind":"artist"},
+            "artwork":all.map(picture).to_vec()});
+        let slots = |record: &Value| -> Vec<String> {
+            let listed = artwork(record, &BTreeMap::new()).into_iter();
+            listed.map(|picture| picture.slot).collect()
+        };
+        assert_eq!(
+            slots(&record),
+            ["cutout", "clearart", "banner", "wide", "backdrop", "logo"]
+        );
+        record["detail"]["kind"] = json!("movie");
+        assert!(
+            !slots(&record)
+                .iter()
+                .any(|slot| slot == "cutout" || slot == "wide")
+        );
+    }
 
     #[test]
     fn artwork_order_puts_the_picture_in_use_first_and_then_the_votes() {

@@ -5,6 +5,19 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- **Edit > Artwork** of an artist knows `cutout`, `clearart`, `banner` and `wide`: choose, upload, or back to automatic. Several backdrops can be chosen in an order with `pictures`, and `chosen` lists them.
+
+### Changed
+
+- The **moods** of an artist, such as Angry or Dreamy, play songs that sound like them, up to 100 and others each time. Until now they also played comedy skits and very short tracks, and seldom more than 30.
+
+### Fixed
+
+- **Edit > Artwork** now lists the pictures in the item's own folder too, such as `fanart.jpg` and `backdrop1.jpg` of an artist, and one of them can be chosen. Until now it said that there was no picture, although the page showed them.
+- A backdrop that somebody chose comes first among those that change softly.
+
 ## 0.1.37 (2026-12-28)
 
 ### Added

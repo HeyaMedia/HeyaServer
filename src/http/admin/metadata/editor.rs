@@ -1,6 +1,6 @@
 //! Correct one item by hand. An edit wins over every scan and refresh.
 use super::*;
-use crate::http::client::{preview_url, prune_uploads, save_upload};
+use crate::http::client::{beside, preview_url, prune_uploads, save_upload};
 use crate::metadata::{EDIT_ORDINAL, apply_edits, record, record_date, set_edit};
 use aide::axum::routing::{delete_with, patch_with};
 use axum::{body::Bytes, extract::DefaultBodyLimit};
@@ -111,7 +111,10 @@ fn names(kind: &str) -> &'static [&'static str] {
 
 fn slots(kind: &str) -> &'static [&'static str] {
     match kind {
-        "movie" | "series" | "artist" => &["poster", "backdrop", "logo"],
+        "movie" | "series" => &["poster", "backdrop", "logo"],
+        "artist" => &[
+            "poster", "backdrop", "logo", "cutout", "clearart", "banner", "wide",
+        ],
         "season" | "album" | "track" => &["poster"],
         "episode" => &["still"],
         _ => &[],
@@ -517,6 +520,10 @@ struct ArtworkSlot {
     total: usize,
     /// The pictures of this slot in each language.
     languages: Vec<ArtworkLanguage>,
+    /// The backdrops that somebody chose to change softly, in their order: the
+    /// `id` of each, or `upload` for the uploaded one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chosen: Option<Vec<String>>,
 }
 
 async fn kind_of(pool: &PgPool, id: Uuid) -> Result<String> {
@@ -536,7 +543,7 @@ async fn read_artwork(
     Path(Identity { id }): Path<Identity>,
     Query(query): Query<ArtworkQuery>,
 ) -> Result<Json<ItemArtwork>> {
-    editor.item(&pool, id).await?;
+    let actor = editor.item(&pool, id).await?;
     let kind = kind_of(&pool, id).await?;
     let edits: BTreeMap<String, String> = sqlx::query_as::<_, (String, String)>(
         "SELECT key,value FROM entity_overrides WHERE entity_id=$1 AND key LIKE 'artwork_%'",
@@ -572,16 +579,54 @@ async fn read_artwork(
                 },
                 total: 0,
                 languages: Vec::new(),
+                chosen: None,
             }
         })
         .collect();
     let mut all = fields::artwork(&record, &edits);
-    for slot in &current {
-        let shown = (slot.state == "automatic")
-            .then(|| crate::http::choose_artwork(&record["artwork"], slot.slot))
+    let several = several(&edits);
+    for slot in &mut current {
+        let chosen = edits.get(&format!("artwork_{}", slot.slot));
+        let files = beside(&pool, actor, id, slot.slot).await?;
+        let first = files.first().map(|file| file.value.clone());
+        for file in files {
+            let own = chosen == Some(&file.value);
+            all.push(fields::of_file(slot.slot, file, own));
+        }
+        let listed = (slot.state == "automatic")
+            .then(|| {
+                crate::http::automatic(&record, slot.slot)
+                    .or_else(|| crate::http::choose_artwork(&record["artwork"], slot.slot))
+            })
             .flatten();
+        // Movies and series show the files of their folder before others.
+        let files_first = matches!(kind.as_str(), "movie" | "series" | "season" | "episode");
+        let shown = match (listed, first) {
+            _ if slot.state != "automatic" => None,
+            (Some(_), Some(file)) if files_first => Some(file),
+            (Some(url), _) => Some(url),
+            (None, file) => file,
+        };
+        if slot.slot == "backdrop" && !several.is_empty() {
+            let id = |value: &String| {
+                if value.starts_with("upload:") {
+                    return Some("upload".to_owned());
+                }
+                let mut listed = all.iter().filter(|picture| picture.slot == slot.slot);
+                listed
+                    .find(|picture| picture.value() == value)
+                    .map(|picture| picture.id.clone())
+            };
+            slot.chosen = Some(order(chosen, &several).filter_map(id).collect());
+        }
         for picture in all.iter_mut().filter(|picture| picture.slot == slot.slot) {
-            picture.in_use = picture.selected || shown.as_ref() == Some(&picture.preview);
+            let value = picture.value().to_owned();
+            picture.in_use = picture.selected || shown.as_ref() == Some(&value);
+            if slot.slot == "backdrop" && !several.is_empty() {
+                picture.position = order(chosen, &several).position(|one| *one == value);
+                picture.selected = picture.position.is_some();
+                picture.in_use = picture.selected;
+            }
         }
     }
     let all = fields::addressed(all);
@@ -597,6 +642,12 @@ async fn read_artwork(
     let mut pictures = Vec::new();
     for slot in &mut current {
         let mut found = by_slot.remove(slot.slot).unwrap_or_default();
+        if slot.state == "automatic"
+            && ["cutout", "clearart", "banner", "wide"].contains(&slot.slot)
+            && let Some(shown) = found.iter().find(|picture| picture.in_use)
+        {
+            slot.url = shown.preview.clone();
+        }
         let mut languages = BTreeMap::new();
         for picture in &found {
             *languages.entry(picture.language.clone()).or_insert(0) += 1;
@@ -626,7 +677,8 @@ async fn read_artwork(
 #[derive(Deserialize, JsonSchema)]
 struct SlotPath {
     id: Uuid,
-    /// poster, backdrop, logo or still. Covers and artist pictures use poster.
+    /// poster, backdrop, logo or still, and of an artist also cutout, clearart,
+    /// banner or wide. Covers and artist pictures use poster.
     slot: String,
 }
 
@@ -635,8 +687,27 @@ struct SlotPath {
 #[schemars(rename = "PictureChoice")]
 struct Choice {
     /// The `id` of a listed picture.
-    picture: String,
+    picture: Option<String>,
+    /// For the backdrop: those that change softly, at most 24. The first is the
+    /// main one. `upload` in the first place keeps the uploaded one there.
+    pictures: Option<Vec<String>>,
 }
+
+/// The backdrops that somebody chose together.
+fn several(edits: &BTreeMap<String, String>) -> Vec<String> {
+    edits
+        .get(SEVERAL)
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default()
+}
+
+/// Them in the order of the page: the main one, then the others.
+fn order<'a>(main: Option<&'a String>, several: &'a [String]) -> impl Iterator<Item = &'a String> {
+    let rest = several.iter().filter(move |one| Some(*one) != main);
+    main.into_iter().chain(rest)
+}
+
+const SEVERAL: &str = "artwork_backdrops";
 
 /// Save or remove the choice of one slot, then delete an upload that it replaced.
 async fn save_slot(
@@ -645,6 +716,8 @@ async fn save_slot(
     id: Uuid,
     slot: &str,
     value: Option<&str>,
+    // The backdrops chosen together. None leaves them as they are.
+    several: Option<&[String]>,
     action: &'static str,
 ) -> Result<StatusCode> {
     let mut tx = pool.begin().await?;
@@ -655,6 +728,14 @@ async fn save_slot(
     set_edit(&mut tx, id, &format!("artwork_{slot}"), value)
         .await
         .map_err(ApiError::unavailable)?;
+    if slot == "backdrop"
+        && let Some(several) = several
+    {
+        let list = (!several.is_empty()).then(|| serde_json::json!(several).to_string());
+        set_edit(&mut tx, id, SEVERAL, list.as_deref())
+            .await
+            .map_err(ApiError::unavailable)?;
+    }
     sqlx::query("UPDATE entities SET changed_at=now() WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)
@@ -678,13 +759,61 @@ async fn choose(
     let mut conn = pool.acquire().await?;
     let record = record(&mut conn, id).await.map_err(ApiError::unavailable)?;
     drop(conn);
-    // Never accept a URL from a client. Resolve the ID against the saved record.
-    let picture = fields::artwork(&record, &BTreeMap::new())
-        .into_iter()
-        .find(|picture| picture.id == input.picture && picture.slot == slot)
-        .ok_or_else(invalid)?;
+    // Never accept a URL from a client. Resolve the IDs against the saved record
+    // and the files of the item.
+    let listed = fields::artwork(&record, &BTreeMap::new());
+    let files = beside(&pool, actor, id, &slot).await?;
+    let resolve = |wanted: &str| {
+        let listed = listed.iter().filter(|picture| picture.slot == slot);
+        listed
+            .map(|picture| (picture.id.as_str(), picture.value()))
+            .chain(files.iter().map(|f| (f.value.as_str(), f.value.as_str())))
+            .find(|(id, _)| *id == wanted)
+            .map(|(_, value)| value.to_owned())
+            .ok_or_else(invalid)
+    };
     let action = "metadata.artwork_pinned";
-    save_slot(&pool, actor, id, &slot, Some(&picture.preview), action).await
+    match (input.picture, input.pictures) {
+        (Some(one), None) => {
+            let value = resolve(&one)?;
+            save_slot(&pool, actor, id, &slot, Some(&value), Some(&[]), action).await
+        }
+        (None, Some(ids)) if slot == "backdrop" && (1..=24).contains(&ids.len()) => {
+            let mut main = None;
+            let mut several: Vec<String> = Vec::new();
+            for (place, one) in ids.iter().enumerate() {
+                if place == 0 && one == "upload" {
+                    main = sqlx::query_scalar(
+                        "SELECT value FROM entity_overrides
+                         WHERE entity_id=$1 AND key='artwork_backdrop' AND value LIKE 'upload:%'",
+                    )
+                    .bind(id)
+                    .fetch_optional(&pool)
+                    .await?;
+                    if main.is_none() {
+                        return Err(invalid());
+                    }
+                    continue;
+                }
+                let value = resolve(one)?;
+                if !several.contains(&value) {
+                    several.push(value);
+                }
+            }
+            let main = main.or_else(|| several.first().cloned());
+            save_slot(
+                &pool,
+                actor,
+                id,
+                &slot,
+                main.as_deref(),
+                Some(&several),
+                action,
+            )
+            .await
+        }
+        _ => Err(invalid()),
+    }
 }
 
 async fn upload(
@@ -702,7 +831,7 @@ async fn upload(
         .map_err(ApiError::unavailable)?
         .ok_or_else(invalid)?;
     let action = "metadata.artwork_uploaded";
-    save_slot(&pool, actor, id, &slot, Some(&value), action).await
+    save_slot(&pool, actor, id, &slot, Some(&value), None, action).await
 }
 
 async fn remove(
@@ -711,5 +840,6 @@ async fn remove(
     Path(SlotPath { id, slot }): Path<SlotPath>,
 ) -> Result<StatusCode> {
     let actor = editor.item(&pool, id).await?;
-    save_slot(&pool, actor, id, &slot, None, "metadata.artwork_reset").await
+    let action = "metadata.artwork_reset";
+    save_slot(&pool, actor, id, &slot, None, Some(&[]), action).await
 }
