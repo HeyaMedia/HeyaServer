@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use axum::{
     body::Body,
     extract::Request,
-    http::{HeaderMap, Method, StatusCode, header, request::Parts},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -141,6 +141,12 @@ fn secure_page(addresses: &[String], parts: &Parts) -> Option<String> {
     page.then(|| format!("{to}{path}"))
 }
 
+const HSTS: HeaderValue = HeaderValue::from_static("max-age=31536000");
+
+fn should_send_hsts(secure: Secure, parts: &Parts) -> bool {
+    secure == Secure::Required && network::client(parts).https
+}
+
 /// Keep the rule for every request.
 pub(super) async fn guard(request: Request, next: Next) -> Response {
     let rule = RULE.read().unwrap_or_else(PoisonError::into_inner).clone();
@@ -148,8 +154,15 @@ pub(super) async fn guard(request: Request, next: Next) -> Response {
         return next.run(request).await;
     }
     let (parts, body) = request.into_parts();
+    let hsts = should_send_hsts(rule.secure, &parts);
     if safe(&parts) {
-        return next.run(Request::from_parts(parts, body)).await;
+        let mut response = next.run(Request::from_parts(parts, body)).await;
+        if hsts {
+            response
+                .headers_mut()
+                .insert(header::STRICT_TRANSPORT_SECURITY, HSTS);
+        }
+        return response;
     }
     if let Some(page) = secure_page(&rule.addresses, &parts) {
         return (
@@ -213,6 +226,17 @@ mod tests {
             "8.8.8.8:5000",
             &[("x-forwarded-proto", "https")]
         )));
+    }
+
+    #[test]
+    fn hsts_is_sent_only_when_required_and_over_https() {
+        let plain = asked("8.8.8.8:5000", &[]);
+        let mut tls = asked("8.8.8.8:5000", &[]);
+        tls.extensions.insert(door::Tls);
+        assert!(!should_send_hsts(Secure::Off, &tls));
+        assert!(!should_send_hsts(Secure::Preferred, &tls));
+        assert!(!should_send_hsts(Secure::Required, &plain));
+        assert!(should_send_hsts(Secure::Required, &tls));
     }
 
     #[test]

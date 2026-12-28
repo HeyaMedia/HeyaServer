@@ -13,6 +13,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - Sharing a title and changing playlist artwork now check current access.
 - Changing network settings, devices and library paths requires an administrator signed in to Heya.
 - A single network address can no longer occupy every connection.
+- Browsers block framing of Heya and remember when secure connections are required.
 
 ## 0.1.42 (2026-12-29)
 

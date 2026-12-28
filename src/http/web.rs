@@ -17,6 +17,11 @@ use super::ApiError;
 /// error.
 const API: [&str; 5] = ["v1", "health", "stats", "docs", "openapi.json"];
 const INDEX: &str = "/index.html";
+/// Content security policy for the embedded web client: scripts and WASM from
+/// this origin (plus inline import maps and blob workers used by the runtime
+/// and subtitle worker), no `eval`, no external scripts or connections, no
+/// framing, and no plugins.
+const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' ws: wss: blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 #[derive(Clone)]
 pub struct Web(ServeDir);
@@ -68,6 +73,8 @@ impl Web {
                 (header::VARY, "accept-encoding"),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                 (header::REFERRER_POLICY, "no-referrer"),
+                (header::X_FRAME_OPTIONS, "DENY"),
+                (header::CONTENT_SECURITY_POLICY, CSP),
             ] {
                 response
                     .headers_mut()
@@ -108,4 +115,38 @@ fn content_named(path: &str) -> bool {
             .skip(1)
             .any(|part| part.len() >= 8 && part.bytes().all(|b| b.is_ascii_hexdigit()))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn web_client_responses_include_csp_and_framing_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<!doctype html><html></html>",
+        )
+        .unwrap();
+        let web = Web::new(dir.path()).unwrap();
+        let req = Request::builder().uri("/").body(Body::empty()).unwrap();
+        let res = web.serve(req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get(header::X_FRAME_OPTIONS),
+            Some(&HeaderValue::from_static("DENY"))
+        );
+        let csp = res
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .expect("CSP header must be present")
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("object-src 'none'"));
+        assert!(csp.contains("base-uri 'self'"));
+        assert!(csp.contains("'wasm-unsafe-eval'"));
+        assert!(!csp.contains("'unsafe-eval'"));
+    }
 }
