@@ -41,6 +41,8 @@ pub(super) struct Entry {
     pub published_at: Option<DateTime<Utc>>,
     pub duration_seconds: Option<i32>,
     pub audio_url: String,
+    /// The file with the chapters.
+    pub chapters_url: Option<String>,
     pub explicit: Option<bool>,
 }
 
@@ -155,7 +157,7 @@ fn entities(value: &str) -> String {
 }
 
 /// The words of a text that may hold HTML, within `limit` bytes.
-fn plain(value: &str, limit: usize) -> Option<String> {
+pub(super) fn plain(value: &str, limit: usize) -> Option<String> {
     let mut text = String::new();
     let mut tag = false;
     for c in value.chars() {
@@ -354,6 +356,9 @@ fn parse(base: &Url, bytes: &[u8]) -> Result<Feed, Error> {
                     .find_map(|name| field(item, name).and_then(date)),
                 duration_seconds: field(item, "duration").and_then(duration),
                 explicit: explicit(item),
+                chapters_url: child(item, "chapters")
+                    .and_then(|node| media(base, node.attribute("url")?))
+                    .map(String::from),
             })
         })
         .take(MAX_ENTRIES)

@@ -31,6 +31,7 @@ An account can only read or change its own sources.
 | `POST /v1/podcasts/{id}/played/undo` | `undo` UUID | Restored and skipped episode counts |
 | `GET /v1/podcasts/{id}` | | Show summary, episode counts and the next episode |
 | `GET /v1/podcasts/{id}/episodes` | `limit`, `offset` | Episode page, most recent publication first |
+| `GET /v1/podcasts/{id}/episodes/{episode_id}/chapters` | | Chapters with `start_ms` and `title`, empty when there are none |
 | `PUT /v1/podcasts/{id}/episodes/{episode_id}/progress` | `position_ms`, `finished` boolean | Saved progress |
 
 Mark a whole podcast with one request. The server updates all saved episodes, including those outside the current page.
@@ -39,6 +40,8 @@ With `return_item=true`, the response also includes the show fields, `total_coun
 `next` is the UUID of the most recently started unfinished episode, or the latest unplayed episode.
 The summary includes the complete episode record in `next_episode`, even when the episode falls outside the current page.
 When all episodes are finished, `next` and `next_episode` are null.
+Heya reads the chapters of an episode when a client first asks: from the `podcast:chapters` file of the feed, from the tags of the audio file, or from a list of times in the notes that begins at 0:00. The first answer can take some seconds, so do not wait for it before playback.
+
 After Undo or a playback change, use `GET /v1/podcasts/{id}` to refresh the summary.
 
 Send `{"undo":"<UUID>"}` to the same show's undo route within ten minutes.

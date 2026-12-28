@@ -816,6 +816,19 @@ async fn arrivals(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool) {
     let browse = bob.get("/v1/podcasts?browse=true").await;
     assert_eq!(browse["podcasts"]["new"], 2);
 
+    // The audio file does not answer here, so the notes give the chapters.
+    let episode = text(&page["items"][0]["id"]);
+    let path = format!("{route}/episodes/{episode}/chapters");
+    assert_eq!(bob.get(&path).await, json!({"items":[]}));
+    sqlx::query("UPDATE podcast_episodes SET summary='0:00 Intro 1:05 News' WHERE id=$1::uuid")
+        .bind(&episode)
+        .execute(db)
+        .await
+        .unwrap();
+    let chapters = json!([{"start_ms":0,"title":"Intro"},{"start_ms":65000,"title":"News"}]);
+    assert_eq!(bob.get(&path).await["items"], chapters);
+    alice.request(Method::GET, &path, None, 404).await;
+
     sqlx::query("UPDATE podcast_feeds SET explicit=false WHERE feed_url=$1")
         .bind(FEED)
         .execute(db)

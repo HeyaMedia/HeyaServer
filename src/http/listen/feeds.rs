@@ -63,18 +63,23 @@ pub(super) async fn save(
     }
     let found: bool = sqlx::query_scalar(
         "WITH saved AS (INSERT INTO podcast_episodes AS e(id,feed_key,episode_key,title,summary,
-             published_at,duration_seconds,audio_url,explicit,found_at)
+             published_at,duration_seconds,audio_url,explicit,chapters_url,found_at)
          SELECT n.id,$1,n.key,n.title,n.summary,n.published_at,n.duration,n.audio,n.explicit,
-             CASE WHEN $10::timestamptz<coalesce(n.published_at,'infinity') THEN now() END
+             n.chapters,
+             CASE WHEN $11::timestamptz<coalesce(n.published_at,'infinity') THEN now() END
          FROM unnest($2::uuid[],$3::text[],$4::text[],$5::text[],$6::timestamptz[],$7::int[],
-             $8::text[],$9::boolean[]) AS n(id,key,title,summary,published_at,duration,audio,explicit)
+             $8::text[],$9::boolean[],$10::text[])
+             AS n(id,key,title,summary,published_at,duration,audio,explicit,chapters)
          ON CONFLICT(feed_key,episode_key) DO UPDATE SET title=excluded.title,
              summary=excluded.summary,published_at=excluded.published_at,
              duration_seconds=excluded.duration_seconds,audio_url=excluded.audio_url,
-             explicit=excluded.explicit
-         WHERE (e.title,e.summary,e.published_at,e.duration_seconds,e.audio_url,e.explicit) IS DISTINCT FROM
+             explicit=excluded.explicit,chapters_url=excluded.chapters_url,
+             chapters_at=CASE WHEN (e.summary,e.audio_url,e.chapters_url) IS NOT DISTINCT FROM
+                 (excluded.summary,excluded.audio_url,excluded.chapters_url) THEN e.chapters_at END
+         WHERE (e.title,e.summary,e.published_at,e.duration_seconds,e.audio_url,e.explicit,
+                e.chapters_url) IS DISTINCT FROM
              (excluded.title,excluded.summary,excluded.published_at,excluded.duration_seconds,
-              excluded.audio_url,excluded.explicit)
+              excluded.audio_url,excluded.explicit,excluded.chapters_url)
          RETURNING OLD.id IS NULL AND NEW.found_at IS NOT NULL AS found)
          SELECT coalesce(bool_or(found),false) FROM saved",
     )
@@ -87,6 +92,7 @@ pub(super) async fn save(
     .bind(column!(|e| e.duration_seconds))
     .bind(column!(|e| e.audio_url.as_str()))
     .bind(column!(|e| e.explicit))
+    .bind(column!(|e| e.chapters_url.as_deref()))
     .bind(known_since.map(|at| at - LATE))
     .fetch_one(&mut *tx)
     .await?;

@@ -1,5 +1,6 @@
 //! Personal internet radio and podcast sources.
 mod catalog;
+mod chapters;
 mod directory;
 mod feed;
 mod feeds;
@@ -310,6 +311,16 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .tag("Listen")
                     .summary("Save one episode's playback position")
                     .response::<200, Json<Progress>>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts/{id}/episodes/{episode_id}/chapters",
+            get_with(episode_chapters, |op| {
+                protected(op)
+                    .id("listPodcastChapters")
+                    .tag("Listen")
+                    .summary("List the chapters of a podcast episode")
+                    .response::<200, Json<Chapters>>()
             }),
         )
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -707,6 +718,36 @@ async fn episodes(
     let page =
         store::episode_page(&pool, session.user, &show.feed_key, &show.feed_url, &wanted).await?;
     Ok(Page::counted(page, &wanted))
+}
+
+/// Empty when the episode has none.
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "PodcastChapters")]
+struct Chapters {
+    items: Vec<Chapter>,
+}
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+#[schemars(rename = "PodcastChapter")]
+struct Chapter {
+    /// Where it starts. It ends where the next one starts.
+    start_ms: i32,
+    title: String,
+}
+
+async fn episode_chapters(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(EpisodePath { id, episode_id }): Path<EpisodePath>,
+) -> Result<Json<Chapters>> {
+    let mut conn = pool.acquire().await?;
+    episode_ref(&mut conn, session.user, episode_id)
+        .await?
+        .filter(|episode| podcast_id(&episode.feed_key) == id)
+        .ok_or_else(hidden)?;
+    drop(conn);
+    let items = chapters::of(&pool, episode_id).await?;
+    Ok(Json(Chapters { items }))
 }
 
 async fn all_episodes(

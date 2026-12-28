@@ -85,6 +85,7 @@ fn decode(xml: &str) -> Option<Feed> {
                 duration_seconds: field(node, "duration", 16).and_then(|v| v.parse().ok()),
                 audio_url,
                 explicit: None,
+                chapters_url: None,
             })
         })
         .take(MAX_ENTRIES)
