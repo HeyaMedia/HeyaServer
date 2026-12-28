@@ -54,6 +54,25 @@ async fn cast_history_tracks_home_sightings_without_sharing_addresses() {
         assert!(row["seen_at"].is_string());
     }
 
+    sqlx::query(
+        "DELETE FROM cast_device_seen WHERE device_id=(SELECT id FROM cast_devices WHERE device_key='dencast')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let air_only = json!({
+        "server": server.url(""), "check_known": true, "devices": [report["devices"][1].clone()]
+    });
+    own.request(Method::PUT, nearby, Some(&air_only), 204).await;
+    assert!(
+        own.get("/v1/players").await["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["cast_protocol"] == "chromecast" && row["cast_alternate"].is_string())
+    );
+    own.request(Method::PUT, nearby, Some(&report), 204).await;
+
     // Only the known port which answers remains available without an announcement.
     drop(air);
     let known = json!({"server":server.url(""),"devices":[],"check_known":true});

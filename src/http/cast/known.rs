@@ -238,21 +238,24 @@ pub(super) async fn check_recent(
             {
                 return None;
             }
-            Some((
-                Device {
-                    key,
-                    name,
-                    model,
-                    video,
-                    state: State::Ready,
-                    repeat: Repeat::Off,
-                    dj: false,
-                    tracks: None,
-                    address: at,
-                    seen: HashMap::new(),
-                },
-                seen,
-            ))
+            let device = Device {
+                key,
+                name,
+                model,
+                video,
+                state: State::Ready,
+                repeat: Repeat::Off,
+                dj: false,
+                tracks: None,
+                address: at,
+                seen: HashMap::new(),
+            };
+            // A current announcement proves the receiver's presence even when
+            // this account has only ever seen it on the other transport.
+            let present = found
+                .iter()
+                .any(|other| other.same_host(&device) && other.protocol() != device.protocol());
+            Some((device, seen || present))
         })
         .collect();
     let used_ids: Vec<_> = candidates
