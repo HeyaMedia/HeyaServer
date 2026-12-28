@@ -200,8 +200,7 @@ pub struct Hit {
     /// What AcoustID reported. A media server fills it in for the candidates
     /// that it found by sound. The service never sends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(skip)]
-    #[cfg_attr(feature = "server", sqlx(skip))]
+    #[cfg_attr(feature = "server", schemars(skip), sqlx(skip))]
     pub recording: Option<FingerprintRecording>,
     /// What a store reported. Present only on candidates that exist in a store
     /// search. Such a candidate has no MusicBrainz ID.
