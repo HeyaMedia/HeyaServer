@@ -168,10 +168,11 @@ fn decode_vector(bytes: &[u8]) -> Option<Vec<f32>> {
 }
 
 impl Query {
-    #[cfg(test)]
+    /// A place among the sounds that no single text names. The vector has
+    /// length 1.
     pub(crate) fn of(vector: Vec<f32>) -> Self {
         Self {
-            vector: semantic::normalize(vector).unwrap(),
+            vector,
             cache: Cache::default(),
         }
     }

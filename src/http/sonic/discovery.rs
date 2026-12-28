@@ -316,6 +316,7 @@ impl Songs<'_> {
         conn: &mut PgConnection,
         words: &[&str],
         query: &sonic::text::Query,
+        near: i64,
     ) -> sqlx::Result<Vec<(Uuid, Uuid, i64)>> {
         const SOUND: &str = " AND p.clap_version=$7 AND p.clap_embedding IS NOT NULL";
         let revision = "p.xmin::text::bigint AS revision";
@@ -327,7 +328,7 @@ impl Songs<'_> {
             if count.first().is_some_and(|c| c.0 > FEW) {
                 let nearest = format!(
                     "{SOUND} ORDER BY p.clap_embedding::halfvec(512) <=> ($8::real[])::halfvec(512)
-                     LIMIT {NEAR}"
+                     LIMIT {near}"
                 );
                 let fits = self.fits(words, revision, &nearest);
                 // Goes on until enough of them fit the filters.
@@ -341,7 +342,7 @@ impl Songs<'_> {
                 let found = found.await?;
                 // Somebody who sees a small part of the music gets all of it
                 // compared.
-                if found.len() as i64 >= NEAR / 8 {
+                if found.len() as i64 >= near / 8 {
                     return Ok(found);
                 }
             }
@@ -420,7 +421,7 @@ async fn scores(
     let mut semantic = false;
     if let Some(query) = query {
         let candidates = songs
-            .sounding(conn, &filters.named_styles(), &query)
+            .sounding(conn, &filters.named_styles(), &query, NEAR)
             .await?;
         if !candidates.is_empty() {
             semantic = true;
@@ -540,6 +541,40 @@ pub(in crate::http) async fn described(
     Ok(found)
 }
 
+/// Songs for a mood by their sound alone. None when this server cannot compare
+/// a text with sounds.
+async fn in_mood(
+    pool: &PgPool,
+    user: Uuid,
+    mood: &moods::Mood,
+) -> Result<Option<Matches>, ApiError> {
+    let Some(sound) = mood.sound().await else {
+        return Ok(None);
+    };
+    let filters = Features::default();
+    let songs = Songs {
+        user,
+        filters: &filters,
+    };
+    let mut tx = snapshot(pool).await?;
+    let candidates = songs.sounding(&mut tx, &[], &sound, moods::NEAR).await?;
+    let mut near = sound.rank(&mut tx, &candidates).await?;
+    near.truncate(moods::NEAR as usize);
+    if near.is_empty() {
+        return Ok(None);
+    }
+    let scores = moods::order(&mut tx, mood, &near).await?;
+    let scores = scores.into_iter().collect();
+    let ids = mixes::feature_matches(&mut tx, user, &scores, moods::SONGS).await?;
+    tx.commit().await?;
+    Ok(Some(Matches {
+        ids,
+        reason: mood.name.to_lowercase(),
+        reason_say: vec![Say::one("word", "word", mood.name.to_lowercase().as_str())],
+        approximate: true,
+    }))
+}
+
 pub(super) async fn query(
     session: Session,
     State(pool): State<PgPool>,
@@ -547,13 +582,18 @@ pub(super) async fn query(
 ) -> Result<Json<Matches>, ApiError> {
     let filters = Features::parse(&input.text)?;
     let _slot = search_slot()?;
+    if let Some(mood) = moods::named(&input.text)
+        && let Some(found) = in_mood(&pool, session.user, mood).await?
+    {
+        return Ok(Json(found));
+    }
     let query = filters.encode(&input.text).await;
     let mut tx = snapshot(&pool).await?;
     let scores = scores(&mut tx, session.user, &filters, query)
         .await?
         .into_iter()
         .collect();
-    let ids = mixes::feature_matches(&mut tx, session.user, &scores).await?;
+    let ids = mixes::feature_matches(&mut tx, session.user, &scores, 30).await?;
     tx.commit().await?;
     let (reason, reason_say): (Vec<_>, Vec<_>) = filters.terms().into_iter().unzip();
     Ok(Json(Matches {

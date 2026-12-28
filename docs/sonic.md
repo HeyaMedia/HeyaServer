@@ -155,6 +155,8 @@ Large-catalog retrieval is approximate.
 The HTTP process runs up to eight queue and similarity searches at a time.
 
 A description such as "calm jazz under 100 BPM" is searched in two steps. The analysis alone says which songs fit the style, mood, tempo and key. Only those are looked up in the library.
+The name of a mood alone, such as `angry`, is asked in another way. The eleven moods of heya.media each have three descriptions of their music. Their mean, less what is near to speech, finds the nearest 2,000 songs. The mood scores of the analysis then have a say, speech, tracks under a minute and, outside December, songs with a Christmas genre are left out, and chance moves the order a little. The answer has up to 100 songs. See `src/http/sonic/moods.rs`.
+
 Up to 5,000 songs that fit are all compared with the text. Of more, a second HNSW index finds the nearest 800. It needs pgvector 0.8 or newer.
 The server builds this index in the background after a start. Until it is there, every song that fits is compared.
 

@@ -9,6 +9,7 @@ mod lists;
 mod made;
 mod mixes;
 mod moment;
+mod moods;
 mod reasons;
 pub(in crate::http) mod same_song;
 mod search;

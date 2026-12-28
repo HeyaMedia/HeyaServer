@@ -1071,6 +1071,7 @@ pub(super) async fn feature_matches(
     conn: &mut PgConnection,
     user: Uuid,
     scores: &HashMap<Uuid, f32>,
+    limit: usize,
 ) -> Result<Vec<Uuid>, ApiError> {
     let ids: Vec<_> = scores.keys().copied().collect();
     let ranked = tracks(conn, user, &ids)
@@ -1082,7 +1083,7 @@ pub(super) async fn feature_matches(
         })
         .collect();
     let blocked = blocked_recordings(conn, user, &[], false).await?;
-    Ok(select(ranked, 30, blocked, None))
+    Ok(select(ranked, limit, blocked, None))
 }
 
 /// The best of the copies of this mix, or the song itself.
