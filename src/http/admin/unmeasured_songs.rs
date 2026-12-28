@@ -20,6 +20,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "UnmeasuredSongsPage")]
 struct Page {
     offset: Option<i64>,
     /// Defaults to 50. Maximum 200.

@@ -744,7 +744,8 @@ async fn analyze(check: &Check<'_>, music: &Path, first: &Path) {
     .await;
     let report = check.coverage().await;
     assert_eq!(report["analyzed"], 3, "{report}");
-    assert_eq!(report["failed"], 1, "{report}");
+    // The silent song is noted. That is no failure.
+    assert_eq!(report["failed"], 0, "{report}");
     let timings = report["latest_timings"].as_object().unwrap();
     let selected = report["latest_provider"].as_str().unwrap();
     assert_eq!(timings[selected]["verified"], true);
@@ -843,9 +844,9 @@ async fn analyze(check: &Check<'_>, music: &Path, first: &Path) {
         .service
         .json(&["sonic", "queue", "music", "--retry"])
         .await;
-    // --retry includes the previously failed silent track as well as the
-    // track with missing loudness. The other two profiles remain complete.
-    assert_eq!(repair["queued"], 2);
+    // Only the track with missing loudness. The silent one waits for another
+    // file, and the other two profiles are complete.
+    assert_eq!(repair["queued"], 1);
     assert_eq!(check.cli_queue("music").await, 0);
     eventually("loudness measurement", async || {
         (&check.viewer.get(&route).await["mix"] == mix).then_some(())
