@@ -73,11 +73,11 @@ COPY --from=build /out/ /
 
 # jellyfin-ffmpeg (GPL 3) carries its own VA-API, Quick Sync and Vulkan drivers.
 FROM scratch AS ffmpeg-amd64
-ADD --checksum=sha256:82bd7422530740af738891c54b548eadf9bb572ff875976eddbe231e6f02482b \
-    https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2/jellyfin-ffmpeg8_8.1.3-2-trixie_amd64.deb /ffmpeg.deb
+ADD --checksum=sha256:0843ff56bfde8a446d3fbd9c27d547e6324efe475d49b548485a95e91f408a5d \
+    https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.4-1/jellyfin-ffmpeg8_8.1.4-1-trixie_amd64.deb /ffmpeg.deb
 FROM scratch AS ffmpeg-arm64
-ADD --checksum=sha256:21e7f67d3fe70b4c757f8c5064f1317e2580a08b3b84460b7a79af0a99c1095f \
-    https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2/jellyfin-ffmpeg8_8.1.3-2-trixie_arm64.deb /ffmpeg.deb
+ADD --checksum=sha256:ef50bbd6160a069fc07db508d78b3e49e773eeffad1e85687429af71714faba6 \
+    https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.4-1/jellyfin-ffmpeg8_8.1.4-1-trixie_arm64.deb /ffmpeg.deb
 FROM ffmpeg-${TARGETARCH} AS ffmpeg
 
 # mesa-vulkan-drivers gives WebGPU inference its Intel and AMD devices.

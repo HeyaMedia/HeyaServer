@@ -4,7 +4,7 @@ Heya Server has the [MIT license](LICENSE). This file lists what the images add 
 
 | Component | Version | Images | License |
 | --- | --- | --- | --- |
-| [jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg) | 8.1.3-2 | All | GPL version 3 |
+| [jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg) | 8.1.4-1 | All | GPL version 3 |
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime), from [ort](https://ort.pyke.io) | 1.31.0 | All | MIT |
 | [Dawn](https://dawn.googlesource.com/dawn) | With ONNX Runtime | Default, amd64 | BSD 3-Clause |
 | [NVIDIA CUDA runtime, cuBLAS, cuRAND, NVRTC, nvJitLink and cuDNN](https://docs.nvidia.com/cuda/eula/) | CUDA 13, cuDNN 9.29 | `cuda` | NVIDIA software license agreements |
@@ -13,7 +13,7 @@ Heya Server has the [MIT license](LICENSE). This file lists what the images add 
 | Debian packages | trixie | All | See `/usr/share/doc/*/copyright` |
 
 jellyfin-ffmpeg runs as a separate program. Its source for this version is at the
-[v8.1.3-2 tag](https://github.com/jellyfin/jellyfin-ffmpeg/tree/v8.1.3-2).
+[v8.1.4-1 tag](https://github.com/jellyfin/jellyfin-ffmpeg/tree/v8.1.4-1).
 
 For Japanese lyrics in Latin letters, the server downloads the dictionary mecab-ipadic 2.7.0 in the form of [Lindera](https://github.com/lindera/lindera) 7.4.3.
 It is not in the images. The Nara Institute of Science and Technology holds its copyright and gives it without any warranty.
