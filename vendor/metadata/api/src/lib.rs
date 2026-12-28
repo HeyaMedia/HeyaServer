@@ -856,6 +856,87 @@ pub struct NewsStory {
     pub paper_url: String,
 }
 
+/// What links an item to others beyond its record.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ItemFacts {
+    pub item_id: Uuid,
+    /// Albums with the music of this film or series, the oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soundtracks: Vec<FactItem>,
+    /// Films and series whose music this album has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soundtrack_of: Vec<FactItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awards: Option<Awards>,
+    /// The book, comic, game or film behind it, with its authors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub based_on: Vec<FactItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filmed_in: Vec<FactItem>,
+    /// Places and times that the story plays in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_in: Vec<FactItem>,
+    /// Where they come from. Name each beside its facts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<FactSource>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct FactItem {
+    /// Its record here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    /// `movie`, `show`, `person`, `album`, `artist`, `book`, `comic`, `game`,
+    /// `place`, `time` or `other`.
+    pub kind: String,
+    pub title: String,
+    /// As `2026-12-28`, or only its beginning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    /// Who made it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<FactItem>,
+}
+
+/// The prizes of a title or a person.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct Awards {
+    pub won: u32,
+    /// Those that it won are among them.
+    pub nominated: u32,
+    /// The newest first, at most 100. One that it won is there once.
+    pub list: Vec<Award>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct Award {
+    /// With its category, such as `Academy Award for Best Picture`.
+    pub name: String,
+    /// `oscar`, `palme_dor`, `golden_lion`, `golden_bear`, `emmy`,
+    /// `golden_globe`, `bafta`, `grammy`, `screen_actors_guild`, `cesar`,
+    /// `annie`, `saturn`, `hugo` or `peabody`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    pub won: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<i32>,
+    /// The title that a person had it for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<FactItem>,
+    /// The people who had it for this title.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<FactItem>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct FactSource {
+    /// The facts that it gave: `soundtracks`, or `wikidata` for all others.
+    pub facts: String,
+    pub name: String,
+    pub url: String,
+    pub license: String,
+}
+
 /// The concerts of an artist, as the sources that may be shown name them.
 #[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
 pub struct ArtistConcerts {

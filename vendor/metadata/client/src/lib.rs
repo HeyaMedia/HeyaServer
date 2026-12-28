@@ -497,6 +497,14 @@ impl Client {
         )
         .await
     }
+    /// What links an item to others, such as the soundtracks of a film.
+    pub async fn facts(&self, item: Uuid) -> Result<ItemFacts> {
+        get(
+            self,
+            self.http.get(self.url(&format!("items/{item}/facts"))),
+        )
+        .await
+    }
     /// Titles of music papers that name one artist.
     pub async fn news(&self, artist: Uuid) -> Result<ArtistNews> {
         get(

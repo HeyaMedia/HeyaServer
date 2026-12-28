@@ -305,7 +305,11 @@ async fn visible(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Row, ApiError> {
 
 /// The language of most of the person's titles, from libraries with metadata
 /// lookups. Nothing means that the person may not be sent to the service.
-async fn language(pool: &PgPool, user: Uuid, id: Uuid) -> sqlx::Result<Option<String>> {
+pub(in crate::http) async fn language(
+    pool: &PgPool,
+    user: Uuid,
+    id: Uuid,
+) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(concat!(
         "SELECT coalesce(nullif(m.language,'und'),'en-US') AS language
          FROM credits c JOIN entities e ON e.id=c.entity_id AND e.available
@@ -321,6 +325,15 @@ async fn language(pool: &PgPool, user: Uuid, id: Uuid) -> sqlx::Result<Option<St
     .bind(id)
     .fetch_optional(pool)
     .await
+}
+
+/// The record of a person that the account can open.
+pub(in crate::http) async fn record_of(
+    pool: &PgPool,
+    user: Uuid,
+    id: Uuid,
+) -> Result<Option<Uuid>, ApiError> {
+    Ok(record_key(&visible(pool, user, id).await?.external_keys))
 }
 
 /// The person's record in the metadata service.

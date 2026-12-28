@@ -57,6 +57,7 @@ pub(in crate::http) use lyrics::{
 };
 mod biography;
 mod concerts;
+mod facts;
 mod music_artist;
 mod music_detail;
 mod music_files;
@@ -298,6 +299,18 @@ pub fn routes() -> ApiRouter<PgPool> {
             .summary("Read an artist's concerts")
             .description("Coming concerts, and what was played at past ones with the library's own songs. Ask only when somebody opens the artist. Send the request again after a few seconds while `state` is `pending`, a few times at most.")
             .response::<200,Json<concerts::Concerts>>()
+            .response::<503,Json<Problem>>()))
+        .api_route("/v1/items/{id}/facts",get_with(facts::read,|op|protected(op).id("itemFacts").tag("Library")
+            .summary("Read what links an item to others")
+            .description("The soundtracks of a film or a series, its prizes, the work behind it and its places, and the films of an album. Ask beside the page. A group without entries is left out. Send the request again after `retry_after` seconds while `state` is `pending`, a few times at most.")
+            .response::<200,Json<facts::Facts>>()
+            .response::<404,Json<Problem>>()
+            .response::<503,Json<Problem>>()))
+        .api_route("/v1/people/{id}/facts",get_with(facts::person,|op|protected(op).id("personFacts").tag("Library")
+            .summary("Read the prizes of a person")
+            .description("With the titles of the library that they were for. It is the answer of `/v1/items/{id}/facts` and works like it.")
+            .response::<200,Json<facts::Facts>>()
+            .response::<404,Json<Problem>>()
             .response::<503,Json<Problem>>()))
         .api_route("/v1/music/artists/{id}/news",get_with(concerts::news,|op|protected(op).id("musicArtistNews").tag("Library")
             .summary("Read titles of music papers about an artist")
