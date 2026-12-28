@@ -19,9 +19,10 @@ const API: [&str; 5] = ["v1", "health", "stats", "docs", "openapi.json"];
 const INDEX: &str = "/index.html";
 /// Content security policy for the embedded web client: scripts and WASM from
 /// this origin (plus inline import maps and blob workers used by the runtime
-/// and subtitle worker), no `eval`, no external scripts or connections, no
-/// framing, and no plugins.
-const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' ws: wss: blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+/// and subtitle worker), no `eval`, no scripts from elsewhere, no framing, and
+/// no plugins. Radio stations and podcasts play from their own addresses, and
+/// the headphone presets come from GitHub.
+const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: http: https:; media-src 'self' blob: http: https:; font-src 'self' data:; connect-src 'self' ws: wss: blob: https://api.github.com https://raw.githubusercontent.com; frame-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 #[derive(Clone)]
 pub struct Web(ServeDir);
@@ -147,6 +148,12 @@ mod tests {
         assert!(csp.contains("object-src 'none'"));
         assert!(csp.contains("base-uri 'self'"));
         assert!(csp.contains("'wasm-unsafe-eval'"));
+        // Radio stations and podcasts lie elsewhere, scripts never do.
+        assert!(csp.contains("media-src 'self' blob: http: https:;"));
+        assert!(
+            !csp.split(';')
+                .any(|rule| rule.contains("script-src") && rule.contains("http"))
+        );
         assert!(!csp.contains("'unsafe-eval'"));
     }
 }
