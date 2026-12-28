@@ -339,6 +339,13 @@ Set `adaptive` to request up to three video renditions when the plan needs to tr
 The ticketed URL is an HLS master playlist when `plan.renditions` contains multiple entries.
 Pass the master URL to the HLS player for quality selection.
 All renditions use the same timeline and generate segments on demand.
+
+FFmpeg makes each segment on its own, and players join them as one stream.
+Pictures keep the times of the file. Converted sound uses AAC frames of 1,024 samples, counted from the start of the file.
+Each FFmpeg run reads a little before the segment and past it, and keeps only the pictures and frames that begin inside it.
+So neighbouring segments fit after a seek, in every rendition and for several players at once.
+The playlist therefore has no `EXT-X-DISCONTINUITY`. Only copied video from a rare container, such as AVI, still needs it.
+
 For tone-mapped video at 720p or higher, a one-second initial segment reduces startup time.
 The server retains one media playlist for copy plans and conversions with one viable rendition.
 Rendition rates and `plan.output` describe encoded media. For adaptive HLS, `plan.output` describes the highest rendition.

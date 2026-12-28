@@ -21,6 +21,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Fixed
 
+- The sound of **converted films and episodes** no longer drops for a moment every four seconds, in all apps and browsers. Recordings in `.ts` files no longer lose pictures at these places when they are converted.
 - **Edit > Artwork** now lists the pictures in the item's own folder too, such as `fanart.jpg` and `backdrop1.jpg` of an artist, and one of them can be chosen. Until now it said that there was no picture, although the page showed them.
 - A backdrop that somebody chose comes first among those that change softly.
 - **MP3 songs inside a WAV file** can be measured and converted. FFmpeg gave up on them.

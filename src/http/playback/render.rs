@@ -31,6 +31,11 @@ const SUBTITLE_PREROLL: u64 = 12_000;
 const MAX_CACHE: usize = 128 << 20;
 /// Copied video keeps the source rate, so its segments need more room.
 const MAX_COPY_CHUNK: u64 = 128 << 20;
+/// Samples in one AAC frame.
+const FRAME: u64 = 1024;
+/// How far before a converted piece its sound is read, so that the encoder and
+/// the source's decoder are in full swing where the piece begins.
+const SOUND_PREROLL: u64 = 400;
 /// Shift MP4 times so that the decode time of the first B-frames stays positive.
 const MP4_OFFSET: f64 = 1.0;
 pub(super) static COPIES: Semaphore = Semaphore::const_new(4);
@@ -195,6 +200,52 @@ struct Segment<'a> {
 }
 
 impl Segment<'_> {
+    /// One piece of a converted film. Pieces are made apart from each other and
+    /// play as one stream: they share the clock of the file, and each keeps only
+    /// the pictures and the sound frames that begin inside it.
+    fn joined(self) -> bool {
+        joins(self.plan) && !self.cut
+    }
+
+    /// The rate of converted sound in pieces. Its frames need one for the file.
+    fn sound_rate(self) -> u64 {
+        self.plan.audio_sample_rate.map_or(48_000, u64::from)
+    }
+
+    /// The first sound frame that begins at or after `ms`.
+    fn frame_at(self, ms: u64) -> u64 {
+        (ms * self.sound_rate()).div_ceil(1000 * FRAME)
+    }
+
+    /// Put the sound on the frames of the whole file, from the frame `first` on.
+    fn on_frames(self, first: u64) -> String {
+        let rate = self.sound_rate();
+        let mut filter = String::new();
+        // Matroska rounds times to milliseconds, so two pieces can place the
+        // same sound a little apart. Frames of a known length undo that.
+        let source = match self.plan.audio_codec.as_str() {
+            "aac" => 1024,
+            "ac3" | "eac3" => 1536,
+            "dts" | "dca" => 512,
+            "mp3" => 1152,
+            "opus" => 960,
+            "flac" => 4096,
+            _ => 0,
+        };
+        if source > 0 {
+            let exact = format!("(round((PTS+S)/{source})*{source}-S)");
+            filter = format!("asetpts='if(lt(abs({exact}-PTS),0.0012*SR),{exact},PTS)',");
+        }
+        // The first one changes the rate and closes gaps. It leaves a start that
+        // is a little off as it is, so cut to the sample and fill to the sample.
+        let first = first * FRAME;
+        filter.push_str(&format!(
+            "aresample={rate}:async=1,atrim=start_pts={first},\
+             aresample=async=1:min_comp=0:min_hard_comp=0:first_pts={first}"
+        ));
+        filter
+    }
+
     fn workload(self) -> String {
         let p = self.plan;
         let r = self.rendition;
@@ -219,6 +270,11 @@ impl Segment<'_> {
             p.channels
         )
     }
+}
+
+/// Whether pieces continue each other without a new start of the player's clock.
+pub(super) fn joins(plan: &Plan) -> bool {
+    !plan.fragmented() && (!plan.copies_video() || plan.cuts_fragments())
 }
 
 /// HDR10, also as the base layer of Dolby Vision. Why the plan converts the
@@ -254,6 +310,15 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
     } = work;
     // A restarted MP4 stream that copies video starts on the keyframe at `start`.
     let resumed = plan.fragmented() && plan.action != Action::Transcode && start > 0;
+    let joined = work.joined();
+    let until = if sample {
+        start + accelerator::SAMPLE_SECONDS * 1000
+    } else if last {
+        // The length can be rounded down.
+        end + 1000
+    } else {
+        end
+    };
     let audio_rate = if plan.video.is_some() && !plan.copy_audio {
         (rendition.kbps / 4).clamp(48, 160)
     } else {
@@ -301,7 +366,18 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                 None
             }
         });
-    let seek = if cut || resumed { preroll } else { start };
+    let seek = if cut || resumed {
+        preroll
+    } else if joined {
+        // Transport streams have no index, so a seek can land between keyframes.
+        start.saturating_sub(if plan.container == "mpegts" {
+            12_000
+        } else {
+            SOUND_PREROLL + 100
+        })
+    } else {
+        start
+    };
     // HDR10 moves to the other FFmpeg only for the path that tone maps on Metal.
     let other = reshaper.or_else(|| metal.filter(|_| native.is_some()));
     let program = other
@@ -315,13 +391,13 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
     if burned.is_some() {
         source(&mut cmd, path, start - early);
     }
-    if cut || resumed {
+    if cut || resumed || joined {
         // Keep source times, so separate processes share one timeline.
         cmd.args(["-copyts", "-start_at_zero"]);
     }
     // Input seeking rewinds to the preceding video keyframe. The decoder
     // discards pre-roll, but copied AAC packets otherwise start too early.
-    if start > 0 && route.is_some() && plan.audio.is_some() && plan.copy_audio && !cut {
+    if start > 0 && route.is_some() && plan.audio.is_some() && plan.copy_audio && !cut && !joined {
         cmd.args(["-ss", "0"]);
     }
     if let Some(video) = plan.video {
@@ -330,6 +406,15 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
             filters.extend(plan.copy.missing_colors.clone());
             if plan.deinterlace {
                 filters.push("yadif".to_string());
+            }
+            if joined {
+                filters.push(format!(
+                    "trim=start={:.3}:end={:.3}",
+                    start as f64 / 1000.,
+                    until as f64 / 1000.
+                ));
+                // Exact times. The rate of the film would round them.
+                cmd.args(["-enc_time_base:v", "1:90000"]);
             }
             // Scale high-bit-depth frames before the tone map, and any frames
             // before bitmap subtitles, which are fitted to the final size.
@@ -396,7 +481,7 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                 ));
             }
             let bitmaps = burned.map(|subtitle| {
-                let early = early as f64 / 1000.;
+                let early = if joined { 0. } else { early as f64 / 1000. };
                 format!("[1:{subtitle}]setpts=PTS-{early:.3}/TB")
             });
             let prefix = if let Some(bitmaps) = &bitmaps
@@ -542,6 +627,15 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                     ""
                 };
                 cmd.args(["-bsf:a", &format!("{}{adts}", drop_before(start))]);
+            } else if joined {
+                cmd.args([
+                    "-bsf:a",
+                    &format!(
+                        "noise=drop=lt(pts*tb\\,{:.3})+gte(pts*tb\\,{:.3})",
+                        start as f64 / 1000.,
+                        until as f64 / 1000.
+                    ),
+                ]);
             }
         } else {
             if resumed {
@@ -555,16 +649,45 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                 "-b:a",
                 &format!("{audio_rate}k"),
             ]);
-            if plan.video.is_some() && !cut && !resumed && (start > 0 || plan.burn_subtitle) {
+            if joined {
+                // An AAC frame is made of its own samples and those before it.
+                // Encode some frames more at both ends and leave them out.
+                let (from, to) = (work.frame_at(start), work.frame_at(until));
+                let before = (SOUND_PREROLL * work.sound_rate() / 1000 / FRAME).clamp(1, 6);
+                cmd.args([
+                    "-af",
+                    &format!(
+                        "{},atrim=end_pts={}",
+                        work.on_frames(from.saturating_sub(before)),
+                        (to + 4) * FRAME
+                    ),
+                    "-bsf:a",
+                    &format!(
+                        "noise=drop=lt(pts\\,{})+gte(pts\\,{})",
+                        from * FRAME,
+                        to * FRAME
+                    ),
+                ]);
+            } else if cut {
+                cmd.args(["-af", &work.on_frames(work.frame_at(preroll))]);
+            } else if plan.video.is_some() && !resumed && (start > 0 || plan.burn_subtitle) {
                 cmd.args(["-af", "aresample=async=1:first_pts=0"]);
             }
-            if let Some(rate) = plan.audio_sample_rate {
+            if joined || cut {
+                cmd.args(["-ar", &work.sound_rate().to_string()]);
+            } else if let Some(rate) = plan.audio_sample_rate {
                 cmd.args(["-ar", &rate.to_string()]);
             }
         }
     }
     cmd.args(["-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn"]);
-    if sample {
+    if joined {
+        // Copied sound ends here. The filters end the rest.
+        cmd.args(["-to", &format!("{:.3}", until as f64 / 1000. + 1.)]);
+    }
+    if sample && joined {
+        cmd.args(["-f", "null", "-"]);
+    } else if sample {
         // Long enough that decoding and filtering outweigh starting a device.
         let seconds = accelerator::SAMPLE_SECONDS.to_string();
         cmd.args(["-t", &seconds, "-f", "null", "-"]);
@@ -612,6 +735,21 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
             "1",
             "-f",
             "mp4",
+            "pipe:1",
+        ]);
+    } else if joined {
+        cmd.args([
+            "-muxdelay",
+            "0",
+            "-muxpreload",
+            "0",
+            "-avoid_negative_ts",
+            "disabled",
+            // Each piece counts its packets from zero.
+            "-mpegts_flags",
+            "+resend_headers+initial_discontinuity",
+            "-f",
+            "mpegts",
             "pipe:1",
         ]);
     } else {
@@ -888,7 +1026,7 @@ async fn transport_stream(mut input: Vec<u8>, media: Vec<u8>, offset: f64) -> Re
         "-avoid_negative_ts",
         "disabled",
         "-mpegts_flags",
-        "+resend_headers",
+        "+resend_headers+initial_discontinuity",
         "-f",
         "mpegts",
         "pipe:1",
@@ -993,7 +1131,14 @@ pub fn master(renditions: &[Rendition], ticket: &str) -> String {
     text
 }
 
-pub fn playlist(times: &[i64], ticket: &str, variant: Option<usize>, independent: bool) -> String {
+/// The media playlist for pieces in MPEG-TS. Times continue across `joined` ones.
+pub fn playlist(
+    times: &[i64],
+    ticket: &str,
+    variant: Option<usize>,
+    independent: bool,
+    joined: bool,
+) -> String {
     let target = times.windows(2).map(|p| p[1] - p[0]).max().unwrap_or(0);
     let mut text = format!(
         "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n",
@@ -1008,7 +1153,7 @@ pub fn playlist(times: &[i64], ticket: &str, variant: Option<usize>, independent
     );
     for (n, p) in times.windows(2).enumerate() {
         let seconds = (p[1] - p[0]) as f64 / 1000.;
-        if n > 0 {
+        if n > 0 && !joined {
             text.push_str("#EXT-X-DISCONTINUITY\n");
         }
         text.push_str(&format!("#EXTINF:{seconds:.3},\nsegments/{n}.ts?{query}\n"));
@@ -1570,10 +1715,10 @@ mod tests {
             "subtitle": 4, "burn_subtitle": true, "workload": "video/hevc/",
         }))
         .unwrap();
-        for (start, [video, subtitle, early]) in [
-            (0, ["0.000", "0.000", "0.000"]),
-            (4_000, ["4.000", "0.000", "4.000"]),
-            (16_000, ["16.000", "4.000", "12.000"]),
+        for (start, [video, subtitle]) in [
+            (0, ["0.000", "0.000"]),
+            (4_000, ["3.500", "0.000"]),
+            (16_000, ["15.500", "4.000"]),
         ] {
             let arguments = command(&plan, start, &Route::card(Engine::Vaapi, true));
             let seeks: Vec<_> = arguments
@@ -1584,10 +1729,9 @@ mod tests {
             assert_eq!(seeks, [video, subtitle]);
             assert_eq!(arguments.iter().filter(|a| *a == "-i").count(), 2);
             let all = arguments.join(" ");
-            assert!(
-                all.contains(&format!("[1:4]setpts=PTS-{early}/TB,scale=")),
-                "{all}"
-            );
+            // Both inputs keep the times of the file.
+            assert!(all.contains("-copyts -start_at_zero"), "{all}");
+            assert!(all.contains("[1:4]setpts=PTS-0.000/TB,scale="), "{all}");
             assert!(all.contains("[0:0]") && all.contains("-map 0:1"), "{all}");
         }
     }

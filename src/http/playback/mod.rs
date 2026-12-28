@@ -1147,6 +1147,7 @@ async fn playlist(
             &key.ticket,
             key.variant(&live.plan)?,
             live.plan.action == Action::Transcode,
+            render::joins(&live.plan),
         )
     };
     Ok((

@@ -77,6 +77,8 @@ mod history_resume;
 mod inventory_scale;
 #[path = "service/item_files.rs"]
 mod item_files;
+#[path = "service/joins.rs"]
+mod joins;
 #[path = "service/library.rs"]
 mod library;
 #[path = "service/listed_releases.rs"]
