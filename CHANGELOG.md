@@ -5,15 +5,12 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.37 (2026-12-28)
+
 ### Added
 
 - The page of an **artist** can show more: `artwork` has a `cutout`, `clearart` and a `banner`, `details.moods` the moods of its music, and `overview_language` the language of the biography. `artwork_sources`, `overview_source` and `sources` of `/v1/items/{id}/backdrops` say whom to name beside them. They come from TheAudioDB once heya.media has them. A picture of it fills a gap and replaces none.
 - `GET /v1/items/{id}/share` also gives the public address of a film, a series, a season and an episode. Its `links` name what the item belongs to: a song its album and each of its artists, an episode its season and its series.
-
-## 0.1.36 (2026-12-28)
-
-### Added
-
 - **Jellyfin apps** show the small pictures over the seek bar, and one app can control another of the same account, for example the television from the phone. Nobody sees the apps of another account. [Jellyfin apps](docs/jellyfin-apps.md)
 - `GET /v1/admin/disks` lists library folders whose **disks do not answer**, since when, and for a day also those that are well again.
 
