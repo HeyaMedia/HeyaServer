@@ -127,7 +127,13 @@ impl Codes {
             self.open.retain(|open| open.secret != oldest);
         }
         if self.open.len() >= MOST {
-            return None;
+            // Evict the oldest unapproved code so strangers cannot deny Quick
+            // Connect to legitimate televisions.
+            if let Some(oldest) = self.open.iter().position(|open| open.allowed.is_none()) {
+                self.open.remove(oldest);
+            } else {
+                return None;
+            }
         }
         let code = loop {
             let mut bytes = [0; 4];
@@ -324,7 +330,29 @@ mod tests {
         for n in codes.open.len()..MOST {
             add(&mut codes, &format!("198.51.100.{n}"), &format!("many {n}"));
         }
-        let full = codes.add(Device::default(), Some("203.0.113.1".into()), false, "last");
-        assert!(full.is_none());
+        // Filling the pool with unapproved codes evicts the oldest unapproved
+        // code so strangers cannot lock out a legitimate television.
+        let fresh = codes.add(Device::default(), Some("203.0.113.1".into()), false, "last");
+        assert!(fresh.is_some());
+        assert!(codes.of_secret("one").is_none());
+        assert!(codes.of_secret("last").is_some());
+        assert_eq!(codes.open.len(), MOST);
+        // Only if every slot is actively approved is a new code refused.
+        for open in &mut codes.open {
+            open.allowed = Some(Allowed {
+                account: other,
+                session: other,
+            });
+        }
+        assert!(
+            codes
+                .add(
+                    Device::default(),
+                    Some("203.0.113.2".into()),
+                    false,
+                    "blocked"
+                )
+                .is_none()
+        );
     }
 }
