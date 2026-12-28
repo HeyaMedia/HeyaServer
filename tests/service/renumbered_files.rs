@@ -23,6 +23,21 @@ async fn shown(db: &PgPool) -> Vec<String> {
     .unwrap()
 }
 
+/// Each file with its series, its number and whether it is watched.
+async fn places(db: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT substring(f.path FROM 'part-([a-z])')||' in '||s.title||' at '||t.episode_number
+           ||coalesce((SELECT ' watched' FROM entity_progress p WHERE p.entity_id=t.id AND p.finished),'')
+         FROM library_files f JOIN entity_files x ON x.file_id=f.id
+         JOIN tv_episodes t ON t.id=x.entity_id JOIN entities e ON e.id=t.id
+         JOIN entities n ON n.id=e.parent_id JOIN entities s ON s.id=n.parent_id
+         WHERE f.class='primary' AND f.status<>'missing' ORDER BY 1",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
 fn record(n: u32) -> Uuid {
     format!("00000000-0000-7000-8000-00000000000{n}")
         .parse()
@@ -144,4 +159,60 @@ async fn a_file_with_a_new_number_keeps_its_marks_and_its_title() {
     fs::write(aside.join("0"), "video x").unwrap();
     scan().await;
     assert_eq!(shown(&db).await.len(), 4);
+
+    // A file of another show goes to that show, beside its copy there.
+    let other = scratch.path().join("Day Harbour (2021)/Season 01");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(
+        other.join("Day Harbour (2021) - S01E07 part-e.mkv"),
+        "video e",
+    )
+    .unwrap();
+    scan().await;
+    fs::rename(
+        at(2, 'b'),
+        other.join("Day Harbour (2021) - S01E07 part-b.mkv"),
+    )
+    .unwrap();
+    scan().await;
+    assert_eq!(
+        places(&db).await,
+        [
+            "a in Night Harbour at 1",
+            "b in Day Harbour at 7 watched",
+            "c in Night Harbour at 4",
+            "d in Night Harbour at 3 watched",
+            "e in Day Harbour at 7 watched"
+        ]
+    );
+
+    // The same number in a show that nobody had before. Its folder and all.
+    let new = scratch.path().join("Dusk Harbour (2022)/Season 01");
+    fs::create_dir_all(&new).unwrap();
+    fs::rename(
+        at(3, 'd'),
+        new.join("Dusk Harbour (2022) - S01E03 part-d.mkv"),
+    )
+    .unwrap();
+    scan().await;
+    let rows = places(&db).await;
+    assert_eq!(rows[3], "d in Dusk Harbour at 3 watched");
+    let marks: i64 = sqlx::query_scalar("SELECT count(*) FROM entity_progress WHERE finished")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(marks, 2, "nothing stays behind in the old show");
+
+    // Two files of one episode get another number in one go.
+    for part in ['b', 'e'] {
+        fs::rename(
+            other.join(format!("Day Harbour (2021) - S01E07 part-{part}.mkv")),
+            other.join(format!("Day Harbour (2021) - S01E08 part-{part}.mkv")),
+        )
+        .unwrap();
+    }
+    scan().await;
+    let rows = places(&db).await;
+    assert_eq!(rows[1], "b in Day Harbour at 8 watched");
+    assert_eq!(rows[4], "e in Day Harbour at 8 watched");
 }

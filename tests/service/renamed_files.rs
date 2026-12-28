@@ -137,4 +137,18 @@ async fn a_new_name_with_the_same_number_keeps_marks_and_titles() {
         after("HDTV-720p", "WEBDL-1080p"),
         "folders"
     );
+
+    // The folder of a whole series, with an id behind its name.
+    fs::rename(&show, shows.join("Night Harbour (2020) [tvdbid-88]")).unwrap();
+    scan().await;
+    assert_eq!(
+        shown(&db).await,
+        after("HDTV-720p", "WEBDL-1080p"),
+        "the folder of a series"
+    );
+    let series: i64 = sqlx::query_scalar("SELECT count(*) FROM tv_series")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(series, 1, "it stays one series");
 }

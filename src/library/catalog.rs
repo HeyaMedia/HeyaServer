@@ -180,6 +180,11 @@ pub(super) async fn republish(
     Ok(())
 }
 
+/// The key of the series that the entry of a video file belongs to.
+pub(super) fn series_key(kind: Kind, entry: &Entry) -> String {
+    plan::series_key(matches!(kind, Kind::Anime), entry)
+}
+
 /// Publish in batches. The files of a joined folder album stay in one batch,
 /// so that its songs keep their IDs when they move.
 async fn publish(

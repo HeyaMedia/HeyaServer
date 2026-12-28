@@ -479,6 +479,17 @@ async fn held(conn: &mut PgConnection, before: Vec<Placement>) -> sqlx::Result<H
     })
 }
 
+impl Held {
+    /// Add episodes that nothing has changed yet.
+    async fn join(&mut self, conn: &mut PgConnection, rows: Vec<Placement>) -> sqlx::Result<()> {
+        let more = held(conn, rows).await?;
+        self.before.extend(more.before);
+        self.progress.extend(more.progress);
+        self.edits.extend(more.edits);
+        Ok(())
+    }
+}
+
 /// What went where, as undo needs it.
 struct Trail {
     whole: Vec<(Uuid, Uuid)>,
@@ -695,10 +706,10 @@ async fn carry(
 }
 
 /// Files that a scan read again under other names. Those that changed their
-/// episode take its state along, and its record where `heya.media` has that
-/// record at the new number too. Files of the same series that wait for their
-/// inspection come along: one at a time, a file would meet the episode of the
-/// file whose place it takes.
+/// episode, also to one of another series, take its state along, and its record
+/// where `heya.media` has that record at the new number too. Files of the same
+/// series that wait for their inspection come along: one at a time, a file
+/// would meet the episode of the file whose place it takes.
 pub(super) async fn follow(
     conn: &mut PgConnection,
     library: Uuid,
@@ -706,19 +717,24 @@ pub(super) async fn follow(
     mut entries: Vec<(Uuid, Option<Entry>)>,
 ) -> anyhow::Result<()> {
     let files: Vec<Uuid> = entries.iter().map(|(id, _)| *id).collect();
-    let series: Vec<Uuid> = if matches!(kind, super::Kind::Tv | super::Kind::Anime) {
-        let slots = slots(&mut *conn, &files).await?;
-        entries
-            .iter()
-            .filter_map(|(id, entry)| Some((slots.get(id)?, entry.as_ref()?)))
-            .filter(|((_, slot), entry)| differs(slot, entry))
-            .map(|((series, _), _)| *series)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    } else {
-        Vec::new()
+    if !matches!(kind, super::Kind::Tv | super::Kind::Anime) {
+        return catalog::apply_entries(conn, library, &entries).await;
+    }
+    let mut places = slots(&mut *conn, &files).await?;
+    let keys = series_keys(&mut *conn, &places).await?;
+    // The number is another one, or the series is.
+    let leaves = |place: Option<&(Uuid, Slot)>, entry: &Entry| {
+        place.is_some_and(|(series, slot)| {
+            differs(slot, entry) || keys.get(series) != Some(&catalog::series_key(kind, entry))
+        })
     };
+    let series: Vec<Uuid> = entries
+        .iter()
+        .filter(|(id, entry)| entry.as_ref().is_some_and(|e| leaves(places.get(id), e)))
+        .map(|(id, _)| places[id].0)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     if series.is_empty() {
         return catalog::apply_entries(conn, library, &entries).await;
     }
@@ -735,59 +751,93 @@ pub(super) async fn follow(
     .await?;
     let ids: Vec<Uuid> = waiting.iter().map(|(id, _)| *id).collect();
     let sidecars = super::deferred::sidecars(&mut *conn, &ids).await?;
-    let slots = slots(&mut *conn, &ids).await?;
+    let others = slots(&mut *conn, &ids).await?;
     for (id, path) in waiting {
         if let (Some(entry), _) = parse::identify(kind, &path, &sidecars, None)
-            && slots
-                .get(&id)
-                .is_some_and(|(_, slot)| differs(slot, &entry))
+            && leaves(others.get(&id), &entry)
         {
             entries.push((id, Some(entry)));
         }
     }
+    places.extend(others);
     let mut before = Vec::new();
-    for id in series {
-        let rows = layout(&mut *conn, id).await?;
-        before.push((id, held(&mut *conn, rows).await?));
+    for &id in &series {
+        before.extend(layout(&mut *conn, id).await?);
     }
+    let mut held = held(&mut *conn, before).await?;
     catalog::apply_entries(&mut *conn, library, &entries).await?;
-    for (id, held) in before {
-        let after = layout(&mut *conn, id).await?;
-        let moved: Vec<Uuid> = entries
-            .iter()
-            .map(|(file, _)| *file)
-            .filter(|&file| {
-                let (from, to) = (slot_of(&held.before, file), slot_of(&after, file));
-                from.is_some() && to.is_some() && from != to
-            })
-            .collect();
-        if moved.is_empty() {
-            continue;
+    let files: Vec<Uuid> = entries.iter().map(|(id, _)| *id).collect();
+    let now = slots(&mut *conn, &files).await?;
+    let moved: Vec<Uuid> = files
+        .into_iter()
+        .filter(|id| matches!((places.get(id), now.get(id)), (Some(a), Some(b)) if a != b))
+        .collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    let mut after = Vec::new();
+    for &id in &series {
+        after.extend(layout(&mut *conn, id).await?);
+    }
+    // A series that files came to: it was as it is now, without them.
+    let known: BTreeSet<Uuid> = held.before.iter().map(|row| row.entity_id).collect();
+    let mut joined = Vec::new();
+    let reached: BTreeSet<Uuid> = moved.iter().map(|id| now[id].0).collect();
+    for id in reached.into_iter().filter(|id| !series.contains(id)) {
+        let rows = layout(&mut *conn, id).await?;
+        for row in rows.iter().filter(|row| !known.contains(&row.entity_id)) {
+            let mut row = row.clone();
+            row.file_id = row
+                .file_id
+                .filter(|file| places.get(file).is_none_or(|(series, _)| *series == id))
+                .filter(|file| places.contains_key(file) || !now.contains_key(file));
+            joined.push(row);
         }
-        let records = records(&mut *conn, &held.before).await?;
-        match carry(&mut *conn, &moved, &held, &after).await {
-            Ok(_) => {}
-            Err(Error::Failed(error)) => return Err(error),
-            Err(Error::Refused(code)) => anyhow::bail!(code),
+        after.extend(rows);
+    }
+    held.join(&mut *conn, joined).await?;
+    let records = records(&mut *conn, &held.before).await?;
+    match carry(&mut *conn, &moved, &held, &after).await {
+        Ok(_) => {}
+        Err(Error::Failed(error)) => return Err(error),
+        Err(Error::Refused(code)) => anyhow::bail!(code),
+    }
+    // The title goes along where the catalog has it at the new number.
+    let mut lists = HashMap::new();
+    for file in moved {
+        let id = now[&file].0;
+        if let std::collections::hash_map::Entry::Vacant(list) = lists.entry(id) {
+            list.insert(listed(&mut *conn, id).await?);
         }
-        // The title goes along where the catalog has it at the new number.
-        let listed = listed(&mut *conn, id).await?;
-        for file in moved {
-            let (old, new) = (entities_of(&held.before, file), entities_of(&after, file));
-            for place in new {
-                let Some(&record) = listed.get(&(place.season, place.number)) else {
-                    continue;
-                };
-                if old
-                    .iter()
-                    .any(|row| records.get(&row.entity_id) == Some(&record))
-                {
-                    crate::metadata::pin(&mut *conn, place.entity_id, record).await?;
-                }
+        let old = entities_of(&held.before, file);
+        for place in entities_of(&after, file) {
+            let Some(&record) = lists[&id].get(&(place.season, place.number)) else {
+                continue;
+            };
+            if old
+                .iter()
+                .any(|row| records.get(&row.entity_id) == Some(&record))
+            {
+                crate::metadata::pin(&mut *conn, place.entity_id, record).await?;
             }
         }
     }
     Ok(())
+}
+
+/// The catalog key of the series of each place.
+async fn series_keys(
+    conn: &mut PgConnection,
+    places: &HashMap<Uuid, (Uuid, Slot)>,
+) -> sqlx::Result<HashMap<Uuid, String>> {
+    let ids: BTreeSet<Uuid> = places.values().map(|(series, _)| *series).collect();
+    let ids: Vec<Uuid> = ids.into_iter().collect();
+    let rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id,entity_key FROM entities WHERE id=ANY($1)")
+            .bind(&ids)
+            .fetch_all(conn)
+            .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Whether a name puts a file at another episode. An absolute number says
