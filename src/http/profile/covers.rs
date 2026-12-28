@@ -96,11 +96,16 @@ async fn save(pool: &PgPool, user: Uuid, id: Uuid, cover: Option<&str>) -> Resul
     sharing::lock(&mut tx, user, Some(id)).await?;
     sharing::may_change(&mut tx, user, id).await?;
     let changed = sqlx::query(
-        "UPDATE lists SET cover=$2,updated_at=clock_timestamp()
-         WHERE id=$1 AND cover IS DISTINCT FROM $2",
+        "UPDATE lists l SET cover=$2,updated_at=clock_timestamp()
+         WHERE l.id=$1 AND l.cover IS DISTINCT FROM $2
+           AND (l.account_id=$3 OR EXISTS (
+               SELECT FROM list_members m
+               WHERE m.list_id=l.id AND m.account_id=$3 AND m.may_change
+           ))",
     )
     .bind(id)
     .bind(cover)
+    .bind(user)
     .execute(&mut *tx)
     .await?
     .rows_affected();

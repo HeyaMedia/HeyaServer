@@ -10,6 +10,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - Failed sign-ins still slow down when many different names are tried.
 - Jellyfin apps have stricter picture access and keep at most 32 active sign-ins per account.
 - New Quick Connect requests can replace the oldest unapproved codes.
+- Sharing a title and changing playlist artwork now check current access.
 
 ## 0.1.42 (2026-12-29)
 
