@@ -5,11 +5,17 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.41 (2026-12-28)
+
 ### Added
 
 - Find films and series by describing the story in Danish or English. Exact titles still come first.
 - Music facts show credits, studios, labels, band members and related recordings. Open the songs and albums in your library from those facts.
 - Start a radio from a songwriter, producer, label, studio, or the covers of songs you own.
+
+### Fixed
+
+- The release waits for its checks when none has passed yet. It stopped before, so 0.1.40 has no images. This version includes it.
 
 ## 0.1.40 (2026-12-28)
 
