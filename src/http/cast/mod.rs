@@ -346,9 +346,7 @@ fn host_ip(url: &str) -> Option<IpAddr> {
 /// server, so an IP address at home is best, and it cannot check the
 /// certificate of one.
 fn best_address(own: Vec<String>) -> Option<String> {
-    let near = |url: &String| {
-        url.starts_with("http://") && host_ip(url).is_some_and(at_home)
-    };
+    let near = |url: &String| url.starts_with("http://") && host_ip(url).is_some_and(at_home);
     if let Some(local) = own.iter().find(|url| near(url)) {
         return Some(local.clone());
     }
