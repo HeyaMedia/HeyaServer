@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.31 (2026-12-28)
+
 ### Added
 
 - `heya library place-episodes --undo` takes back the latest move of the seasons that the listed files came from.
