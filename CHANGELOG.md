@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- Play films and episodes on AirPlay receivers that accept video by URL without pairing. Tested with a stand-in receiver.
+
 ## 0.1.41 (2026-12-28)
 
 ### Added

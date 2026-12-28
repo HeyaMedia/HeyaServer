@@ -94,6 +94,8 @@ struct Page {
     transport: String,
     /// The ID of what is loaded.
     media: Option<i64>,
+    /// AirPlay has the address and still needs to finish opening it.
+    loading: bool,
     /// How loud it plays titles. None: not known after a reconnect.
     level: Option<f64>,
 }
@@ -106,6 +108,7 @@ struct Driver {
     device: Device,
     token: String,
     page: Option<Page>,
+    air_video: bool,
     title: Option<Title>,
     volume: f64,
     failures: u32,
@@ -161,6 +164,7 @@ pub(super) fn spawn(
         device,
         token: String::new(),
         page: None,
+        air_video: false,
         title: None,
         volume: 1.0,
         failures: 0,
@@ -414,7 +418,11 @@ impl Driver {
 
     async fn begin(&mut self, command: Command) -> Step {
         let film = matches!(command, Command::Open { .. });
-        tracing::info!(player = %self.id, film, "a Chromecast was asked to play");
+        if !self.can_play(film) {
+            return Err(End::Done);
+        }
+        self.air_video = self.device.air() && film;
+        tracing::info!(player = %self.id, film, "a cast device was asked to play");
         self.failures = 0;
         self.broken.clear();
         self.single = self.limited().await;
@@ -454,8 +462,8 @@ impl Driver {
                 self.connect().await?;
                 let picked = (file_id, audio_track, subtitle_track);
                 match self.open_film(item, position_ms, picked).await {
-                    // A television that wakes up may drop the first connection.
-                    Err(End::Unreachable) => {
+                    // A Chromecast that wakes up may drop the first connection.
+                    Err(End::Unreachable) if !self.air_video => {
                         self.connect().await?;
                         self.open_film(item, position_ms, picked).await
                     }
@@ -464,6 +472,24 @@ impl Driver {
             }
             _ => Err(End::Done),
         }
+    }
+
+    fn can_play(&self, film: bool) -> bool {
+        if film {
+            self.device.video
+        } else {
+            !self.device.air() || air::clock().is_some()
+        }
+    }
+
+    async fn switch_cast_mode(&mut self, film: bool) -> Step {
+        let air_video = self.device.air() && film;
+        if air_video != self.air_video {
+            self.leave(End::Done).await;
+            self.air_video = air_video;
+            self.connect().await?;
+        }
+        Ok(())
     }
 
     /// Whether the account gets smaller copies of its songs. Those are files, so
@@ -494,14 +520,14 @@ impl Driver {
             let error = match self.open_page().await {
                 Ok(()) => {
                     let ms = since.elapsed().as_millis() as u64;
-                    tracing::info!(player = %self.id, tries, ms, "a Chromecast opened its page");
+                    tracing::info!(player = %self.id, tries, ms, "a cast device opened its page");
                     return Ok(());
                 }
                 Err(error) => error,
             };
             let ms = since.elapsed().as_millis() as u64;
-            tracing::info!(player = %self.id, tries, ms, %error, "could not reach a Chromecast");
-            if since.elapsed() >= WAKE {
+            tracing::info!(player = %self.id, tries, ms, %error, "could not reach a cast device");
+            if self.air_video || since.elapsed() >= WAKE {
                 break;
             }
             let wait = PAUSES[(tries - 1).min(PAUSES.len() - 1)];
@@ -516,10 +542,13 @@ impl Driver {
 
     async fn open_page(&mut self) -> anyhow::Result<()> {
         let found = async {
-            let mut link = Link::to(&self.device).await?;
+            let mut link = if self.air_video {
+                Link::air_video(&self.device)?
+            } else {
+                Link::to(&self.device).await?
+            };
             let status = |body: &Value| body["type"] == "RECEIVER_STATUS";
             let ask = json!({"type": "GET_STATUS"});
-            // Only a Chromecast answers this.
             let answer = link.answer((DEVICE, RECEIVER), ask, ANSWER, status);
             let mut answer = answer.await?;
             if page_on(&answer).is_none() {
@@ -539,6 +568,7 @@ impl Driver {
             session,
             transport,
             media: None,
+            loading: false,
             level: None,
         });
         Ok(())
@@ -546,6 +576,9 @@ impl Driver {
 
     /// Find the page again with what played there.
     async fn rejoin(&mut self, session: &str) -> Step {
+        if self.air_video {
+            return Err(End::Unreachable);
+        }
         let Some(at) = self
             .title
             .as_ref()
@@ -611,6 +644,7 @@ impl Driver {
                 session: session.to_owned(),
                 transport,
                 media: on["mediaSessionId"].as_i64(),
+                loading: false,
                 level: None,
             });
             if self.stream.is_none() && self.title.as_ref().is_some_and(|t| t.stream_ms.is_some()) {
@@ -668,6 +702,9 @@ impl Driver {
     }
 
     async fn take_up(&mut self, before: Before) -> Step {
+        if self.device.air() && before.title.film {
+            return Err(End::Done);
+        }
         self.title = Some(before.title);
         self.sign_in(false).await?;
         self.rejoin(&before.session).await?;
@@ -728,7 +765,7 @@ impl Driver {
             asked.map_err(|_| End::Unreachable)?;
         }
         // Players report every 15 seconds.
-        if self.ticks.is_multiple_of(3) {
+        if self.ticks.is_multiple_of(3) && !self.page.as_ref().is_some_and(|page| page.loading) {
             self.report().await?;
             self.keep_place(false).await;
         }
@@ -755,6 +792,9 @@ impl Driver {
                 self.seek(position_ms.saturating_sub(start)).await
             }
             Command::Volume { level } => {
+                if self.air_video {
+                    return Ok(());
+                }
                 self.volume = f64::from(level);
                 let page = self.page.as_mut().ok_or(End::Unreachable)?;
                 let body = json!({"type": "SET_VOLUME", "volume": {"level": level}});
@@ -768,6 +808,10 @@ impl Driver {
             }
             Command::Previous {} => self.previous().await,
             Command::Select { item } => {
+                if !self.can_play(false) {
+                    return Ok(());
+                }
+                self.switch_cast_mode(false).await?;
                 self.failures = 0;
                 self.songs_from(item, 0).await
             }
@@ -780,6 +824,10 @@ impl Driver {
                 let Some((song, waits)) = queued.ok().flatten() else {
                     return Ok(());
                 };
+                if !self.can_play(false) {
+                    return Ok(());
+                }
+                self.switch_cast_mode(false).await?;
                 self.device.repeat = repeat.unwrap_or(self.device.repeat);
                 self.device.dj = dj_mixing.unwrap_or(self.device.dj);
                 self.failures = 0;
@@ -793,6 +841,10 @@ impl Driver {
                 audio_track,
                 subtitle_track,
             } => {
+                if !self.can_play(true) {
+                    return Ok(());
+                }
+                self.switch_cast_mode(true).await?;
                 self.failures = 0;
                 let picked = (file_id, audio_track, subtitle_track);
                 self.open_film(item, position_ms, picked).await
@@ -913,13 +965,17 @@ impl Driver {
         let Some(on) = body["status"].as_array().and_then(|all| all.first()) else {
             return Ok(());
         };
-        let page = self.page.as_ref().ok_or(End::Unreachable)?;
+        let page = self.page.as_mut().ok_or(End::Unreachable)?;
         let state = on["playerState"].as_str().unwrap_or_default();
         if on["mediaSessionId"].as_i64() != page.media {
             let other = on["media"]["contentId"].as_str();
             let taken = other.is_some_and(|address| !self.ours(address)) && state != "IDLE";
             return if taken { Err(End::Taken) } else { Ok(()) };
         }
+        if page.loading && state == "BUFFERING" {
+            return Ok(());
+        }
+        let opened = std::mem::take(&mut page.loading);
         let place = on["currentTime"].as_f64();
         let mut place = place.map(|s| (s.max(0.0) * 1000.0) as u64);
         if let Some(stream) = &self.stream {
@@ -956,6 +1012,7 @@ impl Driver {
                     }
                     self.go_on().await
                 }
+                Some("ERROR") if self.air_video => Err(End::Done),
                 Some("ERROR") => self.failed_here().await,
                 Some("CANCELLED") => Err(End::Done),
                 _ => Ok(()),
@@ -963,11 +1020,15 @@ impl Driver {
         }
         let title = self.title.as_ref().ok_or(End::Done)?;
         let now = (title.sounds, title.paused);
-        if (before.0, before.1) != now || before.2.abs_diff(place) > 2_000 {
+        if opened || (before.0, before.1) != now || before.2.abs_diff(place) > 2_000 {
             self.report().await?;
             if title_rests(now) {
                 self.keep_place(false).await;
             }
+        }
+        if opened {
+            self.remember().await;
+            self.say(State::Ready, None);
         }
         Ok(())
     }
@@ -1453,9 +1514,13 @@ impl Driver {
         (file, audio, subtitle): (Option<Uuid>, Option<i32>, Option<i32>),
     ) -> Step {
         let intent = if at.is_some() { "start" } else { "resume" };
+        let mut profile = film_profile(&self.device.model);
+        if self.air_video {
+            profile = film_profile("");
+            profile["audio_codecs"] = json!(["aac"]);
+        }
         let body = json!({"item": item, "intent": intent, "file_id": file,
-            "audio_track": audio, "subtitle_track": subtitle,
-            "profile": film_profile(&self.device.model)});
+            "audio_track": audio, "subtitle_track": subtitle, "profile": profile});
         match self.ask(Method::POST, "/v1/play", body).await.json() {
             Ok(answer) => self.opened_film(answer, at, false).await,
             Err((status, code)) => {
@@ -1514,7 +1579,7 @@ impl Driver {
         let base = base.unwrap_or_else(|_| self.device.server.clone());
         let title = self.title.as_mut().ok_or(End::Done)?;
         let (level, paused) = (title.level, title.paused);
-        let body = if let Some(stream) = &self.stream {
+        let mut body = if let Some(stream) = &self.stream {
             let address = format!("{base}{}?player={}", stream.path(), self.id);
             if title.shown.is_null() {
                 title.shown = json!({"item": answer["item"], "picture": picture});
@@ -1525,6 +1590,18 @@ impl Driver {
         } else {
             load(title, answer, &base, picture)
         };
+        if self.air_video {
+            let part = answer["part_index"].as_u64().unwrap_or_default() as usize;
+            let duration = answer["parts"][part]["duration_ms"]
+                .as_u64()
+                .or_else(|| {
+                    title
+                        .duration_ms
+                        .map(|ms| ms.saturating_sub(title.start_ms))
+                })
+                .map(|ms| ms as f64 / 1000.0);
+            body["media"]["duration"] = json!(duration);
+        }
         let address = body["media"]["contentId"].clone();
         let since = Instant::now();
         self.asked = (!paused).then_some(since);
@@ -1545,6 +1622,10 @@ impl Driver {
         page.media = status["status"][0]["mediaSessionId"].as_i64();
         let ms = since.elapsed().as_millis() as u64;
         tracing::info!(player = %self.id, ms, "a Chromecast loaded a title");
+        if self.air_video {
+            page.loading = true;
+            return Ok(());
+        }
         // A page may begin each title at full volume, so a quiet one is told
         // each time.
         if level < 1.0 || page.level != Some(1.0) {

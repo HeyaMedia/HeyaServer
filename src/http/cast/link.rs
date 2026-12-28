@@ -231,6 +231,16 @@ impl Link {
         })
     }
 
+    pub(super) fn air_video(device: &Device) -> Result<Self> {
+        let (out, arrived) = super::air_video::open(device.address)?;
+        Ok(Self {
+            out,
+            arrived,
+            waiting: VecDeque::new(),
+            number: 0,
+        })
+    }
+
     /// Needed once before anything else is sent there.
     pub(super) async fn greet(&mut self, peer: &str) -> Result<()> {
         let body = json!({"type": "CONNECT", "origin": {}});

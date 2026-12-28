@@ -1705,6 +1705,7 @@ dependencies = [
  "mdns-sd",
  "ort",
  "percent-encoding",
+ "plist",
  "rand_core 0.6.4",
  "rcgen",
  "regex",

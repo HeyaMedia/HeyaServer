@@ -3,6 +3,7 @@
 //! goes on when the app closes. Such a device is a player of the account like
 //! any other, with a sign-in of its own.
 mod air;
+mod air_video;
 mod driver;
 mod inside;
 mod known;
@@ -216,7 +217,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 #[serde(rename_all = "snake_case")]
 enum DeviceKind {
     Cast,
-    /// A speaker with AirPlay 2. A server without a clock for it leaves it out.
+    /// An AirPlay speaker or a receiver that can fetch video.
     Airplay,
 }
 
@@ -273,7 +274,7 @@ async fn nearby(
             return Err(refused("not_a_private_address"));
         }
         let air = device.kind == DeviceKind::Airplay;
-        if air && air::clock().is_none() {
+        if air && !device.video && air::clock().is_none() {
             continue;
         }
         let kind = if air { air::KEY } else { "" };
@@ -282,7 +283,7 @@ async fn nearby(
             // The name of a sign-in has at most 80 characters.
             name: device.name.trim().chars().take(80).collect(),
             model: device.model,
-            video: device.video && !air,
+            video: device.video,
             state: State::Ready,
             repeat: Repeat::Off,
             dj: false,

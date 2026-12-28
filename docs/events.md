@@ -114,9 +114,9 @@ The app finds the devices, because the search often does not reach the server's 
 `key` is the `id` in the announcement, and `server` is the address that the app uses for Heya. At most 50 devices are allowed.
 An address outside the home networks returns HTTP 400 with `not_a_private_address`. An API token cannot report devices.
 
-For speakers with AirPlay 2, search for `_airplay._tcp` too and send them with `kind` set to `airplay`. `key` is their `deviceid`.
-Leave out those whose `features` lack bit 41 or 48, and those whose `flags` ask for a PIN or a password. A server without [a clock](operations.md#airplay-speakers) ignores them.
-In the list of players, such a speaker is a device like a Chromecast without a screen.
+For AirPlay receivers, search for `_airplay._tcp` and send them with `kind` set to `airplay`. `key` is their `deviceid`.
+Report a receiver when its `features` contain both bits 0 and 4 for video with HLS, or both bits 41 and 48 for audio. Set `video` for the first pair. Leave out receivers whose flags or `pw` ask for a PIN or password.
+The server needs [a clock](operations.md#airplay-speakers) to send music. A receiver that can fetch video is available without one.
 
 An app at home also gets the devices that an administrator [added by hand](admin.md#chromecasts). Devices that the account may not use are left out.
 

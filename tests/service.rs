@@ -16,6 +16,8 @@ mod ai;
 mod ai_pictures;
 #[path = "service/airplay.rs"]
 mod airplay;
+#[path = "service/airplay_video.rs"]
+mod airplay_video;
 #[path = "service/album_owner.rs"]
 mod album_owner;
 #[path = "service/analyze.rs"]

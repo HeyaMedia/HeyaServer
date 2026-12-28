@@ -190,7 +190,7 @@ Most settings are in the client. These environment variables are for the start o
 | `HEYA_METADATA_URL` | `https://heya.media` | The [metadata service](enrichment.md#the-metadata-service). `off` asks none. A development build asks none unless you set this |
 | `HEYA_METADATA_TOKEN` | None | A token that the operator of a metadata service gave you. Without one, the server uses its own random identity |
 | `HEYA_SERVER_NAME` | The name of the computer | The name that apps and other servers show |
-| `HEYA_CLOCK` | Off | Host and port of the [clock for AirPlay speakers](#airplay-speakers). Without it Heya offers none |
+| `HEYA_CLOCK` | Off | Host and port of the [clock for AirPlay speakers](#airplay-speakers). Required to play music on them |
 | `HEYA_ADMIN_NAME`, `HEYA_ADMIN_PASSWORD`, `HEYA_LIBRARIES` | None | The first administrator and libraries of an [empty server](install.md#start-without-a-browser) |
 | `HEYA_DATABASE_URL_FILE`, `HEYA_ADMIN_PASSWORD_FILE`, `HEYA_METADATA_TOKEN_FILE` | None | A file with the value, in place of the variable without `_FILE` |
 | `HEYA_OFFLINE` | Off | `true` lets the server connect to its own computer only. It asks no metadata, lyrics, artwork or feeds. Network shares do not open, and nothing announces the server. |
@@ -229,6 +229,12 @@ A speaker with a screen shows the title, artist, album, cover and place of the s
 
 The server connects to the speaker at the port that it announces, usually TCP 7000, and sends sound to UDP ports that the speaker names.
 A speaker can ask for a lost packet again, but the question does not reach a server behind address translation.
+
+## AirPlay video
+
+The desktop app finds AirPlay receivers that offer video and HLS on the home network. Choose one in the player while a film or episode is open. The receiver needs to accept HTTP video commands without pairing and reach the server address used for casting.
+
+The receiver fetches its own playback URL. You can play, pause, seek and stop from Heya. Set volume on the receiver. Subtitles that need a separate text track may be unavailable. Heya saves your position in the library, so open the film again to resume after a server restart.
 
 ## Data directory
 
