@@ -9,6 +9,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - `heya library place-episodes` puts video files at the episodes that a list names, also as part of an episode in several files. Watch marks go along, a scan keeps it, and the season page can undo it.
 
+### Fixed
+
+- On a phone, the browser client has larger chips, straight headings, and links that are easy to read on a dark book page.
+
 ## 0.1.28 (2026-12-28)
 
 ### Changed
