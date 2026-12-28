@@ -157,32 +157,32 @@ pub(super) async fn known(
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct ArtistBand {
     /// `ready`, or `pending` when the same request should be sent again.
-    state: &'static str,
+    pub(super) state: &'static str,
     /// `person`, `group` or another artist type. Null when unknown.
     kind: Option<String>,
     /// Current members first.
-    members: Vec<BandArtist>,
+    pub(super) members: Vec<BandArtist>,
     /// The groups this artist belongs or belonged to, current ones first.
-    groups: Vec<BandArtist>,
+    pub(super) groups: Vec<BandArtist>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-struct BandArtist {
+pub(super) struct BandArtist {
     /// Metadata artist ID, or a provider reference. A stable list key.
     id: String,
-    name: String,
+    pub(super) name: String,
     /// Instruments and voices. Empty when unknown.
-    instruments: Vec<String>,
+    pub(super) instruments: Vec<String>,
     /// A year, month or day.
-    began: Option<String>,
-    ended: Option<String>,
+    pub(super) began: Option<String>,
+    pub(super) ended: Option<String>,
     /// False for a past member. Null when the source does not say.
     current: Option<bool>,
     original: bool,
     /// `musicbrainz` or `discogs`.
-    source: String,
+    pub(super) source: String,
     /// The library's artist. Null when the account does not have it.
-    owned: Option<Uuid>,
+    pub(super) owned: Option<Uuid>,
 }
 
 fn unavailable() -> ApiError {
@@ -203,9 +203,17 @@ pub(super) async fn members(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<ArtistBand>, ApiError> {
-    let (artist, lookups) = known(&pool, session.user, id).await?;
+    Ok(Json(members_for(&pool, session.user, id).await?))
+}
+
+pub(super) async fn members_for(
+    pool: &PgPool,
+    account: Uuid,
+    id: Uuid,
+) -> Result<ArtistBand, ApiError> {
+    let (artist, lookups) = known(pool, account, id).await?;
     let Some(artist) = artist else {
-        return Ok(Json(answer("ready")));
+        return Ok(answer("ready"));
     };
     let found = MEMBERS
         .get(artist, lookups, move |client| async move {
@@ -213,7 +221,7 @@ pub(super) async fn members(
         })
         .await?;
     let Some(value) = found else {
-        return Ok(Json(answer("pending")));
+        return Ok(answer("pending"));
     };
     // One deterministic copy of each artist that this account can read.
     let provider: Vec<Uuid> = value
@@ -231,9 +239,9 @@ pub(super) async fn members(
          WHERE m.provider_entity_key=ANY($2) AND m.match_state='ready'
          ORDER BY m.provider_entity_key,e.id",
     )
-    .bind(session.user)
+    .bind(account)
     .bind(&provider)
-    .fetch_all(&pool)
+    .fetch_all(pool)
     .await?
     .into_iter()
     .collect();
@@ -256,12 +264,12 @@ pub(super) async fn members(
             })
             .collect()
     };
-    Ok(Json(ArtistBand {
+    Ok(ArtistBand {
         state: "ready",
         kind: value.kind.clone(),
         members: list(&value.members),
         groups: list(&value.groups),
-    }))
+    })
 }
 
 /// The names on the band part of an artist page.

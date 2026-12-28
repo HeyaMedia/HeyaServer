@@ -238,6 +238,29 @@ Work tracks follow the movement number, then disc and track.
 A malformed key returns `400`. An unknown or inaccessible key returns `404`.
 Resolve album and track IDs with `POST /v1/browse/resolve`.
 
+## Facts about songs, albums and artists
+
+`GET /v1/items/{id}/facts` returns the facts of an item that the account can open.
+The response leaves out empty groups. Each group names its sources.
+If `state` is `pending`, wait `retry_after` seconds and send the request again.
+The response can include facts while an external lookup runs.
+
+| Item | Facts |
+| --- | --- |
+| Song | Credits and instruments, places, first recordings, covers, other versions, samples, remixes and mashups |
+| Album | Credits and places on the album and its songs, and labels of the release |
+| Artist | Members and other bands, with dates and instruments when known |
+
+A fact link with `item` opens an item in the account's library.
+For a link with `held` greater than zero and a `key`, send `GET /v1/items?fact=<kind>:<key>`.
+
+| Filter | Results |
+| --- | --- |
+| `person:<MusicBrainz ID>:<role>` | Songs or albums with that contributor in that role |
+| `place:<MusicBrainz ID>` | Songs or albums recorded or made in that place |
+| `label:<MusicBrainz ID>` | Albums released by that label |
+| `covers:owned` | Marked covers of works that a different artist performs in the account's library |
+
 ## Artist popular songs and releases
 
 `GET /v1/music/artists/{id}/catalog` matches an artist's published chart and releases to the account's songs.

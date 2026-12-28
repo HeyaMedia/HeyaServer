@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- Music facts show credits, studios, labels, band members and related recordings. Open the songs and albums in your library from those facts.
+
 ## 0.1.40 (2026-12-28)
 
 ### Added

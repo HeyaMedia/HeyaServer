@@ -20,6 +20,8 @@ use crate::{
     rights::Age,
 };
 
+mod music;
+
 static FACTS: LazyLock<Lazy<ItemFacts>> = LazyLock::new(Lazy::new);
 
 /// A group without entries is left out.
@@ -50,6 +52,8 @@ pub(super) struct Facts {
     /// Its place in each franchise.
     #[serde(skip_serializing_if = "Option::is_none")]
     orders: Option<FactOrders>,
+    #[serde(flatten)]
+    music: music::MusicFacts,
 }
 
 #[derive(Debug, Default, Serialize, JsonSchema)]
@@ -158,8 +162,29 @@ pub(super) async fn read(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<Facts>, ApiError> {
-    let (record, lookups) = known(&pool, session.user, session.rights.age, id).await?;
-    answer(&session, &pool, record, lookups).await
+    let kind = async {
+        Ok::<_, ApiError>(
+            sqlx::query_scalar::<_, String>("SELECT kind FROM entities WHERE id=$1")
+                .bind(id)
+                .fetch_optional(&pool)
+                .await?,
+        )
+    };
+    let ((record, lookups), kind) =
+        tokio::try_join!(known(&pool, session.user, session.rights.age, id), kind,)?;
+    let kind = kind.ok_or_else(super::hidden)?;
+    let ready = || Facts {
+        state: "ready",
+        ..Default::default()
+    };
+    let facts = match kind.as_str() {
+        "track" | "artist" => ready(),
+        "album" => answer(&session, &pool, record, lookups)
+            .await
+            .map_or_else(|_| ready(), |Json(facts)| facts),
+        _ => return answer(&session, &pool, record, lookups).await,
+    };
+    Ok(Json(music::fill(facts, &pool, &session, id, &kind).await?))
 }
 
 pub(super) async fn person(

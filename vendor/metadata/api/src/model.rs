@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::{MadeAt, ReleaseLabel};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -503,6 +504,10 @@ pub struct CreditPage {
     pub recordings: BTreeMap<Uuid, RecordingCredits>,
     /// Credits that apply to a whole release.
     pub releases: BTreeMap<Uuid, Vec<ArtistRole>>,
+    /// Where whole releases were made.
+    pub release_places: BTreeMap<Uuid, Vec<MadeAt>>,
+    /// The labels that releases name.
+    pub labels: BTreeMap<Uuid, Vec<ReleaseLabel>>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -511,6 +516,8 @@ pub struct RecordingCredits {
     pub credits: Vec<ArtistRole>,
     /// The works that the recording performs, with their writers.
     pub works: Vec<PerformedWork>,
+    /// Where the recording was made.
+    pub places: Vec<MadeAt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -518,6 +525,9 @@ pub struct PerformedWork {
     pub id: Uuid,
     pub title: String,
     pub credits: Vec<ArtistRole>,
+    /// What MusicBrainz says about this version, such as `cover`, `live` or `instrumental`.
+    #[serde(default)]
+    pub marks: Vec<String>,
 }
 
 /// One MusicBrainz artist relationship.

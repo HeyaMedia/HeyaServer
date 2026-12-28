@@ -60,6 +60,7 @@ mod concerts;
 mod facts;
 mod music_artist;
 mod music_detail;
+mod music_fact_filter;
 mod music_files;
 mod music_lookup;
 mod music_releases;
@@ -302,7 +303,7 @@ pub fn routes() -> ApiRouter<PgPool> {
             .response::<503,Json<Problem>>()))
         .api_route("/v1/items/{id}/facts",get_with(facts::read,|op|protected(op).id("itemFacts").tag("Library")
             .summary("Read what links an item to others")
-            .description("The soundtracks of a film or a series, its prizes, the work behind it and its places, and the films of an album. Ask beside the page. A group without entries is left out. Send the request again after `retry_after` seconds while `state` is `pending`, a few times at most.")
+            .description("Film and series facts include soundtracks, prizes, source works and places. Music facts include credits, labels, studios, song families and memberships. Ask beside the page. A group without entries is left out. Send the request again after `retry_after` seconds while `state` is `pending`, a few times at most.")
             .response::<200,Json<facts::Facts>>()
             .response::<404,Json<Problem>>()
             .response::<503,Json<Problem>>()))
@@ -684,6 +685,8 @@ struct Filter {
     library_id: Option<Uuid>,
     parent_id: Option<Uuid>,
     kind: Option<String>,
+    /// Music facts: `label:<id>`, `place:<id>`, `person:<id>:<role>` or `covers:owned`.
+    fact: Option<String>,
     /// Case-insensitive title and creator search, including children.
     q: Option<String>,
     /// Only unfinished items with saved progress.
@@ -1072,9 +1075,16 @@ async fn items(
     if q.len() > 256 {
         return Err(invalid());
     }
+    let fact = f
+        .fact
+        .as_deref()
+        .map(music_fact_filter::Filter::parse)
+        .transpose()?
+        .unwrap_or_default();
     // A list of one kind by title is picked first and built after: building
     // every song of a large library to keep fifty takes many seconds.
     if f.parent_id.is_none()
+        && fact.kind.is_none()
         && q.is_empty()
         && !f.continuing.unwrap_or(false)
         && let Some(kind) = f.kind.as_deref()
@@ -1092,10 +1102,13 @@ async fn items(
     let sql=visible!("
         AND ($2::uuid IS NULL OR i.library_id=$2)
         AND (CASE WHEN $3::uuid IS NOT NULL THEN i.parent_id=$3
-              ELSE i.parent_id IS NULL OR $4<>'' OR $5::text IS NOT NULL OR $6 OR $9 END)
+              ELSE i.parent_id IS NULL OR $4<>'' OR $5::text IS NOT NULL OR $6 OR $9 OR $10::text IS NOT NULL END)
         AND ($4='' OR i.search_terms ILIKE $4 ESCAPE '!' OR i.display_title ILIKE $4 ESCAPE '!')
         AND ($5 IS NULL OR CASE WHEN i.kind='series'
             THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END=$5)
+        AND ($10::text IS NULL OR i.id IN (SELECT id FROM (",
+        include_str!("client/music_fact_items.sql"),
+        ") fact_items))
         AND (NOT $6 OR ((p.position>0 OR p.reading_progression>0) AND i.kind<>'track'
             AND NOT p.finished AND NOT p.continue_hidden
             AND (i.kind NOT IN ('movie','episode') OR p.position>=",
@@ -1125,6 +1138,9 @@ async fn items(
         .bind(f.limit.unwrap_or(50).clamp(1, 200))
         .bind(f.offset.unwrap_or_default().max(0))
         .bind(flat)
+        .bind(fact.kind)
+        .bind(fact.id)
+        .bind(fact.role)
         .fetch_all(&pool)
         .await?;
     display::decorate(&pool, session.user, &mut rows, flat).await?;

@@ -27,7 +27,7 @@ const RECORDINGS: usize = 500;
 const RELEASES: usize = 16;
 const CREDITS: usize = 200;
 
-const JOB: &str = "music_credits:1";
+const JOB: &str = "music_credits:2";
 
 #[derive(Default)]
 pub(super) struct Fill {
@@ -297,6 +297,7 @@ async fn save(
             save_works(&mut tx, entity, recording).await?;
         }
     }
+    super::music_facts::save(&mut tx, album.id, &present, tracks, release, page).await?;
     // A name from a tag may now stand beside its person. No names to split by
     // here: reading all known names for every album takes too long, and the
     // scan splits.
