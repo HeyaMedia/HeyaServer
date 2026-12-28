@@ -262,6 +262,29 @@ async fn names(pool: &PgPool, files: &[(Uuid, String)]) -> Result<HashMap<Uuid, 
     Ok(result)
 }
 
+/// The seek-bar pictures of a file: those beside the video, or Heya's own.
+pub(in crate::http) async fn sheets_of(pool: &PgPool, id: Uuid) -> Result<Option<Sheets>> {
+    if let Some(sheets) = Sheets::find(pool, id).await? {
+        return Ok(Some(sheets));
+    }
+    let known: Option<(String, Option<i64>)> =
+        sqlx::query_as("SELECT content_stamp,duration_ms FROM library_files WHERE id=$1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((stamp, duration)) = known else {
+        return Ok(None);
+    };
+    let Some(name) = names(pool, &[(id, stamp)]).await?.remove(&id) else {
+        return Ok(None);
+    };
+    let folder = crate::storage::dir("video")
+        .join(name)
+        .with_extension(SHEETS);
+    let duration = duration.unwrap_or_default().max(0) as u64;
+    Ok(spawn_blocking(move || Sheets::own(&folder, duration)).await?)
+}
+
 /// The sheets that Heya made of a file and still keeps, by their place in the
 /// set, such as `320 - 10x10/0.jpg`.
 #[cfg(unix)]

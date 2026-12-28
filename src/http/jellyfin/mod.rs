@@ -19,6 +19,7 @@ mod playback;
 mod playlists;
 mod profile;
 pub(super) mod quick;
+mod remote;
 mod reports;
 mod server;
 mod session;
@@ -27,6 +28,7 @@ mod socket;
 mod speed;
 mod stream;
 mod subtitles;
+mod trickplay;
 
 use axum::{
     Router,
@@ -125,8 +127,8 @@ fn routes() -> Router<PgPool> {
         .route("/users/me", get(session::me))
         .route("/users/{id}", get(session::by_id))
         .route("/sessions/logout", post(session::sign_out))
-        .route("/sessions/capabilities", post(session::capabilities))
-        .route("/sessions/capabilities/full", post(session::capabilities))
+        .route("/sessions/capabilities", post(remote::capabilities))
+        .route("/sessions/capabilities/full", post(remote::capabilities))
         .route("/userviews", get(lists::views))
         .route("/users/{user}/views", get(lists::views))
         .route("/userviews/groupingoptions", get(lists::grouping))
@@ -153,8 +155,19 @@ fn routes() -> Router<PgPool> {
         .route("/getutctime", get(around::clock))
         .route("/branding/splashscreen", get(around::no_picture))
         .route("/userimage", get(around::no_picture))
-        .route("/livestreams/close", post(session::capabilities))
-        .route("/sessions", get(session::own))
+        .route("/livetv/channels", get(around::no_channels))
+        .route(
+            "/livetv/programs",
+            get(around::no_channels).post(around::no_channels),
+        )
+        .route("/livetv/programs/recommended", get(around::no_channels))
+        .route("/livetv/recordings", get(around::no_channels))
+        .route("/livestreams/close", post(session::nothing))
+        .route("/sessions", get(remote::sessions))
+        .route("/sessions/{session}/playing", post(remote::play))
+        .route("/sessions/{session}/playing/{order}", post(remote::order))
+        .route("/sessions/{session}/command", post(remote::command))
+        .route("/sessions/{session}/command/{name}", post(remote::command))
         .route("/socket", get(socket::open))
         .route("/users/{user}/items/latest", get(lists::latest))
         .route("/useritems/resume", get(lists::resume))
@@ -202,6 +215,10 @@ fn routes() -> Router<PgPool> {
         .route("/playlists/{item}/users/{user}", get(playlists::user))
         .route("/videos/{item}/additionalparts", get(lists::further_parts))
         .route("/videos/activeencodings", delete(conversion::stopped))
+        .route(
+            "/videos/{item}/trickplay/{width}/{sheet}",
+            get(trickplay::sheet),
+        )
         .route("/videos/{item}/{name}", get(stream::stream))
         .route(
             "/videos/{item}/{source}/subtitles/{index}/{name}",

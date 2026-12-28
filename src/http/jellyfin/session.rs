@@ -183,7 +183,7 @@ impl Device {
 }
 
 /// Text from outside, without control characters and with a limited length.
-fn plain(text: &str) -> Option<String> {
+pub(super) fn plain(text: &str) -> Option<String> {
     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
     let short: String = clean.trim().chars().take(80).collect();
     Some(short.trim_end().to_owned()).filter(|text| !text.is_empty())
@@ -267,9 +267,10 @@ struct Credentials {
     password: String,
 }
 
-fn described(caller: &Caller) -> Answer<Value> {
+/// A sign-in of the account that asks.
+pub(super) fn described(caller: &Caller, session: Uuid) -> Answer<Value> {
     Ok(json!({
-        "Id": id(caller.session),
+        "Id": id(session),
         "UserId": id(caller.rights.account),
         "UserName": caller.name,
         "ServerId": server::id()?,
@@ -287,11 +288,6 @@ fn described(caller: &Caller) -> Answer<Value> {
         "SupportsRemoteControl": false,
         "HasCustomDeviceName": false,
     }))
-}
-
-/// The sign-in that asks. An app is not shown the others of the account.
-pub(super) async fn own(caller: Caller) -> Answer<Json<Value>> {
-    Ok(Json(json!([described(&caller)?])))
 }
 
 /// Some apps send no media type with the body, so it is read as it is.
@@ -344,7 +340,7 @@ pub(super) async fn welcome(pool: &PgPool, token: String) -> Answer {
     let server = server::id()?;
     Ok(Json(json!({
         "User": user(&caller)?,
-        "SessionInfo": described(&caller)?,
+        "SessionInfo": described(&caller, caller.session)?,
         "AccessToken": token,
         "ServerId": server,
     }))
@@ -363,8 +359,8 @@ pub(super) async fn sign_out(caller: Caller, State(pool): State<PgPool>) -> Answ
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Heya does not control other devices, so what an app can do is not kept.
-pub(super) async fn capabilities(_: Caller) -> StatusCode {
+/// An app reports something that means nothing here.
+pub(super) async fn nothing(_: Caller) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 

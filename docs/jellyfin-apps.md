@@ -18,6 +18,8 @@ Only allow a device that stands in front of you: it can then use your account.
 - A stream that Heya converts while you watch, when the app cannot play the file or you choose a lower quality
 - Another audio track, and subtitles in the file and beside it
 - Mark as watched and as a favorite
+- Small pictures over the seek bar, for films and episodes that have them in Heya
+- Control one app from another, when both are signed in to the same account and the app offers it. Nobody sees or controls the apps of another account
 - Music: artists, albums, songs, genres, playlists, lyrics and mixes. A favorite song gets a thumb up
 
 The app follows the rights of the account: its libraries, its age limit, its quality, its streams at once and downloads.
@@ -48,6 +50,7 @@ Live TV and watching together are missing.
 | [Feishin](https://github.com/jeffvli/feishin) 1.17.0, its web version | Music works: signing in, browsing, search, playing, seeking, the next song, lyrics, favorites and playlists. Some covers are missing. Its desktop version was not tried |
 | [Infuse](https://firecore.com/infuse) 8.5.13, on a Mac and an Apple TV | Shows work: signing in, browsing, pictures, playing an episode as the file is, and skipping the intro that Heya knows. An episode stopped on the Mac went on at the same place on the Apple TV. Films and subtitles were not looked at |
 | [Wholphin](https://github.com/damontecres/Wholphin) 1.1.2, on Android TV | Shows work: signing in, the home page, browsing, playing an AV1 episode as a converted stream, and its subtitles. Resuming was not looked at. Films were not looked at |
+| [CrustyFin](https://github.com/denindavis01/CrustyFin) 1.0.1, for a computer | Its window was not tried. The part of it that talks to the server was, with invented films: signing in, the home page, films, series, music lists, playing a file as it is, subtitles, the pictures over the seek bar, marks, and controlling one device from another work. Its pages for administrators stay hidden, and it shows no chapters |
 
 Feishin plays songs through the address for downloads. So the account needs the right to download.
 The browser stops web apps that run on another address, such as Feishin's web version. Apps for a computer or a phone are not affected.

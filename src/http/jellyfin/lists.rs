@@ -19,6 +19,7 @@ use super::{
     params::Params,
     playlists,
     session::Caller,
+    trickplay,
 };
 use crate::{
     http::client,
@@ -984,7 +985,18 @@ pub(super) async fn items(
         let found = filter
             .page(&pool, account, (sort, down), start, limit)
             .await?;
-        item::read(&pool, &caller, &found, parts(&params)).await
+        // Apps ask so for what they are about to play. In a long list it would
+        // open a file for each title.
+        let sheets = (1..=trickplay::MOST).contains(&ids.len())
+            && params
+                .list("fields")
+                .any(|field| field.eq_ignore_ascii_case("trickplay"));
+        let parts = if sheets { Parts::Files } else { parts(&params) };
+        let mut items = item::read(&pool, &caller, &found, parts).await?;
+        if sheets {
+            trickplay::add(&pool, &mut items).await;
+        }
+        Ok(items)
     };
     let (total, mut items) = tokio::try_join!(total, found)?;
     // Titles that are named come in the order of their names.
@@ -1340,7 +1352,11 @@ pub(super) async fn one(
     }
     match item::one(&pool, &caller, wanted).await {
         Err(Refusal::Missing) => {}
-        found => return json(&found?),
+        found => {
+            let mut found = [found?];
+            trickplay::add(&pool, &mut found).await;
+            return json(&found[0]);
+        }
     }
     if let Some(list) = playlists::find(&pool, &caller, wanted).await? {
         return json(&playlists::item(&pool, &caller, list).await?);

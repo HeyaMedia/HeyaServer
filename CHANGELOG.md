@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- **Jellyfin apps** show the small pictures over the seek bar, and one app can control another of the same account, for example the television from the phone. Nobody sees the apps of another account. [Jellyfin apps](docs/jellyfin-apps.md)
 - `GET /v1/admin/disks` lists library folders whose **disks do not answer**, since when, and for a day also those that are well again.
 
 ### Changed

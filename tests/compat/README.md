@@ -14,6 +14,8 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 | `check_marks.py` | Checks watched marks, saved titles, reports of players and the answer before playing |
 | `check_apps.py` | Asks what the sources of five apps ask, and reads the answers as strictly as they do |
 | `check_live.py` | Checks the live connection of an app: what it says, to whom, and what ends it |
+| `check_remote.py` | Checks how one app controls another of the same account, that nobody else can, and the pictures over the seek bar |
+| `live.py` | A small client for the live connection, for the two checks above |
 | `kits.py` | Reads the data models in the kits that those apps use |
 | `check_age.py` | Checks that a title above the age limit stays hidden in every route, also through its files and people |
 | `check_streams.py` | Checks files, their parts and signed IDs, and what ends them |

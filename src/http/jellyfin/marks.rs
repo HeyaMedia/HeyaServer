@@ -3,7 +3,12 @@
 //! Jellyfin's favourites are the account's own list in Heya, the one that films
 //! and shows are saved to. Of music they are what the account loves.
 
-use axum::{Json, body::Bytes, extract::State, http::StatusCode};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -14,6 +19,7 @@ use super::{
     lists::{Names, exists, named},
     media, music,
     params::Params,
+    remote,
     session::Caller,
 };
 use crate::http::{bulk, playback, profile};
@@ -143,6 +149,7 @@ fn report(names: &Names, query: Params, body: &[u8]) -> Answer<(Uuid, Params)> {
 pub(super) async fn started(
     caller: Caller,
     State(pool): State<PgPool>,
+    headers: HeaderMap,
     names: Names,
     query: Params,
     body: Bytes,
@@ -150,6 +157,11 @@ pub(super) async fn started(
     let (item, said) = report(&names, query, &body)?;
     exists(&pool, &caller, item).await?;
     playback::heard(&pool, caller.session, item, said.is("ispaused")).await;
+    // Only the account's other apps read this, so an unknown version is no error.
+    let file = media::chosen(&pool, &caller, item, said.get("mediasourceid"))
+        .await
+        .unwrap_or_default();
+    remote::heard(&caller, &headers, item, file, &said);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -158,6 +170,7 @@ pub(super) async fn started(
 pub(super) async fn moved(
     caller: Caller,
     State(pool): State<PgPool>,
+    headers: HeaderMap,
     names: Names,
     query: Params,
     body: Bytes,
@@ -165,6 +178,11 @@ pub(super) async fn moved(
     let (item, said) = report(&names, query, &body)?;
     exists(&pool, &caller, item).await?;
     playback::heard(&pool, caller.session, item, said.is("ispaused")).await;
+    // Only the account's other apps read this, so an unknown version is no error.
+    let file = media::chosen(&pool, &caller, item, said.get("mediasourceid"))
+        .await
+        .unwrap_or_default();
+    remote::heard(&caller, &headers, item, file, &said);
     save(&pool, &caller, item, &said).await
 }
 
@@ -195,6 +213,7 @@ pub(super) async fn stopped(
     let (item, _) = report(&names, query, &body)?;
     exists(&state, &caller, item).await?;
     playback::silent(&state, caller.session, Some(item)).await;
+    remote::silent(&caller);
     if music::kind_of(&state, &caller, item).await? == Some("track") {
         // An app cannot do anything about a play that is too short to count.
         if let Some(position) = position(&said, "positionticks").filter(|_| !said.is("failed")) {
@@ -211,6 +230,7 @@ pub(super) async fn stopped(
 
 /// A paused player says that it is still there.
 pub(super) async fn still_there(caller: Caller, State(pool): State<PgPool>) -> StatusCode {
+    remote::still_there(&caller);
     playback::still_there(&pool, caller.session).await;
     StatusCode::NO_CONTENT
 }

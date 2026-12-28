@@ -15,6 +15,7 @@ use super::{
     music::{self, Music},
     server,
     session::Caller,
+    trickplay,
 };
 use crate::{http::client, rights::age_open};
 
@@ -112,6 +113,8 @@ pub(super) struct Item {
     pub media_sources: Option<Vec<MediaSource>>,
     /// The download right of the account. Infuse plays a title only with it.
     pub can_download: Option<bool>,
+    /// The sheets of small pictures over the seek bar, when an app asks.
+    pub trickplay: Option<trickplay::Map>,
     /// The place in a playlist, by which an app moves or removes it.
     pub playlist_item_id: Option<String>,
     #[serde(flatten)]
@@ -138,7 +141,6 @@ pub(super) struct More {
     local_trailer_count: u8,
     special_feature_count: u8,
     chapters: [(); 0],
-    trickplay: BTreeMap<String, String>,
     locked_fields: [(); 0],
     lock_data: bool,
     primary_image_aspect_ratio: Option<f64>,
@@ -483,6 +485,7 @@ fn card(
         }
     });
     Item {
+        trickplay: (parts == Parts::All).then(Default::default),
         id: id(row.id),
         kind,
         media_type: match (folder, song) {

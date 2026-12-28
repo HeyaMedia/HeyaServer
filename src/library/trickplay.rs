@@ -325,6 +325,26 @@ impl Sheets {
         self.files.len()
     }
 
+    /// The width of a picture, the columns and rows of a sheet, the time between
+    /// two pictures in milliseconds, and how many pictures there are.
+    pub(crate) fn shape(&self) -> (u32, u32, u32, u32, u32) {
+        let grid = self.grid;
+        let every = self.interval_ms;
+        (grid.width, grid.columns, grid.rows, every, self.pictures)
+    }
+
+    /// One sheet as it is.
+    pub(crate) async fn file(&self, pool: &PgPool, number: usize) -> Result<Vec<u8>> {
+        let (path, stamp) = self.files.get(number).context("no such sheet")?;
+        read(pool, self.path_id, path, stamp).await
+    }
+
+    /// The height of a picture. `sheet` is the first one, which is not cut off
+    /// when there are more.
+    pub(crate) fn height(&self, sheet: &[u8]) -> Result<u32> {
+        tile_height(sheet, self.grid)
+    }
+
     /// All pictures of one sheet with their times.
     pub(crate) async fn sheet(
         &self,

@@ -358,6 +358,11 @@ pub(super) async fn no_list(
     json(&page(Vec::<Item>::new(), 0))
 }
 
+/// Heya has no live television. An app that asks anyway sees an empty list.
+pub(super) async fn no_channels(_: Caller) -> Answer<Json<Value>> {
+    json(&page(Vec::<Item>::new(), 0))
+}
+
 fn no_theme(own: Uuid) -> Value {
     json!({"OwnerId": id(own), "Items": [], "TotalRecordCount": 0, "StartIndex": 0})
 }

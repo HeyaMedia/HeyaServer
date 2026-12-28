@@ -1,6 +1,6 @@
 //! The live connection of an app. It says when the account's marks or its
-//! libraries changed, so that an app reads its lists again. It takes no orders
-//! and shows nothing of other sign-ins.
+//! libraries changed, so that an app reads its lists again, and brings the
+//! orders of the account's other apps. It takes no orders itself.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -13,11 +13,12 @@ use axum::{
         State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use uuid::Uuid;
 
@@ -26,6 +27,8 @@ use super::{
     answer::{Answer, id},
     item::{self, Parts},
     lists,
+    params::Params,
+    remote,
     session::Caller,
 };
 use crate::{Timestamp, rights::age_open};
@@ -77,6 +80,8 @@ impl Drop for Place {
 pub(super) async fn open(
     caller: Caller,
     State(pool): State<PgPool>,
+    headers: HeaderMap,
+    params: Params,
     socket: WebSocketUpgrade,
 ) -> Response {
     let Some(place) = Place::take(caller.rights.account) else {
@@ -87,7 +92,8 @@ pub(super) async fn open(
         .max_frame_size(LARGEST)
         .on_upgrade(move |mut socket| async move {
             let _place = place;
-            if let Err(error) = serve(&mut socket, &pool, caller).await {
+            let (_line, orders) = remote::Line::open(&caller, &headers, &params);
+            if let Err(error) = serve(&mut socket, &pool, caller, orders).await {
                 tracing::debug!(?error, "a live connection of a Jellyfin app ended");
             }
             let _ = timeout(MARKS, socket.send(Message::Close(None))).await;
@@ -106,7 +112,12 @@ async fn send(socket: &mut WebSocket, message: Message) -> bool {
     matches!(timeout(MARKS, socket.send(message)).await, Ok(Ok(())))
 }
 
-async fn serve(socket: &mut WebSocket, pool: &PgPool, caller: Caller) -> Answer<()> {
+async fn serve(
+    socket: &mut WebSocket,
+    pool: &PgPool,
+    caller: Caller,
+    mut orders: mpsc::Receiver<remote::Order>,
+) -> Answer<()> {
     if !send(socket, message("ForceKeepAlive", ALIVE.into())).await {
         return Ok(());
     }
@@ -140,6 +151,12 @@ async fn serve(socket: &mut WebSocket, pool: &PgPool, caller: Caller) -> Answer<
                 if let Some(news) = shelves.changed(pool, &caller).await?
                     && !send(socket, news).await
                 {
+                    return Ok(());
+                }
+            }
+            // None: the app has a newer connection, which gets them.
+            Some((kind, data)) = orders.recv() => {
+                if !send(socket, message(kind, data)).await {
                     return Ok(());
                 }
             }
