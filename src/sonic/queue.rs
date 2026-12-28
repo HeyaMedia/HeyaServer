@@ -1064,6 +1064,24 @@ impl Worker<Analyze> for Analyzer {
             | Target::Levels { file_id, .. } => Some(file_id),
             _ => None,
         };
+        let run = async {
+            let result = run.await;
+            // Loudness explains its own failures.
+            let (
+                Err(error),
+                Target::File { file_id, stamp }
+                | Target::Now { file_id, stamp }
+                | Target::Levels { file_id, stamp },
+            ) = (&result, &job.args.target)
+            else {
+                return result;
+            };
+            use super::unmeasured::{ANALYSIS, explains};
+            if explains(&self.0, *file_id, stamp, ANALYSIS, error).await? {
+                return Ok(WorkOutcome::Complete);
+            }
+            result
+        };
         let run = super::FILE.scope(
             file,
             crate::background::when(!playing, crate::library::volume::pulse::guarded(run)),
@@ -1081,7 +1099,6 @@ impl Worker<Analyze> for Analyzer {
         log_step(&self.0, &job, started, result.is_ok()).await;
         match result {
             Ok(outcome) => Ok(outcome),
-            Err(err) if err.to_string() == "no audible signal" => Ok(WorkOutcome::Discard),
             // Storage that went away is no failed attempt. A file whose read
             // still fails after a day, while its folder answers, fails as any
             // other: a bad place on a disk would otherwise be read for ever.

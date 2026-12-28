@@ -282,6 +282,9 @@ impl Task {
                        a.loudness_lufs IS NULL OR a.true_peak_dbtp IS NULL
                          OR a.loudness_blocks IS NULL
                        ELSE coalesce(octet_length(a.fingerprint),0)=0 END END
+                 AND ($5 OR NOT EXISTS (SELECT FROM unmeasured_songs u WHERE u.file_id=f.id
+                       AND u.stamp=f.content_stamp AND (u.result='unreadable'
+                         OR CASE WHEN $6 THEN 'loudness' ELSE 'fingerprint' END=ANY(u.parts))))
                  AND EXISTS (SELECT FROM file_streams s WHERE s.file_id=f.id AND s.source='embedded'
                        AND s.kind=CASE WHEN $5 THEN 'video' ELSE 'audio' END)
                ORDER BY f.id LIMIT $4

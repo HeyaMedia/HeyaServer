@@ -991,18 +991,25 @@ async fn keep(
     .bind(last)
     .execute(&mut *tx)
     .await?;
+    tell(&mut tx, file).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Tell the apps that play the file now. A file can play without a title, such
+/// as one whose title was taken away meanwhile.
+async fn tell(conn: &mut PgConnection, file: Uuid) -> sqlx::Result<()> {
     let watching: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT DISTINCT account_id,entity_id FROM playback_sessions
-         WHERE file_id=$1 AND expires_at>now()",
+         WHERE file_id=$1 AND expires_at>now() AND entity_id IS NOT NULL",
     )
     .bind(file)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
     for (account, item) in watching {
         let of = format!("/v1/items/{item}/on-screen");
-        crate::http::note_change(&mut tx, Some(account), &of).await?;
+        crate::http::note_change(&mut *conn, Some(account), &of).await?;
     }
-    tx.commit().await?;
     Ok(())
 }
 
@@ -1086,5 +1093,33 @@ mod tests {
         assert_eq!(people.len(), 1);
         assert_eq!(people[0].seen.len(), 3);
         assert_eq!(people[0].scenes, [[0, 35_000], [90_000, 95_000]]);
+    }
+
+    /// A session keeps its file when the title is taken away.
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_file_that_plays_without_a_title_does_not_stop_the_look() -> anyhow::Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("on_screen_test").await;
+        crate::db::migrate(&pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO accounts(id,username,password_hash) VALUES (md5('me')::uuid,'me','x');
+             INSERT INTO account_sessions(id,account_id,token_hash)
+               VALUES (md5('s')::uuid,md5('me')::uuid,sha256('s'));
+             INSERT INTO libraries(id,name,kind) VALUES (md5('l')::uuid,'l','tv');
+             INSERT INTO library_paths(id,library_id,path) VALUES (md5('p')::uuid,md5('l')::uuid,'/m');
+             INSERT INTO library_files(id,library_id,library_path_id,path,size_bytes,modified_at,class,
+                 content_stamp,status)
+               VALUES (md5('f')::uuid,md5('l')::uuid,md5('p')::uuid,'a',1,now(),'primary','s','ok');
+             INSERT INTO playback_sessions(account_id,account_session_id,file_id,ticket_hash,file_stamp,mode)
+               VALUES (md5('me')::uuid,md5('s')::uuid,md5('f')::uuid,sha256('t'),'s','direct');",
+        )
+        .execute(&pool)
+        .await?;
+        let file: Uuid = sqlx::query_scalar("SELECT id FROM library_files")
+            .fetch_one(&pool)
+            .await?;
+        tell(&mut *pool.acquire().await?, file).await?;
+        Ok(())
     }
 }

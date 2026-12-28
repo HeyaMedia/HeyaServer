@@ -332,6 +332,9 @@ async fn prepare(pool: &PgPool) -> Result<bool> {
                AND t.source='embedded')
            AND NOT EXISTS (SELECT FROM river_job j WHERE j.kind='track_fingerprint'
                AND j.args @> jsonb_build_object('item_id',f.id,'stamp',f.content_stamp))
+           AND NOT EXISTS (SELECT FROM unmeasured_songs u WHERE u.file_id=f.id
+               AND u.stamp=f.content_stamp
+               AND (u.result='unreadable' OR 'fingerprint'=ANY(u.parts)))
          ORDER BY w.id,f.id LIMIT $1"
     );
     let files: Vec<(Uuid, Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))

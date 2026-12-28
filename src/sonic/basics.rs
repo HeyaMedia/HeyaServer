@@ -1,5 +1,5 @@
 //! Per-track measurements that need neither a model nor an embedding.
-use super::{Mix, album, dsp, mix};
+use super::{Mix, album, dsp, mix, unmeasured};
 use crate::library::{
     inventory::Source,
     probe,
@@ -17,14 +17,30 @@ pub(crate) enum Task {
     Fingerprint,
 }
 
-/// The session guard spans decoding, but no transaction or file row lock does.
-/// Whichever task runs first reads the song once for both measurements.
+/// Measure a song. One with nothing to measure is no failure, and is not tried
+/// again until its file changes.
 pub(crate) async fn prepare(
     pool: &PgPool,
     id: Uuid,
     stamp: &str,
     task: Task,
 ) -> Result<Option<Mix>> {
+    let part = match task {
+        Task::Loudness => unmeasured::LOUDNESS,
+        Task::Fingerprint => unmeasured::FINGERPRINT,
+    };
+    if unmeasured::known(&mut *pool.acquire().await?, id, stamp, part).await? {
+        return Ok(None);
+    }
+    match measure(pool, id, stamp, task).await {
+        Err(error) if unmeasured::explains(pool, id, stamp, part, &error).await? => Ok(None),
+        result => result,
+    }
+}
+
+/// The session guard spans decoding, but no transaction or file row lock does.
+/// Whichever task runs first reads the song once for both measurements.
+async fn measure(pool: &PgPool, id: Uuid, stamp: &str, task: Task) -> Result<Option<Mix>> {
     let levels = matches!(task, Task::Loudness);
     let lock = PgAdvisoryLock::new(format!("heya:measure:{id}"));
     let mut conn = lock.acquire(pool.acquire().await?).await?;

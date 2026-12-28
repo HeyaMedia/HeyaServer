@@ -37,6 +37,7 @@ mod system;
 mod translation;
 #[cfg(unix)]
 mod trash;
+mod unmeasured_songs;
 
 use aide::{
     OperationInput,
@@ -381,6 +382,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(sample::routes())
         .merge(clean_up::routes())
         .merge(short_songs::routes())
+        .merge(unmeasured_songs::routes())
         .merge(stream_limits::routes())
         .merge(subtitles::routes())
         .merge(acoustid::routes())

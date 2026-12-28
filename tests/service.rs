@@ -200,6 +200,8 @@ mod subtitles;
 mod support;
 #[path = "service/trash.rs"]
 mod trash;
+#[path = "service/unmeasured_songs.rs"]
+mod unmeasured_songs;
 #[path = "service/upcoming.rs"]
 mod upcoming;
 #[path = "service/video_made.rs"]

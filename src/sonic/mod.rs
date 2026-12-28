@@ -15,6 +15,7 @@ pub(crate) mod projection;
 pub(crate) mod room;
 mod semantic;
 pub(crate) mod text;
+pub(crate) mod unmeasured;
 
 // Apply a dispatch boundary to every ordered input. Otherwise a merge join
 // can read the entire processed prefix on one side before returning a file.
@@ -27,7 +28,10 @@ macro_rules! eligible_files {
              FROM library_files f JOIN libraries l ON l.id = f.library_id
              WHERE l.kind = 'music' AND l.removed_at IS NULL
                AND f.class = 'primary' AND f.status = 'ok'
-               AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed",
+               AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed
+               AND NOT EXISTS (SELECT FROM unmeasured_songs u WHERE u.file_id = f.id
+                   AND u.stamp = f.content_stamp
+                   AND (u.result = 'unreadable' OR 'analysis' = ANY(u.parts)))",
             $(" AND f.id >= ", $lower,)?
             " AND f.id IN (SELECT a.file_id FROM file_streams a WHERE a.kind = 'audio'",
             $(" AND a.file_id >= ", $lower,)?

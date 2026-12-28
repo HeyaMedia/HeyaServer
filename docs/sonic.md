@@ -12,6 +12,7 @@ Everything runs on your server. Songs, file names and search text stay there. Th
 - [What it measures](#audio-features)
 - [Songs that are played](#songs-that-are-played)
 - [Playback details](#playback-details)
+- [Songs that cannot be measured](#songs-that-cannot-be-measured)
 - [Hardware](#hardware) and [models](#models)
 - [Indexed search](#indexed-search)
 - [Defaults](#defaults) and [failure modes](#failure-modes)
@@ -91,6 +92,19 @@ Playback never waits for these queues. If a model is missing, it is downloaded o
 In Music, open **Audio details** while a song plays in the native app. It shows codec, bit depth, sample rate, channels and bitrate of the source and of what the server sent, and what the player changes.
 
 An original file does not prove bit-perfect output. The mixer of the system and the hardware can change the signal further.
+
+## Songs that cannot be measured
+
+A song can be silent, too short, or damaged. The first job that gets nothing from it looks once why, and keeps the answer with the content of the file. No job tries it again until the file changes.
+
+| Result | Meaning |
+| --- | --- |
+| `silent` | The song is too quiet to measure. It gets no gain. |
+| `short` | The song has less than three seconds. |
+| `partly` | FFmpeg reports damage, but most of the song or at least 30 seconds of it can be read. |
+| `unreadable` | Less than that can be read. No other measurement tries the file. |
+
+`GET /v1/admin/libraries/{id}/unmeasured-songs?offset=&limit=` lists the songs with `partly` and `unreadable`, for replacing them. `reason` has the words of FFmpeg, and `decoded_ms` how much of the first ten minutes can be read. The server changes no file. A fault of the storage is never taken for a fault of a song.
 
 ## Hardware
 

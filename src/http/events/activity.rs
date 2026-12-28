@@ -139,6 +139,7 @@ fn classify(kind: &str) -> (&'static str, &'static str) {
         "unused_data" => ("unused_data", "job"),
         "vacuum" => ("vacuum", "job"),
         "song_edges" => ("song_edges", "audio"),
+        "unmeasured_songs" => ("unmeasured_songs", "audio"),
         _ => ("job", "job"),
     }
 }
@@ -273,6 +274,7 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
             snapshot.recent.push(entry);
         }
     }
+    snapshot.recent.extend(damaged(conn).await?);
     // Describe what each library job is doing. Scans run one at a time, so a
     // queued scan waits for the running one.
     let scanning = snapshot
@@ -354,6 +356,32 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
         snapshot.active.push(entry);
     }
     Ok(snapshot)
+}
+
+/// One notice for each library with songs that were found damaged in the last
+/// day, however many they are. `total` counts all that the library has.
+async fn damaged(conn: &mut PgConnection) -> sqlx::Result<Vec<Entry>> {
+    let found: Vec<(Uuid, i64, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT f.library_id,count(*),max(u.noted_at) FROM unmeasured_songs u
+         JOIN library_files f ON f.id=u.file_id AND f.content_stamp=u.stamp AND f.status='ok'
+         JOIN libraries l ON l.id=f.library_id AND l.removed_at IS NULL
+         WHERE u.result IN ('partly','unreadable')
+         GROUP BY 1 HAVING max(u.noted_at)>now()-interval '1 day'",
+    )
+    .fetch_all(conn)
+    .await?;
+    let entry = |(library, songs, at): (Uuid, i64, DateTime<Utc>)| Entry {
+        library_id: Some(library),
+        finished_at: Some(at),
+        total: Some(songs),
+        ..Entry::new(
+            format!("unmeasured_songs:{library}"),
+            "unmeasured_songs",
+            "audio",
+            "failed",
+        )
+    };
+    Ok(found.into_iter().map(entry).collect())
 }
 
 type Samples = HashMap<(Option<Uuid>, &'static str), VecDeque<(Instant, i64)>>;
@@ -461,4 +489,44 @@ async fn library_work(conn: &mut PgConnection, library: Uuid) -> sqlx::Result<Li
         .unwrap()
         .insert(library, (Instant::now(), start.elapsed(), work.clone()));
     Ok(work)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn damaged_songs_are_one_notice_for_a_library() -> anyhow::Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("activity_test").await;
+        crate::db::migrate(&pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO libraries(id,name,kind) VALUES (md5('l')::uuid,'l','music');
+             INSERT INTO library_paths(id,library_id,path) VALUES (md5('p')::uuid,md5('l')::uuid,'/m');
+             INSERT INTO library_files(id,library_id,library_path_id,path,size_bytes,modified_at,class,
+                 content_stamp,status)
+               SELECT md5('f'||n)::uuid,md5('l')::uuid,md5('p')::uuid,n::text,1,now(),'primary','s','ok'
+               FROM generate_series(1,5) n;
+             -- Silence is no fault, and the last file was replaced since.
+             INSERT INTO unmeasured_songs(file_id,stamp,result,parts,decoded_ms)
+               SELECT md5('f'||n)::uuid,CASE n WHEN 5 THEN 'old' ELSE 's' END,
+                 CASE n WHEN 1 THEN 'silent' WHEN 2 THEN 'partly' ELSE 'unreadable' END,
+                 ARRAY['loudness'],0 FROM generate_series(1,5) n;",
+        )
+        .execute(&pool)
+        .await?;
+        let mut conn = pool.acquire().await?;
+        let found = damaged(&mut conn).await?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].kind, found[0].total),
+            ("unmeasured_songs", Some(3))
+        );
+        sqlx::query("UPDATE unmeasured_songs SET noted_at=now()-interval '2 days'")
+            .execute(&mut *conn)
+            .await?;
+        assert!(damaged(&mut conn).await?.is_empty());
+        Ok(())
+    }
 }

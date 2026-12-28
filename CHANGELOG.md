@@ -8,6 +8,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Added
 
 - **Edit > Artwork** of an artist knows `cutout`, `clearart`, `banner` and `wide`: choose, upload, or back to automatic. Several backdrops can be chosen in an order with `pictures`, and `chosen` lists them.
+- `GET /v1/admin/libraries/{id}/unmeasured-songs` lists songs whose **file is damaged**, with the reason and how much of the song can be read, so that they can be replaced. [Songs that cannot be measured](docs/sonic.md#songs-that-cannot-be-measured)
 
 ### Changed
 
@@ -17,6 +18,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - **Edit > Artwork** now lists the pictures in the item's own folder too, such as `fanart.jpg` and `backdrop1.jpg` of an artist, and one of them can be chosen. Until now it said that there was no picture, although the page showed them.
 - A backdrop that somebody chose comes first among those that change softly.
+- **MP3 songs inside a WAV file** can be measured and converted. FFmpeg gave up on them.
+- **Songs of silence and very short ones** no longer count as failed. Neither they nor damaged songs are tried again until their file changes.
+- The activity list has **one entry for all damaged songs** of a library instead of one for each job.
+- **Find out who is on screen** no longer fails for a file whose title was taken away while it played.
 
 ## 0.1.37 (2026-12-28)
 
