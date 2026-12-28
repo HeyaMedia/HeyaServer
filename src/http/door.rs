@@ -2,11 +2,11 @@
 //! HTTP request begins with, so the address without TLS stays as it is, and a
 //! router or a cluster has to know one port only.
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io,
-    net::SocketAddr,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, PoisonError, RwLock},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -22,6 +22,7 @@ use sqlx::PgPool;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
+    sync::Semaphore,
     task::AbortHandle,
     time::timeout,
 };
@@ -43,6 +44,77 @@ const NEXT_REQUEST: Duration = Duration::from_secs(75);
 const BODY: Duration = Duration::from_secs(30);
 /// Connections that have not sent anything or are in their handshake.
 const WAITING: usize = 1024;
+/// Active HTTP/HTTPS connections across the server, and per address (IPv6 /64).
+/// Generous so a busy household behind one NAT with many devices and a TV never
+/// reaches it.
+const MAX_TALKING: usize = 2048;
+const MAX_PER_ADDRESS: usize = 256;
+
+fn peer_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) >> 64 << 64)),
+        v4 => v4,
+    }
+}
+
+struct ActiveLimits {
+    total: Semaphore,
+    per_address: Mutex<HashMap<IpAddr, usize>>,
+    max_per_address: usize,
+}
+
+impl ActiveLimits {
+    fn new(total: usize, max_per_address: usize) -> Arc<Self> {
+        Arc::new(Self {
+            total: Semaphore::new(total),
+            per_address: Mutex::new(HashMap::new()),
+            max_per_address,
+        })
+    }
+
+    fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<ActivePermit> {
+        let total = self.total.try_acquire().ok()?;
+        let key = peer_key(ip);
+        let mut map = self
+            .per_address
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let count = map.entry(key).or_default();
+        if *count >= self.max_per_address {
+            return None;
+        }
+        *count += 1;
+        drop(map);
+        std::mem::forget(total);
+        Some(ActivePermit {
+            limits: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+struct ActivePermit {
+    limits: Arc<ActiveLimits>,
+    key: IpAddr,
+}
+
+impl Drop for ActivePermit {
+    fn drop(&mut self) {
+        let mut map = self
+            .limits
+            .per_address
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = map.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.key);
+            }
+        }
+        drop(map);
+        self.limits.total.add_permits(1);
+    }
+}
 
 static CONFIG: RwLock<Option<Arc<ServerConfig>>> = RwLock::new(None);
 
@@ -104,6 +176,7 @@ async fn accept(
 ) {
     let mut waiting = Waiting::default();
     let talking = TaskTracker::new();
+    let limits = ActiveLimits::new(MAX_TALKING, MAX_PER_ADDRESS);
     loop {
         // Waits and goes on when the computer has no more files to open.
         let (stream, address) = tokio::select! {
@@ -116,10 +189,17 @@ async fn accept(
             tracing::debug!(%error, "could not send without a delay");
         }
         let (pool, app, stop) = (pool.clone(), app.clone(), stop.clone());
-        let talking = talking.clone();
+        let (talking, limits) = (talking.clone(), Arc::clone(&limits));
         let greeting = tokio::spawn(async move {
             if let Some(stream) = greet(stream, &pool).await {
-                talking.spawn(talk(stream, address, app, stop, patience));
+                if let Some(permit) = limits.admit(address.ip()) {
+                    talking.spawn(async move {
+                        let _permit = permit;
+                        talk(stream, address, app, stop, patience).await;
+                    });
+                } else {
+                    tracing::debug!("refused connection over active limit");
+                }
             }
         });
         waiting.add(greeting.abort_handle(), WAITING);
@@ -426,5 +506,23 @@ mod tests {
         broken.write_all(&[HANDSHAKE, 9, 9, 9, 9, 9]).await.unwrap();
         let _ = broken.read_to_end(&mut Vec::new()).await;
         assert_eq!(ask("http", None).await.unwrap(), "127.0.0.1 false");
+    }
+
+    #[test]
+    fn active_connection_limits_allow_home_bursts_and_cap_strangers() {
+        let limits = ActiveLimits::new(MAX_TALKING, MAX_PER_ADDRESS);
+        let home: IpAddr = "192.168.1.50".parse().unwrap();
+        let other: IpAddr = "198.51.100.7".parse().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_PER_ADDRESS {
+            held.push(limits.admit(home).expect("within per-address limit"));
+        }
+        assert!(limits.admit(home).is_none(), "per-address cap enforced");
+        // Another address is unaffected.
+        let permit = limits.admit(other).expect("other address still allowed");
+        drop(held.pop());
+        assert!(limits.admit(home).is_some(), "slot freed on drop");
+        drop(permit);
+        drop(held);
     }
 }
