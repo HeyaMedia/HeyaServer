@@ -40,7 +40,7 @@ use request::*;
 use shelves::*;
 pub(in crate::http) use smart::SmartRules;
 use sqlx::{Postgres, QueryBuilder, types::Json as SqlJson};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use titles::*;
 
 const YEAR: &str = "b.year";

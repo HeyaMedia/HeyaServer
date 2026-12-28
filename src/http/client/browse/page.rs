@@ -183,12 +183,14 @@ impl Page {
             }
             Some(ids)
         });
-        if let Some(picked) = picked {
+        let candidates = if let Some(picked) = picked {
             self.put("featured", picked);
+            None
         } else if self.shelves.contains_key("playable") {
             let records: std::collections::HashMap<_, _> =
                 items.iter().map(|r| (r.id, r)).collect();
-            let mut selected = Vec::new();
+            let mut candidates: Vec<home::Title> = Vec::new();
+            let watching = self.shelves.get("continuing");
             for id in home::banner(pool, user, &self.shelves).await? {
                 let Some(item) = records.get(&id).filter(|r| r.playable != Some(false)) else {
                     continue;
@@ -203,18 +205,25 @@ impl Page {
                     && records
                         .get(&key)
                         .is_some_and(|r| r.display.backdrop.is_some())
-                    && !selected.contains(&key)
+                    && !candidates.iter().any(|title| title.id == key)
                 {
-                    selected.push(key);
+                    candidates.push(home::Title {
+                        id: key,
+                        kind: records[&key].kind.clone(),
+                        watching: watching.is_some_and(|ids| ids.contains(&id)),
+                        trailer: false,
+                    });
                 }
-                if selected.len() == 5 {
+                if candidates.len() == home::CANDIDATES {
                     break;
                 }
             }
-            self.put("featured", selected);
-        }
+            Some(candidates)
+        } else {
+            None
+        };
         self.items = items;
-        self.mark_trailers(pool).await?;
+        self.feature(pool, candidates).await?;
         Ok(())
     }
 

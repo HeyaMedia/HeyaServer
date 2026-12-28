@@ -44,6 +44,52 @@ pub(super) async fn banner(
     })
 }
 
+/// How many titles the banner shows, how many of them should have a trailer,
+/// and from how many good ones they are taken.
+const TITLES: usize = 5;
+const WITH_TRAILER: usize = 2;
+pub(super) const CANDIDATES: usize = 12;
+
+/// A title that the banner can show.
+#[derive(Clone)]
+pub(super) struct Title {
+    pub(super) id: Uuid,
+    pub(super) kind: String,
+    /// The account is in the middle of it, so it keeps its place.
+    pub(super) watching: bool,
+    pub(super) trailer: bool,
+}
+
+/// The first titles, with at least two that have a trailer if the next ones
+/// offer them. A title gives way only if its kind stays in the banner. The two
+/// that the account watched last always stay, and the other watched ones give
+/// way only to watched ones. A trailer also comes first, unless that would push
+/// back what the account watches.
+fn with_trailers(candidates: &[Title]) -> Vec<Uuid> {
+    let mut chosen: Vec<&Title> = candidates.iter().take(TITLES).collect();
+    for later in candidates.iter().skip(TITLES).filter(|t| t.trailer) {
+        if chosen.iter().filter(|t| t.trailer).count() >= WITH_TRAILER {
+            break;
+        }
+        let gives_way = |at: usize| {
+            let title = chosen[at];
+            let last_watched = chosen[..at].iter().filter(|t| t.watching).count() < 2;
+            let kind_stays = title.kind == later.kind
+                || chosen.iter().filter(|t| t.kind == title.kind).count() > 1;
+            !title.trailer && kind_stays && (!title.watching || later.watching && !last_watched)
+        };
+        if let Some(at) = (0..chosen.len()).rev().find(|at| gives_way(*at)) {
+            chosen[at] = later;
+        }
+    }
+    if let Some(at) = chosen.iter().position(|t| t.trailer)
+        && chosen[..at].iter().all(|t| !t.watching)
+    {
+        chosen[..=at].rotate_right(1);
+    }
+    chosen.into_iter().map(|t| t.id).collect()
+}
+
 const DEFAULT_ROWS: [&str; 9] = [
     "watching",
     "for-you",
@@ -572,20 +618,62 @@ impl Page {
         Ok(())
     }
 
-    /// Say for each banner title whether it has a local trailer. An episode
-    /// takes the trailer of its series.
-    pub(super) async fn mark_trailers(&mut self, pool: &PgPool) -> sqlx::Result<()> {
+    /// Fill the banner from its candidates, and say for each of its titles
+    /// whether it has a local trailer. Without candidates its picks stay.
+    pub(super) async fn feature(
+        &mut self,
+        pool: &PgPool,
+        candidates: Option<Vec<Title>>,
+    ) -> sqlx::Result<()> {
+        let mut known = HashMap::new();
+        if let Some(mut candidates) = candidates {
+            let first: Vec<_> = candidates.iter().take(TITLES).map(|t| t.id).collect();
+            known = self.trailers(pool, &first).await?;
+            let mark = |titles: &mut [Title], known: &HashMap<_, Option<_>>| {
+                for title in titles {
+                    title.trailer = matches!(known.get(&title.id), Some(Some(_)));
+                }
+            };
+            mark(&mut candidates, &known);
+            // The later ones are only looked at when they can help.
+            let first = &candidates[..candidates.len().min(TITLES)];
+            if first.iter().filter(|t| t.trailer).count() < WITH_TRAILER {
+                let later: Vec<_> = candidates.iter().skip(TITLES).map(|t| t.id).collect();
+                known.extend(self.trailers(pool, &later).await?);
+                mark(&mut candidates, &known);
+            }
+            self.put("featured", with_trailers(&candidates));
+        } else if let Some(featured) = self.shelves.get("featured") {
+            known = self.trailers(pool, featured).await?;
+        }
         let Some(featured) = self.shelves.get("featured") else {
             return Ok(());
         };
+        for item in &mut self.items {
+            if featured.contains(&item.id)
+                && let Some(trailer) = known.remove(&item.id)
+            {
+                item.trailer = Some(trailer.map(|(id, duration_ms)| Trailer { id, duration_ms }));
+            }
+        }
+        Ok(())
+    }
+
+    /// The local trailers of these titles, with the file and its length. An
+    /// episode takes the trailer of its series.
+    async fn trailers(
+        &self,
+        pool: &PgPool,
+        ids: &[Uuid],
+    ) -> sqlx::Result<HashMap<Uuid, Option<(Uuid, Option<i64>)>>> {
         let parent = |id: Uuid| self.items.iter().find(|item| item.id == id)?.parent_id;
-        let owners: Vec<_> = featured
+        let owners: Vec<_> = ids
             .iter()
             .filter_map(|id| {
                 let item = self.items.iter().find(|item| item.id == *id)?;
                 let owner = match item.kind.as_str() {
                     "movie" => Some((item.id, false)),
-                    "series" => Some((item.id, true)),
+                    "tv" | "anime" => Some((item.id, true)),
                     "episode" => item.parent_id.and_then(parent).map(|series| (series, true)),
                     _ => None,
                 };
@@ -607,12 +695,7 @@ impl Page {
             },
         ))
         .await?;
-        for (id, trailer) in found {
-            if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
-                item.trailer = Some(trailer.map(|(id, duration_ms)| Trailer { id, duration_ms }));
-            }
-        }
-        Ok(())
+        Ok(found.into_iter().collect())
     }
 
     /// The first page of the For you and Recently added artists rows.
@@ -1144,5 +1227,53 @@ mod tests {
                 "anime"
             ]
         );
+    }
+
+    /// Titles such as "m" for a movie, "s" for a series, with "t" for a
+    /// trailer and "w" for one that the account watches. Answers their places.
+    fn banner(titles: &str) -> Vec<usize> {
+        let titles: Vec<_> = titles
+            .split(' ')
+            .map(|title| Title {
+                id: Uuid::new_v4(),
+                kind: title[..1].to_owned(),
+                watching: title.contains('w'),
+                trailer: title.contains('t'),
+            })
+            .collect();
+        with_trailers(&titles)
+            .iter()
+            .map(|id| titles.iter().position(|title| title.id == *id).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_banner_prefers_titles_with_a_trailer() {
+        // The last two make room, and a trailer comes first.
+        assert_eq!(banner("m m m m m m mt mt mt"), [7, 0, 1, 2, 6]);
+        // Two are enough, and nothing is swapped.
+        assert_eq!(banner("m mt m mt m mt"), [1, 0, 2, 3, 4]);
+        // No trailer anywhere changes nothing.
+        assert_eq!(banner("m s m s m m"), [0, 1, 2, 3, 4]);
+        assert_eq!(banner("mt"), [0]);
+    }
+
+    #[test]
+    fn a_trailer_displaces_neither_what_is_watched_nor_another_kind() {
+        assert_eq!(banner("mw mw mw mw mw mt mt"), [0, 1, 2, 3, 4]);
+        // The watched one stays first.
+        assert_eq!(banner("mw m m m m mt mt"), [0, 1, 2, 6, 5]);
+        // The only series stays, though a movie with a trailer waits.
+        assert_eq!(banner("mt s mw mw mw mt"), [0, 1, 2, 3, 4]);
+        // Another kind may come in while the first one keeps a seat.
+        assert_eq!(banner("m m m m m st mt"), [6, 0, 1, 2, 5]);
+    }
+
+    #[test]
+    fn watched_titles_with_a_trailer_move_up_behind_the_last_two() {
+        assert_eq!(banner("mw mw mw mw mw mw mwt mwt mwt"), [0, 1, 2, 7, 6]);
+        // The only movie and the only series stay.
+        assert_eq!(banner("sw mw aw aw aw mwt swt"), [0, 1, 2, 6, 5]);
+        assert_eq!(banner("aw aw aw mw sw awt awt"), [0, 1, 5, 3, 4]);
     }
 }

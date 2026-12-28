@@ -21,7 +21,7 @@ Pages of their own: [music](music.md), [lists and smart lists](lists.md), [upcom
 
 | Request | What to render |
 | --- | --- |
-| `GET /v1/browse?view=home` | Granted libraries, catalog counts, featured titles, ratings, progress and recent shelves |
+| `GET /v1/browse?view=home` | Granted libraries, catalog counts, featured titles, ratings, progress and recent shelves. At least two of the five featured titles have a local trailer, if the next good ones offer it. The two titles watched last keep their place, and no kind leaves the banner for it |
 | `GET /v1/browse?view=dashboard&group=tv` | Ordered TV and anime sections, recent activity and library destinations |
 | `GET /v1/browse?view=library&group=movies&sort=added` | Recent films across libraries |
 | `GET /v1/browse?view=library&group=tv&library_id=UUID` | One granted TV or anime library |

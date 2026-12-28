@@ -13,6 +13,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Changed
 
 - When the disks of a library folder hang, Heya no longer waits for ever. After 30 seconds, playing says `disks_do_not_answer`, and work on this folder waits without using up a try. Heya asks again every minute and goes on by itself. All pages stay open, and the server starts and stops as usual.
+- The **banner on Home** shows at least two titles with a trailer, if equally good ones have one. The two you watched last keep their place.
+- A **series in the banner on Home** plays its trailer too. Until now only movies and episodes did.
 
 ## 0.1.35 (2026-12-28)
 
