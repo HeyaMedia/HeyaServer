@@ -427,7 +427,7 @@ struct Asked {
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct Id {
+struct RequestId {
     id: i64,
 }
 
@@ -610,7 +610,7 @@ async fn ask(
 async fn withdraw(
     session: Session,
     State(pool): State<PgPool>,
-    Path(Id { id }): Path<Id>,
+    Path(RequestId { id }): Path<RequestId>,
 ) -> Result<StatusCode, ApiError> {
     let desk = desk(&pool).await?;
     let account = (!session.admin).then_some(session.user);
@@ -638,14 +638,14 @@ fn sign(source: &str) -> Option<String> {
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct Picture {
+struct RequestPicture {
     code: String,
     source: String,
 }
 
 async fn picture(
     _: Session,
-    Path(Picture { code, source }): Path<Picture>,
+    Path(RequestPicture { code, source }): Path<RequestPicture>,
     Query(query): Query<PreviewQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {

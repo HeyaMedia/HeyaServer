@@ -214,12 +214,11 @@ async fn sessions_file_identity_and_authenticated_media_delivery() {
     alice.request(Method::GET, &content, None, 409).await;
     assert_eq!(scan(&service, "films").await["replaced"], 1);
     alice.request(Method::GET, &content, None, 404).await;
-    // A replacement with no verified movie ID gets a separate catalogue entry.
-    alice.request(Method::GET, &path, None, 404).await;
+    // Another file for the same film keeps its entry and where one is in it.
     let replacements = alice.get("/v1/items?q=renamed").await;
     assert_eq!(rows(&replacements).len(), 1);
-    assert_ne!(replacements[0]["id"], item["id"]);
-    assert!(replacements[0]["position"].is_null());
+    assert_eq!(replacements[0]["id"], item["id"]);
+    assert_eq!(replacements[0]["position"], 35678);
     let path = format!("/v1/items/{}", text(&replacements[0]["id"]));
     let fresh = id(&alice.get(&path).await["sources"][0]["id"]);
     assert_ne!(fresh, file);
