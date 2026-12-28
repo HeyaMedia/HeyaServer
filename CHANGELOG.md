@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- Find films and series by describing the story in Danish or English. Exact titles still come first.
 - Music facts show credits, studios, labels, band members and related recordings. Open the songs and albums in your library from those facts.
 - Start a radio from a songwriter, producer, label, studio, or the covers of songs you own.
 

@@ -4,6 +4,7 @@ use super::*;
 use futures_util::{StreamExt, TryStreamExt};
 
 mod matching;
+mod meaning;
 mod top;
 use matching::{Close, Terms};
 use top::{Candidate, TopHit};
@@ -892,6 +893,19 @@ impl Page {
         let terms = Terms::new(pool, &f.q).await?;
         let close = if terms.is_empty() || selected == PLAYLISTS.id {
             Close::default()
+        } else if sort == "newest"
+            && matches!(selected, "all" | "movies" | "series" | "tv" | "anime")
+            && library_types
+                .iter()
+                .any(|kind| matches!(kind.as_str(), "movies" | "tv" | "anime"))
+        {
+            let (close, hits) = tokio::join!(
+                matching::close(pool, libs, f, &terms),
+                meaning::find(pool, libs, f)
+            );
+            let mut close = close?;
+            meaning::merge(&mut close, hits);
+            close
         } else {
             matching::close(pool, libs, f, &terms).await?
         };

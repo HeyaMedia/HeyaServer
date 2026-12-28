@@ -305,6 +305,7 @@ async fn run(
     }
     if worker {
         tasks.spawn(jobs::work(pool.clone(), stop.clone()));
+        tasks.spawn(sonic::video_search::follow(pool.clone(), stop.clone()));
         let (own, end) = (pool.clone(), stop.clone());
         tasks.spawn(async move {
             runtime::guarded("copies of a title", || {

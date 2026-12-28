@@ -164,6 +164,18 @@ pub(super) fn session(
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
     }
+    // A dynamic sequence can abort the process in Core ML's Metal matrix
+    // multiplication. Give the graph the same shape as the padded tensors.
+    if path.ends_with(super::video_search::MODEL_FILE) {
+        for (name, size) in [
+            ("batch_size", 1),
+            ("sequence_length", super::video_search::TOKENS as i64),
+        ] {
+            builder = builder
+                .with_dimension_override(name, size)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+    }
     if let Some(ep) = provider {
         // Its errors are told in our words, and the processor takes over.
         builder = builder

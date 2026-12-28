@@ -541,6 +541,25 @@ Requests recheck grants independently. A revision is never an access token.
 - [Browse](../src/http/client/browse/)
 - [Tests](../tests/service/browse.rs)
 
+## Find films and series by their story
+
+With the default sort, a search of three or more words can find a film or series by its description.
+This also works for anime. Use a sentence in Danish or English, for example “a lighthouse keeper stranded in a storm”.
+A title or literal word match ranks above a description. Other sort orders keep their usual matches.
+Shared words count more when they occur in fewer of the titles you can see.
+The server checks library access, age limits and search filters before it compares descriptions. It checks them again when it reads the page.
+
+This feature needs the PostgreSQL `vector` extension (pgvector) and the Heya worker.
+The worker uses the title, overview, tagline, genres, keywords and themes that are already in the library.
+It checks for changes every 15 minutes. A new library can take longer to index.
+Each vector has 384 numbers. As with music, PostgreSQL stores the numbers in an array and pgvector compares them by cosine distance.
+
+The worker downloads [Multilingual MiniLM](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2) and its tokenizer, about 479 MB in total.
+The model uses the Apache 2.0 license. Both processes need access to the same `models/video` folder under `HEYA_DATA_DIR`.
+Heya checks both files against their SHA-256 checksums. Search text and library descriptions stay on the server.
+ONNX Runtime uses a graphics chip when it gives comparable results faster than the processor.
+If the model, extension or index is unavailable, title search still works.
+
 ## Facts about a title or a person
 
 Use `GET /v1/items/{id}/facts` for a film, series or album. Use `GET /v1/people/{id}/facts` for a person.

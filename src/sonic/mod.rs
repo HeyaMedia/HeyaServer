@@ -16,6 +16,7 @@ pub(crate) mod room;
 mod semantic;
 pub(crate) mod text;
 pub(crate) mod unmeasured;
+pub(crate) mod video_search;
 
 // Apply a dispatch boundary to every ordered input. Otherwise a merge join
 // can read the entire processed prefix on one side before returning a file.
