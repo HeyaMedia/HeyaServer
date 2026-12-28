@@ -675,7 +675,10 @@ pub(crate) async fn run(pool: &PgPool, apply: bool) -> Result<()> {
             let home = std::env::var("HOME").context("HOME is not set")?;
             let dir = PathBuf::from(home).join(".cache/heya/import");
             std::fs::create_dir_all(&dir)?;
-            let name = format!("credit-names-{}.jsonl", Utc::now().format("%Y%m%d-%H%M%S"));
+            let name = format!(
+                "credit-names-{}.jsonl",
+                Utc::now().format("%Y%m%d-%H%M%S-%3f")
+            );
             let path = dir.join(name);
             println!("The changed credits are kept in {}", path.display());
             Some(std::fs::File::create_new(path)?)

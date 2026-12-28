@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- The browser client has its own layout on a phone, with a menu from the left, a full-screen player and sheets from below. Add it to the home screen, and it opens like an app.
 - A search for songs by a description looks in the results of the analysis first, such as style, mood and tempo, and then by sound. In the background, the server builds an index for the sound once. This needs pgvector 0.8 or newer.
 - An update of the container image fetches only the program and the browser client, about 85 MB in place of 660 MB. The image itself is about 160 MB smaller. The first update to this version still fetches all of it.
 
@@ -14,6 +15,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - When the connection breaks during a copy onto a network share, no hidden half file stays behind.
 - The reader of ZIP files, which opens books and uploads, is a newer one without the known holes of the old one.
+- `heya library credit-names --apply` can run twice in one second. Before, the second one stopped with "File exists".
 
 ## 0.1.27 (2026-12-27)
 

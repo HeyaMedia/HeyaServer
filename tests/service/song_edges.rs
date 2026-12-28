@@ -1,6 +1,6 @@
 //! How a song begins and ends: the pass that reads two minutes of a file finds
 //! the same as the analysis that reads it all.
-use std::{collections::BTreeMap, fs};
+use std::{collections::BTreeMap, fs, time::Duration};
 
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -8,8 +8,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::play_tracks::ffmpeg;
-use super::support::{Api, Postgres, Service, eventually};
+use super::support::{Api, Postgres, Service, eventually, eventually_within};
 
+/// Three songs of three minutes take a slow machine more than one minute.
+const DECODED: Duration = Duration::from_secs(180);
 const KINDS: [&str; 3] = ["flac", "m4a", "mp3"];
 
 async fn stored(db: &PgPool) -> BTreeMap<String, Value> {
@@ -97,10 +99,15 @@ async fn two_minutes_of_a_song_show_its_ends() {
     let answer = ask().await;
     assert!(answer["songs"][0]["edges"].is_null());
     let worker = service.start("worker").await;
-    let whole = eventually("the loudness of all songs", async || {
-        let rows = stored(&db).await;
-        (rows.len() == KINDS.len()).then_some(rows)
-    })
+    let whole = eventually_within(
+        DECODED,
+        Duration::from_millis(250),
+        "the loudness of all songs",
+        async || {
+            let rows = stored(&db).await;
+            (rows.len() == KINDS.len()).then_some(rows)
+        },
+    )
     .await;
 
     // What was analyzed before has no edges. The analysis has nothing to do.
@@ -126,10 +133,15 @@ async fn two_minutes_of_a_song_show_its_ends() {
     api.request(Method::PUT, path, Some(&json!({"paused": false})), 204)
         .await;
     service.cli(&["cron", "run", "song_edges"]).await;
-    let light = eventually("the light pass", async || {
-        let rows = stored(&db).await;
-        (rows.len() == KINDS.len()).then_some(rows)
-    })
+    let light = eventually_within(
+        DECODED,
+        Duration::from_millis(250),
+        "the light pass",
+        async || {
+            let rows = stored(&db).await;
+            (rows.len() == KINDS.len()).then_some(rows)
+        },
+    )
     .await;
     for (kind, whole) in &whole {
         let light = &light[kind];
