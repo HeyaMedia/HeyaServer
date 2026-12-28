@@ -13,6 +13,7 @@ pub struct Problem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub library: Option<String>,
     /// With `invalid_network` and `invalid_address`: the entry that is wrong.
+    /// With `request_refused`: the reason, in English.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
 }

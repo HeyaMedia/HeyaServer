@@ -22,6 +22,7 @@ Do you want to use the client? Its guide is in the [client repository](https://g
 | [Lyrics](lyrics.md) | Where do lyrics and their translations come from? |
 | [Subtitles from online](subtitles.md) | How do I look up missing subtitles? |
 | [Rooms](rooms.md) | How do we watch or listen together? |
+| [Requests](requests.md) | How do people ask for titles that the libraries lack? |
 | [Apps for Jellyfin](jellyfin-apps.md) | Which films and TV apps work, and how do I connect one? |
 | [Apps for Subsonic](music-apps.md) | Which music apps work, and how do I connect one? |
 | [Assistant and radio host](assistant.md) | What can an AI provider do in Heya, and what does it learn about me? |

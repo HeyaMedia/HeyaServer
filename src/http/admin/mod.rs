@@ -23,6 +23,7 @@ mod network;
 pub(crate) use metadata::{accept_sure, remember_rule, sort_reviews};
 pub(crate) use system::measure_folders;
 mod operations;
+mod requests;
 mod router;
 pub(crate) use libraries::latest_scans;
 pub(crate) use operations::queue_states;
@@ -395,7 +396,8 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(router::routes())
         .merge(system::routes())
         .merge(translation::routes())
-        .merge(ai::routes());
+        .merge(ai::routes())
+        .merge(requests::routes());
     #[cfg(unix)]
     let routes = routes.merge(trash::routes());
     routes

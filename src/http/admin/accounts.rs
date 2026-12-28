@@ -82,6 +82,7 @@ async fn users(_: AccountAdmin, State(pool): State<PgPool>) -> Result<Json<Vec<U
         (is_admin OR may_use_ai) AS may_use_ai,
         (is_admin OR coalesce(may_share_playing,max_age IS NULL)) AS may_share_playing,
         (is_admin OR may_use_mcp) AS may_use_mcp,
+        (is_admin OR may_request) AS may_request,
         ARRAY(SELECT library_id FROM library_access WHERE account_id=a.id ORDER BY library_id) library_ids,
         (SELECT count(*) FROM account_sessions WHERE account_id=a.id AND NOT api_token AND revoked_at IS NULL AND expires_at>now()) sessions,
         (SELECT coalesce(sum(played_ms),0)::bigint FROM play_events WHERE account_id=a.id AND started_at>now()-interval '30 days') played_ms_30d,
@@ -293,6 +294,9 @@ async fn change(
         }
         if permissions.may_use_mcp.is_some() {
             crate::http::note_change(&mut tx, Some(id), "/v1/account/mcp").await?;
+        }
+        if permissions.may_request.is_some() {
+            crate::http::note_change(&mut tx, Some(id), "/v1/requests").await?;
         }
     }
     if let Some(age) = input.age.filter(|age| age.max_age.is_some()) {

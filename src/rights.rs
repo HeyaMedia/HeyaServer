@@ -47,6 +47,7 @@ impl Rights {
                 may_share_playing: false,
                 may_use_ai: false,
                 may_use_mcp: false,
+                may_request: false,
             },
             limits: Limits::NONE,
             age: Age::default(),
@@ -265,6 +266,7 @@ macro_rules! account_columns {
          (a.is_admin OR a.may_use_ai) AS may_use_ai,
          (a.is_admin OR coalesce(a.may_share_playing,a.max_age IS NULL)) AS may_share_playing,
          (a.is_admin OR a.may_use_mcp) AS may_use_mcp,
+         (a.is_admin OR a.may_request) AS may_request,
          ARRAY(SELECT g.library_id FROM library_access g
                JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
                WHERE g.account_id=a.id ORDER BY g.library_id) AS libraries"
@@ -379,6 +381,14 @@ impl Named {
         Self {
             record,
             ids: vec![(film, "tmdb".into(), number.to_string())],
+        }
+    }
+
+    /// A title of which only the provider's record is known, if any.
+    pub(crate) fn record(record: Option<Uuid>) -> Self {
+        Self {
+            record,
+            ids: Vec::new(),
         }
     }
 
@@ -580,6 +590,8 @@ pub(crate) struct Permissions {
     pub may_use_ai: bool,
     /// Let AI apps use the server through MCP with its personal tokens.
     pub may_use_mcp: bool,
+    /// Request titles that the libraries lack.
+    pub may_request: bool,
 }
 
 /// What an administrator sets of [`Permissions`].
@@ -597,6 +609,8 @@ pub(crate) struct SetPermissions {
     pub may_use_ai: Option<bool>,
     /// Left out, it stays as it is.
     pub may_use_mcp: Option<bool>,
+    /// Left out, it stays as it is.
+    pub may_request: Option<bool>,
 }
 
 pub(crate) async fn set_permissions(
@@ -607,7 +621,8 @@ pub(crate) async fn set_permissions(
     sqlx::query(
         "UPDATE accounts SET may_download=$2,may_edit_metadata=$3,may_see_activity=$4,
              may_translate=$5,may_fetch_subtitles=$6,
-             may_use_ai=coalesce($7,may_use_ai),may_use_mcp=coalesce($8,may_use_mcp) WHERE id=$1",
+             may_use_ai=coalesce($7,may_use_ai),may_use_mcp=coalesce($8,may_use_mcp),
+             may_request=coalesce($9,may_request) WHERE id=$1",
     )
     .bind(account)
     .bind(permissions.may_download)
@@ -617,6 +632,7 @@ pub(crate) async fn set_permissions(
     .bind(permissions.may_fetch_subtitles)
     .bind(permissions.may_use_ai)
     .bind(permissions.may_use_mcp)
+    .bind(permissions.may_request)
     .execute(conn)
     .await?;
     Ok(())

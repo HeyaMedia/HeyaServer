@@ -47,6 +47,7 @@ mod playback;
 mod players;
 mod profile;
 mod reach;
+mod requests;
 mod rooms;
 mod router;
 pub(crate) use router::follow as follow_router;
@@ -147,6 +148,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(collections::routes())
         .merge(music_collections::routes())
         .merge(people::routes())
+        .merge(requests::routes())
         .merge(rooms::routes())
         .merge(server::routes())
         .merge(reach::routes())

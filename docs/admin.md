@@ -54,6 +54,7 @@ An administrator has every permission.
 | `may_share_playing` | On without an age limit | Show others outside this server what it plays, such as in Discord. The server has no connection to Discord. The client follows this setting. |
 | `may_use_ai` | Off | Use the features that ask an [AI provider](#ai-provider), which cost money |
 | `may_use_mcp` | On | Let [AI apps](ai-apps.md) use the server as this account |
+| `may_request` | Off | [Request](requests.md) films, series and albums that the libraries lack |
 
 Matching, review lists and commands to other players stay with administrators.
 

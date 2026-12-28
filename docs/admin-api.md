@@ -288,7 +288,7 @@ A change takes effect within seconds and needs no restart.
 These routes need a sign-in with a password. An API token is not enough.
 
 - `library_ids` replaces all grants and turns `all_libraries` off.
-- `permissions`, `age` and `streaming` each replace the whole group. In `permissions`, a left out `may_share_playing`, `may_use_ai` or `may_use_mcp` stays as it is.
+- `permissions`, `age` and `streaming` each replace the whole group. In `permissions`, a left out `may_share_playing`, `may_use_ai`, `may_use_mcp` or `may_request` stays as it is.
 - `age` is `{"max_age":12,"show_unrated":false}`. A null `max_age` removes the limit.
 - In `streaming` and `/stream-limits`, null means no limit. In `outside`, null means the value of the server and 0 means no limit.
 
