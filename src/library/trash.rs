@@ -219,7 +219,7 @@ pub(crate) async fn remove(
         };
         let mut tx = pool.begin().await?;
         // No scan sees a half-moved title.
-        paths::lock(&mut tx, library).await?;
+        paths::lock_soon(&mut tx, library).await?;
         // The rows come before the moves and outside this transaction, so that
         // no file in the trash is ever unknown.
         let ids: Vec<Uuid> = files.iter().map(|file| file.id).collect();
@@ -370,7 +370,7 @@ pub(crate) async fn restore(pool: &PgPool, by: Uuid, removal: Uuid) -> Result<Op
             }
         };
         let mut tx = pool.begin().await?;
-        paths::lock(&mut tx, library).await?;
+        paths::lock_soon(&mut tx, library).await?;
         let (back, stayed) = tokio::task::spawn_blocking(move || {
             let (mut back, mut stayed) = (Vec::new(), Vec::new());
             for row in rows {
@@ -492,7 +492,7 @@ pub(crate) async fn delete(pool: &PgPool, by: Uuid, rows: Vec<Lying>) -> Result<
         };
         let mut tx = pool.begin().await?;
         // Nobody puts them back meanwhile.
-        paths::lock(&mut tx, library).await?;
+        paths::lock_soon(&mut tx, library).await?;
         let (gone, files, size_bytes, failed) = tokio::task::spawn_blocking(move || {
             let (mut gone, mut files, mut size_bytes) = (Vec::new(), 0, 0);
             let mut failed = Vec::new();

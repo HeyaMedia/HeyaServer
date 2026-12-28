@@ -603,6 +603,18 @@ impl Prepared {
     }
 }
 
+/// [`lock`] that waits a moment for a scan. Most look at a few folders and end
+/// at once.
+pub(crate) async fn lock_soon(conn: &mut PgConnection, library_id: Uuid) -> Result<()> {
+    for _ in 0..15 {
+        if library::lock_inventory(conn, library_id).await? {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    lock(conn, library_id).await
+}
+
 /// Serialize CRUD with complete inventory runs and other path changes.
 pub(crate) async fn lock(conn: &mut PgConnection, library_id: Uuid) -> Result<()> {
     if !library::lock_inventory(conn, library_id).await? {

@@ -17,6 +17,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - The page of an **artist** shows `cutout`, `clearart`, `banner` and `landscape` pictures from its own folder, before those of others. **Films and series** have `clearart` and `banner` too, from their folder or the catalog. All names are those of Kodi, and no scan is needed.
 
+### Fixed
+
+- Moving titles to the trash or back at the end of a scan waits a moment and no longer fails with `scan_active`.
+
 ## 0.1.39 (2026-12-28)
 
 ### Added
