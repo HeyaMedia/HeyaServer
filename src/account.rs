@@ -445,9 +445,10 @@ impl App {
     }
 }
 
-/// End the older sign-ins that an app left behind on one device. Some apps
-/// sign in several times at once, so the newest ten stay, and so does each one
-/// used in the last week.
+/// End the older sign-ins that an app left behind on one device, and cap total
+/// active Jellyfin sign-ins per account so unauthenticated tag scans stay small.
+const MAX_JELLYFIN_SESSIONS: i64 = 32;
+
 async fn end_left_behind(
     conn: &mut sqlx::PgConnection,
     account: Uuid,
@@ -468,8 +469,25 @@ async fn end_left_behind(
     .bind(account)
     .bind(app.name())
     .bind(device)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    if matches!(app, App::Jellyfin) {
+        sqlx::query(
+            "WITH excess AS (
+                 SELECT id FROM account_sessions
+                 WHERE account_id=$1 AND app='jellyfin'
+                   AND revoked_at IS NULL AND expires_at>now()
+                 ORDER BY last_seen_at DESC, id DESC OFFSET $2
+             ), revoked AS (
+                 UPDATE account_sessions s SET revoked_at=clock_timestamp() FROM excess
+                 WHERE s.id=excess.id RETURNING s.id
+             ) DELETE FROM playback_sessions p USING revoked r WHERE p.account_session_id=r.id",
+        )
+        .bind(account)
+        .bind(MAX_JELLYFIN_SESSIONS)
+        .execute(&mut *conn)
+        .await?;
+    }
     Ok(())
 }
 

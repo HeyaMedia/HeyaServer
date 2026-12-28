@@ -3,7 +3,7 @@
 //! Jellyfin gives pictures to anybody who knows the ID of a title, so some apps
 //! send neither a token nor the tag of the picture. Heya gives them one when a
 //! sign-in of these apps, which still lives, was used from the same network
-//! address in the last hours. Several accounts can share an address, and nobody
+//! address within the last hour. Several accounts can share an address, and nobody
 //! can say which of them asks. So all of them must be allowed to see the title.
 //!
 //! This is only kept in memory. An app asks for lists with its token before it
@@ -25,7 +25,7 @@ use super::{
 };
 use crate::http::sign_in::Peer;
 
-const KEPT: Duration = Duration::from_secs(12 * 60 * 60);
+const KEPT: Duration = Duration::from_secs(60 * 60);
 const ADDRESSES: usize = 4096;
 
 /// The digests of the sign-ins at one address, and when each was used last.
@@ -88,6 +88,19 @@ pub(super) async fn callers(pool: &PgPool, parts: &Parts) -> Answer<Vec<Caller>>
     if digests.is_empty() {
         return Err(Refusal::SignedOut);
     }
+    let has_age_limited: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT FROM account_sessions s
+             JOIN accounts a ON a.id=s.account_id
+             WHERE s.token_hash=ANY($1) AND s.app='jellyfin' AND a.max_age IS NOT NULL
+         )",
+    )
+    .bind(&digests)
+    .fetch_one(pool)
+    .await?;
+    if has_age_limited {
+        return Err(Refusal::SignedOut);
+    }
     let living: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT DISTINCT ON (account_id) token_hash FROM account_sessions
          WHERE token_hash=ANY($1) AND app='jellyfin' AND revoked_at IS NULL AND expires_at>now()
@@ -99,7 +112,12 @@ pub(super) async fn callers(pool: &PgPool, parts: &Parts) -> Answer<Vec<Caller>>
     let mut callers = Vec::new();
     for digest in living {
         match Caller::with_digest(pool, digest).await {
-            Ok(caller) => callers.push(caller),
+            Ok(caller) => {
+                if caller.rights.age.max_age.is_some() {
+                    return Err(Refusal::SignedOut);
+                }
+                callers.push(caller);
+            }
             // The account was disabled.
             Err(Refusal::SignedOut) => {}
             Err(other) => return Err(other),
@@ -116,7 +134,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_sign_in_counts_at_its_address_for_some_hours() {
+    fn a_sign_in_counts_at_its_address_for_sixty_minutes_renewed_by_use() {
+        assert_eq!(KEPT, Duration::from_secs(60 * 60));
         let mut seen = HashMap::new();
         let start = Instant::now();
         note(&mut seen, "a".into(), &[1], start);
@@ -124,6 +143,7 @@ mod tests {
         assert_eq!((seen["a"].len(), seen["b"].len()), (1, 1));
         note(&mut seen, "a".into(), &[3], start + KEPT / 2);
         assert_eq!(seen["a"].len(), 2);
+        // Renewing [3] keeps it alive while [1] expires after 60 minutes.
         note(&mut seen, "a".into(), &[3], start + KEPT);
         assert_eq!(seen["a"].keys().collect::<Vec<_>>(), [&vec![3]]);
     }

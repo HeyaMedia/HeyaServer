@@ -56,10 +56,17 @@ fn format(params: &Params, headers: &HeaderMap) -> PictureFormat {
     }
 }
 
+/// Titles with an age limit at or above this are never served without a token
+/// or signed picture tag.
+const AMBIENT_AGE_CAP: i16 = 16;
+
 /// Who asks for a picture. This opens nothing else.
 pub(super) struct Viewer {
     /// Never empty. Each of them must be allowed to see the picture.
     callers: Vec<Caller>,
+    /// True when authorized only by recent signed Jellyfin activity at the same
+    /// network address (no token and no signed tag).
+    ambient: bool,
 }
 
 impl FromRequestParts<PgPool> for Viewer {
@@ -70,6 +77,7 @@ impl FromRequestParts<PgPool> for Viewer {
             let caller = Caller::from_request_parts(parts, pool).await?;
             return Ok(Self {
                 callers: vec![caller],
+                ambient: false,
             });
         }
         let names = Names::from_request_parts(parts, pool)
@@ -86,15 +94,15 @@ impl FromRequestParts<PgPool> for Viewer {
             },
             None => None,
         };
-        let callers = match tagged {
-            Some(caller) => vec![caller],
-            None => near::callers(pool, parts).await?,
+        let (callers, ambient) = match tagged {
+            Some(caller) => (vec![caller], false),
+            None => (near::callers(pool, parts).await?, true),
         };
         let account = params.id("userid")?;
         if callers.iter().all(|caller| caller.is(account).is_err()) {
             return Err(Refusal::Forbidden);
         }
-        Ok(Self { callers })
+        Ok(Self { callers, ambient })
     }
 }
 
@@ -107,7 +115,13 @@ enum Shown {
     Person(String),
 }
 
-async fn look(pool: &PgPool, caller: &Caller, item: Uuid, kind: &str) -> Answer<Shown> {
+async fn look(
+    pool: &PgPool,
+    caller: &Caller,
+    item: Uuid,
+    kind: &str,
+    ambient: bool,
+) -> Answer<Shown> {
     let title = match exists(pool, caller, item).await {
         // A song has the cover of its album.
         Ok(()) if music::kind_of(pool, caller, item).await? == Some("track") => {
@@ -122,13 +136,31 @@ async fn look(pool: &PgPool, caller: &Caller, item: Uuid, kind: &str) -> Answer<
             match playlists::cover(pool, caller, item).await? {
                 Some(album) => album,
                 None => {
-                    let photo = photo(pool, caller, item).await?;
+                    let photo = photo(pool, caller, item, ambient).await?;
                     return photo.map(Shown::Person).ok_or(Refusal::Missing);
                 }
             }
         }
         Err(other) => return Err(other),
     };
+    if ambient {
+        let mature: bool = sqlx::query_scalar(
+            "WITH RECURSIVE up AS (
+                 SELECT id, parent_id, min_age, 0 AS step FROM entities WHERE id=ANY($1)
+                 UNION ALL
+                 SELECT p.id, p.parent_id, p.min_age, up.step+1
+                 FROM up JOIN entities p ON p.id=up.parent_id WHERE up.step<3
+             )
+             SELECT EXISTS(SELECT FROM up WHERE min_age>=$2)",
+        )
+        .bind([item, title])
+        .bind(AMBIENT_AGE_CAP)
+        .fetch_one(pool)
+        .await?;
+        if mature {
+            return Err(Refusal::Missing);
+        }
+    }
     // A request without a token comes to the copy of the server for all ages.
     if caller.rights.age.below_18() {
         let explicit: bool = sqlx::query_scalar(
@@ -146,7 +178,7 @@ async fn look(pool: &PgPool, caller: &Caller, item: Uuid, kind: &str) -> Answer<
 }
 
 pub(super) async fn read(
-    Viewer { callers }: Viewer,
+    Viewer { callers, ambient }: Viewer,
     State(pool): State<PgPool>,
     names: Names,
     params: Params,
@@ -173,7 +205,7 @@ pub(super) async fn read(
     let format = format(&params, &headers);
     let mut shown = None;
     for caller in &callers {
-        let seen = look(&pool, caller, item, kind).await?;
+        let seen = look(&pool, caller, item, kind, ambient).await?;
         // The same playlist can begin with another song for somebody else.
         if shown.get_or_insert_with(|| seen.clone()) != &seen {
             return Err(Refusal::Missing);
@@ -202,17 +234,25 @@ pub(super) async fn read(
     Err(Refusal::Missing)
 }
 
-async fn photo(pool: &PgPool, caller: &Caller, person: Uuid) -> Answer<Option<String>> {
+async fn photo(
+    pool: &PgPool,
+    caller: &Caller,
+    person: Uuid,
+    ambient: bool,
+) -> Answer<Option<String>> {
     Ok(sqlx::query_scalar(concat!(
         "SELECT p.photo FROM people p WHERE p.id=$1 AND p.photo IS NOT NULL
            AND EXISTS (SELECT FROM credits c JOIN entities e ON e.id=c.entity_id
-               WHERE c.person_id=p.id AND e.available AND e.library_id=ANY($2)",
+               WHERE c.person_id=p.id AND e.available AND e.library_id=ANY($2)
+                 AND (NOT $4 OR coalesce(e.min_age,0)<$5)",
         age_open!("e", "$3"),
         ")"
     ))
     .bind(person)
     .bind(&caller.rights.libraries)
     .bind(caller.rights.account)
+    .bind(ambient)
+    .bind(AMBIENT_AGE_CAP)
     .fetch_optional(pool)
     .await?)
 }

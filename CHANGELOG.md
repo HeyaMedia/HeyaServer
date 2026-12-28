@@ -8,6 +8,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Fixed
 
 - Failed sign-ins still slow down when many different names are tried.
+- Jellyfin apps have stricter picture access and keep at most 32 active sign-ins per account.
 
 ## 0.1.42 (2026-12-29)
 

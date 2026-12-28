@@ -73,8 +73,9 @@ Such a log can name titles, addresses and accounts. Read it before you pass it o
 Many apps ask for a picture without saying who is signed in.
 So Heya gives each picture a tag with a secret code, and the app sends the tag back.
 Some apps drop the tag, such as Fladder, Kodi, Feishin and Finamp.
-They get a picture when a Jellyfin app was used at the same network address in the last 12 hours and is still signed in.
-When several accounts use such apps there, each of them must be allowed to see the title.
+For those apps, Heya checks for an active Jellyfin sign-in at the same network address within the last hour. Each signed request renews that hour.
+Every account seen there must have access to the library. If any of those accounts has an age limit, the app must send a tag or a token. The same applies to titles rated 16 or higher.
+
 Behind a [proxy](admin.md#home-networks-and-trusted-proxies) that Heya does not trust, these apps get no pictures, because Heya cannot tell who is behind it.
 
 Whoever gets such an address from somebody can see the pictures of that one title or person, and nothing else.
