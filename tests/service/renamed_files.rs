@@ -152,3 +152,86 @@ async fn a_new_name_with_the_same_number_keeps_marks_and_titles() {
         .unwrap();
     assert_eq!(series, 1, "it stays one series");
 }
+
+/// HeyArr puts one of two copies of an episode into its trash folder and may
+/// bring it back. The marks belong to the episode, whichever copy was played.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_episode_that_loses_one_of_two_copies_keeps_its_marks() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let scratch = tempfile::tempdir().unwrap();
+    let season = scratch.path().join("Night Harbour (2020)/Season 01");
+    fs::create_dir_all(&season).unwrap();
+    let copy = |n: u32, from: &str| season.join(format!("Night Harbour - S01E{n:02} {from}.mkv"));
+    for n in [1, 2] {
+        for from in ["HDTV-720p", "WEBDL-1080p"] {
+            fs::write(copy(n, from), format!("{n} {from}")).unwrap();
+        }
+    }
+    let root = scratch.path().to_str().unwrap();
+    service.json(&["library", "add", "shows", "tv", root]).await;
+    let scan = async || {
+        service
+            .json(&["library", "scan", "shows", "--probe-limit", "0"])
+            .await
+    };
+    scan().await;
+    service.create_account("anna", false).await;
+    // The first is watched, the second half watched. Both were played from
+    // the copy that goes.
+    sqlx::raw_sql(
+        "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,play_count,preferred_file_id)
+             SELECT a.id,t.id,CASE t.episode_number WHEN 1 THEN 0 ELSE 754000 END,'ms',
+                    t.episode_number=1,1,f.id
+             FROM accounts a,tv_episodes t JOIN entity_files x ON x.entity_id=t.id
+             JOIN library_files f ON f.id=x.file_id AND f.path LIKE '%HDTV-720p.mkv'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let marks = async || -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT t.episode_number||' finished '||p.finished||' at '||p.position||', copies '
+               ||(SELECT count(*) FROM entity_files x JOIN library_files f ON f.id=x.file_id
+                  WHERE x.entity_id=t.id AND f.status<>'missing')||', shown '||e.available
+             FROM entity_progress p JOIN tv_episodes t ON t.id=p.entity_id
+             JOIN entities e ON e.id=t.id ORDER BY 1",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    let with = |copies: u32| {
+        [
+            format!("1 finished true at 0, copies {copies}, shown true"),
+            format!("2 finished false at 754000, copies {copies}, shown true"),
+        ]
+    };
+    assert_eq!(marks().await, with(2));
+
+    let trash = scratch
+        .path()
+        .join(".heya-trash/7/Night Harbour (2020)/Season 01");
+    fs::create_dir_all(&trash).unwrap();
+    let aside = |n: u32| trash.join(copy(n, "HDTV-720p").file_name().unwrap());
+    for n in [1, 2] {
+        fs::rename(copy(n, "HDTV-720p"), aside(n)).unwrap();
+    }
+    scan().await;
+    assert_eq!(marks().await, with(1), "one copy is in the trash");
+    let seen: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM library_files WHERE path LIKE '%heya-trash%'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(seen, 0, "the trash is no part of the library");
+
+    for n in [1, 2] {
+        fs::rename(aside(n), copy(n, "HDTV-720p")).unwrap();
+    }
+    scan().await;
+    assert_eq!(marks().await, with(2), "the copy is back");
+}
