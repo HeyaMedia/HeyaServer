@@ -32,6 +32,17 @@ For movies, series, seasons and episodes, the server checks sources in this orde
 
 For music and books, a chosen or downloaded image comes before the sidecars. The server then extracts a cover from eligible audio, CBZ, or EPUB sources.
 
+These files in the folder of an artist, a film or a series have a place of their own. For a film the name of its file can stand before them, such as `Film (2006)-clearart.png`. The names are those of Kodi.
+
+| File | Role | For |
+| --- | --- | --- |
+| `clearart` or `art` | `clearart` | Artist, film, series |
+| `banner` | `banner` | Artist, film, series |
+| `cutout` | `cutout` | Artist |
+| `landscape` | `wide` | Artist |
+
+They go before the pictures of others. The folder of an album has none of them.
+
 An administrator can choose a picture of the catalog, a picture file in the folder of the item, or upload one. A chosen file that is gone gives its place back to the automatic picture. An artist also has the kinds `cutout`, `clearart`, `banner` and `wide`.
 
 Several backdrops can be chosen, at most 24. The first is the main one, and the others change softly in this order. Without such a choice, Heya takes all backdrops, the chosen one first.

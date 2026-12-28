@@ -411,6 +411,11 @@ impl Item {
                 own || matches!(name.as_str(), "poster" | "cover" | "folder" | "primary")
             }
             (_, "backdrop", Some("backdrop")) | (_, "logo", Some("logo")) => true,
+            (kind, slot, Some(asset))
+                if display::extras::own_kind(kind, asset, &name) == Some(slot) =>
+            {
+                own || !name.contains('-')
+            }
             (_, "still", Some("thumb")) => own || matches!(name.as_str(), "landscape" | "thumb"),
             _ => false,
         }

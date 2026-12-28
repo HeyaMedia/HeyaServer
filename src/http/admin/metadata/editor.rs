@@ -111,7 +111,7 @@ fn names(kind: &str) -> &'static [&'static str] {
 
 fn slots(kind: &str) -> &'static [&'static str] {
     match kind {
-        "movie" | "series" => &["poster", "backdrop", "logo"],
+        "movie" | "series" => &["poster", "backdrop", "logo", "clearart", "banner"],
         "artist" => &[
             "poster", "backdrop", "logo", "cutout", "clearart", "banner", "wide",
         ],
@@ -600,7 +600,9 @@ async fn read_artwork(
             })
             .flatten();
         // Movies and series show the files of their folder before others.
-        let files_first = matches!(kind.as_str(), "movie" | "series" | "season" | "episode");
+        // The further kinds do so for everything.
+        let files_first = matches!(kind.as_str(), "movie" | "series" | "season" | "episode")
+            || crate::http::FURTHER.contains(&slot.slot);
         let shown = match (listed, first) {
             _ if slot.state != "automatic" => None,
             (Some(_), Some(file)) if files_first => Some(file),
@@ -643,7 +645,7 @@ async fn read_artwork(
     for slot in &mut current {
         let mut found = by_slot.remove(slot.slot).unwrap_or_default();
         if slot.state == "automatic"
-            && ["cutout", "clearart", "banner", "wide"].contains(&slot.slot)
+            && crate::http::FURTHER.contains(&slot.slot)
             && let Some(shown) = found.iter().find(|picture| picture.in_use)
         {
             slot.url = shown.preview.clone();

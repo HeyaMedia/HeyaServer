@@ -19,12 +19,12 @@ crossbeam-channel = "0.5"
 ebur128 = "0.1.11"
 # Shared with the client and HeyArr, see docs/develop.md. Push there first, then
 # move the revision of all six.
-heya-airplay = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "d38d72e4c371105fb497dcea2fdf3357985b817f" }
-heya-audio = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "d38d72e4c371105fb497dcea2fdf3357985b817f" }
-heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "d38d72e4c371105fb497dcea2fdf3357985b817f" }
-heya-keys = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "d38d72e4c371105fb497dcea2fdf3357985b817f" }
-heya-media = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "d38d72e4c371105fb497dcea2fdf3357985b817f" }
-heya-watch = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "d38d72e4c371105fb497dcea2fdf3357985b817f" }
+heya-airplay = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "1134d7294ad0fc0cf4f6bd354e3a59e15125622c" }
+heya-audio = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "1134d7294ad0fc0cf4f6bd354e3a59e15125622c" }
+heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "1134d7294ad0fc0cf4f6bd354e3a59e15125622c" }
+heya-keys = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "1134d7294ad0fc0cf4f6bd354e3a59e15125622c" }
+heya-media = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "1134d7294ad0fc0cf4f6bd354e3a59e15125622c" }
+heya-watch = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "1134d7294ad0fc0cf4f6bd354e3a59e15125622c" }
 flate2 = "1"
 hex = "0.4"
 hmac = "0.13"
@@ -108,7 +108,7 @@ ort = { version = "=2.0.0-rc.15", features = ["webgpu"] }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(heya_ort, values("cuda", "openvino"))'] }
 
 [dev-dependencies]
-heya-airplay = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "d38d72e4c371105fb497dcea2fdf3357985b817f", features = ["testing"] }
-heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "d38d72e4c371105fb497dcea2fdf3357985b817f", features = ["testing"] }
+heya-airplay = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "1134d7294ad0fc0cf4f6bd354e3a59e15125622c", features = ["testing"] }
+heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "1134d7294ad0fc0cf4f6bd354e3a59e15125622c", features = ["testing"] }
 tokio = { version = "1", features = ["test-util"] }
 rcgen = { version = "0.14", features = ["x509-parser"] }

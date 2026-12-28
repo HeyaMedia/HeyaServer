@@ -50,6 +50,9 @@ pub(super) struct Display {
     pub(super) backdrop: Option<String>,
     #[serde(skip)]
     logo: Option<String>,
+    /// Files of the folder that only the page of the item shows, by role.
+    #[serde(skip)]
+    own: BTreeMap<&'static str, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     artwork: BTreeMap<String, String>,
     /// Who to name, with a link, beside a picture of `artwork`, by its role.
@@ -954,7 +957,13 @@ fn local(item: &mut Item, source: &Source, art: &Artwork) {
             (_, "logo") => {
                 d.logo.get_or_insert_with(|| url.clone());
             }
-            _ => (),
+            (kind, asset) => {
+                if let Some(slot) = extras::own_kind(kind, asset, name)
+                    && (own || !name.contains('-'))
+                {
+                    d.own.entry(slot).or_insert_with(|| url.clone());
+                }
+            }
         }
     }
 }
@@ -1674,6 +1683,11 @@ pub(super) async fn decorate_selection(
                     slot.into(),
                     super::artwork::preview_url(item.id, slot, width, &identity),
                 );
+            }
+        }
+        for file in display.own.values_mut() {
+            if let Some(identity) = identities.get(file) {
+                *file = identity.clone();
             }
         }
     }

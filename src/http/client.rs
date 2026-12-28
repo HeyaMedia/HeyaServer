@@ -47,7 +47,7 @@ pub(crate) use artwork::{
 pub(crate) use artwork::{judge_covers, rejudge_covers, sweep_uploads};
 mod display;
 pub(in crate::http) use display::audio_label;
-pub(in crate::http) use display::extras::{automatic, further};
+pub(in crate::http) use display::extras::{FURTHER, automatic, further};
 mod lyrics;
 pub(crate) use lyrics::kana_spelled;
 pub(in crate::http) use lyrics::{

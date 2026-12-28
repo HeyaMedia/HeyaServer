@@ -67,19 +67,46 @@ fn audiodb(record: &Value) -> Credit {
 /// The kinds of picture that only an artist has.
 pub(in crate::http) const FURTHER: [&str; 4] = ["cutout", "clearart", "banner", "wide"];
 
+/// Which of these kinds a file of the item's folder is, by its name without the
+/// ending. The page, the picture's address and the editor all ask this.
+pub(in crate::http::client) fn own_kind(
+    kind: &str,
+    asset: &str,
+    name: &str,
+) -> Option<&'static str> {
+    let name = name.to_ascii_lowercase();
+    let slot = match asset {
+        "cutout" => "cutout",
+        "art" => "clearart",
+        "banner" => "banner",
+        "thumb" if name == "landscape" || name.ends_with("-landscape") => "wide",
+        _ => return None,
+    };
+    has(kind, slot).then_some(slot)
+}
+
+/// Whether items of a kind have such a picture at all.
+fn has(kind: &str, slot: &str) -> bool {
+    match kind {
+        "artist" => FURTHER.contains(&slot),
+        "movie" | "series" | "tv" | "anime" => matches!(slot, "clearart" | "banner"),
+        _ => false,
+    }
+}
+
 /// Which of these kinds a picture of the record is, with its address. The page
 /// and the editor both ask this.
 pub(in crate::http) fn further(record: &Value, image: &Value) -> Option<(&'static str, String)> {
-    if record["detail"]["kind"] != "artist" {
-        return None;
-    }
     let slot = match image["category"].as_str()? {
         "cutout" => "cutout",
-        "clearart" | "hdclearart" => "clearart",
-        "banner" | "musicbanner" => "banner",
+        "clearart" | "hdclearart" | "movieart" | "hdmovieclearart" => "clearart",
+        "banner" | "musicbanner" | "moviebanner" | "tvbanner" => "banner",
         "wide" => "wide",
         _ => return None,
     };
+    if !has(record["detail"]["kind"].as_str()?, slot) {
+        return None;
+    }
     Some((slot, image_url(image, "logo")?))
 }
 
@@ -96,9 +123,10 @@ pub(in crate::http) fn automatic(record: &Value, slot: &str) -> Option<String> {
         .map(|(_, url)| url)
 }
 
-/// Add them to the page of an artist, after its own choices are made.
+/// Add them to the page of an item, after its own choices are made. A file of
+/// the item's folder goes before the pictures of others.
 pub(in crate::http::client) fn add(item: &mut Item, record: &Value, edits: &Value) {
-    if item.kind != "artist" {
+    if !has(&item.kind, "banner") {
         return;
     }
     let display = &mut item.display;
@@ -116,6 +144,10 @@ pub(in crate::http::client) fn add(item: &mut Item, record: &Value, edits: &Valu
             Some(chosen) => {
                 let address = crate::http::client::preview_url(item.id, role, 960, chosen);
                 (chosen.to_owned(), Some(address))
+            }
+            None if let Some(file) = display.own.get(role) => {
+                let address = crate::http::client::preview_url(item.id, role, 960, file);
+                (file.clone(), Some(address))
             }
             None => {
                 let Some(url) = automatic(record, role) else {
@@ -149,6 +181,20 @@ pub(in crate::http::client) fn add(item: &mut Item, record: &Value, edits: &Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_of_a_kind_that_the_item_has() {
+        assert_eq!(own_kind("artist", "cutout", "cutout"), Some("cutout"));
+        assert_eq!(own_kind("artist", "thumb", "Landscape"), Some("wide"));
+        assert_eq!(own_kind("artist", "thumb", "thumb"), None);
+        assert_eq!(own_kind("movie", "art", "Film-clearart"), Some("clearart"));
+        assert_eq!(own_kind("tv", "banner", "banner"), Some("banner"));
+        assert_eq!(own_kind("movie", "cutout", "cutout"), None);
+        assert_eq!(own_kind("album", "banner", "banner"), None);
+        let film = json!({"detail": {"kind": "movie"}, "artwork": [
+            {"category":"hdmovieclearart","path":"https://assets.fanart.tv/fanart/a.png","likes":1}]});
+        assert!(automatic(&film, "clearart").is_some());
+    }
 
     #[test]
     fn takes_the_best_of_a_kind_and_names_its_source() {

@@ -46,6 +46,10 @@ async fn an_artist_shows_the_pictures_that_somebody_chose() {
         ("backdrop1.png", [0, 200, 0, 255]),
         ("backdrop2.png", [0, 0, 200, 255]),
         ("logo.png", [255, 255, 255, 90]),
+        ("cutout.png", [90, 0, 90, 200]),
+        ("clearart.png", [0, 90, 90, 200]),
+        ("banner.png", [90, 90, 0, 255]),
+        ("landscape.png", [9, 90, 200, 255]),
     ] {
         std::fs::write(home.join(name), png(color)).unwrap();
     }
@@ -90,7 +94,18 @@ async fn an_artist_shows_the_pictures_that_somebody_chose() {
     assert_eq!(all.len(), 3, "{seen}");
     assert_eq!(slot(&seen, "backdrop")["total"], 3);
     assert_eq!(slot(&seen, "logo")["total"], 1);
-    assert_eq!(slot(&seen, "cutout")["total"], 0);
+    let item = api.get(&format!("/v1/items/{artist}")).await;
+    for (kind, file) in [
+        ("cutout", "cutout.png"),
+        ("clearart", "clearart.png"),
+        ("banner", "banner.png"),
+        ("wide", "landscape.png"),
+    ] {
+        assert_eq!(slot(&seen, kind)["total"], 1, "{kind}");
+        assert_eq!(files(&seen, kind)[0].0, file);
+        let address = item["item"]["artwork"][kind].as_str().unwrap();
+        assert!(!api.bytes(address, "private").await.is_empty(), "{kind}");
+    }
     assert_eq!(count(&api.get(&page).await), 3);
     let shown = seen["pictures"][0]["preview"].as_str().unwrap();
     assert!(!api.bytes(shown, "private").await.is_empty());
@@ -142,10 +157,13 @@ async fn an_artist_shows_the_pictures_that_somebody_chose() {
     assert!(slot(&seen, "backdrop").get("chosen").is_none());
     assert_eq!(count(&api.get(&page).await), 3);
 
-    // A kind that nobody has yet can be uploaded, and the page shows it.
+    // An uploaded picture goes before the file of the folder.
+    let before = api.get(&format!("/v1/items/{artist}")).await;
+    let before = before["item"]["artwork"]["cutout"].clone();
     let upload = format!("{list}/cutout/upload");
     send(&upload, png([255, 0, 0, 80])).await;
     let item = api.get(&format!("/v1/items/{artist}")).await;
     let cutout = item["item"]["artwork"]["cutout"].as_str().unwrap();
+    assert_ne!(before, cutout);
     assert!(!api.bytes(cutout, "private").await.is_empty());
 }

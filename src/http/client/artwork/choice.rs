@@ -30,6 +30,10 @@ fn role(kind: &str, slot: &str) -> Option<Role> {
         ("backdrop", _) => Role::Backdrop,
         ("logo", _) => Role::Logo,
         ("still", _) => Role::Still,
+        ("cutout", _) => Role::Cutout,
+        ("clearart", _) => Role::Clearart,
+        ("banner", _) => Role::Banner,
+        ("wide", _) => Role::Wide,
         _ => return None,
     })
 }

@@ -88,7 +88,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::stats::{self, Stats};
-use client::{automatic, further};
+use client::{FURTHER, automatic, further};
 pub(crate) use client::{
     choose_artwork, in_use, item_pictures, sweep_artwork, sweep_uploads, warm_artwork,
 };
