@@ -479,15 +479,16 @@ pub(crate) async fn login(
     password: String,
     client_name: Option<String>,
     app: Option<App>,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, bool)> {
     if name.len() > 400 || password.len() > MAX_PASSWORD_BYTES {
-        return Ok(None);
+        return Ok((None, false));
     }
     let stored: Option<(Uuid, String)> =
         sqlx::query_as("SELECT id,password_hash FROM accounts WHERE username=$1 AND NOT disabled")
             .bind(name)
             .fetch_optional(pool)
             .await?;
+    let known_account = stored.is_some();
     let credentials = tokio::task::spawn_blocking(move || {
         let Some((id, encoded)) = stored else {
             let _ = hash(&password);
@@ -501,7 +502,7 @@ pub(crate) async fn login(
     })
     .await?;
     let Some((id, encoded)) = credentials else {
-        return Ok(None);
+        return Ok((None, known_account));
     };
     let (token, hash) = match app {
         Some(app) => {
@@ -538,7 +539,7 @@ pub(crate) async fn login(
         tell_of_sign_in(&mut tx, id).await?;
     }
     tx.commit().await?;
-    Ok(added.then_some(token))
+    Ok((added.then_some(token), known_account))
 }
 
 /// Sign an app in without a password, because `by`, a sign-in of the same

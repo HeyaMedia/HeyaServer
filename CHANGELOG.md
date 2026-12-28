@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Fixed
+
+- Failed sign-ins still slow down when many different names are tried.
+
 ## 0.1.42 (2026-12-29)
 
 ### Added

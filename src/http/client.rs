@@ -423,8 +423,8 @@ pub(super) async fn sign_in(
         // Others can have failed while this one waited for its place.
         limited = attempt.wait().is_some();
     }
-    let token = if limited || impossible {
-        None
+    let (token, known_account) = if limited || impossible {
+        (None, false)
     } else {
         account::login(pool, &username, password, client_name, app)
             .await
@@ -435,7 +435,7 @@ pub(super) async fn sign_in(
         return Ok(token);
     }
     // Counted before the place is free, so that the next one sees it.
-    attempt.refused(limited);
+    attempt.refused(limited, known_account);
     drop(slot);
     let username = (!impossible).then_some(username);
     // Afterwards, so the answer takes as long for a name that does not exist.
@@ -533,7 +533,7 @@ async fn change_password(
         limited = attempt.wait().is_some();
     }
     if limited {
-        attempt.refused(true);
+        attempt.refused(true, true);
         attempt.note(Some(session.username), true);
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -553,7 +553,7 @@ async fn change_password(
     // Not 401: the session itself is still valid.
     if !changed {
         // Counted before the place is free, so that the next one sees it.
-        attempt.refused(false);
+        attempt.refused(false, true);
         drop(slot);
         attempt.note(Some(session.username), false);
         // The list of attempts is in memory. This line stays after a restart,
