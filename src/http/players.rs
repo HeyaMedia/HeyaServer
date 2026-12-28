@@ -13,7 +13,7 @@ use aide::axum::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use schemars::JsonSchema;
@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::sync::broadcast;
 use uuid::Uuid;
+
+mod cast_history;
+pub(super) use cast_history::{cast_player_id, remember_cast_sightings};
 
 use super::{
     ApiError, Problem, cast,
@@ -373,6 +376,11 @@ struct PlayerView {
     /// `cast` is a Chromecast that the server steers.
     kind: cast::PlayerKind,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cast_protocol: Option<cast::CastProtocol>,
+    /// A second casting transport for the same receiver, available to this account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cast_alternate: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     /// Whether the device shows films. Absent for an app.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -398,6 +406,9 @@ pub(super) struct Players {
     /// The players that reported within the last 45 seconds, and the devices
     /// that an app of the account sees, by name.
     players: Vec<PlayerView>,
+    /// Casting devices this account has seen or used, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cast_history: Option<Vec<cast_history::SeenCastDevice>>,
 }
 
 pub(super) fn view(account: Uuid, session: Uuid) -> Players {
@@ -405,6 +416,7 @@ pub(super) fn view(account: Uuid, session: Uuid) -> Players {
     let Some(entry) = accounts.get(&account) else {
         return Players {
             players: Vec::new(),
+            cast_history: None,
         };
     };
     let mut players: Vec<_> = entry
@@ -418,6 +430,20 @@ pub(super) fn view(account: Uuid, session: Uuid) -> Players {
                 Some(_) => cast::PlayerKind::Cast,
                 None => cast::PlayerKind::App,
             },
+            cast_protocol: player.device.as_ref().map(cast::Device::protocol),
+            cast_alternate: player.device.as_ref().and_then(|device| {
+                let mut same = entry.iter().filter(|(other_id, other)| {
+                    **other_id != id
+                        && other.live()
+                        && other
+                            .device
+                            .as_ref()
+                            .is_some_and(|other| other.same_host(device))
+                });
+                let (other_id, other) = same.next()?;
+                (same.next().is_none() && other.device.as_ref()?.protocol() != device.protocol())
+                    .then_some(*other_id)
+            }),
             model: player.device.as_ref().map(|device| device.model.clone()),
             video: player.device.as_ref().map(|device| device.video),
             state: player.device.as_ref().map(|device| device.state),
@@ -428,7 +454,10 @@ pub(super) fn view(account: Uuid, session: Uuid) -> Players {
         })
         .collect();
     players.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-    Players { players }
+    Players {
+        players,
+        cast_history: None,
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
@@ -533,8 +562,23 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         }))
 }
 
-async fn list(session: Session) -> Json<Players> {
-    Json(view(session.user, session.id))
+#[derive(Deserialize, JsonSchema)]
+struct PlayerQuery {
+    /// Include names and last sightings of casting devices this account may use.
+    #[serde(default)]
+    cast_history: bool,
+}
+
+async fn list(
+    session: Session,
+    State(pool): State<PgPool>,
+    Query(query): Query<PlayerQuery>,
+) -> Result<Json<Players>, ApiError> {
+    let mut result = view(session.user, session.id);
+    if query.cast_history && !session.api_token {
+        result.cast_history = Some(cast_history::seen(&pool, &session).await?);
+    }
+    Ok(Json(result))
 }
 
 fn invalid() -> ApiError {

@@ -114,6 +114,8 @@ pub(super) async fn allowed(
         devices.push(device);
     }
     remember(pool, &to_remember).await?;
+    let seen: Vec<_> = devices.iter().map(|device| device.key.clone()).collect();
+    super::players::remember_cast_sightings(pool, account, &seen).await?;
     for row in known.iter().filter(|row| row.by_hand && row.allowed) {
         let Some(address) = at(row).filter(|addr| super::at_home(addr.ip())) else {
             continue;
@@ -188,6 +190,110 @@ async fn remember(pool: &PgPool, devices: &[Device]) -> sqlx::Result<()> {
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Only check receivers the account knows, on the request's local subnet.
+/// Check the stored standard port and send no command over the connection.
+pub(super) async fn check_recent(
+    pool: &PgPool,
+    account: Uuid,
+    admin: bool,
+    from: IpAddr,
+    found: &mut Vec<Device>,
+) -> sqlx::Result<()> {
+    use futures_util::{StreamExt, stream};
+    use std::time::Duration;
+    use tokio::{net::TcpStream, time::timeout};
+
+    let rows: Vec<(String, String, String, String, i32, bool, bool)> = sqlx::query_as(
+        "SELECT d.device_key,d.name,d.model,host(d.address),d.port,d.shows_video,s.device_id IS NOT NULL
+         FROM cast_devices d
+         LEFT JOIN cast_device_seen s ON s.device_id=d.id AND s.account_id=$1
+         WHERE NOT d.by_hand AND d.seen_at>now()-interval '90 days'
+           AND ($2 OR ((d.everyone OR EXISTS (SELECT FROM cast_device_accounts a
+               WHERE a.device_id=d.id AND a.account_id=$1))
+               AND NOT EXISTS (SELECT FROM cast_devices other
+                   WHERE other.address=d.address AND other.port=d.port AND NOT other.everyone
+                     AND NOT EXISTS (SELECT FROM cast_device_accounts a
+                         WHERE a.device_id=other.id AND a.account_id=$1))))
+         ORDER BY d.seen_at DESC",
+    )
+    .bind(account)
+    .bind(admin)
+    .fetch_all(pool)
+    .await?;
+    let candidates: Vec<_> = rows
+        .into_iter()
+        .filter_map(|(key, name, model, host, port, video, seen)| {
+            let at = SocketAddr::new(host.parse().ok()?, u16::try_from(port).ok()?);
+            let air = key.starts_with(super::air::KEY);
+            if !super::at_home(at.ip())
+                || crate::outbound::blocked(&at.ip().to_string())
+                || !same_network(from, at.ip())
+                || !super::standard_port(air, at.port())
+                || air && !video && super::air::clock().is_none()
+                || found
+                    .iter()
+                    .any(|device| device.key == key || device.address == at)
+            {
+                return None;
+            }
+            Some((
+                Device {
+                    key,
+                    name,
+                    model,
+                    video,
+                    state: State::Ready,
+                    repeat: Repeat::Off,
+                    dj: false,
+                    tracks: None,
+                    address: at,
+                    seen: HashMap::new(),
+                },
+                seen,
+            ))
+        })
+        .collect();
+    let used_ids: Vec<_> = candidates
+        .iter()
+        .filter(|(_, seen)| !seen)
+        .map(|(device, _)| device.player(account))
+        .collect();
+    let used: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM account_sessions WHERE account_id=$1 AND id=ANY($2)")
+            .bind(account)
+            .bind(&used_ids)
+            .fetch_all(pool)
+            .await?;
+    let checked = stream::iter(candidates)
+        .filter_map(|(device, seen)| {
+            std::future::ready((seen || used.contains(&device.player(account))).then_some(device))
+        })
+        .take(8)
+        .map(|device| async move {
+            timeout(
+                Duration::from_millis(450),
+                TcpStream::connect(device.address),
+            )
+            .await
+            .is_ok_and(|answer| answer.is_ok())
+            .then_some(device)
+        })
+        .buffer_unordered(4)
+        .filter_map(std::future::ready)
+        .collect::<Vec<_>>()
+        .await;
+    found.extend(checked);
+    Ok(())
+}
+
+fn same_network(a: IpAddr, b: IpAddr) -> bool {
+    match (a.to_canonical(), b.to_canonical()) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => a.octets()[..3] == b.octets()[..3],
+        (IpAddr::V6(a), IpAddr::V6(b)) => a.octets()[..8] == b.octets()[..8],
+        _ => false,
+    }
 }
 
 /// What a device says about itself.

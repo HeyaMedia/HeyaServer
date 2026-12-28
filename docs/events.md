@@ -111,7 +111,7 @@ The app finds the devices, because the search often does not reach the server's 
 {"server":"http://192.168.1.2:3070","devices":[{"kind":"cast","key":"ID","name":"Living room","model":"Chromecast","address":"192.168.1.9","port":8009,"video":true}]}
 ```
 
-`key` is the `id` in the announcement, and `server` is the address that the app uses for Heya. At most 50 devices are allowed.
+`key` is the `id` in the announcement. The app still sends `server` for compatibility. The server chooses the address that a receiver fetches from. At most 50 devices are allowed.
 An address outside the home networks returns HTTP 400 with `not_a_private_address`. An API token cannot report devices.
 
 For AirPlay receivers, search for `_airplay._tcp` and send them with `kind` set to `airplay`. `key` is their `deviceid`.
@@ -121,6 +121,12 @@ The server needs [a clock](operations.md#airplay-speakers) to send music. A rece
 An app at home also gets the devices that an administrator [added by hand](admin.md#chromecasts). Devices that the account may not use are left out.
 
 A reported device is a player of that account with `kind` set to `cast`. `video` says whether it has a screen.
+
+`cast_protocol` is `chromecast` or `airplay`. If both are available for the same network device, `cast_alternate` is the other player ID.
+
+A home report from an open picker may set `check_known`. The server checks standard ports for recent receivers the account knows on the request's subnet.
+
+`GET /v1/players?cast_history=true` also returns up to 20 known devices with their names and times. The devices must be ones the signed-in account has seen or used and may still use.
 
 | `state` | Meaning |
 | --- | --- |

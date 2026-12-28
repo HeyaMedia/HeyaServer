@@ -32,6 +32,8 @@ mod artwork;
 mod artwork_jobs;
 #[path = "service/browse.rs"]
 mod browse;
+#[path = "service/cast_history.rs"]
+mod cast_history;
 #[path = "service/casting.rs"]
 mod casting;
 #[path = "service/client.rs"]

@@ -7,6 +7,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- The device picker can show when your receivers were last seen and which casting protocols they accept.
+
 - **What was done to each song** is one list now: loudness, key and tempo, fingerprint, genres and moods, search by description, beginning and end, beats, and AcoustID. `GET /v1/admin/music-analysis` has it in `steps`, with done, missing, old, unfit and failed songs, the pace and the time left. `GET /v1/admin/music-analysis/steps/{step}/songs` lists the songs behind a number. The server fills the list once in the background, and no song is analyzed again for it. See [Music analysis](docs/sonic.md#what-was-done-to-each-song).
 - Play films and episodes on AirPlay receivers that accept video by URL without pairing. Tested with a stand-in receiver.
 

@@ -29,7 +29,6 @@ use axum::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -130,16 +129,22 @@ impl Device {
     /// The ID of the player and of its sign-in: the same for each app of the
     /// account, and after a restart.
     pub(super) fn player(&self, account: Uuid) -> Uuid {
-        let mut hash = Sha256::new();
-        hash.update(b"heya.cast.player:");
-        hash.update(account.as_bytes());
-        hash.update(self.key.as_bytes());
-        let mut bytes = [0; 16];
-        bytes.copy_from_slice(&hash.finalize()[..16]);
-        uuid::Builder::from_custom_bytes(bytes).into_uuid()
+        players::cast_player_id(account, &self.key)
     }
 
-    /// A speaker with `AirPlay`, and no Chromecast.
+    pub(super) fn same_host(&self, other: &Self) -> bool {
+        self.address.ip() == other.address.ip()
+    }
+
+    pub(super) fn protocol(&self) -> CastProtocol {
+        if self.air() {
+            CastProtocol::Airplay
+        } else {
+            CastProtocol::Chromecast
+        }
+    }
+
+    /// The transport uses AirPlay.
     fn air(&self) -> bool {
         self.key.starts_with(air::KEY)
     }
@@ -236,6 +241,13 @@ struct NearbyDevice {
     video: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CastProtocol {
+    Chromecast,
+    Airplay,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Nearby {
@@ -245,6 +257,9 @@ struct Nearby {
     server: String,
     /// At most 50.
     devices: Vec<NearbyDevice>,
+    /// An open device picker may check recently seen receivers on this network.
+    #[serde(default)]
+    check_known: bool,
 }
 
 fn link_local(ip: IpAddr) -> bool {
@@ -323,7 +338,12 @@ async fn nearby(
         });
     }
     let (user, admin) = (session.user, session.admin);
-    let found = known::allowed(&pool, user, admin, found).await?;
+    let mut found = known::allowed(&pool, user, admin, found).await?;
+    if input.check_known
+        && let Some(address) = client.address
+    {
+        known::check_recent(&pool, user, admin, address, &mut found).await?;
+    }
     players::nearby(user, session.id, found);
     Ok(StatusCode::NO_CONTENT)
 }
