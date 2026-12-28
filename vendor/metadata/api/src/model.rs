@@ -239,6 +239,11 @@ pub struct Record {
     pub names: Option<Vec<String>>,
     pub date: Option<String>,
     pub genres: Vec<String>,
+    /// How the music feels, from a fixed list: `Happy`, `Energetic`, `Angry`,
+    /// `Intense`, `Epic`, `Dreamy`, `Relaxed`, `Reflective`, `Dark`, `Sad` or
+    /// `Romantic`. Only music records have them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moods: Vec<String>,
     #[serde(default)]
     pub lyrics: Option<Lyrics>,
     #[serde(default)]
@@ -256,6 +261,12 @@ pub struct Record {
     /// fuller record keeps that one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub listed: bool,
+    /// The first answers about seasons of this series are still on their way,
+    /// so episodes are missing. It takes seconds for each season. Read the
+    /// record again later, without a tag. It says nothing about a season that
+    /// no provider has episodes of.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filling: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema, Clone, Deserialize)]

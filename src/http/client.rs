@@ -55,6 +55,8 @@ pub(in crate::http) use lyrics::{
     service_names as lyrics_services, translation as lyrics_translation,
     words_first as lyrics_words_first,
 };
+mod biography;
+mod concerts;
 mod music_artist;
 mod music_detail;
 mod music_files;
@@ -285,6 +287,22 @@ pub fn routes() -> ApiRouter<PgPool> {
             .summary("Read an artist's band members and groups")
             .description("Asks the metadata service on first use and keeps the answer. Send the request again while `state` is `pending`.")
             .response::<200,Json<music_lookup::ArtistBand>>()
+            .response::<503,Json<Problem>>()))
+        .api_route("/v1/music/artists/{id}/biography",get_with(biography::read,|op|protected(op).id("musicArtistBiography").tag("Library")
+            .summary("Read an artist's biography in one language")
+            .description("Ask beside the artist's page when `overview_language` is another language than the reader's. Without a `text` the one of the page stays. Send the request again after a few seconds while `state` is `pending`, a few times at most.")
+            .response::<200,Json<biography::Biography>>()
+            .response::<400,Json<Problem>>()
+            .response::<503,Json<Problem>>()))
+        .api_route("/v1/music/artists/{id}/concerts",get_with(concerts::read,|op|protected(op).id("musicArtistConcerts").tag("Library")
+            .summary("Read an artist's concerts")
+            .description("Coming concerts, and what was played at past ones with the library's own songs. Ask only when somebody opens the artist. Send the request again after a few seconds while `state` is `pending`, a few times at most.")
+            .response::<200,Json<concerts::Concerts>>()
+            .response::<503,Json<Problem>>()))
+        .api_route("/v1/music/artists/{id}/news",get_with(concerts::news,|op|protected(op).id("musicArtistNews").tag("Library")
+            .summary("Read titles of music papers about an artist")
+            .description("Stories of the last 30 days. Ask only when somebody opens the artist.")
+            .response::<200,Json<concerts::News>>()
             .response::<503,Json<Problem>>()))
         .api_route("/v1/music/artists/{id}/videos",get_with(music_lookup::videos,|op|protected(op).id("musicArtistVideos").tag("Library")
             .summary("Read an artist's official videos")

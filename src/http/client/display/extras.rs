@@ -11,6 +11,36 @@ use super::{Item, JsonSchema, image_url, text};
 pub(in crate::http::client) struct Credit {
     name: String,
     url: String,
+    /// The license to name beside it, when its terms ask for that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    license: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    license_url: Option<String>,
+}
+
+/// The source to name for the text of a record.
+pub(in crate::http::client) fn text_credit(record: &Value) -> Option<Credit> {
+    match record["evidence"]["overview"]["source"].as_str()? {
+        "audiodb" => Some(audiodb(record)),
+        "wikipedia" => {
+            let (language, title) = record["ids"]["wikipedia"].as_str()?.split_once(':')?;
+            if language.is_empty() || !language.bytes().all(|c| c.is_ascii_lowercase()) {
+                return None;
+            }
+            let base = format!("https://{language}.wikipedia.org/wiki/");
+            let mut url = reqwest::Url::parse(&base).ok()?;
+            let mut path = url.path_segments_mut().ok()?;
+            path.pop_if_empty().push(&title.replace(' ', "_"));
+            drop(path);
+            Some(Credit {
+                name: "Wikipedia".into(),
+                url: url.into(),
+                license: Some("CC BY-SA 4.0".into()),
+                license_url: Some("https://creativecommons.org/licenses/by-sa/4.0/".into()),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The source to name for a picture. Other sources ask for no name beside it.
@@ -29,6 +59,8 @@ fn audiodb(record: &Value) -> Credit {
             Some(id) => format!("https://www.theaudiodb.com/artist/{id}"),
             None => "https://www.theaudiodb.com".into(),
         },
+        license: None,
+        license_url: None,
     }
 }
 
@@ -110,7 +142,7 @@ pub(in crate::http::client) fn add(item: &mut Item, record: &Value, edits: &Valu
     if display.overview.is_some() && display.overview == text(&record["overview"]) {
         let from = &record["evidence"]["overview"];
         display.overview_language = text(&from["language"]);
-        display.overview_source = (from["source"] == "audiodb").then(|| audiodb(record));
+        display.overview_source = text_credit(record);
     }
 }
 

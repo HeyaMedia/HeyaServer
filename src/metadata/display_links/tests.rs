@@ -123,6 +123,8 @@ async fn projects_paginated_links_at_the_published_revision() -> Result<()> {
         revision: 1,
         available_languages: vec![],
         record: Record {
+            filling: false,
+            moods: Vec::new(),
             id: film,
             detail: Detail::Movie(Film::default()),
             counts,

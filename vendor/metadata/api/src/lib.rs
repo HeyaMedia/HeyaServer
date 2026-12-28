@@ -197,9 +197,10 @@ pub struct Hit {
     pub date: Option<String>,
     /// Installation-private token for a provider hit. Select within 15 minutes.
     pub candidate: Option<Uuid>,
-    /// What AcoustID reported. Present only on fingerprint candidates. Lookups
-    /// cached before this field existed omit it.
+    /// What AcoustID reported. A media server fills it in for the candidates
+    /// that it found by sound. The service never sends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
     #[cfg_attr(feature = "server", sqlx(skip))]
     pub recording: Option<FingerprintRecording>,
     /// What a store reported. Present only on candidates that exist in a store
@@ -639,6 +640,48 @@ pub enum NameSource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AnimeRelations {
+    /// One of the IDs that were sent.
+    pub id: Uuid,
+    /// Oldest first. Those without a day come last.
+    pub related: Vec<RelatedAnime>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RelatedAnime {
+    pub id: Uuid,
+    /// As the source names it, such as `Sequel`, `Prequel` or `Side Story`.
+    pub relation: String,
+    pub kind: String,
+    /// Such as a series, a film or an OVA, if the record says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    pub title: String,
+    /// The first day.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster: Option<String>,
+    /// The film or the series that this anime is, if Anime Lists names exactly one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<AnimeRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AnimeRecord {
+    pub id: Uuid,
+    /// `movie` or `show`.
+    pub kind: String,
+    pub title: String,
+    /// The season of the series.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub season: Option<i32>,
+    /// Of the season if it has one, else of the series or the film.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ItemGenres {
     pub id: Uuid,
     /// The same names in the same order as in the record of the item.
@@ -796,6 +839,88 @@ pub struct MusicVideo {
     pub featured: bool,
 }
 
+/// Titles of music papers that name an artist, the newest first.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ArtistNews {
+    pub artist_id: Uuid,
+    pub stories: Vec<NewsStory>,
+}
+
+/// A story of a paper. Name the paper, and link to the story.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct NewsStory {
+    pub title: String,
+    pub url: String,
+    /// In UTC, RFC 3339.
+    pub published_at: String,
+    pub paper: String,
+    pub paper_url: String,
+}
+
+/// The concerts of an artist, as the sources that may be shown name them.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ArtistConcerts {
+    pub artist_id: Uuid,
+    /// A source is being asked now. Ask again in a few seconds.
+    pub reading: bool,
+    /// Name each one with its link wherever its concerts show. Leave the link
+    /// open to search engines, so without `nofollow`.
+    pub sources: Vec<ConcertSource>,
+    /// From today on, the next one first.
+    pub coming: Vec<Concert>,
+    /// Before today, the last one first.
+    pub past: Vec<Concert>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ConcertSource {
+    pub provider: String,
+    pub name: String,
+    /// The artist's page there.
+    pub url: Option<String>,
+    /// When it was read, in RFC 3339.
+    pub read_at: String,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct Concert {
+    pub provider: String,
+    /// Its own ID at the source, the same in every answer.
+    #[serde(default)]
+    pub id: String,
+    /// The date at the place, as `2026-12-28`.
+    pub day: String,
+    /// The moment it starts, in RFC 3339.
+    pub starts_at: Option<String>,
+    /// The same on the clocks of the place, as `20:00`.
+    #[serde(default)]
+    pub local_time: Option<String>,
+    /// `planned`, `moved`, `postponed`, `cancelled` or `over`.
+    pub status: String,
+    pub title: Option<String>,
+    pub tour: Option<String>,
+    pub venue: Option<String>,
+    pub city: Option<String>,
+    /// Two capital letters.
+    pub country: Option<String>,
+    /// Its page there. A concert is not shown without it.
+    pub url: Option<String>,
+    /// What was played, in order. Empty when nobody wrote it down.
+    pub songs: Vec<ConcertSong>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ConcertSong {
+    pub title: String,
+    /// Such as an encore.
+    pub part: Option<String>,
+    /// Of a cover.
+    pub original_artist: Option<String>,
+    pub note: Option<String>,
+    /// Played from a tape, not by them.
+    pub tape: bool,
+}
+
 /// What says that an album record is the artist's, among several of one name.
 #[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
 pub struct MoveProof {
@@ -899,25 +1024,6 @@ pub enum GroupingEvidence {
     LocalizedAlias,
     CrossScriptDate,
     OperatorReview,
-}
-
-#[derive(Deserialize, JsonSchema, Debug, Clone, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct FingerprintInput {
-    /// Whole seconds of the original recording.
-    #[schemars(range(min = 1, max = 86400))]
-    pub duration: i32,
-    /// Compressed, URL-safe Chromaprint string.
-    #[schemars(length(min = 16, max = 65536), regex(pattern = "^[A-Za-z0-9_-]+$"))]
-    pub fingerprint: String,
-}
-
-/// Private recording candidates with a durable, installation-scoped receipt.
-#[derive(Deserialize, JsonSchema, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct FingerprintLookup {
-    pub key: Uuid,
-    pub input: FingerprintInput,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq)]

@@ -98,7 +98,7 @@ pub(in crate::http) fn asks_for_mixes(text: &str) -> bool {
 
 /// The title without the name of the mix and the guests. Mixes and releases of
 /// one song compare equal.
-pub(super) fn title_key(title: &str) -> String {
+pub(in crate::http) fn title_key(title: &str) -> String {
     let lower = title.to_lowercase();
     let mut kept = String::new();
     let mut held = String::new();

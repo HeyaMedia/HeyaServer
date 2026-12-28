@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "heya-metadata-api"
-version = "0.1.30"
+version = "0.1.58"
 dependencies = [
  "schemars",
  "serde",
@@ -1809,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "heya-metadata-client"
-version = "0.1.30"
+version = "0.1.58"
 dependencies = [
  "flate2",
  "heya-metadata-api",

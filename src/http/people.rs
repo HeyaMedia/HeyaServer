@@ -851,7 +851,7 @@ struct PersonQuery {
 }
 
 /// A language with an optional region.
-fn tag(language: &str) -> bool {
+pub(in crate::http) fn tag(language: &str) -> bool {
     let mut parts = language.split('-');
     let word = |part: &str, length: std::ops::RangeInclusive<usize>| {
         length.contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphabetic())

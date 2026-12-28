@@ -5,6 +5,16 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- `GET /v1/music/artists/{id}/concerts` gives an artist's **coming concerts**, and **what was played** at past ones with your own songs of these titles. It is empty until heya.media may ask Ticketmaster and setlist.fm.
+- `GET /v1/music/artists/{id}/biography` gives the **biography in the reader's language**, when there is one. What you wrote yourself or have in your files always stays.
+- `GET /v1/music/artists/{id}/news` gives the titles of **music news** about an artist, with the paper and the link.
+
+### Fixed
+
+- A biography from **Wikipedia** names it, with its license.
+
 ## 0.1.38 (2026-12-28)
 
 ### Added

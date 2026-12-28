@@ -7,6 +7,7 @@ use heya_metadata_client::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    hash::Hash,
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -17,17 +18,18 @@ const PATIENCE: Duration = Duration::from_secs(3);
 const KEEP: Duration = Duration::from_secs(12 * 3600);
 const KEPT: usize = 512;
 
-/// Answers of one kind by metadata artist, and the lookups under way.
-struct Lazy<T> {
-    kept: Mutex<HashMap<Uuid, (Instant, Arc<T>)>>,
-    asking: Mutex<HashSet<Uuid>>,
+/// Answers of one kind by metadata artist, and the lookups under way. A text
+/// also has its language in the key.
+pub(super) struct Lazy<T, K = Uuid> {
+    kept: Mutex<HashMap<K, (Instant, Arc<T>)>>,
+    asking: Mutex<HashSet<K>>,
 }
 
 static MEMBERS: LazyLock<Lazy<ArtistMemberships>> = LazyLock::new(Lazy::new);
 static VIDEOS: LazyLock<Lazy<ArtistVideos>> = LazyLock::new(Lazy::new);
 
-struct Asking<T: 'static>(&'static Lazy<T>, Uuid);
-impl<T> Drop for Asking<T> {
+struct Asking<T: 'static, K: Eq + Hash + 'static>(&'static Lazy<T, K>, K);
+impl<T, K: Eq + Hash> Drop for Asking<T, K> {
     fn drop(&mut self) {
         lock(&self.0.asking).remove(&self.1);
     }
@@ -37,22 +39,26 @@ fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl<T: Default + Send + Sync + 'static> Lazy<T> {
-    fn new() -> Self {
+impl<T, K> Lazy<T, K>
+where
+    T: Default + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + 'static,
+{
+    pub(super) fn new() -> Self {
         Self {
             kept: Default::default(),
             asking: Default::default(),
         }
     }
 
-    fn keep(&self, artist: Uuid, value: Arc<T>) {
+    fn keep(&self, artist: K, value: Arc<T>) {
         let mut kept = lock(&self.kept);
         if kept.len() >= KEPT
             && !kept.contains_key(&artist)
             && let Some(oldest) = kept
                 .iter()
                 .min_by_key(|(_, (at, _))| *at)
-                .map(|(key, _)| *key)
+                .map(|(key, _)| key.clone())
         {
             kept.remove(&oldest);
         }
@@ -61,10 +67,24 @@ impl<T: Default + Send + Sync + 'static> Lazy<T> {
 
     /// The kept answer, or a new one. None means the lookup still runs. Without
     /// `lookups` nothing is asked and the answer is empty.
-    async fn get<F>(
+    pub(super) async fn get<F>(
         &'static self,
-        artist: Uuid,
+        artist: K,
         lookups: bool,
+        ask: impl FnOnce(Client) -> F,
+    ) -> Result<Option<Arc<T>>, ApiError>
+    where
+        F: Future<Output = Result<T, Error>> + Send + 'static,
+    {
+        self.get_when(artist, lookups, |_| true, ask).await
+    }
+
+    /// The same, and an answer that is not settled yet is not kept.
+    pub(super) async fn get_when<F>(
+        &'static self,
+        artist: K,
+        lookups: bool,
+        settled: impl Fn(&T) -> bool + Send + 'static,
         ask: impl FnOnce(Client) -> F,
     ) -> Result<Option<Arc<T>>, ApiError>
     where
@@ -79,10 +99,10 @@ impl<T: Default + Send + Sync + 'static> Lazy<T> {
             return Ok(Some(Default::default()));
         }
         let client = crate::metadata::service::required().map_err(|_| unavailable())?;
-        if !lock(&self.asking).insert(artist) {
+        if !lock(&self.asking).insert(artist.clone()) {
             return Ok(None);
         }
-        let asking = Asking(self, artist);
+        let asking = Asking(self, artist.clone());
         let answer = ask(client);
         let task = tokio::spawn(async move {
             let _asking = asking;
@@ -91,14 +111,16 @@ impl<T: Default + Send + Sync + 'static> Lazy<T> {
                 // The service has no published record of this artist.
                 Err(Error::Service {
                     status: 404, code, ..
-                }) if code == "not_found" => Default::default(),
+                }) if code == "not_found" || code == "not_cached" => Default::default(),
                 Err(error) => {
                     tracing::warn!(%error, "artist lookup failed");
                     return Err(unavailable());
                 }
             };
             let value = Arc::new(value);
-            self.keep(artist, value.clone());
+            if settled(&value) {
+                self.keep(artist, value.clone());
+            }
             Ok(value)
         });
         match tokio::time::timeout(PATIENCE, task).await {
@@ -110,7 +132,11 @@ impl<T: Default + Send + Sync + 'static> Lazy<T> {
 
 /// The metadata ID of a library artist the account can read, and whether its
 /// library allows lookups. No ID without a metadata match.
-async fn known(pool: &PgPool, user: Uuid, id: Uuid) -> Result<(Option<Uuid>, bool), ApiError> {
+pub(super) async fn known(
+    pool: &PgPool,
+    user: Uuid,
+    id: Uuid,
+) -> Result<(Option<Uuid>, bool), ApiError> {
     sqlx::query_as(
         "SELECT m.provider_entity_key,EXISTS(SELECT FROM libraries_config c
              WHERE c.library_id=l.id AND c.library_path_id IS NULL

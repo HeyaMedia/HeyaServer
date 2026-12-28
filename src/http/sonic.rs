@@ -39,6 +39,7 @@ pub(super) use discovery::described;
 pub(super) use dj::{GuestDj, dj_picks};
 use mixes::Mix;
 pub(super) use mixes::extend_music;
+pub(super) use same_song::title_key as song_key;
 use search::SimilarItem;
 pub(super) use search::sounds_like;
 
