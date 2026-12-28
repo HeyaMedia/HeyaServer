@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.30 (2026-12-28)
+
 ### Fixed
 
 - A Chromecast on a television that still wakes up now starts at the first press. The server tries again for up to 20 seconds, and more presses do not start it twice.
