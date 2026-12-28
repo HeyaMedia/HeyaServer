@@ -539,6 +539,16 @@ impl Client {
         )
         .await
     }
+    /// Those of up to 500 items that are songs a shop calls explicit.
+    pub async fn explicit(&self, ids: Vec<Uuid>) -> Result<Vec<Uuid>> {
+        get(
+            self,
+            self.http
+                .post(self.url("catalog/explicit"))
+                .json(&GenreIds { ids }),
+        )
+        .await
+    }
     /// Read these records by themselves. For single changes of records that
     /// the caller has already: the document of an artist can hold thousands.
     pub async fn changed(&self, request: &CatalogBulk) -> Result<CatalogBulkPage> {

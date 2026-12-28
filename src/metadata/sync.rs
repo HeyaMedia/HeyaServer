@@ -1,8 +1,8 @@
 //! Ordered, replayable metadata feeds and one local consumer per database.
 use super::{
-    Tx, acoustic, ahead, album_editions, artist_names, barcode, episodes, genres, hierarchy, items,
-    joint_artists, listed, music_credits, music_series, other_names, person_join, ratings,
-    second_try, snapshots, song_version, viewing_orders, wrong_artists,
+    Tx, acoustic, ahead, album_editions, artist_names, barcode, episodes, explicit, genres,
+    hierarchy, items, joint_artists, listed, music_credits, music_series, other_names, person_join,
+    ratings, second_try, snapshots, song_version, viewing_orders, wrong_artists,
 };
 use anyhow::{Result, ensure};
 use heya_metadata_client::{Client, Error, api::Cursor};
@@ -488,6 +488,10 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
         guarded("genres again", || async {
             after_start(120).await;
             genres::run(pool, &client).await
+        }),
+        guarded("explicit songs", || async {
+            after_start(140).await;
+            explicit::run(pool, &client).await
         }),
         guarded("series of albums", || async {
             after_start(60).await;

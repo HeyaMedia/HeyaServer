@@ -65,6 +65,16 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .layer(Extension(Inside::default()))
 }
 
+/// The token that a browser offers with a socket, before it is checked.
+pub(in crate::http) fn browser_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .find_map(|value| value.trim().strip_prefix(CREDENTIAL_PREFIX))
+}
+
 fn browser_credential(headers: &HeaderMap) -> Result<HeaderValue, ApiError> {
     let mut offered = headers
         .get_all(header::SEC_WEBSOCKET_PROTOCOL)

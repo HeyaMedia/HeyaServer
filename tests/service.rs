@@ -50,6 +50,8 @@ mod clean_up;
 mod device_code;
 #[path = "service/edition_queue.rs"]
 mod edition_queue;
+#[path = "service/explicit_songs.rs"]
+mod explicit_songs;
 #[path = "service/file_import.rs"]
 mod file_import;
 #[path = "service/folder_albums.rs"]

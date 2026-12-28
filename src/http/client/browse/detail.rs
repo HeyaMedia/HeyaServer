@@ -348,7 +348,7 @@ impl Page {
                     "SELECT b.id FROM entities b JOIN entities_details d ON d.entity_id=b.id AND d.key='genre'
                      WHERE b.available AND b.id<>$1 AND b.library_id=ANY($2) AND b.kind=$3{}
                        AND d.value IN (SELECT value FROM entities_details WHERE entity_id=$1 AND key='genre')
-                     GROUP BY b.id ORDER BY count(DISTINCT d.value) DESC,b.rating DESC NULLS LAST,b.id LIMIT 16",
+                     GROUP BY b.id,b.rating ORDER BY count(DISTINCT d.value) DESC,b.rating DESC NULLS LAST,b.id LIMIT 16",
                     f.copies.age_condition("b")
                 ))).bind(id).bind(libs).bind(root_kind).fetch_all(pool).await?;
             }

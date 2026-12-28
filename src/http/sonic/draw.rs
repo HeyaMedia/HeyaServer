@@ -63,10 +63,12 @@ pub(super) async fn titles(
     let mut percent = share(conn, "entities", wanted).await?;
     loop {
         let mut ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT e.id FROM entities e TABLESAMPLE SYSTEM ($3) REPEATABLE ($4)
+            // Only a table can be sampled, so the age is asked here.
+            "SELECT e.id FROM public.entities e TABLESAMPLE SYSTEM ($3) REPEATABLE ($4)
              JOIN library_access g ON g.library_id=e.library_id AND g.account_id=$1
              JOIN libraries l ON l.id=e.library_id AND l.kind='music' AND l.removed_at IS NULL
-             WHERE e.kind=$2 AND e.available",
+             WHERE e.kind=$2 AND e.available
+               AND coalesce(e.min_age,0)<=(SELECT age_ceiling($1))",
         )
         .bind(user)
         .bind(kind)

@@ -264,6 +264,17 @@ fn routes() -> Router<PgPool> {
         .layer(middleware::from_fn(log::write))
 }
 
+/// What the server stores of the token in a request, before it is checked.
+pub(super) fn asker(
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &axum::http::HeaderMap,
+) -> Option<Vec<u8>> {
+    session::token(method, &path.to_ascii_lowercase(), query, headers)
+        .map(|token| crate::account::App::Jellyfin.digest(&token))
+}
+
 /// Asked only of someone who is signed in, so that a stranger learns nothing.
 async fn unsupported(_: session::Caller) -> Refusal {
     Refusal::Unsupported

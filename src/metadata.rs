@@ -15,6 +15,7 @@ mod documents;
 mod edits;
 mod episodes;
 mod evidence;
+mod explicit;
 mod genres;
 mod hierarchy;
 mod items;

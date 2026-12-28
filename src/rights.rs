@@ -273,9 +273,9 @@ macro_rules! account_columns {
     };
 }
 
-/// The oldest audience whose films and shows an account may see. Music and
-/// books carry no rating, and the limit does not apply to them. Of podcasts it
-/// closes the explicit ones.
+/// The oldest audience whose films and shows an account may see. Books carry no
+/// rating, and the limit does not apply to them. Of podcasts it closes the
+/// explicit ones, and below 18 the explicit songs: see `http::below_18`.
 #[derive(
     Clone,
     Copy,
@@ -298,6 +298,11 @@ pub(crate) struct Age {
 }
 
 impl Age {
+    /// Whether explicit songs are left out.
+    pub(crate) fn below_18(&self) -> bool {
+        self.max_age.is_some_and(|age| age < 18)
+    }
+
     /// Whether a title that no library holds is left out. It has no rating, so
     /// it counts as unrated.
     pub(crate) fn hides_unheld(&self) -> bool {
@@ -501,6 +506,9 @@ pub(crate) async fn set_age(conn: &mut PgConnection, account: Uuid, new: Age) ->
         .bind(new.show_unrated)
         .execute(&mut *conn)
         .await?;
+    if new.below_18() {
+        crate::http::note_below_18();
+    }
     if new.stricter_than(&old) {
         sqlx::query("DELETE FROM playback_sessions WHERE account_id=$1")
             .bind(account)
@@ -762,6 +770,16 @@ pub(crate) async fn bearer(pool: &PgPool, digest: &[u8]) -> sqlx::Result<Option<
     .bind(digest)
     .fetch_optional(pool)
     .await?;
+    // The copy of the server for the other accounts. This never happens unless
+    // the limit was just set, or a request hides who asks.
+    if let Some(found) = &found
+        && found.rights.age.below_18() != crate::db::is_below_18(pool)
+    {
+        crate::http::note_below_18();
+        return Err(sqlx::Error::Protocol(
+            "the age limit of the account changed during the request".into(),
+        ));
+    }
     Ok(found.map(Bearer::here))
 }
 

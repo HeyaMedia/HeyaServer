@@ -2,6 +2,7 @@
 mod activity;
 mod catalog;
 mod live;
+pub(super) use live::browser_token;
 mod look;
 mod playbacks;
 mod told;

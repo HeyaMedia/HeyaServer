@@ -244,7 +244,12 @@ pub(super) fn names_app(headers: &HeaderMap) -> bool {
 }
 
 /// The token of a request. None without one, and when two differ.
-fn token(method: &Method, path: &str, query: Option<&str>, headers: &HeaderMap) -> Option<String> {
+pub(super) fn token(
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+) -> Option<String> {
     let (tokens, sent) = tokens(query, headers);
     let first = tokens.first()?;
     if tokens.iter().any(|token| token != first) || sent == 0 && !token_in_address(method, path) {
@@ -332,7 +337,10 @@ pub(super) async fn sign_in(
 
 /// The answer to a sign-in, with its new token.
 pub(super) async fn welcome(pool: &PgPool, token: String) -> Answer {
-    let caller = Caller::find(pool, &token).await?;
+    // Nobody knew at the start of this request whose it is, so it may be in the
+    // copy of the server for other ages. The answer names no title.
+    let digest = App::Jellyfin.digest(&token);
+    let caller = Caller::with_digest(pool, digest).await?;
     let server = server::id()?;
     Ok(Json(json!({
         "User": user(&caller)?,

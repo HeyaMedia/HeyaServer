@@ -60,7 +60,9 @@ Matching, review lists and commands to other players stay with administrators.
 
 ### Age limit
 
-An age limit hides films, series, seasons and episodes above an age from 0 to 21. Music and books have no rating.
+An age limit hides films, series, seasons and episodes above an age from 0 to 21. Books have no rating.
+
+Below 18, it also hides explicit songs, and albums that have no other songs: in lists, search, radios and mixes, and in Subsonic and Jellyfin apps. Heya knows an explicit song from Deezer and Apple, or from the word in its name. Songs that nobody calls explicit stay visible.
 A hidden title is absent from every list and count. A request for it gets the same answer as for a title that does not exist.
 
 - **Unrated titles** stay hidden unless you turn on `show_unrated`.

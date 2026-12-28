@@ -9,6 +9,8 @@ pub(crate) use client::shown_pictures;
 pub(crate) use client::{artwork_address, judge_covers, list_credits, rejudge_covers};
 pub(crate) use playback::{playing, runs};
 mod acme;
+mod below_18;
+pub(crate) use below_18::note as note_below_18;
 mod bulk;
 mod cast;
 pub(crate) use acme::follow as follow_domain;
@@ -205,6 +207,15 @@ pub async fn end_long_pauses(pool: PgPool, stop: tokio_util::sync::CancellationT
 
 /// The API, and the browser client at every other address when `web` is set.
 pub fn router(pool: PgPool, web: Option<Web>) -> Router {
+    below_18::fork(pool, |pool| whole(pool, web.clone()))
+}
+
+/// The API alone, for a part of the server that asks with a token of an account.
+fn inside(pool: PgPool) -> Router {
+    below_18::fork(pool, |pool| documented().0.with_state(pool))
+}
+
+fn whole(pool: PgPool, web: Option<Web>) -> Router {
     let (api, spec) = documented();
     let docs = scalar_api_reference::axum::router(
         "/docs",

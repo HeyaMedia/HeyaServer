@@ -30,7 +30,7 @@ pub(super) async fn ask(
     body: Option<Value>,
 ) -> Reply {
     static ROUTER: OnceLock<Router> = OnceLock::new();
-    let router = ROUTER.get_or_init(|| crate::http::documented().0.with_state(pool.clone()));
+    let router = ROUTER.get_or_init(|| crate::http::inside(pool.clone()));
     let none = |status| Reply {
         status,
         kind: String::new(),

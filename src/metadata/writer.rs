@@ -3,7 +3,7 @@ use super::{Tx, documents};
 use crate::keys::{Key, Scope};
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, NaiveDate};
-use heya_metadata_client::api::{Detail, Link, Rating, Record};
+use heya_metadata_client::api::{Detail, Explicit, Link, Rating, Record};
 use serde_json::Value;
 use sqlx::PgConnection;
 use std::collections::HashSet;
@@ -341,6 +341,8 @@ pub(super) async fn apply(
         }
         // Compared with the length of the song's file.
         Detail::Recording(song) => {
+            let marked = song.explicit == Some(Explicit::Explicit);
+            super::explicit::set(&mut **tx, &[id], &[id][..usize::from(marked)], "record").await?;
             values.extend(
                 song.duration_ms
                     .filter(|&ms| ms > 0)

@@ -333,7 +333,8 @@ impl Page {
                 sql.push(" AND ");
                 song_words(&mut sql, "b", words);
             }
-            sql.push(" GROUP BY b.id ORDER BY ");
+            // Every column that `song_sort` reads.
+            sql.push(" GROUP BY b.id,b.library_id,b.parent_id,b.sort_title,b.duration_ms,b.added_at ORDER BY ");
             if let Some((sort, key)) = f
                 .sort
                 .as_deref()

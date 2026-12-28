@@ -36,6 +36,40 @@ pub async fn connect_for_pages() -> Result<PgPool> {
     connect_up_to(limit("HEYA_DB_PAGE_CONNS", 24)?, 4, 400, Commit::OnDisk).await
 }
 
+/// Connections for accounts with an age limit below 18. Each has a view in the
+/// place of the table `entities`, without explicit songs and without albums that
+/// have no other ones. So no list, search, radio or count of such an account can
+/// name one, and no query has to ask. They open when somebody needs them.
+pub(crate) fn below_18(pages: &PgPool) -> PgPool {
+    let options = (*pages.connect_options())
+        .clone()
+        .application_name(BELOW_18);
+    PgPoolOptions::new()
+        .max_connections(8)
+        .idle_timeout(Duration::from_secs(10 * 60))
+        .max_lifetime(Duration::from_secs(6 * 60 * 60))
+        .acquire_timeout(Duration::from_secs(5))
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::raw_sql(
+                    "CREATE TEMP VIEW entities AS SELECT * FROM public.entities
+                     WHERE min_age IS NULL OR min_age<18 OR kind NOT IN ('track','album')",
+                )
+                .execute(conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_lazy_with(options)
+}
+
+const BELOW_18: &str = "heya-below-18";
+
+/// Whether this pool leaves explicit songs out.
+pub(crate) fn is_below_18(pool: &PgPool) -> bool {
+    pool.connect_options().get_application_name() == Some(BELOW_18)
+}
+
 /// When a commit answers.
 #[derive(Clone, Copy, PartialEq)]
 enum Commit {
