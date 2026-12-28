@@ -278,3 +278,62 @@ fn md5(text: &str) -> [u8; 16] {
     use md5::{Digest, Md5};
     Md5::digest(text.as_bytes()).into()
 }
+
+/// The round over all songs marks by the matched record and by the name, and
+/// takes away a mark that neither of them has any more.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn the_round_marks_songs_by_record_and_by_name() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let explicit = Uuid::from_u128(1);
+    // It calls the first record explicit when asked for it.
+    let app = axum::Router::new().route(
+        "/v1/catalog/explicit",
+        axum::routing::post(async move |axum::Json(asked): axum::Json<Value>| {
+            let known = asked["ids"].as_array().unwrap().contains(&json!(explicit));
+            axum::Json(if known { vec![explicit] } else { Vec::new() })
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut service = Service::new(url);
+    service.setting("HEYA_METADATA_URL", origin);
+    service.setting("HEYA_METADATA_TOKEN", "explicit-fixture");
+    service.cli(&["migrate"]).await;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_str().unwrap();
+    service
+        .cli(&["library", "add", "music", "music", root])
+        .await;
+    seed(&db).await;
+    // `filth two` has no record, and that of `filth three` is not certain.
+    sqlx::raw_sql(
+        "UPDATE entities SET title='clean [explicit]' WHERE title='cleansong';
+         INSERT INTO entity_metadata(entity_id,kind,match_state,provider_entity_key,refreshed_at)
+         SELECT md5(name)::uuid,'track',state,('00000000-0000-0000-0000-00000000000'||n)::uuid,now()
+         FROM (VALUES ('filth one','ready',1),('cleansong','ready',2),('filth three','needs_review',1))
+             v(name,state,n)
+         ON CONFLICT(entity_id) DO UPDATE SET match_state=excluded.match_state,
+             provider_entity_key=excluded.provider_entity_key,refreshed_at=now()",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let worker = service.start("worker").await;
+    super::support::eventually("the round is over", async || {
+        let place: Option<String> =
+            sqlx::query_scalar("SELECT value FROM config WHERE key='explicit_round'")
+                .fetch_optional(&db)
+                .await
+                .unwrap();
+        (place.as_deref() == Some("done")).then_some(())
+    })
+    .await;
+    worker.stop().await;
+    upstream.abort();
+    let marked = ["clean [explicit]", "filth one", "mixed"].map(|name| (name.to_owned(), 18));
+    assert_eq!(ages(&db).await, marked);
+}

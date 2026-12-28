@@ -69,11 +69,15 @@ async fn step(pool: &PgPool, client: &Client) -> Result<bool> {
         None => Uuid::nil(),
     };
     let songs: Vec<Song> = sqlx::query_as(
-        r"SELECT e.id,m.provider_entity_key AS record,
+        // The songs first: joined as a whole, each step read the records of all
+        // songs before them.
+        r"WITH e AS MATERIALIZED (SELECT id,title FROM entities
+              WHERE id>$1 AND kind='track' ORDER BY id LIMIT $2)
+          SELECT e.id,m.provider_entity_key AS record,
                  e.title ~* '[(\[][^)\]]*\mexplicit\M' AS named
-          FROM entities e LEFT JOIN entity_metadata m
+          FROM e LEFT JOIN entity_metadata m
             ON m.entity_id=e.id AND m.match_state='ready'
-          WHERE e.id>$1 AND e.kind='track' ORDER BY e.id LIMIT $2",
+          ORDER BY e.id",
     )
     .bind(after)
     .bind(BATCH)
