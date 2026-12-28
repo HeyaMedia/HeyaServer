@@ -14,11 +14,11 @@ mod upload;
 mod vector;
 
 pub(in crate::http) use extras::extra_pictures;
-pub(super) use pictures::release_cover;
 pub(in crate::http) use pictures::{
     PictureQuery, address_source, cover_address, credit_portraits, portrait, portrait_picture,
     poster_address, slot_address, still_address, still_text_address,
 };
+pub(super) use pictures::{further, release_cover};
 pub(crate) use pictures::{item_pictures, person_portrait};
 pub(crate) use upload::sweep_uploads;
 pub(in crate::http) use upload::{prune_uploads, save_upload};
@@ -120,6 +120,9 @@ enum Role {
     Still,
     Cover,
     Portrait,
+    Cutout,
+    Clearart,
+    Banner,
 }
 
 impl Role {
@@ -131,6 +134,9 @@ impl Role {
             Self::Still => "still",
             Self::Cover => "cover",
             Self::Portrait => "portrait",
+            Self::Cutout => "cutout",
+            Self::Clearart => "clearart",
+            Self::Banner => "banner",
         }
     }
 
@@ -146,7 +152,8 @@ impl Role {
             Self::Poster | Self::Cover => 480,
             Self::Portrait => 320,
             Self::Still | Self::Logo => 640,
-            Self::Backdrop => 1280,
+            Self::Cutout | Self::Clearart => 960,
+            Self::Backdrop | Self::Banner => 1280,
         }
     }
 }

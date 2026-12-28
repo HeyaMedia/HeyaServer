@@ -19,9 +19,18 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(super) mod extras;
+
 #[derive(Default, Serialize, JsonSchema)]
 pub(super) struct Display {
     overview: Option<String>,
+    /// The language of an artist's biography, such as `da`. Only on the page
+    /// of the artist, and absent when no source says it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overview_language: Option<String>,
+    /// Who to name, with a link, beside this text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overview_source: Option<extras::Credit>,
     original_title: Option<String>,
     /// What a song or album is known as to people who do not read the script of
     /// its title, in the language of the library or in Latin letters. A source
@@ -43,6 +52,9 @@ pub(super) struct Display {
     logo: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     artwork: BTreeMap<String, String>,
+    /// Who to name, with a link, beside a picture of `artwork`, by its role.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    artwork_sources: BTreeMap<String, extras::Credit>,
     pub(super) details: Value,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     files: Vec<Value>,
@@ -242,6 +254,10 @@ fn text(v: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(super) fn is_audiodb(host: &str) -> bool {
+    matches!(host, "r2.theaudiodb.com" | "www.theaudiodb.com")
+}
+
 pub(super) fn image_url(image: &Value, slot: &str) -> Option<String> {
     let path = image["path"].as_str()?;
     if image["source"] == "tmdb" {
@@ -300,6 +316,7 @@ pub(super) fn image_url(image: &Value, slot: &str) -> Option<String> {
             | "e-cdns-images.dzcdn.net"
             | "coverartarchive.org"
     ) && !host.ends_with(".mzstatic.com")
+        && !is_audiodb(host)
     {
         return None;
     }
@@ -326,7 +343,7 @@ pub(crate) fn choose(images: &Value, slot: &str) -> Option<String> {
             "poster" | "movieposter" | "tvposter" | "cover" | "profile" | "artistthumb"
             | "albumcover" | "entry_poster" | "front" => "poster",
             "backdrop" | "showbackground" | "moviebackground" | "artistbackground"
-            | "background" | "banner" => "backdrop",
+            | "background" | "banner" | "wide" => "backdrop",
             "hdmovielogo" | "movielogo" | "hdtvlogo" | "logo" | "clearlogo" | "hdmusiclogo"
             | "musiclogo" => "logo",
             "still" | "thumb" => "still",
@@ -358,7 +375,9 @@ pub(crate) fn choose(images: &Value, slot: &str) -> Option<String> {
         };
         let rank = (
             language_score,
-            category != "entry_poster" && category != "banner",
+            !matches!(category, "entry_poster" | "banner" | "wide"),
+            // It fills gaps, and replaces nothing.
+            image["source"] != "audiodb",
             image["source"] == "tmdb",
             image["likes"].as_u64().unwrap_or(0),
             image["width"].as_u64().unwrap_or(0),

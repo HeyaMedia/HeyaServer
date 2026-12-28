@@ -27,14 +27,14 @@ const ROLE: Role = Role::Backdrop;
 
 enum Backdrop {
     File(Source),
-    Provider(String),
+    Provider(String, Option<display::extras::Credit>),
 }
 
 impl Backdrop {
     fn identity(&self) -> String {
         match self {
             Self::File(source) => source.identity(),
-            Self::Provider(url) => url.clone(),
+            Self::Provider(url, _) => url.clone(),
         }
     }
 }
@@ -48,6 +48,8 @@ struct ItemPath {
 pub struct Backdrops {
     /// Preview paths, the preferred picture first. At most 24.
     pictures: Vec<String>,
+    /// Who to name beside each picture, in the same order. Null: nobody.
+    sources: Vec<Option<display::extras::Credit>>,
 }
 
 pub fn routes() -> ApiRouter<PgPool> {
@@ -90,9 +92,19 @@ async fn list(pool: &PgPool, item: &Item, id: Uuid) -> Result<Vec<Backdrop>, Api
                 )
         })
         .collect();
-    images.sort_by_key(|image| std::cmp::Reverse(image["likes"].as_u64().unwrap_or(0)));
+    images.sort_by_key(|image| {
+        let likes = image["likes"].as_u64().unwrap_or(0);
+        (
+            image["source"] == "audiodb",
+            image["category"] == "wide",
+            std::cmp::Reverse(likes),
+        )
+    });
     found.extend(images.into_iter().filter_map(|image| {
-        display::choose(&Value::Array(vec![image.clone()]), ROLE.name()).map(Backdrop::Provider)
+        display::choose(&Value::Array(vec![image.clone()]), ROLE.name()).map(|url| {
+            let credit = display::extras::credit(&url, &record);
+            Backdrop::Provider(url, credit)
+        })
     }));
     let mut seen = HashSet::new();
     found.retain(|backdrop| seen.insert(backdrop.identity()));
@@ -108,8 +120,8 @@ async fn backdrops(
     let item = Item::get(&pool, id, session.user)
         .await?
         .ok_or_else(hidden)?;
-    let pictures = list(&pool, &item, id)
-        .await?
+    let found = list(&pool, &item, id).await?;
+    let pictures = found
         .iter()
         .map(|backdrop| {
             let identity = backdrop.identity();
@@ -118,7 +130,14 @@ async fn backdrops(
             format!("{url}&pick={pick}")
         })
         .collect();
-    Ok(Json(Backdrops { pictures }))
+    let sources = found
+        .into_iter()
+        .map(|backdrop| match backdrop {
+            Backdrop::File(_) => None,
+            Backdrop::Provider(_, credit) => credit,
+        })
+        .collect();
+    Ok(Json(Backdrops { pictures, sources }))
 }
 
 /// One listed backdrop. Only its resized previews are kept.
@@ -145,7 +164,7 @@ pub(super) async fn read(
     let render = || async {
         let original = match &backdrop {
             Backdrop::File(source) => source.original(pool, ROLE, width).await?,
-            Backdrop::Provider(url) => provider::original(url, ROLE, width).await?,
+            Backdrop::Provider(url, _) => provider::original(url, ROLE, width).await?,
         };
         Some(Original {
             copy: false,

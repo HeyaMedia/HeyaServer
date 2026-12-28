@@ -1255,6 +1255,7 @@ async fn detail(
         .and_then(|edition| edition.get("record"))
         .unwrap_or(&Value::Null);
     display::apply(&mut item, record, &local_edits);
+    display::extras::add(&mut item, record);
     display::detail_credits(&pool, &mut item).await?;
     if let Some(Value::Object(links)) = links
         && let Some(details) = item.display.details.as_object_mut()

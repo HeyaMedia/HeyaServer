@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- The page of an **artist** can show more: `artwork` has a `cutout`, `clearart` and a `banner`, `details.moods` the moods of its music, and `overview_language` the language of the biography. `artwork_sources`, `overview_source` and `sources` of `/v1/items/{id}/backdrops` say whom to name beside them. They come from TheAudioDB once heya.media has them. A picture of it fills a gap and replaces none.
+
 ## 0.1.36 (2026-12-28)
 
 ### Added

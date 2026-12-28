@@ -90,6 +90,14 @@ fn of_item(item: Uuid, role: Role, source: &str) -> Option<String> {
     Some(format!("{url}&pick={pick}"))
 }
 
+/// The address of one of the pictures that only the page of an item shows.
+pub(in crate::http::client) fn further(item: Uuid, role: &str, source: &str) -> Option<String> {
+    let role = [Role::Cutout, Role::Clearart, Role::Banner]
+        .into_iter()
+        .find(|known| known.name() == role)?;
+    of_item(item, role, source)
+}
+
 /// Replace the provider addresses in an item's details with its own.
 pub(crate) fn item_pictures(item: Uuid, details: &mut Value) {
     let replace = |row: &mut Value, key: &str, role: Role| {

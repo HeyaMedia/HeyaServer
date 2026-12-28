@@ -4,6 +4,7 @@ use reqwest::{Client, Url, redirect::Policy};
 use tokio::time::{Instant, timeout_at};
 
 use super::{MAX_SOURCE_BYTES, Original, Role};
+use crate::http::client::display;
 
 // Reserve time in the HTTP request for sidecars and embedded artwork.
 const TIMEOUT: Duration = Duration::from_secs(4);
@@ -57,6 +58,7 @@ fn allowed(url: &Url) -> bool {
                     | "coverartarchive.org"
                     | "i.ytimg.com"
             ) || host.ends_with(".mzstatic.com")
+                || display::is_audiodb(host)
         })
 }
 
