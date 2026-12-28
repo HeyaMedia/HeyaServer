@@ -19,11 +19,11 @@ crossbeam-channel = "0.5"
 ebur128 = "0.1.11"
 # Shared with the client and HeyArr, see docs/develop.md. Push there first, then
 # move the revision of all five.
-heya-audio = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "708194c43b19e6dce6474be07efa78c9649fb717" }
-heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "708194c43b19e6dce6474be07efa78c9649fb717" }
-heya-keys = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "708194c43b19e6dce6474be07efa78c9649fb717" }
-heya-media = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "708194c43b19e6dce6474be07efa78c9649fb717" }
-heya-watch = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "708194c43b19e6dce6474be07efa78c9649fb717" }
+heya-audio = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "3d71d08b3805dfbd6c8ca4ef3cc7f1427ef8b1f2" }
+heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "3d71d08b3805dfbd6c8ca4ef3cc7f1427ef8b1f2" }
+heya-keys = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "3d71d08b3805dfbd6c8ca4ef3cc7f1427ef8b1f2" }
+heya-media = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "3d71d08b3805dfbd6c8ca4ef3cc7f1427ef8b1f2" }
+heya-watch = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "3d71d08b3805dfbd6c8ca4ef3cc7f1427ef8b1f2" }
 flate2 = "1"
 hex = "0.4"
 hmac = "0.13"
@@ -107,6 +107,6 @@ ort = { version = "=2.0.0-rc.15", features = ["webgpu"] }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(heya_ort, values("cuda", "openvino"))'] }
 
 [dev-dependencies]
-heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "708194c43b19e6dce6474be07efa78c9649fb717", features = ["testing"] }
+heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "3d71d08b3805dfbd6c8ca4ef3cc7f1427ef8b1f2", features = ["testing"] }
 tokio = { version = "1", features = ["test-util"] }
 rcgen = { version = "0.14", features = ["x509-parser"] }
