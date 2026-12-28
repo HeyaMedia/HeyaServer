@@ -39,6 +39,37 @@ A new server also asks TheIntroDB and AniSkip for the times of intros and credit
 
 ![The page Libraries in the administration, with four libraries, their sizes and their last scans](images/admin.webp)
 
+## Start without a browser
+
+An empty server can take its first administrator and its libraries from `.env`:
+
+```sh
+HEYA_ADMIN_NAME=anna
+HEYA_ADMIN_PASSWORD=<password>
+HEYA_LIBRARIES=Films=movies:/media/Films;Series=tv:/media/Series;Music=music:/media/Music
+```
+
+- Set these before the first start. The server then has no one-time code, scans the libraries at once, and watches their folders for new files.
+- `HEYA_LIBRARIES` has `NAME=KIND:FOLDER` for each library, with `;` between them. The kinds are `movies`, `tv`, `anime`, `music`, `books` and `audiobooks`. The same name twice gives one library two folders.
+- Heya makes all of it or nothing. If a folder is missing, the log names it and the server does not start.
+- A server with an account or a library ignores all three. A new password in `.env` changes nothing.
+
+After the first sign-in, remove the password from `.env`.
+
+To keep the password out of the environment, put it in a file and set `HEYA_ADMIN_PASSWORD_FILE` to its path in the container. User `10001` must be able to read it. `HEYA_DATABASE_URL_FILE` and `HEYA_METADATA_TOKEN_FILE` work in the same way. Add this file as `compose.override.yaml`:
+
+```yaml
+services:
+  heya:
+    environment:
+      HEYA_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
+    secrets:
+      - admin_password
+secrets:
+  admin_password:
+    file: ./admin_password.txt
+```
+
 ## Choose an image
 
 Set `HEYA_VERSION` in `.env`.
@@ -86,7 +117,14 @@ Two features need write access: [saving pictures and NFO files](library.md#save-
 
 ## Recovery
 
-- If the server does not start, run `docker compose logs migrate heya`.
+- If the server does not start, run `docker compose logs migrate heya`. The last line says what is missing:
+
+  | The log says | Do this |
+  | --- | --- |
+  | PostgreSQL does not answer | Run `docker compose ps`. If `db` is not healthy, run `docker compose logs db`. |
+  | PostgreSQL refuses the user | Set `POSTGRES_PASSWORD` to the password of the first start. The database keeps that one. |
+  | The data folder cannot be written | Give user `10001` the folder that you use for `/var/lib/heya`. |
+  | The folder of a library cannot be read | Check `MEDIA` and `HEYA_LIBRARIES`. User `10001` must be able to read and enter the folder. |
 - If you missed the code, run `docker compose logs heya` again. Each start prints a new one while no account exists.
 - To create the administrator in the terminal instead, run `docker compose exec heya heya setup`.
 - If Heya cannot read a folder, run `docker compose exec heya ls /media`.

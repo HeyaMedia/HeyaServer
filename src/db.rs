@@ -1,6 +1,11 @@
-use std::{collections::HashMap, env, sync::LazyLock, time::Duration};
+use std::{
+    collections::HashMap,
+    env,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use riverqueue::migrate::PostgresMigrator;
 use sqlx::{
     ConnectOptions, Connection, PgConnection, PgPool, Transaction,
@@ -93,9 +98,54 @@ fn limit(variable: &str, default: u32) -> Result<u32> {
         .with_context(|| format!("{variable} must be a number from {least} to 200"))
 }
 
+/// Waits for a database that is still starting, as when all containers start
+/// together, and says in words what is wrong with it. The pool would only say
+/// that its time is over.
+async fn reach(options: &PgConnectOptions) -> Result<()> {
+    const PATIENCE: Duration = Duration::from_secs(30);
+    let place = format!("{}:{}", options.get_host(), options.get_port());
+    let began = Instant::now();
+    let mut told = false;
+    loop {
+        let error = match PgConnection::connect_with(options).await {
+            Ok(open) => return Ok(open.close().await?),
+            Err(error) => error,
+        };
+        let code = error.as_database_error().and_then(|e| e.code());
+        let user = options.get_username();
+        let database = options.get_database().unwrap_or(user);
+        match code.as_deref() {
+            // It is starting, or it stops.
+            Some("57P03" | "57P01") => {}
+            Some("28P01" | "28000") => bail!(
+                "PostgreSQL at {place} refuses the user {user}. Is the password right? One that is changed in .env later does not change the password in the database."
+            ),
+            Some("3D000") => {
+                bail!("PostgreSQL at {place} has no database {database}. Create it first.")
+            }
+            Some("53300") => bail!("PostgreSQL at {place} has no connection left."),
+            _ if matches!(error, sqlx::Error::Io(_)) => {}
+            _ => return Err(error).with_context(|| format!("connect to PostgreSQL at {place}")),
+        }
+        if began.elapsed() > PATIENCE {
+            bail!(
+                "PostgreSQL at {place} does not answer: {error}. Is it running, and is HEYA_DATABASE_URL right?"
+            );
+        }
+        if !told {
+            tracing::warn!(
+                "PostgreSQL at {place} does not answer yet. Heya waits for up to 30 seconds."
+            );
+            told = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 async fn connect_up_to(most: u32, open: u32, statements: usize, commit: Commit) -> Result<PgPool> {
-    let url = env::var("HEYA_DATABASE_URL")
-        .context("set HEYA_DATABASE_URL to a dedicated PostgreSQL database")?;
+    let url = crate::first_start::secret("HEYA_DATABASE_URL")?.context(
+        "Set HEYA_DATABASE_URL to the address of a PostgreSQL database of Heya's own, such as postgres://heya:PASSWORD@db:5432/heya.",
+    )?;
     // JIT compiles a statement on every run. Planner overestimates trigger it on
     // short statements, where compiling takes far longer than running.
     let options = url
@@ -116,6 +166,7 @@ async fn connect_up_to(most: u32, open: u32, statements: usize, commit: Commit) 
         Commit::OnDisk => options,
         Commit::Soon => options.options([("synchronous_commit", "off")]),
     };
+    reach(&options).await?;
     PgPoolOptions::new()
         .max_connections(most)
         // A new connection has planned nothing, and the first pages on it are
@@ -283,7 +334,7 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
             .iter()
             .find(|m| m.version > last && !before.contains_key(&m.version));
         if let Some(open) = open {
-            anyhow::bail!(
+            bail!(
                 "migration {:04} is not committed: commit it and start again",
                 open.version
             );

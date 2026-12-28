@@ -69,8 +69,15 @@ pub(super) fn state() -> State {
 
 /// The name that clients see.
 pub(super) fn name() -> String {
-    let host = sysinfo::System::host_name().unwrap_or_default();
-    let host = host.split('.').next().unwrap_or_default();
+    let given = std::env::var("HEYA_SERVER_NAME").unwrap_or_default();
+    let host = match given.trim() {
+        "" => sysinfo::System::host_name().unwrap_or_default(),
+        given => given.to_owned(),
+    };
+    let host = match given.trim() {
+        "" => host.split('.').next().unwrap_or_default(),
+        _ => &host,
+    };
     // One DNS label holds 63 bytes.
     let mut name: String = host.chars().filter(|c| !c.is_control()).collect();
     while name.len() > 58 {

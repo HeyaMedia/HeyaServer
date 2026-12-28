@@ -6,6 +6,7 @@ mod cli;
 mod db;
 mod diagnostics;
 mod faces;
+mod first_start;
 mod http;
 mod jobs;
 mod journal;
@@ -181,6 +182,7 @@ async fn run(
         db::share(pool).await?;
     }
     db::name_newer(pool).await?;
+    first_start::check_data_folder()?;
     let stop = CancellationToken::new();
     let mut tasks = JoinSet::<Result<()>>::new();
     runtime::watch(stop.clone());
@@ -192,6 +194,7 @@ async fn run(
         let socket = tokio::net::TcpListener::bind(listen)
             .await
             .context("bind HTTP listener")?;
+        first_start::prepare(pool).await?;
         http::announce_setup(pool).await?;
         // A process without a worker still needs the stored engine settings.
         jobs::settings::follow(pool);

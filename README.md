@@ -74,6 +74,8 @@ You need a computer with [Docker](https://docs.docker.com/engine/install/) and a
 
 4. Open `http://localhost:3070`, enter the code and add your first library.
 
+You can also name the administrator and the libraries in `.env`, and [start without a browser](docs/install.md#start-without-a-browser).
+
 Titles, texts and pictures come from [heya.media](https://heya.media). It is open to everybody and needs no account.
 
 The [install guide](docs/install.md) explains graphics cards, updates and access from outside.

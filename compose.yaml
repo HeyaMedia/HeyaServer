@@ -2,8 +2,9 @@
 #
 #   1. Copy .env.example to .env, and set POSTGRES_PASSWORD and MEDIA.
 #   2. docker compose up -d
-#   3. docker compose logs heya     shows the setup code for the first sign-in
-#   4. Open http://localhost:3070
+#   3. Open http://localhost:3070
+#   4. docker compose logs heya     shows the code for the first sign-in, unless
+#                                   .env names the first administrator
 #
 # The guide is docs/install.md. compose.dev.yaml is for work on Heya itself.
 name: heya
@@ -17,6 +18,13 @@ x-heya: &heya
     # "off" to use only the names, pictures and NFO files beside your media.
     HEYA_METADATA_URL: ${HEYA_METADATA_URL:-https://heya.media}
     HEYA_METADATA_TOKEN:
+    # The name that apps and other servers show.
+    HEYA_SERVER_NAME: ${HEYA_SERVER_NAME:-Heya}
+    # The first administrator and the first libraries, for a start without a
+    # person. An empty server takes them once. Later they do nothing.
+    HEYA_ADMIN_NAME:
+    HEYA_ADMIN_PASSWORD:
+    HEYA_LIBRARIES:
     # One container serves, works through the queue and runs the schedule.
     HEYA_WORKER: "true"
     HEYA_CRON: "true"

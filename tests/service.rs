@@ -56,6 +56,8 @@ mod edition_queue;
 mod explicit_songs;
 #[path = "service/file_import.rs"]
 mod file_import;
+#[path = "service/first_start.rs"]
+mod first_start;
 #[path = "service/folder_albums.rs"]
 mod folder_albums;
 #[path = "service/genre_rule.rs"]

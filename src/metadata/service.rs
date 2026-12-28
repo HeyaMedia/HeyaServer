@@ -34,7 +34,7 @@ fn chosen(address: Option<String>, token: bool, debug: bool) -> Option<String> {
 /// The token that an operator gave out, or else a random identity that belongs
 /// to the key of this server. It stays the same, and says nothing about it.
 fn token() -> Result<String> {
-    if let Some(token) = setting("HEYA_METADATA_TOKEN") {
+    if let Some(token) = crate::first_start::secret("HEYA_METADATA_TOKEN")? {
         return Ok(token);
     }
     let own = crate::smb::secret::mac("heya.metadata.identity", &[])?;

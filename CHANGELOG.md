@@ -7,6 +7,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- A container can **start without a person**: an empty server takes its first administrator, its name and its libraries from the environment, passwords also from files. [Start without a browser](docs/install.md#start-without-a-browser)
+- When a start fails, the log says what is missing: the database, its password, the data folder, or a media folder that cannot be read. Heya waits up to 30 seconds for a database that is still starting.
 - `GET /v1/items/{id}/share` gives the public address of a song, an album or an artist at heya.media. It is null for one without a match. The address says nothing about this server or its accounts.
 
 ## 0.1.34 (2026-12-28)
