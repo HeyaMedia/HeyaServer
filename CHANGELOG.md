@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.38 (2026-12-28)
+
 ### Added
 
 - **Edit > Artwork** of an artist knows `cutout`, `clearart`, `banner` and `wide`: choose, upload, or back to automatic. Several backdrops can be chosen in an order with `pictures`, and `chosen` lists them.
