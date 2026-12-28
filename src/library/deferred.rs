@@ -17,7 +17,7 @@ use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction, postgres::Pg
 use uuid::Uuid;
 
 use super::{
-    Kind, Library, catalog,
+    Kind, Library,
     inventory::{self, facts},
     parse, probe,
     progress::{self, Phase, Progress, Task},
