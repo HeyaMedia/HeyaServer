@@ -1,11 +1,13 @@
 //! Serializable contracts for the HTTP service and its clients.
 //! The optional server feature only adds database row decoding.
 mod books;
+mod family;
 mod locales;
 mod lookup;
 mod orders;
 mod script;
 pub use books::*;
+pub use family::*;
 pub use locales::{LOCALES, locale};
 pub mod model;
 pub mod versions;

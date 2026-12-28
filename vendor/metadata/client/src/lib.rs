@@ -8,7 +8,7 @@ mod pace;
 use gather::Desk;
 pub use gather::keep_documents_in;
 use pace::Pacer;
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 pub use uuid::Uuid;
 
 /// Several callers can wait for one answer, so an error can be cloned.
@@ -581,6 +581,19 @@ impl Client {
         get(
             self,
             self.http.post(self.url("catalog/credits")).json(request),
+        )
+        .await
+    }
+    /// The versions, remixes and samples of up to 8 recordings.
+    pub async fn song_families(
+        &self,
+        request: &FamilyRequest,
+    ) -> Result<BTreeMap<Uuid, SongFamily>> {
+        get(
+            self,
+            self.http
+                .post(self.url("catalog/song-families"))
+                .json(request),
         )
         .await
     }

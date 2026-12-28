@@ -29,7 +29,7 @@ An entity points to its parent with `parent_id`: an episode to its season, and a
 | Feature | Tables |
 | --- | --- |
 | Music analysis | `sonic_analysis`, `unmeasured_songs`, `song_edges`, `song_beats`, `file_tempo`, `music_mix_lists`, `music_mix_songs`, `music_blends`, `smart_rounds` |
-| Musicians and editions | `music_contributors`, `music_works`, `album_editions`, `music_credit_names`, `music_collections`, `artist_releases` |
+| Musicians and editions | `music_contributors`, `music_works`, `music_places`, `music_labels`, `music_covers`, `album_editions`, `music_credit_names`, `music_collections`, `artist_releases` |
 | Lyrics and subtitles | `song_lyrics`, `lyrics_translations`, `subtitle_downloads` |
 | People on screen | `on_screen_files`, `on_screen_times`, `on_screen_groups`, `on_screen_faces`, `known_faces`, `named_faces` |
 | Prepared media | `video_made`, `trickplay_sets`, `saved_files`, `playback_plans` |

@@ -103,6 +103,8 @@ mod metadata_tree;
 mod missing_films;
 #[path = "service/music_collections.rs"]
 mod music_collections;
+#[path = "service/music_facts.rs"]
+mod music_facts;
 #[path = "service/music_people.rs"]
 mod music_people;
 #[path = "service/music_releases.rs"]

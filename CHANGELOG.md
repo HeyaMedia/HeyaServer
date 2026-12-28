@@ -13,6 +13,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - **AirPlay speakers with a screen** show the title, artist, album, cover and place of the song that is heard. It has been tried with stand-ins only.
 
+- Music facts show credits, studios, labels, band members and related recordings. Open the songs and albums in your library from those facts.
+
 ### Changed
 
 - **Finding the beats** of songs takes as many songs at once as the music analysis (`sonic_tracks`), and no longer two. The graphics chip then works all the time. While somebody plays something, it still gives way.

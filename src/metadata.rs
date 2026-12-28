@@ -24,6 +24,7 @@ mod kept;
 mod keywords;
 mod listed;
 mod music_credits;
+mod music_facts;
 mod music_series;
 pub(crate) mod other_names;
 mod performers;

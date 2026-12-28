@@ -431,7 +431,7 @@ fn missing() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not_found")
 }
 
-fn role(name: &str) -> Result<MusicRole, ApiError> {
+pub(super) fn role(name: &str) -> Result<MusicRole, ApiError> {
     ROLES
         .into_iter()
         .find(|role| serde_json::to_value(role).is_ok_and(|value| value == name))
