@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -13,6 +16,8 @@ use serde_json::{Value, json};
 use super::support::{Api, Postgres, Service};
 
 const KEY: &str = "a-key-for-programs";
+static STATE: Mutex<&str> = Mutex::new("asked");
+static ACCOUNT: Mutex<String> = Mutex::new(String::new());
 type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
 /// HeyArr with one request, and what it was asked.
@@ -31,10 +36,14 @@ async fn heyarr(
         .lock()
         .unwrap()
         .push((format!("{method} {uri}"), body.clone()));
-    let wish = json!({"id": 5, "account": "00000000-0000-0000-0000-000000000001", "name": "young",
-        "free": false, "kind": "movie", "key": "boat", "tmdb_id": 22, "release_group": null,
+    let account = match ACCOUNT.lock().unwrap().as_str() {
+        "" => "00000000-0000-0000-0000-000000000001".to_owned(),
+        id => id.to_owned(),
+    };
+    let wish = json!({"id": 5, "account": account, "name": "young",
+        "free": false, "kind": "movie", "key": "00000000-0000-0000-0000-000000000009", "tmdb_id": 22, "release_group": null,
         "title": "Night Ferry", "artist": null, "released": "2021-03-01", "poster": null,
-        "seasons": [], "state": "asked", "note": "No library takes this yet.",
+        "seasons": [], "state": *STATE.lock().unwrap(), "note": "No library takes this yet.",
         "asked_at": "2026-12-28T06:00:00Z"});
     if uri.path() == "/api/wishes/search" {
         let card = |kind: &str, key: &str| {
@@ -72,7 +81,11 @@ async fn accounts_request_what_the_libraries_lack() {
 
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
-    let service = Service::new(url);
+    let mut service = Service::new(url);
+    // Both processes open the same key.
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.setting("HEYA_REQUESTS_LOOK_MS", "200");
     service.cli(&["migrate"]).await;
     let owner_login = service.create_account("owner", true).await;
     let young_login = service.create_account("young", false).await;
@@ -122,6 +135,7 @@ async fn accounts_request_what_the_libraries_lack() {
         (&Value::Null, &Value::Null)
     );
     let me = young.get("/v1/sessions/current").await["id"].clone();
+    assert_eq!(made["record"], "00000000-0000-0000-0000-000000000009");
     let sent = calls.lock().unwrap()[0].clone();
     assert_eq!(sent.0, "POST /api/wishes");
     assert_eq!(
@@ -182,6 +196,57 @@ async fn accounts_request_what_the_libraries_lack() {
         .await
         .unwrap();
     young.request(Method::POST, own, Some(&film(22)), 403).await;
+
+    // Once the title is there, its libraries are scanned and the person is told.
+    for (name, kind) in [("Films", "movies"), ("Songs", "music")] {
+        sqlx::query("INSERT INTO libraries (name,kind) VALUES ($1,$2)")
+            .bind(name)
+            .bind(kind)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    *ACCOUNT.lock().unwrap() = me.to_owned();
+    calls.lock().unwrap().clear();
+    let _follower = service.start("cron").await;
+    let looked = || {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.0 == "GET /api/wishes")
+    };
+    for _ in 0..100 {
+        if looked() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(looked());
+    let scans = "SELECT l.name FROM river_job j JOIN libraries l ON l.id::text=j.args->>'id'
+         WHERE j.kind='library_scan'";
+    let scanned =
+        async || -> Vec<String> { sqlx::query_scalar(scans).fetch_all(&db).await.unwrap() };
+    let told = async || -> i64 {
+        let mark = "SELECT coalesce(max(revision),0)::bigint FROM change_marks
+             WHERE account_id=$1::text::uuid";
+        sqlx::query_scalar(mark)
+            .bind(me)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let before = told().await;
+    assert!(scanned().await.is_empty());
+    *STATE.lock().unwrap() = "in_library";
+    for _ in 0..100 {
+        if !scanned().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(scanned().await, ["Films"]);
+    assert_eq!(told().await, before + 1);
     owner.request(Method::DELETE, admin, None, 204).await;
     assert_eq!(owner.get(own).await["state"], "not_connected");
 }

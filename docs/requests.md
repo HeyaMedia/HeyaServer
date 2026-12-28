@@ -22,6 +22,8 @@ Heya calls HeyArr. HeyArr never calls Heya. HeyArr learns the number and the nam
 | `loading` | A download is on its way |
 | `in_library` | All that was requested is there |
 
+Every two minutes Heya asks HeyArr what changed. When a title has arrived, Heya scans the libraries of its kind, so **Play** appears without waiting for the next scheduled scan.
+
 In HeyArr, an account can be set to go without a yes.
 
 ## API

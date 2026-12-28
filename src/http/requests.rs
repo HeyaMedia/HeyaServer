@@ -1,7 +1,10 @@
 //! What accounts ask for that the libraries lack. HeyArr keeps the requests and
 //! answers them. This server asks it, never the other way round, and works
 //! without it.
-use std::time::Duration;
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::Duration,
+};
 
 use aide::axum::{
     ApiRouter,
@@ -19,6 +22,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
@@ -260,10 +264,79 @@ impl Desk {
     }
 }
 
+/// How often HeyArr is asked what changed. It never calls this server.
+const LOOK: Duration = Duration::from_secs(120);
+
+/// Tell the clients when a request goes on, and scan when a title is there, so
+/// that nobody waits for the next scheduled scan.
+pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> anyhow::Result<()> {
+    let look = std::env::var("HEYA_REQUESTS_LOOK_MS").ok();
+    let look = look
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis);
+    let mut known: Option<HashMap<i64, Step>> = None;
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return Ok(()),
+            () = tokio::time::sleep(look.unwrap_or(LOOK)) => {}
+        }
+        let Some(desk) = Desk::read(&pool).await? else {
+            known = None;
+            continue;
+        };
+        // Without an answer the next look compares with what was known before.
+        let Ok(wishes) = desk.wishes(None).await else {
+            continue;
+        };
+        if let Some(known) = &known {
+            changed(&pool, known, &wishes).await?;
+        }
+        known = Some(wishes.iter().map(|wish| (wish.id, wish.state)).collect());
+    }
+}
+
+async fn changed(pool: &PgPool, known: &HashMap<i64, Step>, wishes: &[Wish]) -> anyhow::Result<()> {
+    let new = |wish: &&Wish| known.get(&wish.id).is_some_and(|old| *old != wish.state);
+    let new: Vec<&Wish> = wishes.iter().filter(new).collect();
+    let accounts: BTreeSet<Uuid> = new.iter().map(|wish| wish.account).collect();
+    let arrived = new.iter().filter(|wish| wish.state == Step::InLibrary);
+    let kinds: BTreeSet<&str> = arrived
+        .flat_map(|wish| match wish.kind {
+            Kind::Movie => &["movies"][..],
+            Kind::Series => &["tv", "anime"],
+            Kind::Album => &["music"],
+        })
+        .copied()
+        .collect();
+    let mut tx = pool.begin().await?;
+    for account in accounts {
+        // An account can be gone while its requests are still in HeyArr.
+        let there: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM accounts WHERE id=$1)")
+            .bind(account)
+            .fetch_one(&mut *tx)
+            .await?;
+        if there {
+            super::note_change(&mut tx, Some(account), "/v1/requests").await?;
+        }
+    }
+    let libraries: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM libraries WHERE removed_at IS NULL AND kind::text=ANY($1) ORDER BY id",
+    )
+    .bind(kinds.into_iter().collect::<Vec<_>>())
+    .fetch_all(&mut *tx)
+    .await?;
+    for library in libraries {
+        crate::library::request(pool, &mut tx, library, false, false).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 /// A request as HeyArr tells it.
 #[derive(Deserialize)]
 struct Wish {
     id: i64,
+    account: Uuid,
     name: String,
     kind: Kind,
     /// Its record at heya.media, or a number.
@@ -329,6 +402,8 @@ struct Asked {
     /// 0 when the title was there already. Then no request was made.
     id: i64,
     kind: Kind,
+    /// Its record at heya.media, as the search names it.
+    record: Option<Uuid>,
     tmdb_id: Option<i64>,
     /// Of an album, at MusicBrainz.
     release_group: Option<Uuid>,
@@ -349,6 +424,11 @@ struct Asked {
     account: Option<String>,
     /// The title in the libraries of this account.
     item_id: Option<Uuid>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct Id {
+    id: i64,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -437,6 +517,7 @@ async fn shown(
         .map(|(wish, item_id)| Asked {
             image: wish.poster.as_deref().and_then(image),
             id: wish.id,
+            record: wish.key.parse().ok().or(wish.release_group),
             tmdb_id: wish.tmdb_id,
             release_group: wish.release_group,
             title: wish.title,
@@ -529,7 +610,7 @@ async fn ask(
 async fn withdraw(
     session: Session,
     State(pool): State<PgPool>,
-    Path(id): Path<i64>,
+    Path(Id { id }): Path<Id>,
 ) -> Result<StatusCode, ApiError> {
     let desk = desk(&pool).await?;
     let account = (!session.admin).then_some(session.user);

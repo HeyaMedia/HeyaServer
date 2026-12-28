@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- When a requested title has arrived in HeyArr, Heya scans for it by itself within about two minutes, and the request shows it: see [Requests](docs/requests.md).
+
 ## 0.1.32 (2026-12-28)
 
 ### Added

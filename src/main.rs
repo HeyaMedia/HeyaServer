@@ -337,6 +337,13 @@ async fn run(
         });
         let (own, end) = (pool.clone(), stop.clone());
         tasks.spawn(async move {
+            runtime::guarded("requests", || {
+                http::follow_requests(own.clone(), end.clone())
+            })
+            .await
+        });
+        let (own, end) = (pool.clone(), stop.clone());
+        tasks.spawn(async move {
             runtime::guarded("radio stations", || {
                 http::keep_stations(own.clone(), end.clone())
             })
