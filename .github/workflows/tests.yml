@@ -18,7 +18,8 @@ permissions:
 concurrency:
   # A trial with another PostgreSQL does not end the run of a push.
   group: tests-${{ github.ref }}-${{ inputs.postgres }}
-  cancel-in-progress: true
+  # A running test ends in peace. Of the pushes that wait, only the newest is tested.
+  cancel-in-progress: false
 
 env:
   HEYA_TEST_POSTGRES: ${{ inputs.postgres || 'postgres:19-alpine' }}
