@@ -7,6 +7,7 @@ use super::{Item, JsonSchema, image_url, text};
 
 /// Who gave a picture. Its terms ask for the name and a link.
 #[derive(Serialize, JsonSchema, Clone, Debug, PartialEq)]
+#[schemars(rename = "PictureSource")]
 pub(in crate::http::client) struct Credit {
     name: String,
     url: String,
