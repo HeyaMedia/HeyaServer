@@ -1,7 +1,31 @@
 # Standalone checkout. The parent workspace keeps its own watcher and database.
-.PHONY: backend cli setup ready db image fmt hooks acceptance database-test
-backend:
+.PHONY: help backend backend-once backend-check check cleanup cli setup ready db image fmt hooks acceptance database-test
+
+help:
+	@echo "make backend        Run Heya server, worker and scheduler"
+	@echo "make backend-once   Run Heya once without a watcher"
+	@echo "make backend-check  Check formatting, Clippy and unit tests"
+	@echo "make cleanup        Prune stale build caches (from the Heya workspace)"
+	@echo "make cli ARGS=...   Run one heya command"
+	@echo "make setup          Create the first administrator"
+	@echo "make db             Start local PostgreSQL in Docker"
+	@echo "make fmt            Format the Rust code"
+
+backend backend-once:
 	@cargo run --locked -p heya -- serve --worker --cron
+
+backend-check check:
+	@cargo fmt --all --check
+	@cargo clippy --locked -p heya --bin heya --test service -- -D warnings
+	@cargo test --locked -p heya --bin heya
+
+cleanup:
+	@if [ -f ../dev/cleanup.rs ]; then \
+		$(MAKE) --no-print-directory -C .. cleanup DRY_RUN="$(DRY_RUN)" ARGS="$(or $(ARGS),backend)"; \
+	else \
+		echo "Workspace cleanup is only available inside the Heya workspace." >&2; \
+	fi
+
 cli:
 	@cargo run --locked -p heya -- $(ARGS)
 setup:
