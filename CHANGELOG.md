@@ -5,21 +5,14 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.39 (2026-12-28)
+
 ### Added
 
 - **Music on speakers with AirPlay 2**, without an Apple device: queue, mixing, volume and history work as on a Chromecast. It has been tried with software speakers only. It needs `heya clock` in the home network and `HEYA_CLOCK`; without them nothing changes. See [AirPlay speakers](docs/operations.md#airplay-speakers).
 - `GET /v1/music/artists/{id}/concerts` gives an artist's **coming concerts**, and **what was played** at past ones with your own songs of these titles. It is empty until heya.media may ask Ticketmaster and setlist.fm.
 - `GET /v1/music/artists/{id}/biography` gives the **biography in the reader's language**, when there is one. What you wrote yourself or have in your files always stays.
 - `GET /v1/music/artists/{id}/news` gives the titles of **music news** about an artist, with the paper and the link.
-
-### Fixed
-
-- A biography from **Wikipedia** names it, with its license.
-
-## 0.1.38 (2026-12-28)
-
-### Added
-
 - **Edit > Artwork** of an artist knows `cutout`, `clearart`, `banner` and `wide`: choose, upload, or back to automatic. Several backdrops can be chosen in an order with `pictures`, and `chosen` lists them.
 - `GET /v1/admin/libraries/{id}/unmeasured-songs` lists songs whose **file is damaged**, with the reason and how much of the song can be read, so that they can be replaced. [Songs that cannot be measured](docs/sonic.md#songs-that-cannot-be-measured)
 - **Fladder** and other Jellyfin apps that ask for pictures without saying who they are now get them, when a Jellyfin app is signed in at the same network address. All accounts that use one there must be allowed to see the title. [Jellyfin apps](docs/jellyfin-apps.md#pictures)
@@ -34,6 +27,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Fixed
 
+- A biography from **Wikipedia** names it, with its license.
 - The sound of **converted films and episodes** no longer drops for a moment every four seconds, in all apps and browsers. Recordings in `.ts` files no longer lose pictures at these places when they are converted.
 - **Edit > Artwork** now lists the pictures in the item's own folder too, such as `fanart.jpg` and `backdrop1.jpg` of an artist, and one of them can be chosen. Until now it said that there was no picture, although the page showed them.
 - A backdrop that somebody chose comes first among those that change softly.
