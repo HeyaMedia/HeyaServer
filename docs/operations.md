@@ -225,6 +225,8 @@ heya clock
 | `HEYA_CLOCK_LISTEN` | `0.0.0.0:3073` | Where the server asks for the time (UDP) |
 | `HEYA_CLOCK_ADDRESS` | The address that the server uses | The address at which speakers see this computer |
 
+A speaker with a screen shows the title, artist, album, cover and place of the song that is heard, when it says that it can.
+
 The server connects to the speaker at the port that it announces, usually TCP 7000, and sends sound to UDP ports that the speaker names.
 A speaker can ask for a lost packet again, but the question does not reach a server behind address translation.
 

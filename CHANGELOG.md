@@ -11,6 +11,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - `GET /v1/items/{id}/facts` gives what links an item to others: the **soundtracks** of a film or a series and the films of an album, from MusicBrainz, and its **prizes**, the **book** or game behind it and its **places**, from Wikidata. `GET /v1/people/{id}/facts` gives a person's prizes. A link opens the item when it is in the library.
 
+- **AirPlay speakers with a screen** show the title, artist, album, cover and place of the song that is heard. It has been tried with stand-ins only.
+
 ### Changed
 
 - The page of an **artist** shows `cutout`, `clearart`, `banner` and `landscape` pictures from its own folder, before those of others. **Films and series** have `clearart` and `banner` too, from their folder or the catalog. All names are those of Kodi, and no scan is needed.

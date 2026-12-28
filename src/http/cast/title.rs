@@ -83,6 +83,8 @@ pub(super) struct Title {
     pub(super) near_end: bool,
     /// What a stream says about itself, to load it again.
     pub(super) shown: Value,
+    /// What it is, for a speaker with a screen.
+    pub(super) about: Value,
     /// As the mixer needs it, for a song in a stream.
     pub(super) song: Option<Song>,
     /// Its key in the stream, or 0.
@@ -197,6 +199,7 @@ impl Title {
             ticket: String::new(),
             near_end: false,
             shown: Value::Null,
+            about: Value::Null,
             song: None,
             key: 0,
             stream_ms: None,
@@ -212,6 +215,7 @@ impl Title {
         title.previous = id(&answer["previous_id"]);
         let (index, total) = (answer["index"].as_u64(), answer["total"].as_u64());
         title.near_end = index.zip(total).is_some_and(|(i, n)| i + 3 >= n);
+        title.about = answer["item"].clone();
         Some(title)
     }
 

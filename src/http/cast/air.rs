@@ -2,14 +2,17 @@
 //! loads an address and says where it is. The sound is made and timed here.
 use std::{
     collections::VecDeque,
+    io::Cursor,
     net::SocketAddr,
     process::Stdio,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
+use axum::body::Bytes;
 use futures_util::StreamExt;
-use heya_airplay::{Clock, Closed, FRAMES, RATE, Remote, Sender, Speaker};
+use heya_airplay::{Clock, Closed, FRAMES, RATE, Remote, Sender, Song, Speaker};
+use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -29,6 +32,13 @@ use crate::outbound;
 /// The keys of such speakers begin with this. No Chromecast has a colon there.
 pub(super) const KEY: &str = "airplay:";
 const PEER: &str = "speaker";
+/// What a speaker with a screen shows. Only between the driver and this file.
+pub(super) const SCREEN: &str = "heya:screen";
+pub(super) const JPEG: &str = "image/jpeg";
+/// Takes the picture away.
+pub(super) const NOTHING: &str = "image/none";
+/// Pixels of a cover on such a screen.
+const COVER: u32 = 600;
 /// Bytes of one packet: left and right, 16 bits each.
 const PACKET: usize = FRAMES * 4;
 /// Packets that were sent and may not have been heard, about three seconds.
@@ -69,8 +79,52 @@ pub(super) fn open(at: SocketAddr) -> Result<(mpsc::Sender<Message>, mpsc::Recei
     Ok((out, arrived))
 }
 
+/// A cover as every speaker with a screen reads it.
+pub(super) fn cover(data: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = image::ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 << 20);
+    reader.limits(limits);
+    let picture = reader.decode().ok()?;
+    let picture = if picture.width().max(picture.height()) > COVER {
+        picture.resize(COVER, COVER, FilterType::Triangle)
+    } else {
+        picture
+    };
+    let mut out = Vec::new();
+    let encoder = JpegEncoder::new_with_quality(&mut out, 85);
+    picture.to_rgb8().write_with_encoder(encoder).ok()?;
+    Some(out)
+}
+
+/// The next thing for the screen.
+enum Show {
+    Song(Song),
+    /// The place of the next frame, at that moment, and the length.
+    Place(Duration, Instant, Duration),
+    Picture(String, Bytes),
+}
+
+/// Speakers answer each of these, and the sound must not wait for that.
+async fn screen(remote: Remote, mut asked: mpsc::UnboundedReceiver<Show>) {
+    while let Some(show) = asked.recv().await {
+        let done = match show {
+            Show::Song(song) => remote.song(&song).await,
+            Show::Place(at, since, length) => remote.progress(at + since.elapsed(), length).await,
+            Show::Picture(kind, bytes) => remote.picture(&kind, &bytes).await,
+        };
+        if let Err(error) = done {
+            tracing::debug!(%error, "an AirPlay speaker did not take what its screen shows");
+        }
+    }
+}
+
 struct Session {
     id: String,
+    screen: mpsc::UnboundedSender<Show>,
+    song: Song,
     sender: Sender,
     remote: Remote,
     keeper: AbortOnDropHandle<anyhow::Error>,
@@ -182,6 +236,8 @@ impl Line {
                 _ => {}
             }
             self.say(DEVICE, RECEIVER, self.about(&asked));
+        } else if message.space == SCREEN {
+            self.show(kind, &body);
         } else if message.space == MEDIA {
             match kind {
                 "LOAD" => {
@@ -224,6 +280,55 @@ impl Line {
         Ok(())
     }
 
+    fn show(&mut self, kind: &str, body: &Value) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if kind == "PICTURE" {
+            let player = body["player"].as_str().and_then(|id| id.parse().ok());
+            if let Some((kind, bytes)) = player.and_then(super::shown) {
+                let _ = session.screen.send(Show::Picture(kind, bytes));
+            }
+            return;
+        }
+        let text = |name: &str| body[name].as_str().unwrap_or_default().to_owned();
+        let song = Song {
+            title: text("title"),
+            artist: text("artist"),
+            album: text("album"),
+        };
+        if song != session.song {
+            session.song = song.clone();
+            let _ = session.screen.send(Show::Song(song));
+        }
+        let seconds = |name: &str| body[name].as_u64().map(|ms| ms as f64 / 1000.0);
+        let left = self.left();
+        if let Some(media) = &mut self.media
+            && let (Some(at), Some(length)) = (seconds("position_ms"), seconds("duration_ms"))
+        {
+            media.song = Some((media.heard(left) - at, length));
+        }
+        self.place();
+    }
+
+    /// Say where the song stands. A speaker counts from the sound that it gets,
+    /// so that is said anew each time that sound begins.
+    fn place(&self) {
+        let left = self.left();
+        let (Some(session), Some(media)) = (&self.session, &self.media) else {
+            return;
+        };
+        if let Some((begins, length)) = media.song
+            && media.state(left) == "PLAYING"
+        {
+            // What is sent next is heard after what was sent before.
+            let next = media.heard(left) - begins + left.as_secs_f64();
+            let time = |seconds: f64| Duration::from_secs_f64(seconds.max(0.0));
+            let place = Show::Place(time(next), Instant::now(), time(length));
+            let _ = session.screen.send(place);
+        }
+    }
+
     async fn launch(&self) -> Result<Session> {
         let helper = clock().context("no clock")?;
         let mut helpers = tokio::net::lookup_host(&helper).await?;
@@ -234,10 +339,15 @@ impl Line {
         let remote = sender.remote();
         let volume = remote.loudness().await.unwrap_or(QUIET);
         remote.volume(volume).await?;
+        let (show, shows) = mpsc::unbounded_channel();
+        // It ends with the session.
+        tokio::spawn(screen(remote.clone(), shows));
         let own = remote.clone();
         let keeper = tokio::spawn(async move { own.keep(helper).await });
         Ok(Session {
             id: Uuid::new_v4().to_string(),
+            screen: show,
+            song: Song::default(),
             sender,
             remote,
             keeper: AbortOnDropHandle::new(keeper),
@@ -304,6 +414,7 @@ impl Line {
 
     fn tell(&mut self, asked: &Value) {
         let left = self.left();
+        let before = self.media.as_ref().map(|media| media.said);
         let status = self.media.as_mut().map(|media| {
             media.said = media.state(left);
             json!({"mediaSessionId": media.id, "playerState": media.said,
@@ -311,6 +422,9 @@ impl Line {
                 "currentTime": media.heard(left), "media": {"contentId": media.address}})
         });
         let done = self.media.as_ref().is_some_and(|m| m.said == "IDLE");
+        if self.media.as_ref().map(|media| media.said) != before {
+            self.place();
+        }
         let status = status.as_slice();
         let body = json!({"type": "MEDIA_STATUS", "requestId": asked, "status": status});
         self.say(PEER, MEDIA, body);
@@ -340,6 +454,8 @@ struct Media {
     paused: bool,
     ended: bool,
     said: &'static str,
+    /// The second at which the song began that sounds, and its length.
+    song: Option<(f64, f64)>,
 }
 
 struct Decoder {
@@ -413,13 +529,14 @@ impl Media {
             paused: false,
             ended: false,
             said: "",
+            song: None,
         })
     }
 
     async fn seek(&mut self, to: f64) -> Result<()> {
-        let (level, paused) = (self.level, self.paused);
+        let (level, paused, song) = (self.level, self.paused, self.song);
         *self = Self::open(self.id, std::mem::take(&mut self.address), to)?;
-        (self.level, self.paused) = (level, paused);
+        (self.level, self.paused, self.song) = (level, paused, song);
         timeout(FIRST, self.fill()).await.context("no sound")?
     }
 

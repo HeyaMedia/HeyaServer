@@ -27,6 +27,10 @@ async fn a_speaker_plays_an_album_and_loses_nothing_in_a_pause() {
     let (music, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     album(music.path()).await;
+    // A cover that such speakers cannot read as it is.
+    let cover = image::RgbImage::from_pixel(900, 900, image::Rgb([200, 30, 90]));
+    let path = music.path().join("Sine/Waves/cover.png");
+    cover.save(path).unwrap();
     service.cli(&["migrate"]).await;
     let root = music.path().to_str().unwrap();
     service
@@ -95,6 +99,26 @@ async fn a_speaker_plays_an_album_and_loses_nothing_in_a_pause() {
         (seconds(&there) > 2.0).then_some(())
     })
     .await;
+    // Its screen says what is heard.
+    eventually("the screen shows the song", async || {
+        let heard = there.heard();
+        let (kind, bytes) = heard.picture.as_ref()?;
+        let place = heard.place()?;
+        assert_eq!(heard.song.title, "Tone 1");
+        assert_eq!(
+            (heard.song.artist.as_str(), heard.song.album.as_str()),
+            ("Sine", "Waves")
+        );
+        assert_eq!(kind, "image/jpeg");
+        let picture = image::load_from_memory(bytes).unwrap();
+        assert_eq!((picture.width(), picture.height()), (480, 480));
+        assert!((place.1 - 6.0).abs() < 0.1, "{place:?}");
+        Some(())
+    })
+    .await;
+    let shown = there.heard().place().unwrap().0;
+    let sounds_at = seconds(&there);
+    assert!((shown - sounds_at).abs() < 0.6, "{shown} {sounds_at}");
     command(&api, &id, json!({"command": "pause"})).await;
     let rests = player(&api, |p| p["paused"] == true).await;
     let heard = seconds(&there);
@@ -103,8 +127,14 @@ async fn a_speaker_plays_an_album_and_loses_nothing_in_a_pause() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert!((seconds(&there) - heard).abs() < 0.1);
     command(&api, &id, json!({"command": "play"})).await;
-    for song in &songs {
+    for (number, song) in songs.iter().enumerate() {
         player(&api, sounds(*song)).await;
+        // The speaker gets one stream, and yet each name.
+        let title = format!("Tone {}", number + 1);
+        eventually("the name changes with the song", async || {
+            (there.heard().song.title == title).then_some(())
+        })
+        .await;
     }
     player(&api, |p| p["item"].is_null()).await;
     let whole = seconds(&there);

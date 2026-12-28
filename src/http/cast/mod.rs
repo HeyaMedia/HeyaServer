@@ -420,6 +420,14 @@ fn show(player: Uuid, kind: &str, bytes: Bytes) -> Option<String> {
     Some(path)
 }
 
+/// The picture that this player shows.
+fn shown(player: Uuid) -> Option<(String, Bytes)> {
+    let pictures = pictures();
+    let shown = pictures.get(&player)?;
+    let kind = shown.kind.to_str().ok()?.to_owned();
+    Some((kind, shown.bytes.clone()))
+}
+
 async fn picture(Path(key): Path<String>) -> Result<Response, ApiError> {
     let pictures = pictures();
     let shown = pictures.values().find(|shown| shown.key == key);

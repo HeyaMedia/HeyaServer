@@ -246,6 +246,19 @@ impl Link {
         self.out.send(message).await.ok().context("not connected")
     }
 
+    /// Say something that needs no answer, also from another task.
+    pub(super) fn says(
+        &self,
+        peer: &str,
+        space: &str,
+        body: Value,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let (peer, space, out) = (peer.into(), space.into(), self.out.clone());
+        async move {
+            let _ = out.send(Message { peer, space, body }).await;
+        }
+    }
+
     /// Ask without waiting. The answer arrives as any other message, and its
     /// `requestId` is this number.
     pub(super) async fn ask(&mut self, peer: &str, space: &str, mut body: Value) -> Result<i64> {

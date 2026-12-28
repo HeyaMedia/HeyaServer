@@ -19,7 +19,7 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use uuid::Uuid;
 
 use super::{
-    Device, Repeat, State, Tracks, fetch_address,
+    Device, Repeat, State, Tracks, air, fetch_address,
     inside::{self, Reply},
     link::{DEVICE, Link, MEDIA, Message, RECEIVER},
     pictures, show,
@@ -128,6 +128,9 @@ struct Driver {
     later: VecDeque<Command>,
     /// Since when a title is on its way, until the device says that it plays.
     asked: Option<Instant>,
+    /// The play whose picture a speaker shows, in which session, and the work
+    /// on it.
+    screen: Option<(Uuid, String, AbortOnDropHandle<()>)>,
 }
 
 struct Coming {
@@ -150,6 +153,7 @@ pub(super) fn spawn(
     before: Option<Before>,
 ) {
     let mut driver = Driver {
+        screen: None,
         pool: pool.clone(),
         stop: stop.clone(),
         account,
@@ -1615,18 +1619,58 @@ impl Driver {
 
     /// The cover or poster, at an address for this device.
     async fn picture(&self, item: &Value) -> Option<String> {
-        let art = &item["artwork"];
-        let path = ["cover", "poster", "still", "backdrop"]
-            .iter()
-            .find_map(|slot| art[slot].as_str())?;
-        let read = inside::ask(&self.pool, &self.token, Method::GET, path, None);
+        let path = cover(&self.pool, &self.token, item).await?;
+        let read = inside::ask(&self.pool, &self.token, Method::GET, &path, None);
         let reply = read.await;
         (reply.status.is_success() && reply.kind.starts_with("image/"))
             .then(|| show(self.id, &reply.kind, reply.bytes))?
     }
 
+    /// Tell a speaker with a screen which song sounds, and where it stands. The
+    /// song changes inside a stream, of which the speaker knows nothing.
+    async fn show_song(&mut self) {
+        let (true, Some(page), Some(title)) = (self.device.air(), &self.page, &self.title) else {
+            return;
+        };
+        if title.about.is_null() || !title.sounds {
+            return;
+        }
+        let (to, about) = (&page.transport, &title.about);
+        let song = json!({"type": "SONG", "title": about["title"], "artist": about["creator"],
+            "album": about["parent_title"], "position_ms": title.now_ms(),
+            "duration_ms": title.duration_ms});
+        page.link.says(to, air::SCREEN, song).await;
+        let shows = self.screen.as_ref();
+        if shows.is_some_and(|(of, on, _)| *of == title.play && *on == page.session) {
+            return;
+        }
+        let (pool, token, player) = (self.pool.clone(), self.token.clone(), self.id);
+        let about = about.clone();
+        let ready = json!({"type": "PICTURE", "player": player});
+        let ready = page.link.says(to, air::SCREEN, ready);
+        let work = tokio::spawn(async move {
+            let small = async {
+                let path = cover(&pool, &token, &about).await?;
+                let reply = inside::ask(&pool, &token, Method::GET, &path, None).await;
+                let made = tokio::task::spawn_blocking(move || air::cover(&reply.bytes));
+                made.await.ok()?
+            };
+            // The cover of the song before must not stay.
+            let (kind, bytes) = match small.await {
+                Some(small) => (air::JPEG, small),
+                None => (air::NOTHING, Vec::new()),
+            };
+            if show(player, kind, bytes.into()).is_some() {
+                ready.await;
+            }
+        });
+        let work = AbortOnDropHandle::new(work);
+        self.screen = Some((title.play, page.session.clone(), work));
+    }
+
     /// Report as every player does.
-    async fn report(&self) -> Step {
+    async fn report(&mut self) -> Step {
+        self.show_song().await;
         let Some(title) = &self.title else {
             return Ok(());
         };
@@ -1815,6 +1859,23 @@ async fn new_stream(
     let stream = Stream::start(song.sample_rate, dj)?;
     let key = stream.play(pool, song, at).await?;
     Ok((stream, key))
+}
+
+/// Where the server has the cover or poster of an item. A song without one has
+/// that of its album.
+async fn cover(pool: &PgPool, token: &str, item: &Value) -> Option<String> {
+    let own = |item: &Value| {
+        let slots = ["cover", "poster", "still", "backdrop"];
+        let path = slots.iter().find_map(|slot| item["artwork"][slot].as_str());
+        path.map(str::to_owned)
+    };
+    if let Some(path) = own(item) {
+        return Some(path);
+    }
+    let album = item["parent_id"].as_str()?;
+    let path = format!("/v1/items/{album}");
+    let album = inside::ask(pool, token, Method::GET, &path, None).await;
+    own(&album.json().ok()?["item"])
 }
 
 /// Whether nothing of a song is left from this place on.
