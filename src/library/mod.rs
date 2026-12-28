@@ -262,6 +262,9 @@ pub enum Command {
         /// Write the changes. Without it, only show them.
         #[arg(long)]
         apply: bool,
+        /// Take back the latest move of the seasons that these files came from.
+        #[arg(long)]
+        undo: bool,
     },
     /// Give the artist credits of merged records the record that is kept.
     MergedArtists {
@@ -509,7 +512,12 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
 
     match action {
         Command::CreditNames { apply } => tidy_credit_names(pool, apply).await,
-        Command::PlaceEpisodes { apply } => places::run(pool, std::io::stdin(), apply).await,
+        Command::PlaceEpisodes { apply, undo: true } => {
+            places::undo(pool, std::io::stdin(), apply).await
+        }
+        Command::PlaceEpisodes { apply, undo: _ } => {
+            places::run(pool, std::io::stdin(), apply).await
+        }
         Command::MergedArtists { apply } => crate::metadata::merged_artists(pool, apply).await,
         Command::AlbumArtists { apply } => mend_album_artists(pool, apply).await,
         Command::Covers {

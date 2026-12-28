@@ -39,6 +39,68 @@ fn numbers(slot: &Slot) -> String {
     format!("S{:02}{}", slot.season, episodes.concat())
 }
 
+/// Take back the latest move of each season that these files were moved from,
+/// exactly: places, watch marks, plays and list entries.
+pub(super) async fn undo(pool: &PgPool, mut list: impl Read, apply: bool) -> Result<()> {
+    let mut text = String::new();
+    list.read_to_string(&mut text)?;
+    let files: Vec<Uuid> = text
+        .lines()
+        .filter(|row| !row.trim().is_empty())
+        .enumerate()
+        .map(|(index, row)| {
+            let id = row.split('\t').next().unwrap_or_default().trim();
+            id.parse()
+                .with_context(|| format!("line {} names no file", index + 1))
+        })
+        .collect::<Result<_>>()?;
+    let seasons: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT (value::jsonb->'moved'->>'season')::uuid FROM library_files_details
+         WHERE file_id=ANY($1) AND key='assigned' AND ordinal=0 AND value::jsonb ? 'moved'",
+    )
+    .bind(&files)
+    .fetch_all(pool)
+    .await?;
+    let (mut moved, mut refused) = (0, 0);
+    for id in seasons {
+        let mut tx = pool.begin().await?;
+        let season = numbering::season(&mut tx, id)
+            .await?
+            .context("the season is gone")?;
+        let name = format!("{}, season {}", season.series_title, season.number);
+        match numbering::undo(&mut tx, &season).await {
+            Ok(done) => {
+                if apply {
+                    tx.commit().await?;
+                } else {
+                    tx.rollback().await?;
+                }
+                println!(
+                    "{name}: {} files back, {} watch marks",
+                    done.files.len(),
+                    done.carried.progress
+                );
+                moved += done.files.len();
+            }
+            Err(numbering::Error::Refused(code)) => {
+                tx.rollback().await?;
+                println!("{name}: not undone, {code}");
+                refused += 1;
+            }
+            Err(numbering::Error::Failed(error)) => return Err(error),
+        }
+    }
+    println!(
+        "{} {moved} files. {refused} seasons not undone",
+        if apply {
+            "Put back:"
+        } else {
+            "Would put back:"
+        }
+    );
+    Ok(())
+}
+
 /// Each season moves as a whole or not at all.
 pub(super) async fn run(pool: &PgPool, mut list: impl Read, apply: bool) -> Result<()> {
     let mut text = String::new();

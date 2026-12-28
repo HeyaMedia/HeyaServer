@@ -5,6 +5,14 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- `heya library place-episodes --undo` takes back the latest move of the seasons that the listed files came from.
+
+### Fixed
+
+- **Undo** of moved episode numbers keeps every watch mark. Before, one could be lost when the move had joined two episodes that were both watched.
+
 ## 0.1.30 (2026-12-28)
 
 ### Fixed

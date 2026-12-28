@@ -52,7 +52,7 @@ async fn files_go_to_the_listed_episodes_and_take_their_marks_along() {
     service.create_account("anna", false).await;
     sqlx::query(
         "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,play_count)
-         SELECT a.id,t.id,0,'ms',true,1 FROM accounts a,tv_episodes t WHERE t.episode_number=4",
+         SELECT a.id,t.id,0,'ms',true,1 FROM accounts a,tv_episodes t WHERE t.episode_number>1",
     )
     .execute(&db)
     .await
@@ -83,10 +83,17 @@ async fn files_go_to_the_listed_episodes_and_take_their_marks_along() {
         own("E04", 3, 1),
     ];
     assert_eq!(places(&db).await, moved);
-    assert_eq!(watched(&db).await, ["E04"]);
+    assert_eq!(watched(&db).await, ["E01", "E02", "E03", "E04"]);
 
     // A scan keeps what the list said.
     service.json(&scan).await;
     assert_eq!(places(&db).await, moved);
-    assert_eq!(watched(&db).await, ["E04"]);
+    assert_eq!(watched(&db).await, ["E01", "E02", "E03", "E04"]);
+
+    let command = ["library", "place-episodes", "--undo", "--apply"];
+    service.cli_input(&command, &list).await;
+    assert_eq!(places(&db).await, before);
+    assert_eq!(watched(&db).await, ["E02", "E03", "E04"]);
+    service.json(&scan).await;
+    assert_eq!(places(&db).await, before);
 }

@@ -78,7 +78,7 @@ heya library place-episodes < places.tsv
 heya library place-episodes --apply < places.tsv
 ```
 
-Each line has the file ID, the season and the episodes, such as `1,2`. A fourth field gives the part for an episode in several files. Tabs separate the fields. The first command only shows the changes. Watch marks go with the files, and scans keep the new places.
+Each line has the file ID, the season and the episodes, such as `1,2`. A fourth field gives the part for an episode in several files. Tabs separate the fields. The first command only shows the changes. Watch marks go with the files, and scans keep the new places. Add `--undo` to take back the latest move of the seasons that the listed files came from.
 
 | Name | Where it counts | Result |
 | --- | --- | --- |

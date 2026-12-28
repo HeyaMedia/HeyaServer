@@ -863,7 +863,8 @@ pub(crate) async fn undo(conn: &mut PgConnection, season: &Season) -> Result<Out
         else {
             continue;
         };
-        if held.contains(&(account, source)) {
+        // What came to an emptied episode as a whole is not in the snapshot.
+        if held.contains(&(account, source)) && !back_map.contains_key(&source) {
             continue;
         }
         let mut row = row.clone();
