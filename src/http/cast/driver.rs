@@ -40,7 +40,7 @@ use crate::{
 };
 
 /// Google's own page for media, which plays any address.
-const APP: &str = "CC1AD845";
+pub(super) const APP: &str = "CC1AD845";
 const TICK: Duration = Duration::from_secs(5);
 /// How often the driver looks which song of a stream sounds.
 const LOOK: Duration = Duration::from_millis(500);
@@ -512,7 +512,7 @@ impl Driver {
 
     async fn open_page(&mut self) -> anyhow::Result<()> {
         let found = async {
-            let mut link = Link::open(self.device.address).await?;
+            let mut link = Link::to(&self.device).await?;
             let status = |body: &Value| body["type"] == "RECEIVER_STATUS";
             let ask = json!({"type": "GET_STATUS"});
             // Only a Chromecast answers this.
@@ -558,7 +558,19 @@ impl Driver {
             if let Some((_, device)) = players::device(self.id) {
                 self.device.address = device.address;
             }
-            let Ok(mut link) = Link::open(self.device.address).await else {
+            if self.device.air() {
+                // Nothing is left there. It begins anew where it was.
+                if self.open_page().await.is_err() {
+                    continue;
+                }
+                self.say(State::Ready, None);
+                let title = self.title.as_ref();
+                if self.stream.is_none() && title.is_some_and(|t| t.stream_ms.is_some()) {
+                    return self.stream_again(&Value::Null).await;
+                }
+                return self.restart(at.1).await;
+            }
+            let Ok(mut link) = Link::to(&self.device).await else {
                 continue;
             };
             let status = json!({"type": "GET_STATUS"});

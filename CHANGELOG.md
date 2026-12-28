@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- **Music on speakers with AirPlay 2**, without an Apple device: queue, mixing, volume and history work as on a Chromecast. It has been tried with software speakers only. It needs `heya clock` in the home network and `HEYA_CLOCK`; without them nothing changes. See [AirPlay speakers](docs/operations.md#airplay-speakers).
 - `GET /v1/music/artists/{id}/concerts` gives an artist's **coming concerts**, and **what was played** at past ones with your own songs of these titles. It is empty until heya.media may ask Ticketmaster and setlist.fm.
 - `GET /v1/music/artists/{id}/biography` gives the **biography in the reader's language**, when there is one. What you wrote yourself or have in your files always stays.
 - `GET /v1/music/artists/{id}/news` gives the titles of **music news** about an artist, with the paper and the link.

@@ -85,6 +85,16 @@ pub enum Command {
         #[arg(long, env = "HEYA_WEB_DIR")]
         web_dir: Option<std::ffi::OsString>,
     },
+    /// Be the clock that `AirPlay` speakers follow. It needs UDP ports 319 and
+    /// 320 in the network of the speakers, and no database.
+    Clock {
+        /// Where servers ask for the time. They name it in `HEYA_CLOCK`.
+        #[arg(long, env = "HEYA_CLOCK_LISTEN", default_value = "0.0.0.0:3073")]
+        listen: SocketAddr,
+        /// Where speakers see this computer. Needed when servers use another address.
+        #[arg(long, env = "HEYA_CLOCK_ADDRESS")]
+        address: Option<std::net::Ipv4Addr>,
+    },
     /// Process queued jobs until interrupted.
     Worker {
         /// Schedule recurring work alongside the queue worker.

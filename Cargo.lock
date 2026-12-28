@@ -638,8 +638,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
+ "cipher",
  "cpufeatures 0.3.2",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "chacha20poly1305"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
+dependencies = [
+ "aead",
+ "chacha20",
+ "cipher",
+ "poly1305",
 ]
 
 [[package]]
@@ -1671,6 +1684,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "heya-airplay",
  "heya-audio",
  "heya-files",
  "heya-keys",
@@ -1731,9 +1745,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "heya-airplay"
+version = "0.1.0"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=d38d72e4c371105fb497dcea2fdf3357985b817f#d38d72e4c371105fb497dcea2fdf3357985b817f"
+dependencies = [
+ "anyhow",
+ "chacha20poly1305",
+ "hkdf",
+ "num-bigint",
+ "plist",
+ "rand 0.10.5",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
 name = "heya-audio"
 version = "0.2.1"
-source = "git+https://github.com/HeyaMedia/HeyaShared?rev=afe75a068a3aa17c41eb756e080db30cc4405d92#afe75a068a3aa17c41eb756e080db30cc4405d92"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=d38d72e4c371105fb497dcea2fdf3357985b817f#d38d72e4c371105fb497dcea2fdf3357985b817f"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1743,7 +1772,7 @@ dependencies = [
 [[package]]
 name = "heya-files"
 version = "0.1.0"
-source = "git+https://github.com/HeyaMedia/HeyaShared?rev=afe75a068a3aa17c41eb756e080db30cc4405d92#afe75a068a3aa17c41eb756e080db30cc4405d92"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=d38d72e4c371105fb497dcea2fdf3357985b817f#d38d72e4c371105fb497dcea2fdf3357985b817f"
 dependencies = [
  "anyhow",
  "axum",
@@ -1768,7 +1797,7 @@ dependencies = [
 [[package]]
 name = "heya-keys"
 version = "0.1.0"
-source = "git+https://github.com/HeyaMedia/HeyaShared?rev=afe75a068a3aa17c41eb756e080db30cc4405d92#afe75a068a3aa17c41eb756e080db30cc4405d92"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=d38d72e4c371105fb497dcea2fdf3357985b817f#d38d72e4c371105fb497dcea2fdf3357985b817f"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1784,7 +1813,7 @@ dependencies = [
 [[package]]
 name = "heya-media"
 version = "0.1.0"
-source = "git+https://github.com/HeyaMedia/HeyaShared?rev=afe75a068a3aa17c41eb756e080db30cc4405d92#afe75a068a3aa17c41eb756e080db30cc4405d92"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=d38d72e4c371105fb497dcea2fdf3357985b817f#d38d72e4c371105fb497dcea2fdf3357985b817f"
 dependencies = [
  "anyhow",
  "hex",
@@ -1824,7 +1853,7 @@ dependencies = [
 [[package]]
 name = "heya-watch"
 version = "0.1.0"
-source = "git+https://github.com/HeyaMedia/HeyaShared?rev=afe75a068a3aa17c41eb756e080db30cc4405d92#afe75a068a3aa17c41eb756e080db30cc4405d92"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=d38d72e4c371105fb497dcea2fdf3357985b817f#d38d72e4c371105fb497dcea2fdf3357985b817f"
 dependencies = [
  "inotify",
  "libc",
@@ -3298,6 +3327,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "plist"
+version = "1.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "24b7d8d5181a0c291c2d97c98490da4bc3bd8968c4826523d80f6f5b04e60a0e"
+dependencies = [
+ "base64 0.23.1",
+ "indexmap",
+ "quick-xml",
+ "serde",
+ "time",
+]
+
+[[package]]
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3308,6 +3350,16 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "poly1305"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
+dependencies = [
+ "cpufeatures 0.3.2",
+ "universal-hash",
 ]
 
 [[package]]
@@ -3427,6 +3479,15 @@ name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "quinn"
@@ -4402,7 +4463,7 @@ dependencies = [
 [[package]]
 name = "smb2"
 version = "0.44.0"
-source = "git+https://github.com/HeyaMedia/HeyaShared?rev=afe75a068a3aa17c41eb756e080db30cc4405d92#afe75a068a3aa17c41eb756e080db30cc4405d92"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=d38d72e4c371105fb497dcea2fdf3357985b817f#d38d72e4c371105fb497dcea2fdf3357985b817f"
 dependencies = [
  "aes",
  "aes-gcm",

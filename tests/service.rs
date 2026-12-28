@@ -14,6 +14,8 @@ mod ages;
 mod ai;
 #[path = "service/ai_pictures.rs"]
 mod ai_pictures;
+#[path = "service/airplay.rs"]
+mod airplay;
 #[path = "service/album_owner.rs"]
 mod album_owner;
 #[path = "service/analyze.rs"]

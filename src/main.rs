@@ -83,6 +83,13 @@ async fn start() -> Result<()> {
     if let Command::Metadata(command) = cli.command {
         return command.run().await;
     }
+    if let Command::Clock { listen, address } = cli.command {
+        tracing::info!(%listen, "a clock for AirPlay speakers");
+        return tokio::select! {
+            end = heya_airplay::clock::serve(listen, address) => end,
+            () = shutdown() => Ok(()),
+        };
+    }
 
     let serves = matches!(
         cli.command,
@@ -151,6 +158,7 @@ async fn start() -> Result<()> {
         Command::Sonic { .. }
         | Command::Migrate
         | Command::Openapi
+        | Command::Clock { .. }
         | Command::Hardware
         | Command::Metadata(_) => {
             unreachable!()

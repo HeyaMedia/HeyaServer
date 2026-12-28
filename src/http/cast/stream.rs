@@ -135,25 +135,35 @@ static FLOWS: LazyLock<Mutex<HashMap<String, Arc<Flow>>>> = LazyLock::new(Mutex:
 
 pub(super) const PATH: &str = "/v1/players/streams/";
 
-pub(super) async fn send(Path(name): Path<String>) -> Result<Response, ApiError> {
-    let key = name.strip_suffix(".flac").unwrap_or(&name);
-    let flow = lock(&FLOWS).get(key).cloned().ok_or_else(hidden)?;
+/// The stream with this name from its start, as it is made.
+pub(super) fn read(
+    name: &str,
+) -> Option<impl futures_util::Stream<Item = io::Result<Bytes>> + Send + use<>> {
+    let key = name.strip_suffix(".flac").unwrap_or(name);
+    let flow = lock(&FLOWS).get(key).cloned()?;
     let news = flow.news.subscribe();
-    let parts = futures_util::stream::unfold(Some((flow, news, 0)), |state| async {
-        let (flow, mut news, place) = state?;
-        loop {
-            news.borrow_and_update();
-            match flow.at(place) {
-                Some(Ok(Some(bytes))) => {
-                    let next = place + bytes.len() as u64;
-                    return Some((Ok(bytes), Some((flow, news, next))));
+    Some(futures_util::stream::unfold(
+        Some((flow, news, 0)),
+        |state| async {
+            let (flow, mut news, place) = state?;
+            loop {
+                news.borrow_and_update();
+                match flow.at(place) {
+                    Some(Ok(Some(bytes))) => {
+                        let next = place + bytes.len() as u64;
+                        return Some((Ok(bytes), Some((flow, news, next))));
+                    }
+                    Some(Ok(None)) => return None,
+                    Some(Err(error)) => return Some((Err(error), None)),
+                    None => news.changed().await.ok()?,
                 }
-                Some(Ok(None)) => return None,
-                Some(Err(error)) => return Some((Err(error), None)),
-                None => news.changed().await.ok()?,
             }
-        }
-    });
+        },
+    ))
+}
+
+pub(super) async fn send(Path(name): Path<String>) -> Result<Response, ApiError> {
+    let parts = read(&name).ok_or_else(hidden)?;
     let headers = [
         (header::CONTENT_TYPE, "audio/flac"),
         (header::CACHE_CONTROL, "private, no-store"),

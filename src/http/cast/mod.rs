@@ -2,6 +2,7 @@
 //! server connects to one, steers it and lets it fetch the title, so music
 //! goes on when the app closes. Such a device is a player of the account like
 //! any other, with a sign-in of its own.
+mod air;
 mod driver;
 mod inside;
 mod known;
@@ -137,6 +138,11 @@ impl Device {
         uuid::Builder::from_custom_bytes(bytes).into_uuid()
     }
 
+    /// A speaker with `AirPlay`, and no Chromecast.
+    fn air(&self) -> bool {
+        self.key.starts_with(air::KEY)
+    }
+
     pub(super) fn seen(&self) -> bool {
         self.seen.values().any(|at| at.elapsed() < FORGET)
     }
@@ -206,17 +212,18 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         )
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum DeviceKind {
     Cast,
+    /// A speaker with AirPlay 2. A server without a clock for it leaves it out.
+    Airplay,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NearbyDevice {
-    #[serde(rename = "kind")]
-    _kind: DeviceKind,
+    kind: DeviceKind,
     /// The `id` of its announcement, which stays when the address changes.
     key: String,
     name: String,
@@ -265,12 +272,17 @@ async fn nearby(
         if !at_home(device.address) {
             return Err(refused("not_a_private_address"));
         }
+        let air = device.kind == DeviceKind::Airplay;
+        if air && air::clock().is_none() {
+            continue;
+        }
+        let kind = if air { air::KEY } else { "" };
         found.push(Device {
-            key: known::key(&device.key),
+            key: format!("{kind}{}", known::key(&device.key)),
             // The name of a sign-in has at most 80 characters.
             name: device.name.trim().chars().take(80).collect(),
             model: device.model,
-            video: device.video,
+            video: device.video && !air,
             state: State::Ready,
             repeat: Repeat::Off,
             dj: false,

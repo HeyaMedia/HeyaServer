@@ -190,6 +190,7 @@ Most settings are in the client. These environment variables are for the start o
 | `HEYA_METADATA_URL` | `https://heya.media` | The [metadata service](enrichment.md#the-metadata-service). `off` asks none. A development build asks none unless you set this |
 | `HEYA_METADATA_TOKEN` | None | A token that the operator of a metadata service gave you. Without one, the server uses its own random identity |
 | `HEYA_SERVER_NAME` | The name of the computer | The name that apps and other servers show |
+| `HEYA_CLOCK` | Off | Host and port of the [clock for AirPlay speakers](#airplay-speakers). Without it Heya offers none |
 | `HEYA_ADMIN_NAME`, `HEYA_ADMIN_PASSWORD`, `HEYA_LIBRARIES` | None | The first administrator and libraries of an [empty server](install.md#start-without-a-browser) |
 | `HEYA_DATABASE_URL_FILE`, `HEYA_ADMIN_PASSWORD_FILE`, `HEYA_METADATA_TOKEN_FILE` | None | A file with the value, in place of the variable without `_FILE` |
 | `HEYA_OFFLINE` | Off | `true` lets the server connect to its own computer only. It asks no metadata, lyrics, artwork or feeds. Network shares do not open, and nothing announces the server. |
@@ -205,6 +206,27 @@ Most settings are in the client. These environment variables are for the start o
 | `HEYA_DEVELOPMENT` | Off | Run a second server on the database of a running one, for development. It answers requests and starts no work. |
 
 Set the same values for the server, the worker and the scheduler when they run apart.
+
+## AirPlay speakers
+
+Heya sends music to speakers with AirPlay 2 that take sound from everybody at home. Speakers that ask for a PIN or a password are left out.
+
+Such speakers follow an exact clock, which needs UDP ports 319 and 320 in the home network. Another program can hold them already, so the clock is a command of its own:
+
+```sh
+heya clock
+```
+
+1. Run it on a computer in the home network. In a container it needs the network of the host, and the right to open ports below 1024. It needs no database and no files.
+2. Set `HEYA_CLOCK` of the server to its address, such as `192.168.1.2:3073`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `HEYA_CLOCK_LISTEN` | `0.0.0.0:3073` | Where the server asks for the time (UDP) |
+| `HEYA_CLOCK_ADDRESS` | The address that the server uses | The address at which speakers see this computer |
+
+The server connects to the speaker at the port that it announces, usually TCP 7000, and sends sound to UDP ports that the speaker names.
+A speaker can ask for a lost packet again, but the question does not reach a server behind address translation.
 
 ## Data directory
 

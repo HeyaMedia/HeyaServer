@@ -24,6 +24,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
+use super::{Device, air};
 use crate::outbound;
 
 pub(super) const CONNECTION: &str = "urn:x-cast:com.google.cast.tp.connection";
@@ -214,6 +215,20 @@ impl Link {
         };
         link.greet(DEVICE).await?;
         Ok(link)
+    }
+
+    /// The line to a device of either kind.
+    pub(super) async fn to(device: &Device) -> Result<Self> {
+        if !device.air() {
+            return Self::open(device.address).await;
+        }
+        let (out, arrived) = air::open(device.address)?;
+        Ok(Self {
+            out,
+            arrived,
+            waiting: VecDeque::new(),
+            number: 0,
+        })
     }
 
     /// Needed once before anything else is sent there.

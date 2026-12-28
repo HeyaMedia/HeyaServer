@@ -419,7 +419,7 @@ impl Device {
 /// Wait until the device looks so in the list of players. It names the place
 /// in the test and what the list said last when that never happens.
 #[track_caller]
-fn player(api: &Api<'_>, shows: impl Fn(&Value) -> bool) -> impl Future<Output = Value> {
+pub fn player(api: &Api<'_>, shows: impl Fn(&Value) -> bool) -> impl Future<Output = Value> {
     let asked = Location::caller();
     async move {
         let mut last = Value::Null;
@@ -436,12 +436,12 @@ fn player(api: &Api<'_>, shows: impl Fn(&Value) -> bool) -> impl Future<Output =
     }
 }
 
-async fn command(api: &Api<'_>, id: &str, body: Value) {
+pub async fn command(api: &Api<'_>, id: &str, body: Value) {
     let path = format!("/v1/players/{id}/commands");
     api.request(Method::POST, &path, Some(&body), 202).await;
 }
 
-async fn titles(db: &PgPool, kind: &str) -> Vec<Uuid> {
+pub async fn titles(db: &PgPool, kind: &str) -> Vec<Uuid> {
     let list = "SELECT id FROM entities WHERE kind=$1 ORDER BY display_title,id";
     let list = sqlx::query_scalar(list).bind(kind);
     list.fetch_all(db).await.unwrap()

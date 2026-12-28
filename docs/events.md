@@ -114,6 +114,10 @@ The app finds the devices, because the search often does not reach the server's 
 `key` is the `id` in the announcement, and `server` is the address that the app uses for Heya. At most 50 devices are allowed.
 An address outside the home networks returns HTTP 400 with `not_a_private_address`. An API token cannot report devices.
 
+For speakers with AirPlay 2, search for `_airplay._tcp` too and send them with `kind` set to `airplay`. `key` is their `deviceid`.
+Leave out those whose `features` lack bit 41 or 48, and those whose `flags` ask for a PIN or a password. A server without [a clock](operations.md#airplay-speakers) ignores them.
+In the list of players, such a speaker is a device like a Chromecast without a screen.
+
 An app at home also gets the devices that an administrator [added by hand](admin.md#chromecasts). Devices that the account may not use are left out.
 
 A reported device is a player of that account with `kind` set to `cast`. `video` says whether it has a screen.
@@ -138,6 +142,9 @@ The page on the device cannot change its text within a stream. It shows the albu
 
 A device that does not take the stream gets one address for each song, with a short gap. So does an account with a limit for music. The device can then play a song quieter, but never louder than it is.
 A speaker group is a device of its own with another port. An administrator can set [the address it fetches from](admin.md#address-for-chromecasts).
+
+An AirPlay speaker gets the same mix as sound with exact times, and never an address. A command is heard about two seconds later, but a pause at once.
+It begins as loud as it says that it is. When somebody else plays on it, Heya lets go.
 
 ### Administrator commands
 
