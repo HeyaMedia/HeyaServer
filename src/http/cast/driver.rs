@@ -4,7 +4,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     net::SocketAddr,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::http::{Method, StatusCode};
@@ -49,6 +49,10 @@ const ANSWER: Duration = Duration::from_secs(10);
 /// A television wakes up first.
 const LAUNCH: Duration = Duration::from_secs(25);
 const LOAD: Duration = Duration::from_secs(40);
+/// A television that wakes up refuses its page at first, or drops the
+/// connection. For so long the driver tries again, with these waits.
+const WAKE: Duration = Duration::from_secs(20);
+const PAUSES: [u64; 3] = [1, 2, 3];
 /// The waits before each new try after the connection was lost.
 const TRIES: [u64; 8] = [1, 2, 4, 8, 15, 30, 30, 30];
 /// Titles in a row that did not play, after which the driver gives up.
@@ -120,6 +124,10 @@ struct Driver {
     hold: bool,
     /// The ends of the songs that meet next were looked at again.
     learned: bool,
+    /// What somebody pressed while a title was on its way to the device.
+    later: VecDeque<Command>,
+    /// Since when a title is on its way, until the device says that it plays.
+    asked: Option<Instant>,
 }
 
 struct Coming {
@@ -160,16 +168,21 @@ pub(super) fn spawn(
         single: false,
         hold: false,
         learned: false,
+        later: VecDeque::new(),
+        asked: None,
     };
     tokio::spawn(async move {
         let mut before = before;
         loop {
+            let since = Instant::now();
             let end = driver.run(&mut commands, before.take()).await;
-            tracing::debug!(player = %driver.id, ?end, "a Chromecast was left");
+            let seconds = since.elapsed().as_secs();
+            tracing::info!(player = %driver.id, ?end, seconds, "a Chromecast was left");
             if end == End::Shutdown {
                 return;
             }
             driver.leave(end).await;
+            driver.later.clear();
             // A command that came meanwhile begins again. The lock is held, so
             // none can come after the last look.
             let mut drivers = super::drivers();
@@ -283,7 +296,7 @@ impl Driver {
                     let Some(command) = commands.recv().await else {
                         return Err(End::Done);
                     };
-                    self.begin(command).await?;
+                    self.meanwhile(commands, command, true).await?;
                 }
             }
             self.steer(commands).await
@@ -294,6 +307,62 @@ impl Driver {
                 Ok(()) => End::Done,
                 Err(end) => end,
             },
+        }
+    }
+
+    /// Bring a title to the device, and keep what somebody presses until it is
+    /// there. Stop counts at once. The same start again is no second one.
+    async fn meanwhile(
+        &mut self,
+        commands: &mut mpsc::Receiver<Command>,
+        command: Command,
+        first: bool,
+    ) -> Step {
+        let mut pressed = Vec::new();
+        {
+            let work = async {
+                match first {
+                    true => self.begin(command).await,
+                    false => self.obey(command).await,
+                }
+            };
+            tokio::pin!(work);
+            loop {
+                tokio::select! {
+                    done = &mut work => {
+                        done?;
+                        break;
+                    }
+                    command = commands.recv() => match command {
+                        Some(Command::Stop {}) | None => return Err(End::Done),
+                        Some(command) => pressed.push(command),
+                    },
+                }
+            }
+        }
+        for command in pressed {
+            if !self.has(&command).await {
+                self.later.push_back(command);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a start asks for the title that the device has just got.
+    async fn has(&self, command: &Command) -> bool {
+        let Some(title) = &self.title else {
+            return false;
+        };
+        match command {
+            Command::Start { .. } => {
+                let queued = profile::queued_song(&self.pool, self.account).await;
+                let queued = queued.ok().flatten();
+                !title.film && queued.is_some_and(|(song, _)| song == title.item)
+            }
+            Command::Open { item, file_id, .. } => {
+                title.item == *item && file_id.is_none_or(|file| file == title.file)
+            }
+            _ => false,
         }
     }
 
@@ -340,6 +409,8 @@ impl Driver {
     }
 
     async fn begin(&mut self, command: Command) -> Step {
+        let film = matches!(command, Command::Open { .. });
+        tracing::info!(player = %self.id, film, "a Chromecast was asked to play");
         self.failures = 0;
         self.broken.clear();
         self.single = self.limited().await;
@@ -359,7 +430,13 @@ impl Driver {
                 self.say(State::Connecting, Some((song, at)));
                 self.sign_in(true).await?;
                 self.connect().await?;
-                self.songs_from(song, at).await
+                match self.songs_from(song, at).await {
+                    Err(End::Unreachable) => {
+                        self.connect().await?;
+                        self.songs_from(song, at).await
+                    }
+                    end => end,
+                }
             }
             Command::Open {
                 item,
@@ -372,7 +449,14 @@ impl Driver {
                 self.sign_in(true).await?;
                 self.connect().await?;
                 let picked = (file_id, audio_track, subtitle_track);
-                self.open_film(item, position_ms, picked).await
+                match self.open_film(item, position_ms, picked).await {
+                    // A television that wakes up may drop the first connection.
+                    Err(End::Unreachable) => {
+                        self.connect().await?;
+                        self.open_film(item, position_ms, picked).await
+                    }
+                    end => end,
+                }
             }
             _ => Err(End::Done),
         }
@@ -397,8 +481,36 @@ impl Driver {
                 .is_some_and(|title| title.is_at(address))
     }
 
-    /// Reach the device and open the page on it.
+    /// Reach the device and open the page on it, again and again while it may
+    /// be waking up.
     async fn connect(&mut self) -> Step {
+        self.page = None;
+        let since = Instant::now();
+        for tries in 1.. {
+            let error = match self.open_page().await {
+                Ok(()) => {
+                    let ms = since.elapsed().as_millis() as u64;
+                    tracing::info!(player = %self.id, tries, ms, "a Chromecast opened its page");
+                    return Ok(());
+                }
+                Err(error) => error,
+            };
+            let ms = since.elapsed().as_millis() as u64;
+            tracing::info!(player = %self.id, tries, ms, %error, "could not reach a Chromecast");
+            if since.elapsed() >= WAKE {
+                break;
+            }
+            let wait = PAUSES[(tries - 1).min(PAUSES.len() - 1)];
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            // An app may have seen it at another address since.
+            if let Some((_, device)) = players::device(self.id) {
+                self.device.address = device.address;
+            }
+        }
+        Err(End::Unreachable)
+    }
+
+    async fn open_page(&mut self) -> anyhow::Result<()> {
         let found = async {
             let mut link = Link::open(self.device.address).await?;
             let status = |body: &Value| body["type"] == "RECEIVER_STATUS";
@@ -416,23 +528,16 @@ impl Driver {
             link.greet(&transport).await?;
             anyhow::Ok((link, session, transport, volume_in(&answer)))
         };
-        match found.await {
-            Ok((link, session, transport, volume)) => {
-                self.volume = volume.unwrap_or(self.volume);
-                self.page = Some(Page {
-                    link,
-                    session,
-                    transport,
-                    media: None,
-                    level: None,
-                });
-                Ok(())
-            }
-            Err(error) => {
-                tracing::info!(%error, "could not reach a Chromecast");
-                Err(End::Unreachable)
-            }
-        }
+        let (link, session, transport, volume) = found.await?;
+        self.volume = volume.unwrap_or(self.volume);
+        self.page = Some(Page {
+            link,
+            session,
+            transport,
+            media: None,
+            level: None,
+        });
+        Ok(())
     }
 
     /// Find the page again with what played there.
@@ -565,25 +670,29 @@ impl Driver {
         looks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut signals = players::subscribe();
         loop {
-            let page = self.page.as_mut().ok_or(End::Unreachable)?;
-            let result = tokio::select! {
-                command = commands.recv() => match command {
-                    Some(command) => self.obey(command).await,
-                    None => return Err(End::Done),
-                },
-                message = page.link.next() => match message {
-                    Some(message) => self.hear(message).await,
-                    None => Err(End::Unreachable),
-                },
-                _ = ticks.tick() => self.tick().await,
-                _ = looks.tick() => self.look().await,
-                signal = signals.recv() => match signal {
-                    Ok(Signal::Queue { account }) if account == self.account => {
-                        self.check_next().await
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => self.check_next().await,
-                    _ => Ok(()),
-                },
+            let result = if let Some(command) = self.later.pop_front() {
+                self.meanwhile(commands, command, false).await
+            } else {
+                let page = self.page.as_mut().ok_or(End::Unreachable)?;
+                tokio::select! {
+                    command = commands.recv() => match command {
+                        Some(command) => self.meanwhile(commands, command, false).await,
+                        None => return Err(End::Done),
+                    },
+                    message = page.link.next() => match message {
+                        Some(message) => self.hear(message).await,
+                        None => Err(End::Unreachable),
+                    },
+                    _ = ticks.tick() => self.tick().await,
+                    _ = looks.tick() => self.look().await,
+                    signal = signals.recv() => match signal {
+                        Ok(Signal::Queue { account }) if account == self.account => {
+                            self.check_next().await
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => self.check_next().await,
+                        _ => Ok(()),
+                    },
+                }
             };
             match result {
                 Err(End::Unreachable) => {
@@ -810,6 +919,12 @@ impl Driver {
         let place = place.unwrap_or_else(|| title.now_ms());
         let before = (title.sounds, title.paused, title.now_ms());
         title.heard(place, state == "PLAYING", state == "PAUSED");
+        if state == "PLAYING"
+            && let Some(asked) = self.asked.take()
+        {
+            let ms = asked.elapsed().as_millis() as u64;
+            tracing::info!(player = %self.id, ms, "a Chromecast plays");
+        }
         if title.pause == Some(title.paused) {
             title.pause = None;
         }
@@ -1395,6 +1510,8 @@ impl Driver {
             load(title, answer, &base, picture)
         };
         let address = body["media"]["contentId"].clone();
+        let since = Instant::now();
+        self.asked = (!paused).then_some(since);
         let page = self.page.as_mut().ok_or(End::Unreachable)?;
         page.media = None;
         let loaded = |body: &Value| {
@@ -1410,6 +1527,8 @@ impl Driver {
             Err(error) => return Err(Failed::Title(error.to_string())),
         };
         page.media = status["status"][0]["mediaSessionId"].as_i64();
+        let ms = since.elapsed().as_millis() as u64;
+        tracing::info!(player = %self.id, ms, "a Chromecast loaded a title");
         // A page may begin each title at full volume, so a quiet one is told
         // each time.
         if level < 1.0 || page.level != Some(1.0) {

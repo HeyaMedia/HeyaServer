@@ -53,6 +53,10 @@ struct State {
     levels: Vec<f64>,
     subtitles: Option<String>,
     connections: u32,
+    /// So often it still refuses to open the page, as a television does that
+    /// wakes up.
+    asleep: u32,
+    launches: u32,
 }
 
 impl State {
@@ -258,7 +262,16 @@ impl Device {
         match (space, body["type"].as_str().unwrap()) {
             (RECEIVER, kind) => {
                 match kind {
-                    "LAUNCH" => state.open = true,
+                    "LAUNCH" => {
+                        state.launches += 1;
+                        if state.asleep > 0 {
+                            state.asleep -= 1;
+                            let no = json!({"type": "LAUNCH_ERROR", "requestId": request,
+                                "reason": "CANCELLED"});
+                            return Some(("receiver-0", no));
+                        }
+                        state.open = true;
+                    }
                     "STOP" => (state.open, state.media) = (false, 0),
                     "SET_VOLUME" => state.volume = body["volume"]["level"].as_f64().unwrap(),
                     _ => {}
@@ -953,5 +966,75 @@ async fn songs_reach_a_chromecast_as_one_stream() {
         "{}",
         server.log()
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn a_television_that_wakes_up_starts_once_and_at_the_first_press() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let (music, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    album(music.path()).await;
+    service.cli(&["migrate"]).await;
+    let root = music.path().to_str().unwrap();
+    service
+        .cli(&["library", "add", "songs", "music", root])
+        .await;
+    service.cli(&["library", "scan", "songs"]).await;
+    let songs = titles(&db, "track").await;
+    let owner = service.create_account("owner", true).await;
+    service.cli(&["user", "grant", "owner", "songs"]).await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    let device = Device::start().await;
+    device.state.lock().unwrap().asleep = 2;
+    let near = device.report(&server.url(""), "127.0.0.1");
+    api.request(Method::PUT, "/v1/players/nearby", Some(&near), 204)
+        .await;
+    let id = player(&api, |_| true).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let queue = json!({"op_id": Uuid::now_v7(), "op": "replace", "items": songs, "index": 0,
+        "expected_revision": api.get("/v1/profile/queue?format=operations").await["revision"]});
+    let ops = "/v1/profile/queue/ops";
+    api.request(Method::POST, ops, Some(&queue), 200).await;
+
+    // The list says at once what comes, and goes on saying it while the
+    // television refuses. A second and a third press start nothing more.
+    let start = json!({"command": "start", "position_ms": 0});
+    command(&api, &id, start.clone()).await;
+    command(&api, &id, start.clone()).await;
+    let waits = player(&api, |p| p["state"] == "connecting").await;
+    assert_eq!(waits["item"], json!(songs[0]));
+    eventually("the television refused once", async || {
+        (device.with(|state| state.launches) > 0).then_some(())
+    })
+    .await;
+    command(&api, &id, start.clone()).await;
+    command(&api, &id, json!({"command": "volume", "level": 0.25})).await;
+    player(&api, |p| {
+        assert_ne!(p["state"], "unreachable");
+        p["item"] == json!(songs[0]) && p["paused"] == false && p["state"] == "ready"
+    })
+    .await;
+    // What else was pressed meanwhile still counts.
+    player(&api, |p| p["volume"] == 0.25).await;
+    device.with(|state| {
+        assert_eq!((state.launches, state.loaded.len()), (3, 1));
+    });
+
+    // Stop while it wakes up ends the start.
+    command(&api, &id, json!({"command": "stop"})).await;
+    player(&api, |p| p["item"].is_null() && p["state"] == "ready").await;
+    device.state.lock().unwrap().asleep = 100;
+    command(&api, &id, start).await;
+    player(&api, |p| p["state"] == "connecting").await;
+    command(&api, &id, json!({"command": "stop"})).await;
+    player(&api, |p| p["item"].is_null() && p["state"] == "ready").await;
+    assert_eq!(device.with(|state| state.loaded.len()), 1);
     server.stop().await;
 }

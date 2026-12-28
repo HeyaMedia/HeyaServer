@@ -258,7 +258,8 @@ impl Link {
                 }
                 let no = ["LAUNCH_ERROR", "LOAD_FAILED", "LOAD_CANCELLED"];
                 let no = no.iter().any(|kind| message.is(kind)) || message.is("INVALID_REQUEST");
-                ensure!(!(own && no), "the device refused: {}", message.body["type"]);
+                let (kind, reason) = (&message.body["type"], &message.body["reason"]);
+                ensure!(!(own && no), "the device refused: {kind} {reason}");
                 self.waiting.push_back(message);
             }
         })
