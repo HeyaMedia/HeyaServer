@@ -13,8 +13,9 @@ use uuid::Uuid;
 use super::{
     assigned::{self, Anchor, Choice},
     catalog,
+    parse::{self, Entry},
 };
-use crate::metadata::{set_edit, set_title};
+use crate::metadata::{SeasonList, set_edit, set_title};
 
 const ASSIGNED: &str = "assigned";
 /// The field of an assignment that records a move.
@@ -462,74 +463,50 @@ async fn saved(conn: &mut PgConnection, files: &[Uuid]) -> sqlx::Result<HashMap<
     .collect())
 }
 
-/// Move the files in the caller's transaction. Roll it back for a dry run.
-pub(crate) async fn apply(
-    conn: &mut PgConnection,
-    season: &Season,
-    moves: &[Move],
-) -> Result<Outcome> {
-    let mut tx = conn.begin().await?;
-    super::lock_live(&mut tx, season.library_id).await?;
-    let before = layout(&mut tx, season.series_id).await?;
+/// The state of episodes before their files moved.
+struct Held {
+    before: Vec<Placement>,
+    progress: Vec<Value>,
+    edits: Edits,
+}
 
-    let mut wanted = Vec::new();
-    let mut parts = HashMap::new();
-    let mut seen = BTreeSet::new();
-    for item in moves {
-        let mut to = item.to.clone();
-        to.episodes.sort_unstable();
-        to.episodes.dedup();
-        if !seen.insert(item.file_id)
-            || !(0..=9999).contains(&to.season)
-            || to.episodes.is_empty()
-            || to.episodes.len() > 100
-            || to.episodes.iter().any(|n| !(0..=99999).contains(n))
-            || item.part.is_some_and(|part| !(1..=100).contains(&part))
-        {
-            return Err(Error::Refused("invalid_input"));
-        }
-        let from = slot_of(&before, item.file_id)
-            .filter(|from| from.season == season.number)
-            .ok_or(Error::Refused("file_not_in_season"))?;
-        if from != to {
-            wanted.push((item.file_id, from, to));
-            parts.insert(item.file_id, item.part);
-        }
-    }
-    if wanted.is_empty() {
-        return Err(Error::Refused("nothing_to_move"));
-    }
-    let files: Vec<Uuid> = wanted.iter().map(|item| item.0).collect();
-    let moving: BTreeSet<Uuid> = files.iter().copied().collect();
-    let previous = saved(&mut tx, &files).await?;
+async fn held(conn: &mut PgConnection, before: Vec<Placement>) -> sqlx::Result<Held> {
     let episodes: Vec<Uuid> = before.iter().map(|row| row.entity_id).collect();
-    let old_progress = progress_rows(&mut tx, &episodes).await?;
-    let old_edits = edits(&mut tx, &episodes).await?;
+    Ok(Held {
+        progress: progress_rows(&mut *conn, &episodes).await?,
+        edits: edits(&mut *conn, &episodes).await?,
+        before,
+    })
+}
 
-    let choices: Vec<_> = wanted
-        .iter()
-        .map(|(file, _, to)| {
-            let part = parts.get(file).copied().flatten();
-            (*file, choice(season, &before, to, part))
-        })
-        .collect();
-    assigned::assign(&mut tx, season.library_id, &choices).await?;
-    let after = layout(&mut tx, season.series_id).await?;
-    let slots: Vec<_> = wanted
-        .iter()
-        .map(|(file, _, to)| (*file, to.clone()))
-        .collect();
-    verify(&before, &after, &slots)?;
+/// What went where, as undo needs it.
+struct Trail {
+    whole: Vec<(Uuid, Uuid)>,
+    joined: Vec<Joined>,
+    progress: Vec<Value>,
+    joins: BTreeSet<(Uuid, Uuid)>,
+    carried: Carried,
+}
 
+/// Take what each account did with the episodes along with their files, which
+/// have moved already.
+async fn carry(
+    conn: &mut PgConnection,
+    files: &[Uuid],
+    held: &Held,
+    after: &[Placement],
+) -> Result<Trail> {
+    let moving: BTreeSet<Uuid> = files.iter().copied().collect();
+    let (before, old_progress, old_edits) = (&held.before, &held.progress, &held.edits);
     // Which episode takes the state of which.
-    let had = files_by_entity(&before);
-    let has = files_by_entity(&after);
+    let had = files_by_entity(before);
+    let has = files_by_entity(after);
     let mut sends: BTreeMap<Uuid, Uuid> = BTreeMap::new();
     // Episodes that keep other files: only what names the moved file leaves.
     let mut versions: Vec<(Uuid, Uuid, Uuid)> = Vec::new();
-    for &file in &files {
-        let old = entities_of(&before, file);
-        let new = entities_of(&after, file);
+    for &file in files {
+        let old = entities_of(before, file);
+        let new = entities_of(after, file);
         for (index, source) in old.iter().enumerate() {
             let Some(target) = new.get(index.min(new.len().saturating_sub(1))) else {
                 continue;
@@ -623,7 +600,7 @@ pub(crate) async fn apply(
         })
         .cloned()
         .collect();
-    write_progress(&mut tx, &touched, rows).await?;
+    write_progress(&mut *conn, &touched, rows).await?;
 
     // Plays and list entries.
     let mut joined: Vec<Joined> = shared
@@ -644,8 +621,8 @@ pub(crate) async fn apply(
     let bookmarks: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
         "SELECT id,entity_id,bookmark_file_id FROM list_items WHERE bookmark_file_id=ANY($1)",
     )
-    .bind(&files)
-    .fetch_all(&mut *tx)
+    .bind(files)
+    .fetch_all(&mut *conn)
     .await?;
     let named: Vec<(Uuid, Uuid)> = bookmarks
         .iter()
@@ -657,9 +634,9 @@ pub(crate) async fn apply(
         })
         .collect();
     let all: Vec<(Uuid, Uuid)> = sends.iter().map(|(a, b)| (*a, *b)).collect();
-    let plays = repoint(&mut tx, "play_events", &all, &[]).await?;
-    let items = repoint(&mut tx, "list_items", &all, &named).await?;
-    repoint(&mut tx, "room_items", &all, &[]).await?;
+    let plays = repoint(&mut *conn, "play_events", &all, &[]).await?;
+    let items = repoint(&mut *conn, "list_items", &all, &named).await?;
+    repoint(&mut *conn, "room_items", &all, &[]).await?;
     carried.plays = plays.len();
     carried.list_items = items.len();
     for record in &mut joined {
@@ -707,7 +684,255 @@ pub(crate) async fn apply(
             record.edits.clone_from(&taken);
         }
     }
-    carried.edits = write_edits(&mut tx, &touched, &new_edits).await?;
+    carried.edits = write_edits(&mut *conn, &touched, &new_edits).await?;
+    Ok(Trail {
+        whole,
+        joined,
+        progress: snapshot,
+        joins,
+        carried,
+    })
+}
+
+/// Files that a scan read again under other names. Those that changed their
+/// episode take its state along, and its record where `heya.media` has that
+/// record at the new number too. Files of the same series that wait for their
+/// inspection come along: one at a time, a file would meet the episode of the
+/// file whose place it takes.
+pub(super) async fn follow(
+    conn: &mut PgConnection,
+    library: Uuid,
+    kind: super::Kind,
+    mut entries: Vec<(Uuid, Option<Entry>)>,
+) -> anyhow::Result<()> {
+    let files: Vec<Uuid> = entries.iter().map(|(id, _)| *id).collect();
+    let series: Vec<Uuid> = if matches!(kind, super::Kind::Tv | super::Kind::Anime) {
+        let slots = slots(&mut *conn, &files).await?;
+        entries
+            .iter()
+            .filter_map(|(id, entry)| Some((slots.get(id)?, entry.as_ref()?)))
+            .filter(|((_, slot), entry)| differs(slot, entry))
+            .map(|((series, _), _)| *series)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if series.is_empty() {
+        return catalog::apply_entries(conn, library, &entries).await;
+    }
+    let waiting: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT DISTINCT f.id,f.path FROM entities s JOIN entities e ON e.parent_id=s.id
+         JOIN entity_files x ON x.entity_id=e.id JOIN library_files f ON f.id=x.file_id
+         WHERE s.parent_id=ANY($1) AND s.kind='season' AND e.kind='episode'
+           AND f.class='primary' AND f.status<>'missing' AND f.inspection_pending
+           AND NOT f.id=ANY($2) ORDER BY f.id",
+    )
+    .bind(&series)
+    .bind(&files)
+    .fetch_all(&mut *conn)
+    .await?;
+    let ids: Vec<Uuid> = waiting.iter().map(|(id, _)| *id).collect();
+    let sidecars = super::deferred::sidecars(&mut *conn, &ids).await?;
+    let slots = slots(&mut *conn, &ids).await?;
+    for (id, path) in waiting {
+        if let (Some(entry), _) = parse::identify(kind, &path, &sidecars, None)
+            && slots
+                .get(&id)
+                .is_some_and(|(_, slot)| differs(slot, &entry))
+        {
+            entries.push((id, Some(entry)));
+        }
+    }
+    let mut before = Vec::new();
+    for id in series {
+        let rows = layout(&mut *conn, id).await?;
+        before.push((id, held(&mut *conn, rows).await?));
+    }
+    catalog::apply_entries(&mut *conn, library, &entries).await?;
+    for (id, held) in before {
+        let after = layout(&mut *conn, id).await?;
+        let moved: Vec<Uuid> = entries
+            .iter()
+            .map(|(file, _)| *file)
+            .filter(|&file| {
+                let (from, to) = (slot_of(&held.before, file), slot_of(&after, file));
+                from.is_some() && to.is_some() && from != to
+            })
+            .collect();
+        if moved.is_empty() {
+            continue;
+        }
+        let records = records(&mut *conn, &held.before).await?;
+        match carry(&mut *conn, &moved, &held, &after).await {
+            Ok(_) => {}
+            Err(Error::Failed(error)) => return Err(error),
+            Err(Error::Refused(code)) => anyhow::bail!(code),
+        }
+        // The title goes along where the catalog has it at the new number.
+        let listed = listed(&mut *conn, id).await?;
+        for file in moved {
+            let (old, new) = (entities_of(&held.before, file), entities_of(&after, file));
+            for place in new {
+                let Some(&record) = listed.get(&(place.season, place.number)) else {
+                    continue;
+                };
+                if old
+                    .iter()
+                    .any(|row| records.get(&row.entity_id) == Some(&record))
+                {
+                    crate::metadata::pin(&mut *conn, place.entity_id, record).await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a name puts a file at another episode. An absolute number says
+/// nothing about the season.
+fn differs(slot: &Slot, entry: &Entry) -> bool {
+    let mut episodes = entry.episodes.clone();
+    episodes.sort_unstable();
+    episodes.dedup();
+    !episodes.is_empty()
+        && entry
+            .season
+            .is_some_and(|season| season != slot.season || episodes != slot.episodes)
+}
+
+/// The series and the place of each file.
+async fn slots(
+    conn: &mut PgConnection,
+    files: &[Uuid],
+) -> sqlx::Result<HashMap<Uuid, (Uuid, Slot)>> {
+    let rows: Vec<(Uuid, Uuid, i32, Vec<i32>)> = sqlx::query_as(
+        "SELECT x.file_id,s.parent_id,n.season_number,array_agg(t.episode_number ORDER BY t.episode_number)
+         FROM entity_files x JOIN tv_episodes t ON t.id=x.entity_id JOIN entities e ON e.id=t.id
+         JOIN entities s ON s.id=e.parent_id JOIN tv_seasons n ON n.id=s.id
+         WHERE x.file_id=ANY($1) GROUP BY 1,2,3",
+    )
+    .bind(files)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(file, series, season, episodes)| (file, (series, Slot { season, episodes })))
+        .collect())
+}
+
+/// The record that each of these episodes shows.
+async fn records(conn: &mut PgConnection, rows: &[Placement]) -> sqlx::Result<HashMap<Uuid, Uuid>> {
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.entity_id).collect();
+    Ok(sqlx::query_as(
+        "SELECT entity_id,provider_entity_key FROM entity_metadata
+         WHERE entity_id=ANY($1) AND match_state='ready' AND provider_entity_key IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .collect())
+}
+
+/// The record that `heya.media` has at each number of a series, as far as the
+/// saved document says so.
+async fn listed(conn: &mut PgConnection, series: Uuid) -> sqlx::Result<HashMap<(i32, i32), Uuid>> {
+    let key: Option<String> = sqlx::query_scalar(
+        "SELECT m.document_key FROM entity_metadata m JOIN tv_series t ON t.id=m.entity_id
+         WHERE t.id=$1 AND m.document_key IS NOT NULL AND m.season_order IS NULL
+           AND t.episode_order IS NULL",
+    )
+    .bind(series)
+    .fetch_optional(conn)
+    .await?;
+    let Some(key) = key else {
+        return Ok(HashMap::new());
+    };
+    let lists = match crate::metadata::document(&key).await {
+        Ok(document) => {
+            Vec::<SeasonList>::deserialize(&document["season_lists"]).unwrap_or_default()
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not read episode lists");
+            Vec::new()
+        }
+    };
+    Ok(lists
+        .iter()
+        .flat_map(|list| {
+            list.episodes
+                .iter()
+                .filter_map(|episode| Some(((list.number, episode.number), episode.id?)))
+        })
+        .collect())
+}
+
+/// Move the files in the caller's transaction. Roll it back for a dry run.
+pub(crate) async fn apply(
+    conn: &mut PgConnection,
+    season: &Season,
+    moves: &[Move],
+) -> Result<Outcome> {
+    let mut tx = conn.begin().await?;
+    super::lock_live(&mut tx, season.library_id).await?;
+    let before = layout(&mut tx, season.series_id).await?;
+
+    let mut wanted = Vec::new();
+    let mut parts = HashMap::new();
+    let mut seen = BTreeSet::new();
+    for item in moves {
+        let mut to = item.to.clone();
+        to.episodes.sort_unstable();
+        to.episodes.dedup();
+        if !seen.insert(item.file_id)
+            || !(0..=9999).contains(&to.season)
+            || to.episodes.is_empty()
+            || to.episodes.len() > 100
+            || to.episodes.iter().any(|n| !(0..=99999).contains(n))
+            || item.part.is_some_and(|part| !(1..=100).contains(&part))
+        {
+            return Err(Error::Refused("invalid_input"));
+        }
+        let from = slot_of(&before, item.file_id)
+            .filter(|from| from.season == season.number)
+            .ok_or(Error::Refused("file_not_in_season"))?;
+        if from != to {
+            wanted.push((item.file_id, from, to));
+            parts.insert(item.file_id, item.part);
+        }
+    }
+    if wanted.is_empty() {
+        return Err(Error::Refused("nothing_to_move"));
+    }
+    let files: Vec<Uuid> = wanted.iter().map(|item| item.0).collect();
+    let previous = saved(&mut tx, &files).await?;
+    let held = held(&mut tx, before).await?;
+    let before = &held.before;
+
+    let choices: Vec<_> = wanted
+        .iter()
+        .map(|(file, _, to)| {
+            let part = parts.get(file).copied().flatten();
+            (*file, choice(season, before, to, part))
+        })
+        .collect();
+    assigned::assign(&mut tx, season.library_id, &choices).await?;
+    let after = layout(&mut tx, season.series_id).await?;
+    let slots: Vec<_> = wanted
+        .iter()
+        .map(|(file, _, to)| (*file, to.clone()))
+        .collect();
+    verify(before, &after, &slots)?;
+
+    let Trail {
+        whole,
+        joined,
+        progress: snapshot,
+        joins,
+        carried,
+    } = carry(&mut tx, &files, &held, &after).await?;
 
     let record = Record {
         batch: Uuid::now_v7(),

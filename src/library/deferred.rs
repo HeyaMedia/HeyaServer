@@ -522,7 +522,7 @@ async fn apply(
         }
     }
     if !entries.is_empty() {
-        catalog::apply_entries(&mut tx, library.id, &entries).await?;
+        super::numbering::follow(&mut tx, library.id, library.kind, entries).await?;
     }
     tx.commit().await?;
     Ok(())

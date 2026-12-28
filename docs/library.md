@@ -161,7 +161,7 @@ A scan runs in two steps. It first records the names, sizes and times of all fil
 - A file that did not change is not read again.
 - Clients update their pages by [live events](events.md#live-events) while the scan runs.
 
-A file keeps its ID when you move or rename it within a folder of the library. Progress, ratings and playlists belong to the title and stay as well.
+A file keeps its ID when you move or rename it within a folder of the library. Progress, ratings and playlists belong to the title and stay as well. If the new name gives an episode another number, the watch marks and the chosen title go with the file. If Heya cannot tell which file it is, the marks stay at the episode.
 A new file with an old name gets a new ID.
 
 When you copy files during a scan, the scan can miss some. Start another one after the copy ends.

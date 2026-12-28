@@ -573,6 +573,41 @@ async fn identities(
             }
         }
     }
+    // A better file in the place of an old one is the same film. Only a film
+    // whose files are all gone gives its entry away, and only if it is the one
+    // of its title and year. The scan marks old files as missing at its end;
+    // until then they stand in scan_missing.
+    let films: Vec<(String, String, i32)> = plan
+        .0
+        .iter()
+        .filter(|(key, item)| {
+            item.layout.kind() == "movie" && !item.chosen && !ids.contains_key(*key)
+        })
+        .filter_map(|(key, item)| Some((key.clone(), item.title.clone(), item.year?)))
+        .collect();
+    if !films.is_empty() {
+        let replaced: Vec<(String, Uuid)> = sqlx::query_as(
+            "WITH gone AS (
+                 SELECT f.key,e.id,count(*) OVER (PARTITION BY f.key) AS choices,
+                        count(*) OVER (PARTITION BY e.id) AS claims
+                 FROM unnest($2::text[],$3::text[],$4::int[]) f(key,title,year)
+                 JOIN entities e ON e.library_id=$1 AND e.kind='movie'
+                   AND lower(e.title)=lower(f.title) AND e.year=f.year
+                 WHERE EXISTS (SELECT FROM entity_files x WHERE x.entity_id=e.id)
+                   AND NOT EXISTS (SELECT FROM entity_files x JOIN library_files l ON l.id=x.file_id
+                       WHERE x.entity_id=e.id AND l.status<>'missing'
+                         AND NOT EXISTS (SELECT FROM scan_missing m WHERE m.file_id=l.id))
+             ) SELECT key,id FROM gone WHERE choices=1 AND claims=1",
+        )
+        .bind(library_id)
+        .bind(films.iter().map(|f| f.0.as_str()).collect::<Vec<_>>())
+        .bind(films.iter().map(|f| f.1.as_str()).collect::<Vec<_>>())
+        .bind(films.iter().map(|f| f.2).collect::<Vec<_>>())
+        .fetch_all(&mut *conn)
+        .await?;
+        let taken: BTreeSet<Uuid> = ids.values().copied().collect();
+        ids.extend(replaced.into_iter().filter(|(_, id)| !taken.contains(id)));
+    }
     for key in keys {
         ids.entry(key).or_insert_with(Uuid::now_v7);
     }

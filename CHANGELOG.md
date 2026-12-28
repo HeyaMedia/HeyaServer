@@ -16,6 +16,11 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - **Who is on screen** finds more people: a face from the side gets the name of the same person seen from the front. The work can run on the graphics chip.
 
+### Fixed
+
+- When you rename episodes to other numbers, their watch marks and chosen titles go with the files, also when two files change places.
+- A film whose file you rename or replace by another keeps its watch marks.
+
 ## 0.1.31 (2026-12-28)
 
 ### Added
