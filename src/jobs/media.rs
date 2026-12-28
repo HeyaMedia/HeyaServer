@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use riverqueue::{
     Client, InsertOpts, Job, JobArgs, JobState, UniqueOpts, WorkContext, WorkOutcome, Worker,
     WorkerTimeout, Workers, jiff::Timestamp,
@@ -55,25 +55,12 @@ macro_rules! worker {
                 crate::jobs::settings::timeout($name)
             }
 
-            fn next_retry(
-                &self,
-                _: &Job<$args>,
-                _: &riverqueue::WorkError,
-                _: riverqueue::jiff::Timestamp,
-            ) -> Option<Duration> {
-                // A failed image source stays in the negative cache for ten minutes.
-                (Task::$task == Task::Artwork).then_some(Duration::from_secs(11 * 60))
-            }
-
             async fn work(&self, ctx: WorkContext, job: Job<$args>) -> Result<WorkOutcome> {
                 let last = job.row.attempt >= job.row.max_attempts;
                 if let Some(wait) =
                     crate::scheduler::window::hold(&self.0, Some(&job.row.queue), job.id()).await?
                 {
                     return Ok(WorkOutcome::Snooze(wait));
-                }
-                if Task::$task == Task::Artwork && http::in_use(&self.0).await? {
-                    return Ok(WorkOutcome::Snooze(Duration::from_secs(60)));
                 }
                 let target = &job.args.target;
                 let outcome = tokio::select! {
@@ -132,7 +119,6 @@ worker!(IndexVideo, "video_keyframes", Keyframes);
 worker!(ScrubVideo, "video_trickplay", Trickplay);
 worker!(MeterTrack, "track_loudness", Loudness);
 worker!(PrintTrack, "track_fingerprint", Fingerprint);
-worker!(WarmImages, "artwork_warm", Artwork);
 worker!(LookWho, "on_screen", OnScreen);
 
 pub(super) fn register(workers: &mut Workers, pool: &PgPool) -> Result<()> {
@@ -140,7 +126,7 @@ pub(super) fn register(workers: &mut Workers, pool: &PgPool) -> Result<()> {
     workers.add::<ScrubVideo, _>(Runner(pool.clone()))?;
     workers.add::<MeterTrack, _>(Runner(pool.clone()))?;
     workers.add::<PrintTrack, _>(Runner(pool.clone()))?;
-    workers.add::<WarmImages, _>(Runner(pool.clone()))?;
+    workers.add::<artwork::WarmImages, _>(Runner(pool.clone()))?;
     workers.add::<LookWho, _>(Runner(pool.clone()))?;
     Ok(())
 }
@@ -234,7 +220,11 @@ impl Task {
             Self::Trickplay => insert!(ScrubVideo),
             Self::Loudness => insert!(MeterTrack),
             Self::Fingerprint => insert!(PrintTrack),
-            Self::Artwork => insert!(WarmImages),
+            Self::Artwork => {
+                let one = artwork::WarmImages::of(std::iter::once(target));
+                let one = one.context("no title")?;
+                client.insert(one).opts(opts).await?.id()
+            }
             Self::OnScreen => insert!(LookWho),
         })
     }

@@ -10,6 +10,11 @@ A release moves them under its version, and its GitHub release shows that sectio
 - Podcast episodes have their **chapters**: `GET /v1/podcasts/{id}/episodes/{episode_id}/chapters`.
 - An account with an **age limit** below 18 no longer gets explicit songs: not in lists, search, radios or mixes, and not in Subsonic and Jellyfin apps. Heya learns from Deezer and Apple which songs these are. It needs heya.media 0.1.48. Songs that nobody calls explicit stay visible.
 
+### Changed
+
+- Background work asks less of the database: pictures are prepared for eight titles in one job, and the search for known jobs is over ten times faster.
+- After a sudden stop, the preparation of artwork goes on where it was. It began again before.
+
 ### Fixed
 
 - A video file that goes to **another show** takes what was watched along, also when several files move at once.

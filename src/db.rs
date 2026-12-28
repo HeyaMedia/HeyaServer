@@ -222,6 +222,26 @@ pub(crate) async fn tidy(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
+/// Many searches ask whether a job for a file exists. New jobs would first go
+/// to an unsorted list of the index, and each search reads all of that.
+async fn sort_jobs_at_once(pool: &PgPool) -> Result<()> {
+    let sorted: bool = sqlx::query_scalar(
+        "SELECT coalesce('fastupdate=off'=ANY(reloptions),false) FROM pg_class
+         WHERE oid='river_job_args_index'::regclass",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !sorted {
+        sqlx::raw_sql(
+            "ALTER INDEX river_job_args_index SET (fastupdate=off);
+             SELECT gin_clean_pending_list('river_job_args_index')",
+        )
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
 pub async fn migrate(pool: &PgPool) -> Result<()> {
     // Only bootstrap an empty schema. SQLx checks the embedded baseline checksum
     // before applying later migrations to an existing Heya installation.
@@ -283,6 +303,7 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
         tracing::info!("applied migration {:04} {}", new.version, new.description);
     }
     PostgresMigrator::new(pool.clone()).migrate_up().await?;
+    sort_jobs_at_once(pool).await?;
     ready(pool).await?;
     name_newer(pool).await
 }

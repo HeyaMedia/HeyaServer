@@ -1,15 +1,30 @@
 //! Artwork has two independent streams. New editions should not wait behind
 //! the initial library walk, and the walk must make progress during imports.
-use super::{Target, Task};
+use super::Target;
+use crate::{http, jobs::settings};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use riverqueue::Client;
+use riverqueue::{
+    Client, InsertOpts, Job, JobArgs, WorkContext, WorkOutcome, Worker, WorkerTimeout,
+    jiff::{SignedDuration, Timestamp},
+};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, postgres::PgAdvisoryLock};
-use std::{io::ErrorKind, time::Duration};
+use sqlx::{PgConnection, PgPool, postgres::PgAdvisoryLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const WINDOW: i64 = 32;
+/// So many jobs wait at most.
+const WINDOW: i64 = 6;
+/// So many titles are found at a time.
+const SLOTS: usize = 16;
+/// So many titles are in one job. Each job costs several commits, and most
+/// titles only take a few hundredths of a second.
+const GROUP: usize = 8;
+/// A job gives the rest away after this time, long before it is stopped.
+const TURN: Duration = Duration::from_secs(240);
+/// A failed image source stays in the negative cache for ten minutes.
+const AGAIN: Duration = Duration::from_secs(11 * 60);
+const POSITION: &str = "artwork_position";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Position {
@@ -19,32 +34,32 @@ struct Position {
 }
 
 impl Position {
-    async fn load(now: DateTime<Utc>) -> Result<Self> {
-        let path = crate::storage::dir("artwork").join(".warm-cursor");
-        match tokio::fs::read(path).await {
-            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
-                Ok(position) if position.changed.0 <= now => return Ok(position),
-                _ => tracing::warn!("restarting artwork walk after invalid checkpoint"),
-            },
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        Ok(Self {
-            after: Some(Uuid::nil()),
-            changed: (now - chrono::Duration::minutes(15), Uuid::nil()),
-        })
+    async fn load(pool: &PgPool, now: DateTime<Utc>) -> Result<Self> {
+        let known: Option<String> =
+            sqlx::query_scalar("SELECT value FROM config WHERE account_id IS NULL AND key=$1")
+                .bind(POSITION)
+                .fetch_optional(pool)
+                .await?;
+        let known = known.and_then(|value| serde_json::from_str::<Self>(&value).ok());
+        Ok(known
+            .filter(|position| position.changed.0 <= now)
+            .unwrap_or(Self {
+                after: Some(Uuid::nil()),
+                changed: (now - chrono::Duration::minutes(15), Uuid::nil()),
+            }))
     }
 
-    async fn save(self) -> Result<()> {
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let root = crate::storage::dir("artwork");
-            std::fs::create_dir_all(&root)?;
-            let mut file = tempfile::NamedTempFile::new_in(&root)?;
-            serde_json::to_writer(&mut file, &self)?;
-            file.persist(root.join(".warm-cursor"))?;
-            Ok(())
-        })
-        .await?
+    /// With the jobs in one commit: after a sudden stop both are there, or none.
+    async fn save(&self, conn: &mut PgConnection) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO config(account_id,key,value) VALUES(NULL,$1,$2)
+             ON CONFLICT(account_id,key) DO UPDATE SET value=excluded.value,updated_at=clock_timestamp()",
+        )
+        .bind(POSITION)
+        .bind(serde_json::to_string(self)?)
+        .execute(conn)
+        .await?;
+        Ok(())
     }
 }
 
@@ -72,12 +87,15 @@ const FILTER_SQL: &str = "), todo AS MATERIALIZED (
         WHERE d.entity_id=p.item_id AND d.key='artwork_still' LIMIT 1))
       AND NOT EXISTS (SELECT FROM river_job j WHERE j.kind='artwork_warm'
         AND j.args @> jsonb_build_object('item_id',p.item_id,'stamp',p.stamp))
+      AND NOT EXISTS (SELECT FROM river_job j WHERE j.kind='artwork_warm'
+        AND j.args @> jsonb_build_object('more',
+            jsonb_build_array(jsonb_build_object('item_id',p.item_id,'stamp',p.stamp))))
     ) SELECT p.library_id,p.item_id,p.changed_at,t.stamp
       FROM page p LEFT JOIN todo t ON t.item_id=p.item_id";
 
 async fn advance(
     pool: &PgPool,
-    client: &Client,
+    found: &mut Vec<Target>,
     position: &mut Position,
     recent: bool,
     limit: usize,
@@ -123,16 +141,14 @@ async fn advance(
         let end = rows.len() < page;
         for row in rows {
             if let Some(stamp) = row.stamp {
-                Task::Artwork
-                    .enqueue(
-                        client,
-                        Target {
-                            library_id: row.library_id,
-                            item_id: row.item_id,
-                            stamp,
-                        },
-                    )
-                    .await?;
+                // Both streams can come to the same title.
+                if !found.iter().any(|t| t.item_id == row.item_id) {
+                    found.push(Target {
+                        library_id: row.library_id,
+                        item_id: row.item_id,
+                        stamp,
+                    });
+                }
                 enqueued += 1;
             }
             if recent {
@@ -172,12 +188,9 @@ async fn fill(pool: &PgPool, client: &Client, lock: &PgAdvisoryLock) -> Result<(
     if paused || outstanding >= WINDOW {
         return Ok(());
     }
-    let slots = (WINDOW - outstanding).min(16) as usize;
-    let previous = Position::load(now).await?;
+    let slots = SLOTS;
+    let previous = Position::load(pool, now).await?;
     let mut cursor = previous.clone();
-    if slots < 2 && cursor.after.is_some() {
-        return Ok(());
-    }
     let reserved = if cursor.after.is_some() {
         slots.div_ceil(3)
     } else {
@@ -187,19 +200,155 @@ async fn fill(pool: &PgPool, client: &Client, lock: &PgAdvisoryLock) -> Result<(
     // During a large import, serve the newest changes without jumping the
     // durable cursor past work that has not been submitted yet.
     let mut used = 0;
-    if share >= 2 && cursor.changed.0 < now - chrono::Duration::minutes(1) {
+    let mut found = Vec::new();
+    if cursor.changed.0 < now - chrono::Duration::minutes(1) {
         let mut newest = cursor.clone();
         newest.changed = (now - chrono::Duration::seconds(30), Uuid::nil());
-        used = advance(pool, client, &mut newest, true, share / 2).await?;
+        used = advance(pool, &mut found, &mut newest, true, share / 2).await?;
     }
-    used += advance(pool, client, &mut cursor, true, share - used).await?;
-    advance(pool, client, &mut cursor, false, slots - used).await?;
-    if cursor != previous {
-        // Insertions have committed. Crashing before the atomic rename merely
-        // replays a bounded window, protected by River's unique job keys.
-        cursor.save().await?;
+    used += advance(pool, &mut found, &mut cursor, true, share - used).await?;
+    advance(pool, &mut found, &mut cursor, false, slots - used).await?;
+    if cursor == previous && found.is_empty() {
+        return Ok(());
     }
+    let mut tx = pool.begin().await?;
+    let mut found = found.into_iter().peekable();
+    while found.peek().is_some() {
+        if let Some(group) = WarmImages::of(found.by_ref().take(GROUP)) {
+            client.insert(group).opts(options()).tx(&mut tx).await?;
+        }
+    }
+    cursor.save(&mut tx).await?;
+    tx.commit().await?;
     Ok(())
+}
+
+/// Some titles in one job. The first one stands where a job of one title has
+/// it, so that Administration names it.
+#[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
+#[river(kind = "artwork_warm")]
+pub(super) struct WarmImages {
+    #[serde(flatten)]
+    first: Target,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    more: Vec<Target>,
+}
+
+impl WarmImages {
+    pub(super) fn of(mut titles: impl Iterator<Item = Target>) -> Option<Self> {
+        Some(Self {
+            first: titles.next()?,
+            more: titles.collect(),
+        })
+    }
+}
+
+fn options() -> InsertOpts {
+    InsertOpts::default()
+        .with_queue("artwork")
+        .with_priority(2)
+        .with_max_attempts(3)
+}
+
+/// How far a group came.
+struct Done {
+    prepared: usize,
+    /// Each of these gets a job of its own, so that it fails alone.
+    failed: Vec<Target>,
+    /// Those that it did not come to.
+    rest: Vec<Target>,
+}
+
+async fn work(pool: &PgPool, titles: Vec<Target>) -> Result<Done> {
+    let began = Instant::now();
+    let mut done = Done {
+        prepared: 0,
+        failed: Vec::new(),
+        rest: Vec::new(),
+    };
+    let mut titles = titles.into_iter();
+    while let Some(title) = titles.next() {
+        // Somebody waits for the server, or the job takes long.
+        if began.elapsed() > TURN || http::in_use(pool).await? {
+            done.rest.push(title);
+            break;
+        }
+        match http::warm_artwork(pool, title.library_id, title.item_id).await {
+            Ok(count) => done.prepared += count,
+            Err(error) if crate::library::volume::unreachable(&error) => {
+                done.rest.push(title);
+                break;
+            }
+            Err(error) => {
+                let cause = super::cause(&error);
+                tracing::debug!(item_id = %title.item_id, %cause, "artwork is tried again");
+                done.failed.push(title);
+            }
+        }
+    }
+    done.rest.extend(titles);
+    Ok(done)
+}
+
+impl Worker<WarmImages> for super::Runner {
+    type Error = anyhow::Error;
+
+    fn timeout(&self, _: &Job<WarmImages>) -> WorkerTimeout {
+        settings::timeout("artwork_warm")
+    }
+
+    fn next_retry(
+        &self,
+        _: &Job<WarmImages>,
+        _: &riverqueue::WorkError,
+        _: Timestamp,
+    ) -> Option<Duration> {
+        Some(AGAIN)
+    }
+
+    async fn work(&self, ctx: WorkContext, job: Job<WarmImages>) -> Result<WorkOutcome> {
+        const SOON: Duration = Duration::from_secs(60);
+        let queue = Some(job.row.queue.as_str());
+        if let Some(wait) = crate::scheduler::window::hold(&self.0, queue, job.id()).await? {
+            return Ok(WorkOutcome::Snooze(wait));
+        }
+        if http::in_use(&self.0).await? {
+            return Ok(WorkOutcome::Snooze(SOON));
+        }
+        let WarmImages { first, more } = job.args;
+        let alone = more.is_empty();
+        let many = more.len() + 1;
+        let titles = std::iter::once(first).chain(more).collect();
+        let done = tokio::select! {
+            _ = ctx.cancellation_token().cancelled() => return Err(crate::library::interrupted()),
+            result = crate::background::job(work(&self.0, titles)) => result?,
+        };
+        if done.rest.len() == many {
+            return Ok(WorkOutcome::Snooze(SOON));
+        }
+        anyhow::ensure!(!alone || done.failed.is_empty(), "artwork_warm failed");
+        // What is left goes into new jobs before this one ends. A sudden stop
+        // in between does the group once more and loses nothing.
+        let later = |wait: Duration| {
+            let wait = SignedDuration::from_secs(wait.as_secs().cast_signed());
+            options().with_scheduled_at(Timestamp::now() + wait)
+        };
+        let mut tx = self.0.begin().await?;
+        let client = Client::builder(self.0.clone()).build()?;
+        if let Some(rest) = WarmImages::of(done.rest.into_iter()) {
+            client.insert(rest).opts(later(SOON)).tx(&mut tx).await?;
+        }
+        for title in done.failed {
+            let one = WarmImages {
+                first: title,
+                more: Vec::new(),
+            };
+            client.insert(one).opts(later(AGAIN)).tx(&mut tx).await?;
+        }
+        tx.commit().await?;
+        ctx.record_output(&serde_json::json!({"prepared":done.prepared}))?;
+        Ok(WorkOutcome::Complete)
+    }
 }
 
 pub(in crate::jobs) async fn maintain(pool: &PgPool) -> Result<()> {

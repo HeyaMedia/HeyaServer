@@ -24,6 +24,8 @@ mod api_tokens;
 mod artist_join;
 #[path = "service/artwork.rs"]
 mod artwork;
+#[path = "service/artwork_jobs.rs"]
+mod artwork_jobs;
 #[path = "service/browse.rs"]
 mod browse;
 #[path = "service/casting.rs"]
