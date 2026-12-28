@@ -876,18 +876,35 @@ pub struct ItemFacts {
     /// Places and times that the story plays in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub set_in: Vec<FactItem>,
+    /// Series with an explicit order, when known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orders: Vec<FactOrder>,
     /// Where they come from. Name each beside its facts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<FactSource>,
 }
 
 #[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct FactOrder {
+    pub franchise: FactItem,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<FactItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<FactItem>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
 pub struct FactItem {
+    /// Open Library work ID. An edition in the library can carry the same ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openlibrary_work: Option<String>,
     /// Its record here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
     /// `movie`, `show`, `person`, `album`, `artist`, `book`, `comic`, `game`,
-    /// `place`, `time` or `other`.
+    /// `place`, `time`, `collection` or `other`.
     pub kind: String,
     pub title: String,
     /// As `2026-12-28`, or only its beginning.

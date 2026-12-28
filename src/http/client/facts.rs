@@ -27,26 +27,26 @@ static FACTS: LazyLock<Lazy<ItemFacts>> = LazyLock::new(Lazy::new);
 #[schemars(rename = "ItemFacts")]
 pub(super) struct Facts {
     /// `ready`, or `pending` when the same request should be sent again.
-    state: &'static str,
+    pub(super) state: &'static str,
     /// Seconds to wait before that.
     #[serde(skip_serializing_if = "Option::is_none")]
-    retry_after: Option<u32>,
+    pub(super) retry_after: Option<u32>,
     /// Albums with the music of this film or series.
     #[serde(skip_serializing_if = "Option::is_none")]
-    soundtracks: Option<FactList>,
+    pub(super) soundtracks: Option<FactList>,
     /// Films and series whose music this album has.
     #[serde(skip_serializing_if = "Option::is_none")]
-    soundtrack_of: Option<FactList>,
+    pub(super) soundtrack_of: Option<FactList>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    awards: Option<FactAwards>,
+    pub(super) awards: Option<FactAwards>,
     /// The book, game, film or other work behind it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    based_on: Option<FactList>,
+    pub(super) based_on: Option<FactList>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    filmed_in: Option<FactList>,
+    pub(super) filmed_in: Option<FactList>,
     /// The places and times that its story plays in.
     #[serde(skip_serializing_if = "Option::is_none")]
-    set_in: Option<FactList>,
+    pub(super) set_in: Option<FactList>,
     /// Its place in each franchise.
     #[serde(skip_serializing_if = "Option::is_none")]
     orders: Option<FactOrders>,
@@ -55,43 +55,43 @@ pub(super) struct Facts {
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub(super) struct FactList {
     /// Those in the library first.
-    items: Vec<FactLink>,
-    total: usize,
+    pub(super) items: Vec<FactLink>,
+    pub(super) total: usize,
     /// Name each beside the group.
-    sources: Vec<FactSource>,
+    pub(super) sources: Vec<FactSource>,
 }
 
 /// A thing with its way into the library. With `item` it opens that. With
 /// `held` it opens the list of what it leads to, by `key`. Else it is text.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub(super) struct FactLink {
-    name: String,
+    pub(super) name: String,
     /// `movie`, `series`, `person`, `artist`, `album`, `song`, `label`,
     /// `company`, `place`, `time`, `collection`, `book`, `comic`, `game` or
     /// `other`.
-    kind: &'static str,
+    pub(super) kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    item: Option<Uuid>,
+    pub(super) item: Option<Uuid>,
     /// Names it in a list of the library.
     #[serde(skip_serializing_if = "Option::is_none")]
-    key: Option<String>,
+    pub(super) key: Option<String>,
     /// How many items of the library it leads to.
     #[serde(skip_serializing_if = "Option::is_none")]
-    held: Option<u32>,
+    pub(super) held: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    year: Option<i32>,
+    pub(super) year: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<String>,
+    pub(super) note: Option<String>,
     /// Who made it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    people: Vec<FactLink>,
+    pub(super) people: Vec<FactLink>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct FactSource {
-    name: String,
-    url: String,
-    license: String,
+    pub(super) name: String,
+    pub(super) url: String,
+    pub(super) license: String,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -207,6 +207,7 @@ async fn answer(
         based_on: wikidata(&found.based_on),
         filmed_in: wikidata(&found.filmed_in),
         set_in: wikidata(&found.set_in),
+        orders: library.orders(&found),
         ..Default::default()
     }))
 }
@@ -239,7 +240,11 @@ async fn known(
 
 /// The library's item of each record. None for one that is there, but not for
 /// the age of this account.
-struct Library(HashMap<Uuid, Option<Uuid>>);
+#[derive(Default)]
+struct Library {
+    records: HashMap<Uuid, Option<Uuid>>,
+    books: HashMap<String, Option<Uuid>>,
+}
 
 impl Library {
     async fn of(pool: &PgPool, user: Uuid, age: Age, facts: &ItemFacts) -> sqlx::Result<Self> {
@@ -254,6 +259,12 @@ impl Library {
         let items = items
             .into_iter()
             .flatten()
+            .chain(
+                facts
+                    .orders
+                    .iter()
+                    .flat_map(|o| o.previous.iter().chain(&o.next)),
+            )
             .chain(prizes.flat_map(|award| award.people.iter().chain(&award.work)));
         let mut records: Vec<Uuid> = items
             .flat_map(|item| item.people.iter().chain([item]))
@@ -261,8 +272,33 @@ impl Library {
             .collect();
         records.sort();
         records.dedup();
+        let works: Vec<_> = facts
+            .based_on
+            .iter()
+            .filter_map(|i| i.openlibrary_work.as_deref())
+            .collect();
+        let mut books = HashMap::new();
+        if !works.is_empty() {
+            let editions: Vec<(String, Uuid, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT d.value,e.id,(true{}) FROM entities_details d
+                 JOIN entities e ON e.id=d.entity_id AND e.available AND e.kind IN ('book','audiobook')
+                 JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+                 JOIN library_access g ON g.library_id=l.id AND g.account_id=$1
+                 WHERE d.key='openlibrary_work' AND d.value=ANY($2)
+                   AND NOT EXISTS(SELECT FROM entities_details x WHERE x.entity_id=e.id
+                       AND (x.key='book_conflict' AND x.value='true' OR x.key=d.key AND x.value<>d.value))
+                 ORDER BY e.kind='book' DESC,e.id", age.condition("e")
+            ))).bind(user).bind(works).fetch_all(pool).await?;
+            for (work, item, open) in editions {
+                let known: &mut Option<Uuid> = books.entry(work).or_default();
+                *known = known.or(open.then_some(item));
+            }
+        }
         if records.is_empty() {
-            return Ok(Self(HashMap::new()));
+            return Ok(Self {
+                books,
+                ..Self::default()
+            });
         }
         let rows: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT m.provider_entity_key,e.id,(true{}) FROM entity_metadata m
@@ -285,7 +321,10 @@ impl Library {
         .bind(records)
         .fetch_all(pool)
         .await?;
-        Ok(Self::from(rows))
+        Ok(Self {
+            books,
+            ..Self::from(rows)
+        })
     }
 
     fn from(rows: Vec<(Uuid, Uuid, bool)>) -> Self {
@@ -294,12 +333,20 @@ impl Library {
             let known: &mut Option<Uuid> = items.entry(record).or_default();
             *known = known.or(open.then_some(item));
         }
-        Self(items)
+        Self {
+            records: items,
+            ..Self::default()
+        }
     }
 
     /// None when not even its name shows.
     fn link(&self, item: &FactItem) -> Option<FactLink> {
-        let own = item.id.and_then(|id| self.0.get(&id));
+        let record = item.id.and_then(|id| self.records.get(&id));
+        let work = item
+            .openlibrary_work
+            .as_ref()
+            .and_then(|id| self.books.get(id));
+        let own = record.filter(|id| id.is_some()).or(work).or(record);
         if own.is_some_and(Option::is_none) {
             return None;
         }
@@ -311,7 +358,9 @@ impl Library {
                 "album" => "album",
                 "artist" => "artist",
                 "person" => "person",
+                "collection" => "collection",
                 "book" => "book",
+                "other" if item.openlibrary_work.is_some() => "book",
                 "comic" => "comic",
                 "game" => "game",
                 "place" => "place",
@@ -340,6 +389,26 @@ impl Library {
             items: links,
             total,
             sources: sources(all, facts),
+        })
+    }
+
+    fn orders(&self, all: &ItemFacts) -> Option<FactOrders> {
+        let items: Vec<_> = all
+            .orders
+            .iter()
+            .filter_map(|order| {
+                Some(FactOrder {
+                    franchise: self.link(&order.franchise)?,
+                    position: order.position,
+                    count: None,
+                    previous: order.previous.as_ref().and_then(|i| self.link(i)),
+                    next: order.next.as_ref().and_then(|i| self.link(i)),
+                })
+            })
+            .collect();
+        (!items.is_empty()).then(|| FactOrders {
+            items,
+            sources: sources(all, "wikidata"),
         })
     }
 
@@ -445,6 +514,44 @@ mod tests {
         assert_eq!(list.items[0].kind, "series");
         assert_eq!(list.sources[0].name, "MusicBrainz");
         assert!(library.list(&[], "soundtracks", &all).is_none());
+    }
+
+    #[test]
+    fn only_a_shared_work_id_links_an_edition_and_neighbors_obey_age_limits() {
+        let mut library = Library::from(vec![(Uuid::from_u128(1), Uuid::from_u128(2), false)]);
+        let mut book = FactItem {
+            title: "The Harbour".into(),
+            kind: "book".into(),
+            ..Default::default()
+        };
+        library
+            .books
+            .insert("OL123W".into(), Some(Uuid::from_u128(3)));
+        assert_eq!(library.link(&book).unwrap().item, None);
+        book.openlibrary_work = Some("OL123W".into());
+        book.kind = "other".into();
+        assert_eq!(library.link(&book).unwrap().kind, "book");
+        assert_eq!(library.link(&book).unwrap().item, Some(Uuid::from_u128(3)));
+        let all = ItemFacts {
+            orders: vec![api::FactOrder {
+                franchise: FactItem {
+                    title: "Tide Cycle".into(),
+                    kind: "collection".into(),
+                    ..Default::default()
+                },
+                position: Some(2),
+                previous: Some(FactItem {
+                    id: Some(Uuid::from_u128(1)),
+                    ..Default::default()
+                }),
+                next: None,
+            }],
+            ..Default::default()
+        };
+        let orders = library.orders(&all).unwrap();
+        assert_eq!(orders.items[0].position, Some(2));
+        assert!(orders.items[0].previous.is_none());
+        assert_eq!(orders.items[0].franchise.kind, "collection");
     }
 
     #[test]

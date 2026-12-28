@@ -7,6 +7,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- Open the book behind a film or series by its Open Library work ID. See adjacent titles when the franchise gives their positions.
+
 - `GET /v1/items/{id}/facts` gives what links an item to others: the **soundtracks** of a film or a series and the films of an album, from MusicBrainz, and its **prizes**, the **book** or game behind it and its **places**, from Wikidata. `GET /v1/people/{id}/facts` gives a person's prizes. A link opens the item when it is in the library.
 
 ### Changed

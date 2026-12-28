@@ -540,3 +540,16 @@ Requests recheck grants independently. A revision is never an access token.
 
 - [Browse](../src/http/client/browse/)
 - [Tests](../tests/service/browse.rs)
+
+## Facts about a title or a person
+
+Use `GET /v1/items/{id}/facts` for a film, series or album. Use `GET /v1/people/{id}/facts` for a person.
+Show the page while these requests run. When `state` is `pending`, wait `retry_after` seconds before trying again. Limit retries to a few attempts.
+
+MusicBrainz links soundtrack albums to films and series in both directions.
+Wikidata supplies awards, nominations, source works, filming locations, story settings and series order.
+The nomination count includes wins. A series position comes from an explicit number. Gaps in the catalog do not imply an ending.
+
+Show each group's `sources` with its license. Empty groups are absent.
+Open a link's `item` only when present. Heya checks library access and age limits before it supplies an ID.
+A book can match an edition by its Open Library work ID.
