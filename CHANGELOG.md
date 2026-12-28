@@ -11,6 +11,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Fixed
 
+- After the connection to a network share broke and came back, a folder could stay unreadable until the server restarted.
+
+### Fixed
+
 - On a phone, the browser client has larger chips, straight headings, and links that are easy to read on a dark book page.
 
 ## 0.1.28 (2026-12-28)
