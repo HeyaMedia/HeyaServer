@@ -30,6 +30,9 @@ An account that may not convert video gets only the files that the app can play.
 Heya converts nothing in advance. It works only while the app reads the stream.
 
 - The app has to take HLS. Nearly all do.
+- AV1 is converted to H.264 unless the app names AV1 among what it plays. Many televisions have no decoder for it, and then it stutters.
+  An app that takes no stream gets the file as it is.
+- An administrator can say what a device can and cannot play, under Administration, Users, Signed-in devices. That wins over what the app says.
 - A subtitle that is a picture, as on a Blu-ray, is drawn into the video.
 - The first text subtitle from inside a large file can take minutes, because Heya has to read the whole file.
 - A film that stays paused for four hours ends. Start it again to resume.
@@ -69,7 +72,10 @@ Such a log can name titles, addresses and accounts. Read it before you pass it o
 
 Many apps ask for a picture without saying who is signed in.
 So Heya gives each picture a tag with a secret code, and the app sends the tag back.
-An app that drops the tag gets no pictures. By their source, Kodi, Feishin and Finamp do that.
+Some apps drop the tag, such as Fladder, Kodi, Feishin and Finamp.
+They get a picture when a Jellyfin app was used at the same network address in the last 12 hours and is still signed in.
+When several accounts use such apps there, each of them must be allowed to see the title.
+Behind a [proxy](admin.md#home-networks-and-trusted-proxies) that Heya does not trust, these apps get no pictures, because Heya cannot tell who is behind it.
 
 Whoever gets such an address from somebody can see the pictures of that one title or person, and nothing else.
 The address works for one to two weeks.

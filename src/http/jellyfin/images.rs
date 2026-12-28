@@ -1,8 +1,8 @@
 //! Pictures of titles and people.
 //!
 //! Many apps ask for a picture without saying who they are. They send back the
-//! tag that they got for it, and that names the sign-in. Without either, there
-//! is no picture.
+//! tag that they got for it, and that names the sign-in. For apps that drop the
+//! tag, the sign-ins at their network address count: see [`super::near`].
 
 use axum::{
     body::Body,
@@ -17,7 +17,7 @@ use super::{
     address,
     answer::{Answer, Refusal},
     lists::{Names, exists, named},
-    music,
+    music, near,
     params::Params,
     playlists,
     session::{Caller, says_token},
@@ -57,30 +57,96 @@ fn format(params: &Params, headers: &HeaderMap) -> PictureFormat {
 }
 
 /// Who asks for a picture. This opens nothing else.
-pub(super) struct Viewer(Caller);
+pub(super) struct Viewer {
+    /// Never empty. Each of them must be allowed to see the picture.
+    callers: Vec<Caller>,
+}
 
 impl FromRequestParts<PgPool> for Viewer {
     type Rejection = Refusal;
     async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Answer<Self> {
-        // A token that is no longer valid is never replaced by the tag.
+        // A token that is no longer valid is never replaced by anything else.
         if says_token(parts) {
-            return Caller::from_request_parts(parts, pool).await.map(Self);
+            let caller = Caller::from_request_parts(parts, pool).await?;
+            return Ok(Self {
+                callers: vec![caller],
+            });
         }
         let names = Names::from_request_parts(parts, pool)
             .await
             .map_err(|_| Refusal::SignedOut)?;
         let params = Params::read(parts.uri.query().unwrap_or_default());
-        let (Ok(shown), Some(tag)) = (named(&names, "item"), params.get("tag")) else {
-            return Err(Refusal::SignedOut);
+        let shown = named(&names, "item").map_err(|_| Refusal::SignedOut)?;
+        let tagged = match params.get("tag") {
+            Some(tag) => match address::viewer(pool, shown, tag).await {
+                Ok(caller) => Some(caller),
+                // The tag is of an old sign-in, or of another server.
+                Err(Refusal::SignedOut) => None,
+                Err(other) => return Err(other),
+            },
+            None => None,
         };
-        let caller = address::viewer(pool, shown, tag).await?;
-        caller.is(params.id("userid")?)?;
-        Ok(Self(caller))
+        let callers = match tagged {
+            Some(caller) => vec![caller],
+            None => near::callers(pool, parts).await?,
+        };
+        let account = params.id("userid")?;
+        if callers.iter().all(|caller| caller.is(account).is_err()) {
+            return Err(Refusal::Forbidden);
+        }
+        Ok(Self { callers })
     }
 }
 
+/// What an ID in the address of a picture stands for.
+#[derive(Clone, PartialEq)]
+enum Shown {
+    /// The title whose picture it is, such as the album of a song.
+    Title(Uuid),
+    /// A person, with the photo.
+    Person(String),
+}
+
+async fn look(pool: &PgPool, caller: &Caller, item: Uuid, kind: &str) -> Answer<Shown> {
+    let title = match exists(pool, caller, item).await {
+        // A song has the cover of its album.
+        Ok(()) if music::kind_of(pool, caller, item).await? == Some("track") => {
+            sqlx::query_scalar("SELECT parent_id FROM entities WHERE id=$1")
+                .bind(item)
+                .fetch_one(pool)
+                .await?
+        }
+        Ok(()) => item,
+        // It can still be a playlist, which has that of its first song.
+        Err(Refusal::Missing) if kind == "primary" => {
+            match playlists::cover(pool, caller, item).await? {
+                Some(album) => album,
+                None => {
+                    let photo = photo(pool, caller, item).await?;
+                    return photo.map(Shown::Person).ok_or(Refusal::Missing);
+                }
+            }
+        }
+        Err(other) => return Err(other),
+    };
+    // A request without a token comes to the copy of the server for all ages.
+    if caller.rights.age.below_18() {
+        let explicit: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM entities
+             WHERE id=ANY($1) AND kind IN ('track','album') AND min_age>=18)",
+        )
+        .bind([item, title])
+        .fetch_one(pool)
+        .await?;
+        if explicit {
+            return Err(Refusal::Missing);
+        }
+    }
+    Ok(Shown::Title(title))
+}
+
 pub(super) async fn read(
-    Viewer(caller): Viewer,
+    Viewer { callers }: Viewer,
     State(pool): State<PgPool>,
     names: Names,
     params: Params,
@@ -105,48 +171,33 @@ pub(super) async fn read(
         _ => return Err(Refusal::Missing),
     };
     let format = format(&params, &headers);
-    let account = caller.rights.account;
-    let mut shown = item;
-    let title = match exists(&pool, &caller, item).await {
-        Ok(()) => {
-            // A song has the cover of its album.
-            if music::kind_of(&pool, &caller, item).await? == Some("track") {
-                shown = sqlx::query_scalar("SELECT parent_id FROM entities WHERE id=$1")
-                    .bind(item)
-                    .fetch_one(&pool)
-                    .await?;
-            }
-            true
-        }
-        // It can still be a playlist, which has that of its first song.
-        Err(Refusal::Missing) if kind == "primary" => {
-            match playlists::cover(&pool, &caller, item).await? {
-                Some(album) => {
-                    shown = album;
-                    true
-                }
-                None => false,
-            }
-        }
-        // Or a person.
-        Err(Refusal::Missing) => false,
-        Err(other) => return Err(other),
-    };
-    for (role, shape) in roles.iter().filter(|_| title) {
-        let found = client::picture(&pool, account, shown, role, width(&params, *shape), format)
-            .await
-            .map_err(Refusal::from)?;
-        if let Some(found) = found {
-            return answer(found, &headers);
+    let mut shown = None;
+    for caller in &callers {
+        let seen = look(&pool, caller, item, kind).await?;
+        // The same playlist can begin with another song for somebody else.
+        if shown.get_or_insert_with(|| seen.clone()) != &seen {
+            return Err(Refusal::Missing);
         }
     }
-    if !title
-        && kind == "primary"
-        && let Some(photo) = photo(&pool, &caller, item).await?
-        && let Some(found) =
-            client::portrait_picture(item, &photo, width(&params, 2.0 / 3.0), format).await
-    {
-        return answer(found, &headers);
+    let account = callers.first().ok_or(Refusal::SignedOut)?.rights.account;
+    match shown.ok_or(Refusal::Missing)? {
+        Shown::Title(title) => {
+            for (role, shape) in roles {
+                let width = width(&params, *shape);
+                let found = client::picture(&pool, account, title, role, width, format)
+                    .await
+                    .map_err(Refusal::from)?;
+                if let Some(found) = found {
+                    return answer(found, &headers);
+                }
+            }
+        }
+        Shown::Person(photo) => {
+            let width = width(&params, 2.0 / 3.0);
+            if let Some(found) = client::portrait_picture(item, &photo, width, format).await {
+                return answer(found, &headers);
+            }
+        }
     }
     Err(Refusal::Missing)
 }

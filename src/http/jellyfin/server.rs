@@ -85,6 +85,11 @@ pub(super) async fn info(_: Caller, asked: Asked, headers: HeaderMap) -> Answer<
     Ok(Json(info))
 }
 
+/// The settings of the server. An administrator is an ordinary account here.
+pub(super) async fn not_shown(_: Caller) -> Refusal {
+    Refusal::Forbidden
+}
+
 pub(super) async fn ping() -> Json<&'static str> {
     Json(PRODUCT)
 }

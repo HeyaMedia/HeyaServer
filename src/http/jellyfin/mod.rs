@@ -14,6 +14,7 @@ mod log;
 mod marks;
 mod media;
 mod music;
+mod near;
 mod params;
 mod playback;
 mod playlists;
@@ -114,6 +115,7 @@ fn routes() -> Router<PgPool> {
         .route("/system/info/public", get(server::public_info))
         .route("/system/info", get(server::info))
         .route("/system/endpoint", get(server::endpoint))
+        .route("/system/configuration", get(server::not_shown))
         .route("/system/ping", get(server::ping).post(server::ping))
         .route("/branding/configuration", get(server::branding))
         .route("/quickconnect/enabled", get(quick::enabled))
@@ -149,12 +151,19 @@ fn routes() -> Router<PgPool> {
         .route("/movies/{item}/similar", get(around::similar))
         .route("/shows/{item}/similar", get(around::similar))
         .route("/shows/upcoming", get(around::upcoming))
+        .route("/movies/recommendations", get(around::no_recommendations))
         .route("/genres", get(around::genres))
+        .route("/years", get(around::all_years))
         .route("/studios", get(around::studios))
         .route("/localization/cultures", get(around::languages))
         .route("/getutctime", get(around::clock))
         .route("/branding/splashscreen", get(around::no_picture))
         .route("/userimage", get(around::no_picture))
+        .route("/users/{user}/images/{kind}", get(around::no_picture))
+        .route(
+            "/users/{user}/images/{kind}/{index}",
+            get(around::no_picture),
+        )
         .route("/livetv/channels", get(around::no_channels))
         .route(
             "/livetv/programs",

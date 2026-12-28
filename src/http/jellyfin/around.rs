@@ -192,6 +192,22 @@ pub(super) async fn studios(
     shelf("Studio", "studio", found, &params)
 }
 
+/// Each year as an item, by which an app narrows a list.
+pub(super) async fn all_years(
+    caller: Caller,
+    State(pool): State<PgPool>,
+    params: Params,
+) -> Answer<Json<Value>> {
+    let found = years(&pool, &caller, &params).await?;
+    let names = found.iter().map(i32::to_string).collect();
+    shelf("Year", "year", names, &params)
+}
+
+/// Heya has no lists of the kind "because you watched". Apps leave the row out.
+pub(super) async fn no_recommendations(_: Caller) -> Json<[(); 0]> {
+    Json([])
+}
+
 async fn years(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Vec<i32>> {
     let libraries = within(pool, caller, params).await?;
     Ok(sqlx::query_scalar(concat!(

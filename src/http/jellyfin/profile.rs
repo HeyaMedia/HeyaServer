@@ -16,7 +16,7 @@ use super::{
     media::{MediaSource, MediaStream},
     params::Params,
 };
-use crate::http::playback::AppPlayer;
+use crate::http::playback::{Abilities, AppPlayer};
 
 const NOTED_NAMES: usize = 100;
 
@@ -81,6 +81,12 @@ fn names(list: &str, any: &[&str]) -> bool {
     parts.peek().is_none() || parts.any(|part| any.contains(&part)) != not
 }
 
+/// Whether a list names one of these itself. An empty list says nothing, and one
+/// of exceptions says nothing about what it leaves out.
+fn says(list: &str, any: &[&str]) -> bool {
+    !list.is_empty() && !list.starts_with('-') && names(list, any)
+}
+
 /// Note a name that Heya does not know, once in the life of the server.
 fn note_unknown(name: &str) {
     static SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
@@ -105,6 +111,7 @@ struct Facts<'a> {
     audio: Option<&'a MediaStream>,
     /// The app chose another track than the first.
     second_audio: bool,
+    device: Abilities,
 }
 
 enum Fact {
@@ -162,12 +169,32 @@ impl Facts<'_> {
             .is_some_and(|video| video.video_range_type == "DOVI")
     }
 
+    /// Whether an administrator says that the device takes what this is about.
+    fn vouched(&self, property: &str) -> bool {
+        let codec = self.video.and_then(|s| s.codec.as_deref()).unwrap_or("");
+        match property {
+            "videoprofile" | "videolevel" => self.device.video(codec) == Some(true),
+            "videobitdepth" => self.device.ten_bit == Some(true),
+            "videorangetype" => self.device.hdr == Some(true),
+            "width" | "height" => self
+                .device
+                .max_height
+                .zip(self.video.and_then(|s| s.height))
+                .is_some_and(|(most, own)| own <= i64::from(most)),
+            _ => false,
+        }
+    }
+
     fn holds(&self, condition: &Value) -> bool {
         let wanted = text(condition, "Value");
         let plain = |text: &str| text.replace([' ', '-', '_'], "");
         let any = |own: &str| wanted.split('|').any(|one| plain(one) == plain(own));
         let kind = text(condition, "Condition");
-        match (self.of(&text(condition, "Property")), kind.as_str()) {
+        let property = text(condition, "Property");
+        if self.vouched(&property) {
+            return true;
+        }
+        match (self.of(&property), kind.as_str()) {
             (Fact::Unknown, _) => true,
             (Fact::Text(own), "equals" | "equalsany") => any(&own),
             (Fact::Text(own), "notequals") => !any(&own),
@@ -261,8 +288,14 @@ fn lower(a: Option<u32>, b: Option<u32>) -> Option<u32> {
 pub(super) struct Wish {
     /// The app plays the file as it is.
     pub direct: bool,
+    /// Only the picture's format keeps the app from the file: it did not say that
+    /// it plays it. When Heya can make no stream, the file is still worth a try.
+    pub unsure: bool,
     /// The app takes HLS, the only kind of stream that Heya makes for it.
     pub hls: bool,
+    /// The app takes no stream now, so what its device cannot play is no reason
+    /// to make one.
+    files_only: bool,
     /// The picture can stay as it is in a stream.
     copy_video: bool,
     copy_audio: bool,
@@ -287,7 +320,12 @@ fn chosen(params: &Params, name: &str) -> Option<usize> {
 
 impl Wish {
     /// From the body or the address of a question before playing.
-    pub(super) fn read(source: &MediaSource, said: &Params, profile: &Value) -> Self {
+    pub(super) fn read(
+        source: &MediaSource,
+        said: &Params,
+        profile: &Value,
+        device: &Abilities,
+    ) -> Self {
         let stream = |kind: &str| source.media_streams.iter().find(|s| s.kind == kind);
         let track = |kind: &str, index: Option<usize>| {
             let mut all = source.media_streams.iter().filter(|s| s.kind == kind);
@@ -301,6 +339,7 @@ impl Wish {
             audio: audio.or(first),
             second_audio: audio
                 .is_some_and(|audio| Some(audio.index) != stream("Audio").map(|s| s.index)),
+            device: *device,
         };
         let own = |stream: Option<&MediaStream>| {
             let codec = stream.and_then(|s| s.codec.as_deref());
@@ -323,23 +362,39 @@ impl Wish {
             .filter(|bits| source.bitrate.is_some_and(|own| own as f64 > *bits))
             .map(|bits| (bits / 1000.0) as u32);
 
+        let seen_there = device.video(&video) == Some(true);
+        let heard_there = device.sound(&sound) == Some(true);
         let container = containers(source);
         let mut seen = facts.about(profile, "video", &video);
         let picture_fits = seen.all(|one| facts.all_hold(one, "Conditions"))
-            && (profile.is_null() || !facts.only_dolby_vision() || names_dolby_vision(profile));
+            && (profile.is_null()
+                || !facts.only_dolby_vision()
+                || names_dolby_vision(profile)
+                || device.hdr == Some(true));
         let mut heard = facts.about(profile, "videoaudio", &sound);
         let sound_fits = heard.all(|one| facts.all_hold(one, "Conditions"));
         let listed = field(profile, "DirectPlayProfiles").is_none()
             || rows(profile, "DirectPlayProfiles").any(|one| {
                 text(one, "Type") == "video"
                     && names(&text(one, "Container"), &container)
-                    && names(&text(one, "VideoCodec"), &codecs(&video))
-                    && (sound.is_empty() || names(&text(one, "AudioCodec"), &codecs(&sound)))
+                    && (seen_there || names(&text(one, "VideoCodec"), &codecs(&video)))
+                    && (sound.is_empty()
+                        || heard_there
+                        || names(&text(one, "AudioCodec"), &codecs(&sound)))
+            });
+        // Many devices play AV1 without a decoder of their own, and it stutters.
+        // Their apps say that they play everything. So an app has to name it.
+        let named = video != "av1"
+            || seen_there
+            || rows(profile, "DirectPlayProfiles").any(|one| {
+                text(one, "Type") == "video"
+                    && names(&text(one, "Container"), &container)
+                    && says(&text(one, "VideoCodec"), &["av1"])
             });
         let mut boxes = rows(profile, "ContainerProfiles").filter(|one| {
             text(one, "Type") == "video" && names(&text(one, "Container"), &container)
         });
-        let direct = said.flag("enabledirectplay") != Some(false)
+        let fits = said.flag("enabledirectplay") != Some(false)
             && listed
             && boxes.all(|one| facts.all_hold(one, "Conditions"))
             && picture_fits
@@ -353,7 +408,9 @@ impl Wish {
         let takes = |name: &str, codec: &str| {
             hls.is_some_and(|one| {
                 let list = text(one, name);
-                !list.is_empty() && names(&list, &codecs(codec))
+                !list.is_empty()
+                    && names(&list, &codecs(codec))
+                    && (codec != "av1" || says(&list, &["av1"]))
             })
         };
         let mp4 = hls.is_some_and(|one| names("mp4,fmp4,m4s", &[&text(one, "Container")]));
@@ -368,9 +425,18 @@ impl Wish {
         let few_channels = most_channels
             .zip(facts.audio.and_then(|audio| audio.channels))
             .is_none_or(|(most, own)| own <= i64::from(most));
+        let hls_taken = field(profile, "TranscodingProfiles").is_none() || hls.is_some();
+        // An app that takes no stream gets the file, whatever it says about it.
+        // Playing may fail then, and without the file it does for certain.
+        let files_only = !hls_taken || said.flag("enabletranscoding") == Some(false);
+        let only_files = said.flag("enabletranscoding") == Some(false)
+            && said.flag("enabledirectplay") != Some(false);
+        let direct = fits && (named || !hls_taken) || only_files;
         Self {
             direct,
-            hls: field(profile, "TranscodingProfiles").is_none() || hls.is_some(),
+            unsure: fits && !direct,
+            hls: hls_taken,
+            files_only,
             copy_video: said.flag("allowvideostreamcopy") != Some(false)
                 && picture_fits
                 && takes("VideoCodec", &video)
@@ -399,7 +465,9 @@ impl Wish {
         let number = |name: &str| params.get(name)?.parse().ok();
         Self {
             direct: false,
+            unsure: false,
             hls: true,
+            files_only: false,
             copy_video: params.is("allowvideostreamcopy"),
             copy_audio: params.is("allowaudiostreamcopy"),
             mp4: params.get("segmentcontainer") == Some("mp4"),
@@ -439,13 +507,18 @@ impl Wish {
     }
 
     /// In the words of Heya's planner, for this file.
-    pub(super) fn player(&self, source: &MediaSource) -> AppPlayer {
+    pub(super) fn player(&self, source: &MediaSource, device: Abilities) -> AppPlayer {
         let track = |index: Option<usize>| {
             let index = index?;
             let mut all = source.media_streams.iter();
             all.find(|s| s.index == index)?.probed
         };
         AppPlayer {
+            device: if self.files_only {
+                Abilities::default()
+            } else {
+                device
+            },
             direct: self.direct,
             copy_video: self.copy_video,
             copy_audio: self.copy_audio,
@@ -524,7 +597,12 @@ mod tests {
     }
 
     fn wish(query: &str, profile: Value) -> Wish {
-        Wish::read(&film(), &Params::read(query), &profile)
+        Wish::read(
+            &film(),
+            &Params::read(query),
+            &profile,
+            &Abilities::default(),
+        )
     }
 
     /// An app that plays this film, but for what `change` says.
@@ -607,10 +685,68 @@ mod tests {
     }
 
     #[test]
+    fn av1_goes_only_to_an_app_that_names_it() {
+        let mut film = film();
+        film.media_streams[1].codec = Some("av1".into());
+        film.media_streams[1].profile = Some("Main".into());
+        let none = Abilities::default();
+        let read =
+            |query: &str, profile: &Value| Wish::read(&film, &Params::read(query), profile, &none);
+        let line = |codec: &str| json!([{"Type": "Video", "VideoCodec": codec}]);
+        for (codec, direct) in [
+            ("av1,h264", true),
+            ("h264,hevc", false),
+            ("", false),
+            ("-vc1", false),
+        ] {
+            let found = read("", &able(json!({"DirectPlayProfiles": line(codec)})));
+            assert_eq!(found.direct, direct, "{codec}");
+            assert!(direct || !found.copy_video && found.hls, "{codec}");
+            // Only what an app leaves open is worth a try without a stream.
+            assert_eq!(found.unsure, ["", "-vc1"].contains(&codec), "{codec}");
+        }
+        assert!(read("", &Value::Null).unsure);
+
+        let eight = json!([{"Type": "Video", "Codec": "av1", "Conditions": [
+            {"Property": "VideoBitDepth", "Condition": "LessThanEqual", "Value": "8"}]}]);
+        let small = able(json!({"DirectPlayProfiles": line("av1"), "CodecProfiles": eight}));
+        let found = read("", &small);
+        assert!(!found.direct && !found.unsure && !found.copy_video);
+
+        // Nothing but the file can reach these.
+        assert!(read("enableTranscoding=false", &small).direct);
+        let old = json!([{"Type": "Video", "Protocol": "http", "Container": "ts"}]);
+        let old = json!({"DirectPlayProfiles": line(""), "TranscodingProfiles": old});
+        assert!(read("", &able(old)).direct);
+        assert!(!read("enableTranscoding=false&enableDirectPlay=false", &small).direct);
+
+        // An administrator who knows the device has the last word.
+        let able_to = |device: Abilities| {
+            let every = able(json!({"DirectPlayProfiles": line("")}));
+            let query = Params::default();
+            (
+                Wish::read(&film, &query, &every, &device).direct,
+                Wish::read(&film, &query, &small, &device).direct,
+            )
+        };
+        let av1 = Abilities {
+            av1: Some(true),
+            ..none
+        };
+        assert_eq!(able_to(av1), (true, false));
+        let deep = Abilities {
+            ten_bit: Some(true),
+            ..av1
+        };
+        assert_eq!(able_to(deep), (true, true));
+    }
+
+    #[test]
     fn dolby_vision_alone_goes_only_to_an_app_that_names_it() {
         let mut film = film();
         film.media_streams[1].video_range_type = "DOVI";
-        let read = |profile: Value| Wish::read(&film, &Params::default(), &profile);
+        let read =
+            |profile: Value| Wish::read(&film, &Params::default(), &profile, &Abilities::default());
         let ranges = |value: &str| {
             able(json!({"CodecProfiles": [{"Type": "Video", "Conditions": [
                 {"Property": "VideoRangeType", "Condition": "EqualsAny", "Value": value}]}]}))
@@ -668,14 +804,14 @@ mod tests {
             able(json!({"SubtitleProfiles": shows})),
         );
         // The app has the track in the file. An account limit can still convert it.
-        assert!(fits.direct && fits.player(&film()).burn.is_none());
+        assert!(fits.direct && fits.player(&film(), Abilities::default()).burn.is_none());
         assert!(fits.address().ends_with("SubtitleStreamIndex=4"));
         let again = Wish::from_address(&Params::read(&fits.address()));
-        assert_eq!(again.player(&film()).burn, Some(3));
+        assert_eq!(again.player(&film(), Abilities::default()).burn, Some(3));
         let sound = json!([{"Type": "Video", "Container": "mkv", "AudioCodec": "mp3"}]);
         let profile = json!({"SubtitleProfiles": shows, "DirectPlayProfiles": sound});
         let odd = wish("subtitleStreamIndex=4", able(profile));
-        assert!(!odd.direct && odd.player(&film()).burn == Some(3));
+        assert!(!odd.direct && odd.player(&film(), Abilities::default()).burn == Some(3));
         assert!(odd.address().ends_with("SubtitleStreamIndex=4"));
     }
 
@@ -688,11 +824,11 @@ mod tests {
         assert!(!second.direct && second.copy_video);
         // Six channels, and the app takes two in a stream.
         assert!(!second.copy_audio);
-        assert_eq!(second.player(&film()).audio, Some(2));
+        assert_eq!(second.player(&film(), Abilities::default()).audio, Some(2));
 
         let none = able(json!({"SubtitleProfiles": [{"Format": "vtt", "Method": "External"}]}));
         let drawn = wish("subtitleStreamIndex=4", none.clone());
-        assert!(!drawn.direct && drawn.player(&film()).burn == Some(3));
+        assert!(!drawn.direct && drawn.player(&film(), Abilities::default()).burn == Some(3));
         assert!(wish("subtitleStreamIndex=0", none.clone()).direct);
         assert!(wish("subtitleStreamIndex=-1", none).direct);
         let shows = able(json!({"SubtitleProfiles": [{"Format": "pgssub", "Method": "Embed"}]}));

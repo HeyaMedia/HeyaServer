@@ -121,8 +121,58 @@ none = info(foreign, {**PROFILE, "TranscodingProfiles": []})
 expect("no HLS, no stream", (none[0], none[1]["ErrorCode"]), (None, "NoCompatibleStream"))
 for name, one in (("quality", address), ("codec", strange), ("audio", second_audio), ("subtitle", drawn)):
     expect(f"{name}: no secret in the address", any(secret in one for secret in (token, *files)), False)
+# AV1 goes out only when an app names it. This one says that it plays everything.
+modern, every = films["Modern Card"], {**PROFILE, "DirectPlayProfiles": [{"Type": "Video"}]}
+named = {**PROFILE, "DirectPlayProfiles": [{"Type": "Video", "VideoCodec": "h264,av1"}]}
+eight = {**named, "CodecProfiles": [{"Type": "Video", "Codec": "av1", "Conditions": [
+    {"Property": "VideoBitDepth", "Condition": "LessThanEqual", "Value": "8"}]}]}
+for name, profile, direct in (("names nothing", every, False), ("names others", PROFILE, False), ("names it", named, True),
+                              ("takes 8 bits", eight, False), ("says nothing at all", None, False)):
+    found = info(modern, profile)[0]
+    expect(f"AV1, an app that {name}", (found["SupportsDirectPlay"], bool(found.get("TranscodingUrl"))), (direct, not direct))
+expect("AV1, an app that takes no stream", info(modern, eight, EnableTranscoding=False)[0]["SupportsDirectPlay"])
+sql(BOX, "UPDATE accounts SET may_convert_video=false,is_admin=false")
+expect("AV1, an account without conversion", info(modern, every)[0]["SupportsDirectPlay"])
+sql(BOX, "UPDATE accounts SET may_convert_video=true,is_admin=true")
+av1 = info(modern, every)[0]["TranscodingUrl"]
+
+# What an administrator says of the device wins, both ways.
+own = http.client.HTTPConnection(HOST, timeout=60)
+own.request("POST", "/v1/sessions", json.dumps({"username": USER, "password": PASSWORD}), {"Content-Type": "application/json"})
+own = json.loads(own.getresponse().read())["token"]
+
+
+def heya(method, path, body=None):
+    link = http.client.HTTPConnection(HOST, timeout=60)
+    link.request(method, path, None if body is None else json.dumps(body),
+                 {"Authorization": f"Bearer {own}", "Content-Type": "application/json"})
+    answer = link.getresponse()
+    return answer.status, answer.read()
+
+
+def device():
+    return next(s for s in json.loads(heya("GET", "/v1/admin/sessions")[1])
+                if s["app"] == "jellyfin" and "TV" in s["client_name"])
+
+
+def able(**what):
+    return heya("PUT", f"/v1/admin/sessions/{device()['id']}/abilities", what)[0]
+
+
+expect("a device that can play AV1", (able(av1=True), info(modern, every)[0]["SupportsDirectPlay"]), (204, True))
+expect("a device that cannot, whatever the app says", (able(av1=False), info(modern, named)[0]["SupportsDirectPlay"]), (204, False))
+expect("a device without 10 bits", (able(ten_bit=False), info(modern, named)[0]["SupportsDirectPlay"]), (204, False))
+expect("other films stay as they are", info(known)[0]["SupportsDirectPlay"])
+expect("a device for small pictures", (able(max_height=720), info(known)[0]["SupportsDirectPlay"]), (204, True))
+expect("a size that there is not", able(max_height=100), 400)
+expect("the list says it", (device()["abilities"]["max_height"], device()["abilities"]["av1"]), (720, None))
+expect("back to what the app says", (able(), info(modern, named)[0]["SupportsDirectPlay"]), (204, True))
 expect("a question about the address", ask(address, method="HEAD")[0], 200)
 expect("none of this starts anything", rows(), 0)
+expect("AV1, the file by itself", ask(f"/Videos/{modern}/stream?static=true", token)[0], 200)
+pieces = parts(begin(av1))
+expect("AV1 becomes H.264", [look(one)["codecs"] for one in (pieces[0], pieces[-2])], [["aac", "h264"]] * 2)
+sql(BOX, "DELETE FROM playback_sessions")
 
 # How fast the way is.
 status, data, headers = ask("/Playback/BitrateTest?Size=1000000", token)

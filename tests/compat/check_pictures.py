@@ -20,10 +20,15 @@ WEEK = int(time.time()) // (7 * 24 * 3600)
 failed = []
 
 
-def ask(path, token=None, body=None, device="TV", **query):
+# The check is a proxy that the server trusts, so it can come from many places.
+HOME, ELSEWHERE = "203.0.113.1", "203.0.113.200"
+
+
+def ask(path, token=None, body=None, device="TV", at=HOME, more=None, **query):
     link = http.client.HTTPConnection(urllib.parse.urlsplit(URL).netloc, timeout=30)
     own = f', Token="{token}"' if token else ""
     headers = {} if device is None else {"Authorization": f'MediaBrowser Client="Test", Device="{device}"{own}'}
+    headers |= {"X-Forwarded-For": at} | (more or {})
     link.request("GET" if body is None else "POST", path + ("?" + urllib.parse.urlencode(query) if query else ""),
                  None if body is None else json.dumps(body), headers)
     answer = link.getresponse()
@@ -38,17 +43,17 @@ def expect(what, got, wanted):
         print(f"FAILED {what}: {got!r}, not {wanted!r}")
 
 
-def sign_in(device="TV"):
-    return json.loads(ask("/Users/AuthenticateByName", None, {"Username": USER, "Pw": PASSWORD}, device)[1])
+def sign_in(device="TV", user=USER):
+    return json.loads(ask("/Users/AuthenticateByName", None, {"Username": user, "Pw": PASSWORD}, device)[1])
 
 
 def titles(token, **query):
     return {i["Name"]: i for i in json.loads(ask("/Items", token, recursive="true", **query)[1])["Items"]}
 
 
-def picture(shown, tag, kind="Primary", **query):
+def picture(shown, tag, kind="Primary", at=ELSEWHERE, **query):
     """As a plain image element asks for it: nothing but the address."""
-    return ask(f"/Items/{shown}/Images/{kind}", device=None, **({"tag": tag} if tag else {}), **query)[0]
+    return ask(f"/Items/{shown}/Images/{kind}", device=None, at=at, **({"tag": tag} if tag else {}), **query)[0]
 
 
 def code(session, shown, week=WEEK, purpose=b"heya.jellyfin.picture-key.1"):
@@ -59,6 +64,8 @@ def code(session, shown, week=WEEK, purpose=b"heya.jellyfin.picture-key.1"):
                           input=uuid.UUID(shown).bytes, capture_output=True, check=True).stdout.hex()
 
 
+sql(BOX, "INSERT INTO network_ranges(kind,range) VALUES('proxy','127.0.0.1/32')")
+time.sleep(6)
 first, second = sign_in(), sign_in("Mac")
 KEY = (LOG.parent / "data/keys/smb.key").read_bytes()
 token = first["AccessToken"]
@@ -88,6 +95,43 @@ for path in (f"/Items/{item}", f"/Items/{item}/Download", f"/Videos/{item}/strea
     for query in ({"tag": tag}, {"tag": tag, "mediaSourceId": own}, {"api_key": own}, {"mediaSourceId": own, "static": "true"}):
         expect(f"not {path}", ask(path, device=None, **query)[0], 401)
 
+# An app that never sends the tag: the sign-ins at its address count.
+def bare(at=HOME, shown=item, **query):
+    return picture(shown, None, at=at, **query)
+
+
+sql(BOX, """INSERT INTO accounts(username,password_hash) SELECT 'child',password_hash FROM accounts LIMIT 1""")
+sql(BOX, """INSERT INTO library_access(account_id,library_id) SELECT a.id,l.library_id FROM accounts a, library_access l
+            WHERE a.username='child' ON CONFLICT DO NOTHING""")
+expect("no tag, where the app is signed in", (bare(), bare(fillWidth=100, quality=90)), (200, 200))
+expect("a tag of an old sign-in there", picture(item, "a1b2-" + "0" * 32, at=HOME), 200)
+expect("somewhere else", bare(ELSEWHERE), 401)
+expect("a proxy that nobody trusts", ask(f"/Items/{item}/Images/Primary", device=None, at="127.0.0.1")[0], 401)
+expect("an invented title", bare(shown=str(uuid.uuid4())), 404)
+expect("a wrong token there", ask(f"/Items/{item}/Images/Primary", "0" * 32)[0], 401)
+expect("somebody else's name", bare(userId=str(uuid.uuid4())), 403)
+for path in (f"/Items/{item}", "/Items", f"/Videos/{item}/stream", f"/Items/{item}/Download"):
+    expect(f"still not {path}", ask(path, device=None)[0], 401)
+expect("a picture of an account", ask(f"/Users/{uuid.uuid4()}/Images/Primary", device=None)[0], 404)
+songs = [i for i in json.loads(ask("/Items", token, recursive="true", includeItemTypes="MusicAlbum")[1])["Items"]
+         if i["ImageTags"].get("Primary")]
+child = sign_in("Tablet", "child")["AccessToken"]
+expect("two accounts that both may", (bare(), [bare(shown=a["Id"]) for a in songs]), (200, [200] * len(songs)))
+sql(BOX, "UPDATE accounts SET max_age=12 WHERE username='child'")
+sql(BOX, f"UPDATE entities SET min_age=16 WHERE id='{item}'")
+sql(BOX, "UPDATE entities SET min_age=18 WHERE kind='album'")
+sql(BOX, f"UPDATE entities SET min_age=6 WHERE id='{other['Id']}'")
+expect("a child at the same address", (bare(), bare(shown=other["Id"])), (404, 200))
+expect("nor explicit albums", [bare(shown=a["Id"]) for a in songs], [404] * len(songs))
+expect("the one with the tag still sees it", picture(item, tag), 200)
+sql(BOX, "UPDATE accounts SET max_age=NULL WHERE username='child'")
+sql(BOX, "UPDATE entities SET min_age=NULL")
+sql(BOX, "DELETE FROM library_access WHERE account_id=(SELECT id FROM accounts WHERE username='child')")
+expect("a library that one of them does not have", bare(), 404)
+expect("the child signs out", ask("/Sessions/Logout", child, {}, "Tablet")[0], 204)
+expect("then the other one decides", bare(), 200)
+print(f"{len(songs)} albums with a picture")
+
 # What the account may no longer see is closed at once.
 sql(BOX, "UPDATE accounts SET is_admin=false")
 sql(BOX, "UPDATE entities SET min_age=16")
@@ -110,7 +154,7 @@ expect("and on", picture(item, tag), 200)
 expect("sign out", ask("/Sessions/Logout", token, {})[0], 204)
 expect("after signing out", (picture(item, tag), picture(item, theirs)), (401, 200))
 sql(BOX, "UPDATE account_sessions SET revoked_at=now() WHERE app='jellyfin'")
-expect("after all sign-ins ended", picture(item, theirs), 401)
+expect("after all sign-ins ended", (picture(item, theirs), bare()), (401, 401))
 
 text = LOG.read_text()
 expect("no code in the log", [c for c in (own, theirs.rsplit("-", 1)[1]) if c in text], [])

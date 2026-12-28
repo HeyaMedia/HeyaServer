@@ -44,6 +44,14 @@ impl<S: Sync> FromRequestParts<S> for Peer {
     }
 }
 impl Peer {
+    /// The key of the place that a request comes from. None when only a proxy is
+    /// known, because anybody can be behind it.
+    pub(super) fn place(parts: &Parts) -> Option<String> {
+        let client = super::network::client(parts);
+        let known = !client.ignored && client.address.is_some() && client.address != client.proxy;
+        known.then(|| Self(client.address).key())
+    }
+
     /// One IPv6 client usually has a whole /64 network.
     pub(super) fn key(&self) -> String {
         match self.0 {

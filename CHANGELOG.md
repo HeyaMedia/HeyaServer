@@ -9,10 +9,15 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - **Edit > Artwork** of an artist knows `cutout`, `clearart`, `banner` and `wide`: choose, upload, or back to automatic. Several backdrops can be chosen in an order with `pictures`, and `chosen` lists them.
 - `GET /v1/admin/libraries/{id}/unmeasured-songs` lists songs whose **file is damaged**, with the reason and how much of the song can be read, so that they can be replaced. [Songs that cannot be measured](docs/sonic.md#songs-that-cannot-be-measured)
+- **Fladder** and other Jellyfin apps that ask for pictures without saying who they are now get them, when a Jellyfin app is signed in at the same network address. All accounts that use one there must be allowed to see the title. [Jellyfin apps](docs/jellyfin-apps.md#pictures)
+- Jellyfin apps get an index of the pictures over the seek bar, which Fladder needs, and the years of a library.
+- An administrator can say what a **device** can and cannot play: AV1, HEVC, 10-bit video, HDR, DTS, TrueHD and the largest picture. Heya then converts for it, whatever its app says, in Heya's own apps, Jellyfin apps and on Chromecasts. `PUT /v1/admin/sessions/{id}/abilities`
 
 ### Changed
 
 - The **moods** of an artist, such as Angry or Dreamy, play songs that sound like them, up to 100 and others each time. Until now they also played comedy skits and very short tracks, and seldom more than 30.
+- What plays in a Jellyfin app now shows why it is converted, and no longer that its container differs.
+- Jellyfin apps get **AV1** as it is only when they name it among what they play. For all others Heya converts it to H.264, because it stutters on televisions without a decoder for it. An app that takes no converted stream still gets the file.
 
 ### Fixed
 

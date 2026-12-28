@@ -144,12 +144,13 @@ def bitmap_subtitle(path):
 
 
 def conversion(root):
-    """Two films in 480p. The first audio track is a tone, the second is silent."""
+    """Three films in 480p. The first audio track is a tone, the second is silent."""
     if root.exists() and any(root.iterdir()):
         raise SystemExit(f"{root} is not empty")
     text, boxes = write(root / ".work/a.srt", SRT), bitmap_subtitle(root / ".work/b.sup")
     for title, video, rating in (("Known Card", ("libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"), "PG"),
-                                 ("Foreign Card", ("mpeg2video",), "R")):
+                                 ("Foreign Card", ("mpeg2video",), "R"),
+                                 ("Modern Card", ("libsvtav1", "-preset", "12", "-pix_fmt", "yuv420p10le"), "PG")):
         name = film(root, title, 2020, rating)
         ffmpeg("-f", "lavfi", "-i", "testsrc=size=854x480:rate=24", "-f", "lavfi", "-i", "sine=440",
                "-f", "lavfi", "-i", "anullsrc=cl=stereo", "-i", text, "-i", boxes,

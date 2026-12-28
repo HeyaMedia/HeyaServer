@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::{
     answer::{Answer, Refusal, id, time},
+    near,
     params::{Params, decode},
     server,
 };
@@ -54,6 +55,7 @@ impl FromRequestParts<PgPool> for Caller {
             let account = Uuid::parse_str(account).map_err(|_| Refusal::Invalid("userId"))?;
             caller.is(Some(account))?;
         }
+        near::heard(parts, &caller.digest);
         Ok(caller)
     }
 }
@@ -293,6 +295,7 @@ pub(super) fn described(caller: &Caller, session: Uuid) -> Answer<Value> {
 /// Some apps send no media type with the body, so it is read as it is.
 pub(super) async fn sign_in(
     peer: Peer,
+    place: near::Place,
     State(pool): State<PgPool>,
     headers: HeaderMap,
     body: Bytes,
@@ -328,14 +331,15 @@ pub(super) async fn sign_in(
             });
         }
     };
-    welcome(&pool, token).await
+    welcome(&pool, place, token).await
 }
 
 /// The answer to a sign-in, with its new token.
-pub(super) async fn welcome(pool: &PgPool, token: String) -> Answer {
+pub(super) async fn welcome(pool: &PgPool, place: near::Place, token: String) -> Answer {
     // Nobody knew at the start of this request whose it is, so it may be in the
     // copy of the server for other ages. The answer names no title.
     let digest = App::Jellyfin.digest(&token);
+    place.heard(&digest);
     let caller = Caller::with_digest(pool, digest).await?;
     let server = server::id()?;
     Ok(Json(json!({

@@ -1,4 +1,5 @@
 use super::*;
+use crate::http::playback::Abilities;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -41,6 +42,14 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             delete_with(revoke, |op| {
                 admin(op, "adminRevokeSession")
                     .summary("Revoke one sign-in or API token and its file tickets")
+                    .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/sessions/{id}/abilities",
+            put_with(set_abilities, |op| {
+                admin(op, "adminSetDeviceAbilities")
+                    .summary("Say what the device behind a sign-in can and cannot play")
                     .response::<204, ()>()
             }),
         )
@@ -397,17 +406,46 @@ struct SignIn {
     expires_at: crate::Timestamp,
     valid_tickets: i64,
     api_token: bool,
+    /// `jellyfin` or `subsonic`. Null is one of Heya's own apps, or a token.
+    app: Option<String>,
+    /// What an administrator says of the device. Null leaves it to the app.
+    #[sqlx(flatten)]
+    abilities: Abilities,
 }
 
 async fn sessions(
     AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
 ) -> Result<Json<Vec<SignIn>>> {
-    Ok(Json(sqlx::query_as("SELECT s.id,s.device_name AS client_name,s.account_id user_id,a.username,s.id=$1 AS current,s.created_at,s.expires_at,s.api_token,
+    Ok(Json(sqlx::query_as("SELECT s.id,s.device_name AS client_name,s.account_id user_id,a.username,s.id=$1 AS current,s.created_at,s.expires_at,s.api_token,s.app,
+        d.av1,d.hevc,d.ten_bit,d.hdr,d.dts,d.truehd,d.max_height,
         (SELECT count(*) FROM playback_sessions t WHERE t.account_session_id=s.id AND t.expires_at>now()) valid_tickets
         FROM account_sessions s JOIN accounts a ON a.id=s.account_id
+        LEFT JOIN device_abilities d ON d.account_id=s.account_id AND d.app=coalesce(s.app,'') AND d.device_name=s.device_name
         WHERE s.revoked_at IS NULL AND s.expires_at>now() ORDER BY s.created_at DESC")
         .bind(actor.0.id).fetch_all(&pool).await?))
+}
+
+/// It holds from the next start of a film.
+async fn set_abilities(
+    AccountAdmin(actor): AccountAdmin,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+    Json(new): Json<Abilities>,
+) -> Result<StatusCode> {
+    if new
+        .max_height
+        .is_some_and(|height| ![480, 720, 1080, 1440, 2160].contains(&height))
+    {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_height"));
+    }
+    let mut tx = pool.begin().await?;
+    audit(&mut tx, &actor, "device.abilities", id).await?;
+    if !new.keep(&mut tx, id).await? {
+        return Err(ApiError::new(StatusCode::CONFLICT, "device_unnamed"));
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn revoke(

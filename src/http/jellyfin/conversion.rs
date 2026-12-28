@@ -168,7 +168,7 @@ pub(super) async fn playlist(
             .flatten()
             .find(|source| source.file == file)
             .ok_or(Refusal::Missing)?;
-        let player = wish.player(&source);
+        let player = wish.player(&source, Default::default());
         let playback = playback::play_for_app(pool, &session, title, file, &player).await?;
         *now = Some(Running {
             playback,

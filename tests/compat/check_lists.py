@@ -135,12 +135,15 @@ expect("another account in the path", ask(f"/Users/{other}/Items")[0], 403)
 expect("a bad account", ask("/Items", userId="x")[0], 400)
 expect("a bad limit", ask("/Items", limit="x")[0], 400)
 kept, token = token, None
-for path in (poster, place, "/Items", "/UserViews", f"/Items/{film['Id']}", "/Persons", "/Genres", "/Studios",
+# A picture opens where an app is signed in: see check_pictures.py.
+for path in (place, "/Items", "/UserViews", f"/Items/{film['Id']}", "/Persons", "/Genres", "/Studios",
              "/Items/Filters", "/Items/Suggestions", "/Shows/Upcoming", "/Sessions", f"/Items/{film['Id']}/Similar"):
     expect(f"{path} without a sign-in", ask(path)[0], 401)
 token = kept
 expect("no further parts", ask(f"/Videos/{film['Id']}/AdditionalParts")[1]["Items"], [])
 sql(BOX, f"UPDATE entity_files SET part_number=2 WHERE entity_id='{film['Id']}'")
+expect("years", {int(y["Name"]) for y in ask("/Years")[1]["Items"]}, set(ask("/Items/Filters")[1]["Years"]))
+expect("no recommendations", ask("/Movies/Recommendations")[:2], (200, []))
 expect("further parts are not played", ask(f"/Videos/{film['Id']}/AdditionalParts")[0], 501)
 sql(BOX, f"UPDATE entity_files SET part_number=1 WHERE entity_id='{film['Id']}'")
 sql(BOX, "UPDATE accounts SET is_admin=false")

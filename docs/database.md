@@ -36,7 +36,7 @@ An entity points to its parent with `parent_id`: an episode to its season, and a
 | Rooms | `rooms`, `room_items`, `room_members`, `room_outputs`, `room_messages` |
 | Radio and podcasts | `radio_stations`, `radio_directory`, `podcast_feeds`, `podcast_episodes`, `podcast_state` |
 | Other services | `service_connections`, `list_links`, `outside_listens`, `play_imports` |
-| Network | `network_ranges`, `server_addresses`, `server_certificates`, `server_domain`, `stream_limits` |
+| Network | `network_ranges`, `server_addresses`, `server_certificates`, `server_domain`, `stream_limits`, `device_abilities` |
 | Assistant and radio host | `ai_use`, `ai_months`, `host_samples` |
 | Trash and clean-up | `trashed_files`, `unused_data`, `scan_missing` |
 

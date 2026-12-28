@@ -137,6 +137,11 @@ for item in phone.ask("/Items", ids=",".join(f["Id"] for f in films), Fields="Tr
             expect("no other sheet", [phone.ask(path + name, mediaSourceId=version)[0]
                                       for name in (f"{count}.jpg", "x.jpg", "0.png")], [404] * 3)
             expect("nor for a stranger", stranger.ask(path + "0.jpg", mediaSourceId=version)[0], 404)
+            status, data = phone.ask(path + "tiles.m3u8")
+            sheets = [line for line in data.decode().splitlines() if not line.startswith("#")]
+            expect("a list of the sheets", (status, len(sheets)), (200, count))
+            with urllib.request.urlopen(URL + path + sheets[-1], timeout=30) as answer:
+                expect("which open without a token", answer.read(2), b"\xff\xd8")
             print("looked at the seek-bar pictures of", item["Name"])
 expect("not in a list", any("Trickplay" in f and f["Trickplay"] for f in
                             phone.ask("/Items", Recursive="true", Fields="Trickplay")[1]["Items"]), False)

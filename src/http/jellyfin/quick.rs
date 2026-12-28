@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use super::{
     answer::{Answer, Refusal, time},
+    near,
     params::Params,
     session::{self, Device},
 };
@@ -203,7 +204,7 @@ struct Proof {
 }
 
 /// The sign-in itself. A code works once.
-pub(super) async fn sign_in(State(pool): State<PgPool>, body: Bytes) -> Answer {
+pub(super) async fn sign_in(place: near::Place, State(pool): State<PgPool>, body: Bytes) -> Answer {
     let Proof { secret } =
         serde_json::from_slice(&body).map_err(|_| Refusal::Invalid("request"))?;
     let (allowed, device) = {
@@ -221,7 +222,7 @@ pub(super) async fn sign_in(State(pool): State<PgPool>, body: Bytes) -> Answer {
     )
     .await?
     .ok_or(Refusal::SignedOut)?;
-    session::welcome(&pool, token).await
+    session::welcome(&pool, place, token).await
 }
 
 #[derive(Deserialize, JsonSchema)]

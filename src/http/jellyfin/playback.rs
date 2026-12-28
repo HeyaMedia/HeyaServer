@@ -50,13 +50,14 @@ pub(super) async fn info(
     let profile = Params::nested(&body, "deviceprofile");
     let play = id(uuid::Uuid::new_v4());
     let song = music::kind_of(&pool, &caller, item).await? == Some("track");
+    let device = playback::Abilities::of(&pool, caller.heya().id).await?;
     for source in &mut sources {
         if song {
             music::offer(item, source, &said, &profile);
             continue;
         }
-        let wish = Wish::read(source, &said, &profile);
-        let player = wish.player(source);
+        let wish = Wish::read(source, &said, &profile, &device);
+        let player = wish.player(source, device);
         let session = caller.heya();
         match playback::plan_for_app(&pool, &session, source.file, &player).await {
             Ok(AppWay::Original) => {}
@@ -86,8 +87,8 @@ pub(super) async fn info(
             }
             // No stream can be made of it. The app may still know the format.
             Err(_) => {
-                source.supports_direct_play &= wish.direct;
-                source.supports_direct_stream &= wish.direct;
+                source.supports_direct_play &= wish.direct || wish.unsure;
+                source.supports_direct_stream &= wish.direct || wish.unsure;
                 source.supports_transcoding = false;
             }
         }

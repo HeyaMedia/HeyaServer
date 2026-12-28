@@ -283,6 +283,7 @@ A change takes effect within seconds and needs no restart.
 | `DELETE /users/{id}` | Deletes another account with its sign-ins and progress |
 | `GET /sessions` | Sign-ins and API tokens. `api_token` marks a token. |
 | `DELETE /sessions/{id}` | Ends one sign-in or token |
+| `PUT /sessions/{id}/abilities` | What the device can play: `av1`, `hevc`, `ten_bit`, `hdr`, `dts`, `truehd` and `max_height`. Null leaves it to the app. A device keeps this when it signs in again. |
 | `GET`, `PUT /stream-limits` | Limits [outside the home networks](admin.md#limits-outside-the-home-networks), and `pause_minutes` |
 
 These routes need a sign-in with a password. An API token is not enough.

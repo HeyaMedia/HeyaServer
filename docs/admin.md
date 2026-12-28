@@ -93,6 +93,13 @@ The server picks a permitted copy or converts the file. If neither is possible, 
 - Books have no limits, and administrators have none.
 - To promote an account with limits, clear them first or run `heya user promote NAME --clear-limits`.
 
+### What a device can play
+
+Some apps claim that their device plays everything. Films then stutter, stay black or have no sound on it.
+Under **Users › Signed-in devices**, press **Can play** at the device and choose what it can and cannot play.
+Heya converts the rest for it from the next start of a film.
+This wins over what the app says, and the device keeps it when it signs in again.
+
 ### Limits outside the home networks
 
 These limits of the server apply to players outside the [home networks](#home-networks-and-trusted-proxies). They hold the number of players of one account and the best quality.

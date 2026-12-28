@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::device::Abilities;
 use crate::rights::Limits;
 
 #[derive(Clone, Default, Deserialize, Serialize, JsonSchema)]
@@ -85,6 +86,9 @@ pub struct Profile {
     #[serde(skip)]
     #[schemars(skip)]
     decoder_failed: bool,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(super) device: Abilities,
 }
 
 /// What one video decoder accepts.
@@ -181,6 +185,7 @@ pub(in crate::http) struct AppPlayer {
     pub audio: Option<u32>,
     /// A bitmap subtitle that the app cannot show.
     pub burn: Option<u32>,
+    pub device: Abilities,
 }
 
 impl Profile {
@@ -229,6 +234,7 @@ impl Profile {
             audio_stream: player.audio,
             subtitle_stream: player.burn,
             ten_bit: Some(true),
+            device: player.device,
             ..Self::default()
         };
         if player.direct {
@@ -1059,6 +1065,20 @@ fn decide_quality(
         None if p.quality == Quality::Original => (None, None, None),
         None => (p.max_width, p.max_height, p.max_kbps),
     };
+    // Without conversion the file is all there is, so it is worth a try.
+    let device = if limits.may_convert_video {
+        p.device
+    } else {
+        Abilities::default()
+    };
+    let limits = &Limits {
+        max_video_height: limits
+            .max_video_height
+            .into_iter()
+            .chain(device.max_height)
+            .min(),
+        ..*limits
+    };
     // The account's limits hold whatever the player asks for.
     let lower = |asked: Option<u32>, most: Option<u32>| asked.into_iter().chain(most).min();
     let picture = limits.picture().filter(|_| video.is_some());
@@ -1110,7 +1130,9 @@ fn decide_quality(
     let deinterlace = matches!(text(&v["field_order"]), "tt" | "bb" | "tb" | "bt");
     let limit_rate = max_kbps.is_some_and(|b| kbps.is_none_or(|n| n > b));
     let video_supports = |codec| supports(&p.video_codecs, p.video_codecs(), codec);
-    let audio_supports = |codec| supports(&p.audio_codecs, p.audio_codecs(), codec);
+    let silent = device.sound(ac) == Some(false);
+    let audio_supports =
+        |codec| supports(&p.audio_codecs, p.audio_codecs(), codec) && !(silent && codec == ac);
     let decoder = p.video_limits.as_ref().and_then(|limits| {
         limits
             .iter()
@@ -1145,6 +1167,12 @@ fn decide_quality(
         (manual.is_some(), "manual_quality"),
         (video.is_some() && p.decoder_failed, "decoder_failed"),
         (video.is_some() && !video_supports(vc), "video_codec"),
+        (device.video(vc) == Some(false), "device_video_codec"),
+        (hdr && device.hdr == Some(false), "device_hdr"),
+        (
+            video.is_some() && video_depth > 8 && device.ten_bit == Some(false),
+            "device_bit_depth",
+        ),
         (hdr && !p.hdr && !local_map, "hdr"),
         (
             dolby.is_some() && !p.dolby_vision && !base_layer,
@@ -1178,6 +1206,7 @@ fn decide_quality(
         }
     }
     let passthrough = audio.is_some()
+        && !silent
         && p.accepts_passthrough(ac)
         && channels <= max_channels
         && !lower_rate
@@ -1951,5 +1980,69 @@ mod tests {
         hdr["streams"][0]["side_data_list"] = json!([{"dv_profile": 5}]);
         let plan = for_app(&hdr, &shows, &Limits::NONE);
         assert!(plan.is_err() || plan.unwrap().action == Action::Transcode);
+    }
+
+    #[test]
+    fn a_device_gets_only_what_it_can_play() {
+        let file = |video: Value, sound: &str| {
+            json!({"format": {"format_name": "matroska,webm", "duration": "60", "bit_rate": "4000000"},
+                "streams": [video, {"index": 1, "codec_type": "audio", "codec_name": sound, "channels": 6}]})
+        };
+        let picture = |codec: &str, pixel: &str, transfer: &str, height: u32| {
+            json!({"index": 0, "codec_type": "video", "codec_name": codec, "pix_fmt": pixel,
+                "color_transfer": transfer, "width": height * 16 / 9, "height": height, "level": 120})
+        };
+        let av1 = file(picture("av1", "yuv420p", "bt709", 1080), "aac");
+        let hdr = file(picture("hevc", "yuv420p10le", "smpte2084", 2160), "truehd");
+        let no = Some(false);
+        let none = Abilities::default();
+        let made = |probe: &Value, device: Abilities, limits: &Limits| {
+            let own = Profile {
+                preset: Preset::Native,
+                hdr: true,
+                device,
+                ..Profile::default()
+            };
+            super::decide(probe, &own, "mkv", limits).unwrap()
+        };
+        for (probe, device, reason) in [
+            (&av1, none, ""),
+            (&av1, Abilities { hevc: no, ..none }, ""),
+            (&av1, Abilities { av1: no, ..none }, "device_video_codec"),
+            (
+                &av1,
+                Abilities {
+                    max_height: Some(720),
+                    ..none
+                },
+                "resolution",
+            ),
+            (&hdr, none, ""),
+            (&hdr, Abilities { hdr: no, ..none }, "device_hdr"),
+            (
+                &hdr,
+                Abilities {
+                    ten_bit: no,
+                    ..none
+                },
+                "device_bit_depth",
+            ),
+        ] {
+            let plan = made(probe, device, &Limits::NONE);
+            let converted = plan.action == Action::Transcode;
+            assert_eq!(converted, !reason.is_empty(), "{device:?}");
+            assert_eq!(plan.reasons.first().map_or("", String::as_str), reason);
+            assert_eq!(plan.tone_map, converted && probe == &hdr);
+        }
+        let quiet = made(&hdr, Abilities { truehd: no, ..none }, &Limits::NONE);
+        assert!(quiet.action != Action::Direct && !quiet.copy_audio);
+        assert_eq!(quiet.reasons, ["audio_codec"]);
+        // Nobody converts for this account, so the file is worth a try.
+        let fixed = Limits {
+            may_convert_video: false,
+            ..Limits::NONE
+        };
+        let kept = made(&av1, Abilities { av1: no, ..none }, &fixed);
+        assert!(kept.action == Action::Direct);
     }
 }

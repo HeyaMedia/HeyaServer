@@ -1,6 +1,7 @@
 mod audio;
 pub(in crate::http) use audio::{WholeSong, whole_song};
 mod cues;
+mod device;
 mod encoded;
 mod intent;
 mod languages;
@@ -43,6 +44,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+pub(in crate::http) use device::Abilities;
 pub(in crate::http) use plan::AppPlayer;
 use plan::{Action, Plan, Profile};
 use schemars::JsonSchema;
@@ -262,6 +264,7 @@ struct Source {
     probe: Value,
     /// What the account that asks may receive.
     limits: crate::rights::Limits,
+    device: Abilities,
 }
 
 macro_rules! source_access {
@@ -321,6 +324,7 @@ async fn source(pool: &PgPool, session: &Session, id: Uuid) -> Result<Source> {
         file,
         probe,
         limits: session.rights.limits,
+        device: Abilities::of(pool, session.id).await?,
     })
 }
 
@@ -391,6 +395,9 @@ async fn inspect_pending(
 }
 
 fn decision(source: &Source, p: &Profile) -> Result<Plan> {
+    let mut own = p.clone();
+    own.device = source.device;
+    let p = &own;
     let extension = source.file.path.rsplit('.').next().unwrap_or("");
     let mut plan = plan::decide(&source.probe, p, extension, &source.limits).map_err(refused)?;
     plan.offer_qualities(&source.probe, p, extension, &source.limits);
@@ -463,7 +470,8 @@ pub(in crate::http) async fn plan_for_app(
     file: Uuid,
     player: &AppPlayer,
 ) -> Result<AppWay> {
-    let source = source(pool, session, file).await?;
+    let mut source = source(pool, session, file).await?;
+    source.device = player.device;
     let plan = decision(&source, &app_profile(&source, player))?;
     Ok(match plan.action {
         Action::Direct => AppWay::Original,
@@ -498,7 +506,11 @@ pub(in crate::http) async fn play_for_app(
     player: &AppPlayer,
 ) -> Result<Uuid> {
     let source = source(pool, session, file).await?;
-    let mut profile = app_profile(&source, player);
+    let player = AppPlayer {
+        device: source.device,
+        ..player.clone()
+    };
+    let mut profile = app_profile(&source, &player);
     // An app that names no audio gets what Heya's own players would take.
     if profile.audio_stream.is_none() {
         let chosen = preselect(pool, session.user, file, &source.probe).await?;
@@ -509,6 +521,13 @@ pub(in crate::http) async fn play_for_app(
         return Err(bad("no_compatible_output"));
     }
     prepared.app = true;
+    // Every stream for an app has another container and no copied picture when
+    // the picture is the reason. Only what caused it helps a person.
+    let reasons = &mut prepared.plan.reasons;
+    let mechanics = |reason: &String| matches!(reason.as_str(), "container" | "decoder_failed");
+    if !reasons.iter().all(mechanics) {
+        reasons.retain(|reason| !mechanics(reason));
+    }
     let started = prepared
         .issue(pool, session, PlayScope::App(title), None)
         .await?;
@@ -1258,6 +1277,7 @@ async fn preview(
     let mut src = source(&pool, &session, id).await?;
     // A still picture for the seek bar is within every limit.
     src.limits = crate::rights::Limits::NONE;
+    src.device = Abilities::default();
     let plan = decision(&src, &Profile::default())?;
     if q.at_ms >= plan.duration_ms {
         return Err(bad("invalid_position"));
