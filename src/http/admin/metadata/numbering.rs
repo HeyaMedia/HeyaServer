@@ -884,6 +884,7 @@ async fn move_files(
                 season: file.season,
                 episodes: file.episodes,
             },
+            part: None,
         })
         .collect();
     let mut tx = pool.begin().await?;

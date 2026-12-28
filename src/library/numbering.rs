@@ -79,6 +79,8 @@ pub(crate) struct Slot {
 pub(crate) struct Move {
     pub file_id: Uuid,
     pub to: Slot,
+    /// Which part of the episode the file holds, for an episode in several files.
+    pub part: Option<i32>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -197,7 +199,7 @@ fn slot_of(rows: &[Placement], file: Uuid) -> Option<Slot> {
 
 /// The assignment that puts a file in a slot, on the episode items that the
 /// series already has there.
-fn choice(season: &Season, rows: &[Placement], to: &Slot) -> Choice {
+fn choice(season: &Season, rows: &[Placement], to: &Slot, part: Option<i32>) -> Choice {
     let existing = match to.episodes[..] {
         [number] => rows
             .iter()
@@ -210,6 +212,7 @@ fn choice(season: &Season, rows: &[Placement], to: &Slot) -> Choice {
         season: Some(to.season),
         episodes: to.episodes.clone(),
         episode_title: existing.map(|row| row.title.clone()),
+        part,
         anchor: Anchor {
             top: Some(season.series_key.clone()),
             season: rows
@@ -470,6 +473,7 @@ pub(crate) async fn apply(
     let before = layout(&mut tx, season.series_id).await?;
 
     let mut wanted = Vec::new();
+    let mut parts = HashMap::new();
     let mut seen = BTreeSet::new();
     for item in moves {
         let mut to = item.to.clone();
@@ -480,6 +484,7 @@ pub(crate) async fn apply(
             || to.episodes.is_empty()
             || to.episodes.len() > 100
             || to.episodes.iter().any(|n| !(0..=99999).contains(n))
+            || item.part.is_some_and(|part| !(1..=100).contains(&part))
         {
             return Err(Error::Refused("invalid_input"));
         }
@@ -488,6 +493,7 @@ pub(crate) async fn apply(
             .ok_or(Error::Refused("file_not_in_season"))?;
         if from != to {
             wanted.push((item.file_id, from, to));
+            parts.insert(item.file_id, item.part);
         }
     }
     if wanted.is_empty() {
@@ -502,7 +508,10 @@ pub(crate) async fn apply(
 
     let choices: Vec<_> = wanted
         .iter()
-        .map(|(file, _, to)| (*file, choice(season, &before, to)))
+        .map(|(file, _, to)| {
+            let part = parts.get(file).copied().flatten();
+            (*file, choice(season, &before, to, part))
+        })
         .collect();
     assigned::assign(&mut tx, season.library_id, &choices).await?;
     let after = layout(&mut tx, season.series_id).await?;
@@ -821,7 +830,7 @@ pub(crate) async fn undo(conn: &mut PgConnection, season: &Season) -> Result<Out
         .files
         .iter()
         .filter(|file| slot_of(&after, file.file).as_ref() != Some(&file.from))
-        .map(|file| (file.file, choice(season, &after, &file.from)))
+        .map(|file| (file.file, choice(season, &after, &file.from, None)))
         .collect();
     if !astray.is_empty() {
         assigned::assign(&mut tx, season.library_id, &astray).await?;

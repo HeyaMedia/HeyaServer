@@ -106,6 +106,7 @@ mod performers;
 #[path = "service/person_redirect.rs"]
 mod person_redirect;
 #[path = "service/play_audio.rs"]
+mod place_episodes;
 mod play_audio;
 #[path = "service/play_intent.rs"]
 mod play_intent;

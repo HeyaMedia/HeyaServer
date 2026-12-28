@@ -67,7 +67,18 @@ Night Ferry (2016)/Season 01/Night Ferry S01E05.mkv
 Night Ferry (2016)/Season 00/Night Ferry S00E01.mkv
 ```
 
-Season 0 holds specials. A file can hold several episodes. A name that matches no rule stays `unrecognized_name`.
+Season 0 holds specials. A name that matches no rule stays `unrecognized_name`.
+
+A file can hold several episodes: `S01E01E02E03`, `S01E01-E03`, `S01E01-03` or `1x01-02`. It plays once and marks all of them as watched.
+
+TVDB can count a double episode as two where Heya shows one. Then the files after it stand one episode too far. Choose the right episodes on the season page, or give a list to `heya library place-episodes`:
+
+```sh
+heya library place-episodes < places.tsv
+heya library place-episodes --apply < places.tsv
+```
+
+Each line has the file ID, the season and the episodes, such as `1,2`. A fourth field gives the part for an episode in several files. Tabs separate the fields. The first command only shows the changes. Watch marks go with the files, and scans keep the new places.
 
 | Name | Where it counts | Result |
 | --- | --- | --- |

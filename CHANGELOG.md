@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- `heya library place-episodes` puts video files at the episodes that a list names, also as part of an episode in several files. Watch marks go along, a scan keeps it, and the season page can undo it.
+
 ## 0.1.28 (2026-12-28)
 
 ### Changed

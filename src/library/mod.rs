@@ -19,6 +19,7 @@ pub(crate) use scan::{
     unread as unread_paths,
 };
 pub(crate) use scan_summary::SummaryCounts;
+mod places;
 pub(crate) mod short_songs;
 pub(crate) mod title_streams;
 pub(crate) mod trickplay;
@@ -250,6 +251,15 @@ pub enum Command {
     /// Split the credits that name several people, and give a name its person.
     CreditNames {
         /// Write the changes. Without it, only count them.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Put video files at the episodes that a list from standard input names.
+    ///
+    /// Each line has the file ID, the season, the episodes with commas between
+    /// them and, for an episode in several files, the part. Tabs separate them.
+    PlaceEpisodes {
+        /// Write the changes. Without it, only show them.
         #[arg(long)]
         apply: bool,
     },
@@ -499,6 +509,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
 
     match action {
         Command::CreditNames { apply } => tidy_credit_names(pool, apply).await,
+        Command::PlaceEpisodes { apply } => places::run(pool, std::io::stdin(), apply).await,
         Command::MergedArtists { apply } => crate::metadata::merged_artists(pool, apply).await,
         Command::AlbumArtists { apply } => mend_album_artists(pool, apply).await,
         Command::Covers {

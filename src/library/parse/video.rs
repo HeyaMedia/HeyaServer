@@ -532,6 +532,8 @@ mod tests {
             ("Pilot.S00E01.mkv", Some(0), vec![1], None),
             ("Slow Horses - S01E01E02.mkv", Some(1), vec![1, 2], None),
             ("Sherlock.S01E01-E03.mkv", Some(1), vec![1, 2, 3], None),
+            ("Sherlock.S01E01-03.mkv", Some(1), vec![1, 2, 3], None),
+            ("Sherlock.S01E01E02E03.mkv", Some(1), vec![1, 2, 3], None),
             ("Series.2x08-09.mkv", Some(2), vec![8, 9], None),
             (
                 "86 Eighty Six - S01E03 - 003.mkv",
