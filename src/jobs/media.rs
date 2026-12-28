@@ -65,7 +65,7 @@ macro_rules! worker {
                 let target = &job.args.target;
                 let outcome = tokio::select! {
                     _ = ctx.cancellation_token().cancelled() => return Err(crate::library::interrupted()),
-                    result = crate::background::job(Task::$task.perform(&self.0, target)) => result,
+                    result = crate::background::job(crate::library::volume::pulse::guarded(Task::$task.perform(&self.0, target))) => result,
                 };
                 match outcome {
                     Ok(count) => {

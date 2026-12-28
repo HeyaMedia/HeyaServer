@@ -1064,7 +1064,10 @@ impl Worker<Analyze> for Analyzer {
             | Target::Levels { file_id, .. } => Some(file_id),
             _ => None,
         };
-        let run = super::FILE.scope(file, crate::background::when(!playing, run));
+        let run = super::FILE.scope(
+            file,
+            crate::background::when(!playing, crate::library::volume::pulse::guarded(run)),
+        );
         let started = Instant::now();
         let result = tokio::select! {
             _ = ctx.cancellation_token().cancelled() => {

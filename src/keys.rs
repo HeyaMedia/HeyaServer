@@ -168,7 +168,11 @@ impl<'name> Key<'name> {
             (Library, "metadata_refresh_days") => MetadataRefreshDays,
             (Library, "metadata_language") => Text,
             (Path, "share_type") => ShareType,
-            (Path, "smb_host" | "smb_share" | "link_root" | "scan_root_identity") => Text,
+            (
+                Path,
+                "smb_host" | "smb_share" | "link_root" | "scan_root_identity"
+                | "disks_silent_since" | "disks_silent_until",
+            ) => Text,
             (Path, "smb_port") => Port,
             (Path, "smb_credential") => Secret,
             (Path, "smb_credential_scheme") => CredentialScheme,

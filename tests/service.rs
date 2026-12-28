@@ -62,6 +62,8 @@ mod first_start;
 mod folder_albums;
 #[path = "service/genre_rule.rs"]
 mod genre_rule;
+#[path = "service/hanging_disks.rs"]
+mod hanging_disks;
 #[cfg(target_os = "macos")]
 #[path = "service/videotoolbox.rs"]
 mod hardware;

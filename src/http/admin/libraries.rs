@@ -61,6 +61,14 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/admin/disks",
+            get_with(disks, |op| {
+                admin(op, "adminSilentDisks")
+                    .summary("List library folders whose disks do not answer, or did not in the last day")
+                    .response::<200, Json<Vec<SilentFolder>>>()
+            }),
+        )
+        .api_route(
             "/v1/admin/libraries/{id}/paths",
             get_with(list_paths, |op| {
                 errors::<404>(admin(op, "adminLibraryPaths"), &["not_found"])
@@ -593,6 +601,37 @@ async fn live(pool: &PgPool, id: Uuid) -> Result<()> {
         .fetch_one(pool)
         .await?;
     Ok(())
+}
+
+/// A library folder whose disks give no answer. Work on it waits by itself.
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+struct SilentFolder {
+    library_id: Uuid,
+    library: String,
+    path_id: Uuid,
+    path: String,
+    since: crate::Timestamp,
+    /// When it answered again. Null while it does not.
+    until: Option<crate::Timestamp>,
+}
+
+async fn disks(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<SilentFolder>>> {
+    Ok(Json(
+        sqlx::query_as(
+            "SELECT l.id AS library_id,l.name AS library,p.id AS path_id,p.path,
+                    s.value::timestamptz AS since,u.value::timestamptz AS until
+             FROM libraries_config s
+             JOIN library_paths p ON p.id=s.library_path_id
+             JOIN libraries l ON l.id=p.library_id AND l.removed_at IS NULL
+             LEFT JOIN libraries_config u ON u.library_id=l.id AND u.library_path_id=p.id
+               AND u.key='disks_silent_until'
+             WHERE s.key='disks_silent_since'
+               AND (u.value IS NULL OR u.value::timestamptz>now()-interval '1 day')
+             ORDER BY u.value IS NOT NULL,since DESC",
+        )
+        .fetch_all(&pool)
+        .await?,
+    ))
 }
 
 async fn list_paths(

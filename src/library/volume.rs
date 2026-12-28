@@ -4,6 +4,7 @@
 //! The crate `heya-files` reads the folders. This module opens the ones that
 //! the database knows.
 pub(crate) mod paths;
+pub(crate) mod pulse;
 
 use std::{
     io,
@@ -387,7 +388,13 @@ pub(crate) async fn open<'a>(
     root: &Root,
     purpose: Purpose,
 ) -> Result<Volume, Error> {
-    match db.into() {
+    let db = db.into();
+    let pool = match &db {
+        Access::Pool(pool) => Some(*pool),
+        Access::Connection(_) => None,
+    };
+    pulse::check(pool, root)?;
+    match db {
         Access::Pool(pool) if root.local_path.is_some() && root.storage == Storage::Smb => {
             let mut conn = pool.acquire().await.map_err(database)?;
             if let Some(mirror) = mirror(pool, &mut conn, root, purpose, false).await? {
@@ -408,6 +415,7 @@ pub(crate) async fn open_for_scan(
     conn: &mut sqlx::PgConnection,
     root: &Root,
 ) -> Result<Volume, Error> {
+    pulse::check(Some(pool), root)?;
     if root.local_path.is_some()
         && root.storage == Storage::Smb
         && let Some(mirror) = mirror(pool, conn, root, Purpose::Scan, true).await?

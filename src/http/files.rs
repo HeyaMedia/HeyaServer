@@ -268,15 +268,22 @@ pub(super) fn requested_range<'a>(headers: &'a HeaderMap, etag: &str) -> Option<
 /// Open the file only while it matches the scanned stamp.
 pub(super) async fn open(pool: &PgPool, file: &LocalFile) -> Result<volume::File, ApiError> {
     let path = std::path::Path::new(&file.path);
-    let opened = match Volume::still_open(file.library_path_id, path, &file.stamp).await {
-        Some(opened) => opened,
-        None => match volume::for_path(pool, file.library_path_id, Purpose::Playback).await {
-            Ok(volume) => volume.handy(path, &file.stamp).await,
-            Err(error) => Err(error),
-        },
-    };
+    let folder = file.library_path_id;
+    let opened = volume::pulse::answered(folder, async {
+        match Volume::still_open(folder, path, &file.stamp).await {
+            Some(opened) => opened,
+            None => {
+                let volume = volume::for_path(pool, folder, Purpose::Playback).await?;
+                volume.handy(path, &file.stamp).await
+            }
+        }
+    })
+    .await;
     opened.map_err(|error| match error {
         volume::Error::Outside => hidden(),
+        volume::Error::Unreachable(_) if volume::pulse::silent(folder).is_some() => {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "disks_do_not_answer")
+        }
         volume::Error::Unreachable(_) | volume::Error::Io(_) => ApiError::unavailable(error),
         volume::Error::NotFound(_) | volume::Error::Changed => {
             ApiError::new(StatusCode::CONFLICT, "rescan_required")

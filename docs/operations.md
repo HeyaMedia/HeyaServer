@@ -172,6 +172,8 @@ These commands need the database and no sign-in. The activity list shows each ch
 For `missing confirm`, use `total` and `as_of` from `missing list`. The command looks at the storage again and marks only files that are still not there.
 It changes nothing when the count differs, a scan runs or a folder does not answer.
 
+When the disks of a folder hang, `GET /v1/admin/disks` names the folder and says since when. Work on its files waits and uses up no try. Heya asks the disks again every minute and goes on by itself, so you do not need to restart it.
+
 In a container, put `docker compose exec heya` before each command.
 
 ## Settings

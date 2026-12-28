@@ -273,7 +273,8 @@ async fn work(pool: &PgPool, titles: Vec<Target>) -> Result<Done> {
             done.rest.push(title);
             break;
         }
-        match http::warm_artwork(pool, title.library_id, title.item_id).await {
+        let warm = http::warm_artwork(pool, title.library_id, title.item_id);
+        match crate::library::volume::pulse::guarded(warm).await {
             Ok(count) => done.prepared += count,
             Err(error) if crate::library::volume::unreachable(&error) => {
                 done.rest.push(title);

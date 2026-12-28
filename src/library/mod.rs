@@ -1090,14 +1090,10 @@ impl Worker<Scan> for Scanner {
             return Ok(WorkOutcome::Snooze(wait));
         }
         let args = &job.args;
-        let run = match scan::run(
-            &self.0,
-            args,
-            Some((job.id(), ctx.cancellation_token())),
-            None,
-        )
-        .await
-        {
+        let stop = ctx.cancellation_token().child_token();
+        let scan = scan::run(&self.0, args, Some((job.id(), &stop)), None);
+        let (run, away) = volume::pulse::stopping(&stop, scan).await;
+        let run = match run {
             Err(error) if error.is::<scan::Busy>() => {
                 return Ok(WorkOutcome::Snooze(Duration::from_secs(3)));
             }
@@ -1116,6 +1112,10 @@ impl Worker<Scan> for Scanner {
             result => result?,
         };
         let Some(report) = run else {
+            if away && !ctx.cancellation_token().is_cancelled() {
+                tracing::warn!(library_id=%args.id, job_id=job.id(), "the disks of the library do not answer, the scan continues later");
+                return Ok(WorkOutcome::Snooze(Duration::from_secs(600)));
+            }
             // River distinguishes remote cancellation from a worker shutdown
             // when the worker reports a cooperative interruption.
             if ctx.cancellation_token().is_cancelled() {

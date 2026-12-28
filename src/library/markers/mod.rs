@@ -562,7 +562,7 @@ impl Worker<Detect> for Detector {
                 let outcome = if asked { "cancelled" } else { "interrupted" };
                 (outcome, Err(super::interrupted()))
             }
-            result = crate::background::job(detect(&self.0, job.args.id, job.args.season, &run)) => match result {
+            result = crate::background::job(crate::library::volume::pulse::guarded(detect(&self.0, job.args.id, job.args.season, &run))) => match result {
                 Ok(None) => ("completed", Ok(WorkOutcome::Complete)),
                 Ok(Some(until)) => {
                     let wait = until.saturating_duration_since(Instant::now()) + MARGIN;

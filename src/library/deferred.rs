@@ -884,7 +884,12 @@ impl Worker<Process> for Processor {
             Ok(WorkOutcome::Complete)
         };
         tokio::select! {
-            result = crate::background::job(result) => result,
+            result = crate::background::job(volume::pulse::guarded(result)) => match result {
+                Err(error) if volume::unreachable(&error) => {
+                    Ok(WorkOutcome::Snooze(Duration::from_secs(60)))
+                }
+                result => result,
+            },
             _ = token.cancelled() => Err(super::interrupted()),
         }
     }
@@ -989,7 +994,12 @@ impl Worker<ProbeFiles> for Prober {
 
     async fn work(&self, ctx: WorkContext, job: Job<ProbeFiles>) -> Result<WorkOutcome> {
         let report = tokio::select! {
-            report = crate::background::job(run(&self.0, job.args.library_id, job.args.limit)) => report?,
+            report = crate::background::job(crate::library::volume::pulse::guarded(run(&self.0, job.args.library_id, job.args.limit))) => match report {
+                Err(error) if volume::unreachable(&error) => {
+                    return Ok(WorkOutcome::Snooze(Duration::from_secs(60)));
+                }
+                report => report?,
+            },
             _ = ctx.cancellation_token().cancelled() => return Err(super::interrupted()),
         };
         ctx.record_output(&report)?;
