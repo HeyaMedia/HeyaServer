@@ -14,6 +14,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - Changing network settings, devices and library paths requires an administrator signed in to Heya.
 - A single network address can no longer occupy every connection.
 - Browsers block framing of Heya and remember when secure connections are required.
+- Picture links for requests now check the whole signature before accepting it.
 
 ## 0.1.42 (2026-12-29)
 

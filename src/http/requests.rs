@@ -643,6 +643,10 @@ struct RequestPicture {
     source: String,
 }
 
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
 async fn picture(
     _: Session,
     Path(RequestPicture { code, source }): Path<RequestPicture>,
@@ -652,7 +656,9 @@ async fn picture(
     let source = URL_SAFE_NO_PAD.decode(source).ok();
     let source = source
         .and_then(|bytes| String::from_utf8(bytes).ok())
-        .filter(|source| sign(source).is_some_and(|right| right == code))
+        .filter(|source| {
+            sign(source).is_some_and(|right| same_bytes(right.as_bytes(), code.as_bytes()))
+        })
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
     remote_poster(0, &source, query, &headers).await
 }
