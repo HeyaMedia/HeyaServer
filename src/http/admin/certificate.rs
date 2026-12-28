@@ -53,7 +53,7 @@ async fn read(_: Admin, State(pool): State<PgPool>) -> Result<Json<ServerCertifi
 }
 
 async fn change(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Json(input): Json<SetCertificate>,
 ) -> Result<Json<ServerCertificate>> {
@@ -75,7 +75,10 @@ async fn change(
     read(actor, State(pool)).await
 }
 
-async fn remove(actor: Admin, State(pool): State<PgPool>) -> Result<Json<ServerCertificate>> {
+async fn remove(
+    AccountAdmin(actor): AccountAdmin,
+    State(pool): State<PgPool>,
+) -> Result<Json<ServerCertificate>> {
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM server_certificates WHERE source='own'")
         .execute(&mut *tx)

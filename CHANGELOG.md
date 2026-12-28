@@ -11,6 +11,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - Jellyfin apps have stricter picture access and keep at most 32 active sign-ins per account.
 - New Quick Connect requests can replace the oldest unapproved codes.
 - Sharing a title and changing playlist artwork now check current access.
+- Changing network settings, devices and library paths requires an administrator signed in to Heya.
 
 ## 0.1.42 (2026-12-29)
 

@@ -345,12 +345,45 @@ async fn roots(_: Admin) -> Json<Vec<PathBuf>> {
     Json(allowed())
 }
 
+/// Resolve `path` by canonicalizing its longest existing ancestor and re-joining
+/// the remaining components, so symlinks inside an allowed root cannot escape it.
+fn resolved_prefix(path: &std::path::Path) -> Option<PathBuf> {
+    let mut existing = path;
+    let mut tail = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tail.push(existing.file_name()?.to_os_string());
+                existing = existing.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
+    // A dangling symlink or an inaccessible ancestor cannot prove containment.
+    let mut resolved = std::fs::canonicalize(existing).ok()?;
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+fn within_roots(path: &std::path::Path, roots: &[PathBuf]) -> bool {
+    if roots.is_empty() {
+        return true;
+    }
+    let Some(candidate) = resolved_prefix(path) else {
+        return false;
+    };
+    roots
+        .iter()
+        .any(|root| resolved_prefix(root).is_some_and(|root| candidate.starts_with(root)))
+}
+
 async fn prepare(input: paths::Input) -> Result<paths::Prepared> {
     // HEYA_LIBRARY_ROOTS optionally limits local folders. Unset, any folder is allowed.
     let roots = allowed();
-    let inside = |path: &std::path::Path| {
-        roots.is_empty() || roots.iter().any(|root| path.starts_with(root))
-    };
+    let inside = |path: &std::path::Path| within_roots(path, &roots);
     let forbidden = || ApiError::new(StatusCode::FORBIDDEN, "root_not_allowed");
     if let paths::Input::Local { path } = &input {
         if !path.is_absolute() {
@@ -361,7 +394,7 @@ async fn prepare(input: paths::Input) -> Result<paths::Prepared> {
         }
     }
     // The local path of a share is under the same limit. It need not be there
-    // yet, so its name alone is checked.
+    // yet, so its longest existing ancestor is canonicalized and checked.
     if let paths::Input::Smb {
         local_path: Some(local),
         ..
@@ -369,9 +402,10 @@ async fn prepare(input: paths::Input) -> Result<paths::Prepared> {
         && !local.is_empty()
     {
         let local = std::path::Path::new(local);
-        let plain = local
-            .components()
-            .all(|part| !matches!(part, std::path::Component::ParentDir));
+        let plain = local.is_absolute()
+            && local
+                .components()
+                .all(|part| !matches!(part, std::path::Component::ParentDir));
         if !plain || !inside(local) {
             return Err(forbidden());
         }
@@ -409,7 +443,7 @@ async fn prepare_new(input: paths::Input) -> Result<paths::Prepared> {
 }
 
 async fn create(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Json(input): Json<NewLibrary>,
 ) -> Result<(StatusCode, Json<Registered>)> {
@@ -688,7 +722,7 @@ async fn local_side(pool: &PgPool, path: &mut paths::Registered) {
 }
 
 async fn add_path(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
     Json(path): Json<paths::Input>,
@@ -713,7 +747,7 @@ async fn add_path(
 }
 
 async fn replace_path(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Path(PathIdentity { id, path_id }): Path<PathIdentity>,
     Json(path): Json<paths::Input>,
@@ -739,7 +773,7 @@ async fn replace_path(
 }
 
 async fn delete_path(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Path(PathIdentity { id, path_id }): Path<PathIdentity>,
 ) -> Result<StatusCode> {
@@ -1163,4 +1197,31 @@ async fn scans(
         builder.build_query_as().fetch_all(&pool).await?,
         total,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn within_roots_rejects_symlinks_escaping_allowed_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed_root = dir.path().join("media");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&allowed_root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let escape = allowed_root.join("link");
+        std::os::unix::fs::symlink(&outside, &escape).unwrap();
+
+        let roots = vec![allowed_root.clone()];
+        let dangling = allowed_root.join("dangling");
+        std::os::unix::fs::symlink(outside.join("absent"), &dangling).unwrap();
+        assert!(!within_roots(&dangling.join("new"), &roots));
+        assert!(within_roots(&allowed_root.join("movies/new"), &roots));
+        assert!(
+            !within_roots(&escape.join("future_mount"), &roots),
+            "symlink ancestor escaping allowed root must be rejected"
+        );
+    }
 }

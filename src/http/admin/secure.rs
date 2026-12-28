@@ -63,7 +63,7 @@ async fn read(
 }
 
 async fn change(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Safe(you): Safe,
     Json(input): Json<SetSecureConnections>,

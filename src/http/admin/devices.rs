@@ -83,7 +83,7 @@ struct AddDevice {
 }
 
 async fn add(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Json(input): Json<AddDevice>,
 ) -> Result<(StatusCode, Json<CastDevice>)> {
@@ -132,7 +132,7 @@ struct DeviceAccess {
 }
 
 async fn change(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
     Json(input): Json<DeviceAccess>,
@@ -176,7 +176,7 @@ async fn change(
 }
 
 async fn remove(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<StatusCode> {

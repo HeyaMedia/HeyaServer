@@ -129,7 +129,7 @@ fn parsed(list: Vec<String>) -> Result<Vec<String>> {
 }
 
 async fn change(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     parts: Head,
     Json(input): Json<SetNetwork>,

@@ -71,7 +71,7 @@ async fn show(pool: &PgPool, left: Vec<String>) -> Result<Json<ServerDomain>> {
 }
 
 async fn change(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Json(input): Json<SetDomain>,
 ) -> Result<Json<ServerDomain>> {
@@ -107,7 +107,10 @@ async fn change(
     read(actor, State(pool)).await
 }
 
-async fn remove(actor: Admin, State(pool): State<PgPool>) -> Result<Json<ServerDomain>> {
+async fn remove(
+    AccountAdmin(actor): AccountAdmin,
+    State(pool): State<PgPool>,
+) -> Result<Json<ServerDomain>> {
     let mut tx = pool.begin().await?;
     let left = cloudflare::clear(&pool, &mut tx).await?;
     sqlx::query("DELETE FROM server_cloudflare")
@@ -149,7 +152,7 @@ fn told(Trouble(code, detail): Trouble) -> ApiError {
 }
 
 async fn connect(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Json(input): Json<SetCloudflare>,
 ) -> Result<Json<ServerDomain>> {
@@ -223,7 +226,10 @@ async fn try_again(conn: &mut sqlx::PgConnection) -> sqlx::Result<()> {
     Ok(())
 }
 
-async fn disconnect(actor: Admin, State(pool): State<PgPool>) -> Result<Json<ServerDomain>> {
+async fn disconnect(
+    AccountAdmin(actor): AccountAdmin,
+    State(pool): State<PgPool>,
+) -> Result<Json<ServerDomain>> {
     let mut tx = pool.begin().await?;
     let left = cloudflare::clear(&pool, &mut tx).await?;
     sqlx::query("DELETE FROM server_cloudflare")

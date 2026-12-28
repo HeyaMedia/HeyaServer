@@ -39,7 +39,7 @@ fn route(switch: &'static Switch, name: &str, ids: [&'static str; 2]) -> ApiMeth
         },
     )
     .put_with(
-        move |actor: Admin, state: State<PgPool>, input: Json<SetCompatibleApps>| {
+        move |actor: AccountAdmin, state: State<PgPool>, input: Json<SetCompatibleApps>| {
             change(actor, state, input, switch)
         },
         |op| {
@@ -85,7 +85,7 @@ async fn read(
 }
 
 async fn change(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Json(input): Json<SetCompatibleApps>,
     switch: &'static Switch,

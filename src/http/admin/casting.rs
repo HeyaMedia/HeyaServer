@@ -34,7 +34,7 @@ async fn read(_: Admin, State(pool): State<PgPool>) -> Result<Json<Casting>> {
 }
 
 async fn change(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Json(input): Json<Casting>,
 ) -> Result<StatusCode> {
