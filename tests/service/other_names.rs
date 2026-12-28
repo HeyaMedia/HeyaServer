@@ -38,7 +38,6 @@ async fn a_japanese_song_is_found_by_its_english_and_romaji_names() {
     let mut service = Service::new(url);
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.setting("HEYA_METADATA_URL", origin);
-    service.setting("HEYA_METADATA_TOKEN", "names-fixture");
     service.cli(&["migrate"]).await;
     let folder = data.path().join("Music");
     std::fs::create_dir_all(&folder).unwrap();

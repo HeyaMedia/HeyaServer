@@ -117,7 +117,6 @@ async fn accepted_matches_are_taken_back() {
     let origin = stub(receipt, candidate, stand_in.clone()).await;
     let mut service = Service::new(url);
     service.setting("HEYA_METADATA_URL", &origin);
-    service.setting("HEYA_METADATA_TOKEN", "fixture-undo");
     let data = tempfile::tempdir().unwrap();
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     let temp = tempfile::tempdir().unwrap();
@@ -600,7 +599,6 @@ async fn an_accepted_album_comes_back_whole() {
     let origin = publishing_stub(receipt, release, records).await;
     let mut service = Service::new(url);
     service.setting("HEYA_METADATA_URL", &origin);
-    service.setting("HEYA_METADATA_TOKEN", "fixture-undo");
     let data = tempfile::tempdir().unwrap();
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     let temp = tempfile::tempdir().unwrap();
@@ -1049,7 +1047,6 @@ async fn a_run_fixes_what_the_songs_prove_and_is_taken_back_whole() {
     let origin = two_records(receipt, Uuid::new_v4(), records).await;
     let mut service = Service::new(url);
     service.setting("HEYA_METADATA_URL", &origin);
-    service.setting("HEYA_METADATA_TOKEN", "fixture-fix");
     let data = tempfile::tempdir().unwrap();
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     let temp = tempfile::tempdir().unwrap();

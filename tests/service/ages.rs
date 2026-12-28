@@ -1128,7 +1128,6 @@ async fn an_age_limit_holds_for_provider_titles() {
     let mut service = Service::new(url);
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.setting("HEYA_METADATA_URL", collection_service().await);
-    service.setting("HEYA_METADATA_TOKEN", "age-fixture");
     service.cli(&["migrate"]).await;
     for name in ["films", "other"] {
         let folder = data.path().join(name);

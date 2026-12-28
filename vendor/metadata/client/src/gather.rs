@@ -119,12 +119,12 @@ impl Default for Desk {
 }
 
 impl Desk {
-    pub(crate) fn shared(base: &Url, token: &str) -> Arc<Self> {
-        type Registry = Mutex<HashMap<(String, String), Arc<Desk>>>;
+    pub(crate) fn shared(base: &Url) -> Arc<Self> {
+        type Registry = Mutex<HashMap<String, Arc<Desk>>>;
         static ALL: LazyLock<Registry> = LazyLock::new(Default::default);
         ALL.lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry((base.to_string(), token.to_owned()))
+            .entry(base.to_string())
             .or_default()
             .clone()
     }
@@ -336,7 +336,7 @@ async fn send(client: Client, kind: usize) {
     }
 }
 
-fn refused(client: &Client, status: u16, code: Option<String>) -> Error {
+pub(super) fn refused(client: &Client, status: u16, code: Option<String>) -> Error {
     let code = code.unwrap_or_else(|| "invalid_response".into());
     if status == 429 {
         client.pacer.refused(&code, None);

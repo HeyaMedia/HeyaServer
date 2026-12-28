@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Changed
+
+- Metadata lookups no longer identify your server. Heya collects answers by receipt and repeats missing questions after a restart.
+
 ### Fixed
 
 - Failed sign-ins still slow down when many different names are tried.

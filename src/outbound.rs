@@ -49,13 +49,12 @@ fn limit(builder: ClientBuilder, offline: bool) -> ClientBuilder {
 /// The client of the metadata service.
 pub(crate) fn metadata(
     root: &str,
-    token: &str,
 ) -> Result<heya_metadata_client::Client, heya_metadata_client::Error> {
     let host = Url::parse(root).ok();
     if host.as_ref().and_then(Url::host_str).is_some_and(blocked) {
         return Err(heya_metadata_client::Error::Base);
     }
-    heya_metadata_client::Client::new(root, token)
+    heya_metadata_client::Client::new(root)
 }
 
 #[cfg(test)]

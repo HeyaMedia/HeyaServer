@@ -227,7 +227,6 @@ async fn musicbrainz_adds_the_missing_volumes_and_keeps_the_id() {
         .unwrap();
 
     service.setting("HEYA_METADATA_URL", origin);
-    service.setting("HEYA_METADATA_TOKEN", "series-fixture");
     sqlx::raw_sql(
         "DELETE FROM libraries_config WHERE key='metadata_lookups';
          INSERT INTO libraries_config(library_id,key,value) SELECT id,'metadata_lookups','true' FROM libraries",

@@ -496,7 +496,7 @@ if __name__ == "__main__":
     storage = "768m" if args.scale else "256m"
     with postgres(storage=storage) as (base, sql), catalogue.serve() as origin, tempfile.TemporaryDirectory() as folder:
         offline = Service("heya", base + "/postgres")
-        server = Service("heya", base + "/postgres", HEYA_METADATA_URL=origin, HEYA_METADATA_TOKEN="fixture")
+        server = Service("heya", base + "/postgres", HEYA_METADATA_URL=origin)
         offline.cli("migrate")
         if args.scale:
             scale(server, offline, sql, catalogue)

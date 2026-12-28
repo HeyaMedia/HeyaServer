@@ -188,11 +188,10 @@ Most settings are in the client. These environment variables are for the start o
 | `HEYA_WORKER`, `HEYA_CRON` | Off | `true` adds the worker and the scheduler to `heya serve` |
 | `HEYA_WEB_DIR` | Off | Serve the browser client from this folder |
 | `HEYA_METADATA_URL` | `https://heya.media` | The [metadata service](enrichment.md#the-metadata-service). `off` asks none. A development build asks none unless you set this |
-| `HEYA_METADATA_TOKEN` | None | A token that the operator of a metadata service gave you. Without one, the server uses its own random identity |
 | `HEYA_SERVER_NAME` | The name of the computer | The name that apps and other servers show |
 | `HEYA_CLOCK` | Off | Host and port of the [clock for AirPlay speakers](#airplay-speakers). Required to play music on them |
 | `HEYA_ADMIN_NAME`, `HEYA_ADMIN_PASSWORD`, `HEYA_LIBRARIES` | None | The first administrator and libraries of an [empty server](install.md#start-without-a-browser) |
-| `HEYA_DATABASE_URL_FILE`, `HEYA_ADMIN_PASSWORD_FILE`, `HEYA_METADATA_TOKEN_FILE` | None | A file with the value, in place of the variable without `_FILE` |
+| `HEYA_DATABASE_URL_FILE`, `HEYA_ADMIN_PASSWORD_FILE` | None | A file with the value, in place of the variable without `_FILE` |
 | `HEYA_OFFLINE` | Off | `true` lets the server connect to its own computer only. It asks no metadata, lyrics, artwork or feeds. Network shares do not open, and nothing announces the server. |
 | `HEYA_LIBRARY_ROOTS` | Any folder | The only folders in which an administrator can add a library |
 | `HEYA_MIN_FREE_MIB` | Off, 1024 in the image | The free space that the data volume must have. With less, the server does not start, or stops. |

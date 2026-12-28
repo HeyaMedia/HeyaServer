@@ -186,7 +186,7 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr()?);
         let app = Router::new().route("/v1/batch", post(answer));
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let client = Client::new(&origin, "fixture-token")?;
+        let client = Client::new(&origin)?;
         let records = || async {
             sqlx::query_scalar::<_, Uuid>(
                 "SELECT artist_record FROM artist_credits ORDER BY position",

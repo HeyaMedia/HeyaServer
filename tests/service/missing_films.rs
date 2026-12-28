@@ -134,7 +134,6 @@ async fn missing_collection_films_follow_grants_and_the_metadata_service() {
     let mut service = Service::new(url);
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.setting("HEYA_METADATA_URL", origin);
-    service.setting("HEYA_METADATA_TOKEN", "collection-fixture");
     service.cli(&["migrate"]).await;
     for name in ["Films", "Extra", "Hidden", "Quiet", "Empty"] {
         let folder = data.path().join(name);

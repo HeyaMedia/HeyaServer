@@ -300,7 +300,6 @@ async fn the_round_marks_songs_by_record_and_by_name() {
     let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut service = Service::new(url);
     service.setting("HEYA_METADATA_URL", origin);
-    service.setting("HEYA_METADATA_TOKEN", "explicit-fixture");
     service.cli(&["migrate"]).await;
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().to_str().unwrap();

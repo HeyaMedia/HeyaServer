@@ -99,18 +99,12 @@ struct Metadata {
 impl Metadata {
     async fn start(index: Catalogue) -> Self {
         let index = Arc::new(Mutex::new(index));
-        let (changes, completions) = (Uuid::new_v4(), Uuid::new_v4());
+        let changes = Uuid::new_v4();
         let app = Router::new()
             .route(
                 "/v1/changes",
                 get(move || async move {
                     Json(json!({"stream_id":changes,"head":0,"next":0,"changes":[]}))
-                }),
-            )
-            .route(
-                "/v1/completions",
-                get(move || async move {
-                    Json(json!({"stream_id":completions,"head":0,"next":0,"completions":[]}))
                 }),
             )
             .route("/v1/lookups", post(lookup))
@@ -133,7 +127,6 @@ impl Metadata {
 
     fn configure(&self, service: &mut Service, cache: &Path) {
         service.setting("HEYA_METADATA_URL", &self.origin);
-        service.setting("HEYA_METADATA_TOKEN", "acoustic-fixture");
         service.setting("HEYA_TEST_ACOUSTID_URL", &self.origin);
         service.setting("HEYA_DATA_DIR", cache.to_str().unwrap());
     }

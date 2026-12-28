@@ -158,7 +158,7 @@ async fn projects_paginated_links_at_the_published_revision() -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let client = Client::new(&origin, "fixture-token")?;
+    let client = Client::new(&origin)?;
     let (details, _) = load(&client, &edition).await?;
     assert_eq!(details["cast"].as_array().unwrap().len(), 60);
     assert_eq!(

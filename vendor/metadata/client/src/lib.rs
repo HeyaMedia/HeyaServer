@@ -16,8 +16,6 @@ pub use uuid::Uuid;
 pub enum Error {
     #[error("invalid metadata server URL")]
     Base,
-    #[error("missing or invalid metadata bearer token")]
-    Token,
     #[error("metadata HTTP failure: {0}")]
     Transport(#[source] Arc<reqwest::Error>),
     #[error("metadata error {status} ({code})")]
@@ -88,9 +86,8 @@ pub struct Client {
 }
 
 impl Client {
-    /// Supply the server root (including any deployment prefix) and a raw
-    /// installation token. No redirects, retries or implicit provider calls.
-    pub fn new(base: &str, token: &str) -> Result<Self> {
+    /// Supply the server root, including any deployment prefix.
+    pub fn new(base: &str) -> Result<Self> {
         let mut base = Url::parse(base).map_err(|_| Error::Base)?;
         if !matches!(base.scheme(), "http" | "https")
             || !base.has_host()
@@ -104,16 +101,7 @@ impl Client {
         if !base.path().ends_with('/') {
             base.path_segments_mut().map_err(|_| Error::Base)?.push("");
         }
-        if token.is_empty() || token.contains(char::is_whitespace) {
-            return Err(Error::Token);
-        }
-        let mut auth =
-            header::HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Token)?;
-        auth.set_sensitive(true);
-        let mut headers = header::HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, auth);
         let http = reqwest::Client::builder()
-            .default_headers(headers)
             .timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -123,8 +111,8 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()?;
-        let pacer = Pacer::shared(&base, token);
-        let desk = Desk::shared(&base, token);
+        let pacer = Pacer::shared(&base);
+        let desk = Desk::shared(&base);
         Ok(Self {
             http,
             open,
@@ -298,7 +286,7 @@ impl Client {
     pub async fn discover(&self, query: &Discovery) -> Result<Submission> {
         submit(self, self.http.post(self.url("discoveries")).json(query)).await
     }
-    /// A pending lookup is tracked with lookup_status or completions.
+    /// A pending lookup is tracked with lookup_status or lookup_results.
     pub async fn lookup(&self, input: &Lookup) -> Result<Submission<LookupResult>> {
         // Without a place the service still answers what needs no new
         // provider request. The rest fails as `needs_place`.
@@ -317,7 +305,7 @@ impl Client {
     pub async fn lookup_known(&self, input: &Lookup) -> Result<Submission<LookupResult>> {
         gather::lookup(self, input, true).await
     }
-    /// Submit an edition or recording through the same private lookup and change feeds.
+    /// Submit an edition or recording through the same lookup and change feed.
     pub async fn lookup_book(
         &self,
         key: Uuid,
@@ -339,12 +327,40 @@ impl Client {
         }
         get(self, self.http.get(self.url(&format!("lookups/{id}")))).await
     }
-    pub async fn completions(&self, cursor: &Cursor) -> Result<CompletionPage> {
-        let page: CompletionPage =
-            get(self, self.http.get(self.url("completions")).query(cursor)).await?;
+    /// Ask for up to 64 receipts together. A missing result means the caller
+    /// should repeat the original question. Never mistake an error for expiry.
+    pub async fn lookup_results(&self, ids: &[Uuid]) -> Result<Vec<Option<LookupResult>>> {
+        if !(1..=64).contains(&ids.len()) || ids.iter().any(Uuid::is_nil) {
+            return Err(Error::Protocol);
+        }
+        let request = self
+            .http
+            .post(self.url("exchange"))
+            .timeout(Duration::from_secs(120))
+            .json(&Exchange {
+                receipts: ids.to_vec(),
+                ..Default::default()
+            });
+        let page: ExchangePage = get(self, request).await?;
+        if page.receipts.len() != ids.len() {
+            return Err(Error::Protocol);
+        }
+        let mut results = Vec::with_capacity(ids.len());
+        for (answer, id) in page.receipts.into_iter().zip(ids) {
+            match (answer.status, answer.result) {
+                (200, Some(result)) if result.request_id == *id => results.push(Some(result)),
+                (404, None) if answer.code.as_deref() == Some("request_not_found") => {
+                    results.push(None)
+                }
+                (status, None) if status >= 400 => {
+                    return Err(gather::refused(self, status, answer.code));
+                }
+                _ => return Err(Error::Protocol),
+            }
+        }
         self.desk
-            .forget(page.completions.iter().filter_map(|c| c.result.entity_id));
-        Ok(page)
+            .forget(results.iter().flatten().filter_map(|r| r.entity_id));
+        Ok(results)
     }
     pub async fn resolve(&self, candidate: Uuid) -> Result<Submission> {
         submit(
@@ -367,7 +383,7 @@ impl Client {
             .query(&[("section", section)]);
         submit(self, with_locale(req, language)).await
     }
-    /// Unknown or expired receipts are omitted. Each batch is private to this client.
+    /// Unknown or expired receipts are omitted. Keep the IDs private.
     pub async fn statuses(
         &self,
         ids: &[Uuid],
@@ -383,7 +399,7 @@ impl Client {
     }
 
     /// Wait for a provider receipt from a record read, discovery, resolution or ensure.
-    /// For durable lookups use lookup_status or completions.
+    /// For durable lookups use lookup_status or lookup_results.
     /// Missing and failed outcomes are returned unchanged. Nothing is resubmitted.
     pub async fn wait(&self, receipt: &Pending, budget: Duration) -> Result<Progress> {
         let poll = async {
@@ -796,13 +812,13 @@ async fn read<T: DeserializeOwned>(
 mod tests {
     use super::*;
     #[test]
-    fn prefixes_and_token_validation() {
-        let client = Client::new("https://example.test/metadata", "test-token").unwrap();
+    fn prefixes_and_url_validation() {
+        let client = Client::new("https://example.test/metadata").unwrap();
         assert_eq!(
             client.url("search").as_str(),
             "https://example.test/metadata/v1/search"
         );
-        assert!(Client::new("https://user@example.test/", "test").is_err());
-        assert!(Client::new("https://example.test/", "bad\nvalue").is_err());
+        assert!(Client::new("https://user@example.test/").is_err());
+        assert!(Client::new("ftp://example.test/").is_err());
     }
 }

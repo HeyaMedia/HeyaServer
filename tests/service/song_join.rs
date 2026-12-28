@@ -153,7 +153,6 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
     let mut service = Service::new(url);
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.setting("HEYA_METADATA_URL", &catalogue().await);
-    service.setting("HEYA_METADATA_TOKEN", "join-fixture");
     service.cli(&["migrate"]).await;
     song(&album, "01 Tide.mp3", "Tide", "1").await;
     song(&album, "01 Tide Song.flac", "Tide Song", "1").await;

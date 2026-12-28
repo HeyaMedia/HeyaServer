@@ -21,6 +21,8 @@ use super::support::{Postgres, Service};
 #[derive(Default)]
 struct Stub {
     paused: bool,
+    polled: Vec<usize>,
+    selected: Vec<String>,
     /// The titles asked for since the last look.
     asked: Vec<String>,
 }
@@ -29,6 +31,9 @@ type Shared = Arc<Mutex<Stub>>;
 
 /// The provider that knows "Waiting" is paused. "Other" is answered anyway.
 fn answer(stub: &mut Stub, lookup: &Value) -> (StatusCode, Value) {
+    if let Some(selected) = lookup["entity_id"].as_str() {
+        stub.selected.push(selected.to_owned());
+    }
     let title = lookup["evidence"]["query"].as_str().unwrap_or_default();
     stub.asked.push(title.to_owned());
     if stub.paused && title.starts_with("Waiting") {
@@ -58,7 +63,22 @@ async fn exchange(State(stub): State<Shared>, Json(input): Json<Value>) -> Json<
             json!({"status":status.as_u16(),"code":body["code"]})
         });
     }
-    Json(json!({"lookups":answers}))
+    let receipts: Vec<_> = input["receipts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|id| {
+            if id == &json!(Uuid::from_u128(1)) {
+                json!({"status":200,"result":{"state":"no_match","request_id":id}})
+            } else {
+                json!({"status":404,"code":"request_not_found"})
+            }
+        })
+        .collect();
+    if !receipts.is_empty() {
+        stub.polled.push(receipts.len());
+    }
+    Json(json!({"lookups":answers, "receipts":receipts}))
 }
 
 async fn state(db: &PgPool, film: &str) -> (String, i32, Option<String>, bool) {
@@ -91,12 +111,6 @@ async fn an_item_waits_while_its_provider_is_paused() {
                     Json(json!({"stream_id":stream,"head":0,"next":0,"changes":[]}))
                 }),
             )
-            .route(
-                "/v1/completions",
-                get(move || async move {
-                    Json(json!({"stream_id":stream,"head":0,"next":0,"completions":[]}))
-                }),
-            )
             .with_state(stub.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -104,7 +118,6 @@ async fn an_item_waits_while_its_provider_is_paused() {
     let mut service = Service::new(url);
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.setting("HEYA_METADATA_URL", origin);
-    service.setting("HEYA_METADATA_TOKEN", "pause-fixture");
     service.cli(&["migrate"]).await;
     let folder = data.path().join("Films");
     std::fs::create_dir_all(&folder).unwrap();
@@ -171,6 +184,42 @@ async fn an_item_waits_while_its_provider_is_paused() {
     service.cli(&["metadata", "sync"]).await;
     let (matched, ..) = state(&db, "Waiting").await;
     assert_eq!(matched, "no_match");
+
+    // A restart finds two receipts from the old feed. One is still
+    // readable, the other needs its original lookup again.
+    stub.lock().unwrap().asked.clear();
+    sqlx::query(
+        "UPDATE entity_metadata SET match_state='pending',next_retry_at=now()+interval '1 hour',
+        lookup_request_key=CASE WHEN entity_id=md5('Other')::uuid THEN $1 ELSE $2 END",
+    )
+    .bind(Uuid::from_u128(1))
+    .bind(Uuid::from_u128(2))
+    .execute(&db)
+    .await
+    .unwrap();
+    service.cli(&["metadata", "sync"]).await;
+    service.cli(&["metadata", "sync"]).await;
+    assert_eq!(state(&db, "Other").await.0, "no_match");
+    assert_eq!(state(&db, "Waiting").await.0, "no_match");
+    {
+        let seen = stub.lock().unwrap();
+        assert_eq!(seen.polled, [2]);
+        assert_eq!(seen.asked, ["Waiting"]);
+    }
+    // A verified choice should be replayed by item ID, not replaced by a name search.
+    let picked = Uuid::from_u128(42);
+    sqlx::query(
+        "UPDATE entity_metadata SET match_state='pending',next_retry_at=now()+interval '1 hour',
+        lookup_request_key=$1, review_choice_key=$2 WHERE entity_id=md5('Other')::uuid",
+    )
+    .bind(Uuid::from_u128(3))
+    .bind(format!("select:{picked}"))
+    .execute(&db)
+    .await
+    .unwrap();
+    service.cli(&["metadata", "sync"]).await;
+    service.cli(&["metadata", "sync"]).await;
+    assert_eq!(stub.lock().unwrap().selected, [picked.to_string()]);
     upstream.abort();
 }
 
@@ -210,11 +259,10 @@ async fn crowded(
     next.run(request).await
 }
 
-/// A server without a token names itself, always the same. Too many requests
-/// make all of its lookups wait, and none of them fails.
+/// An anonymous server respects the pause across a burst of lookups.
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
-async fn a_server_names_itself_and_waits_when_it_was_too_fast() {
+async fn a_server_stays_anonymous_and_waits_when_it_was_too_fast() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let data = tempfile::tempdir().unwrap();
@@ -227,7 +275,6 @@ async fn a_server_names_itself_and_waits_when_it_was_too_fast() {
         .route("/v1/exchange", post(exchange))
         .route("/v1/lookups", post(lookup))
         .route("/v1/changes", page("changes"))
-        .route("/v1/completions", page("completions"))
         .with_state(Shared::default())
         .layer(from_fn_with_state(seen.clone(), crowded));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -236,8 +283,6 @@ async fn a_server_names_itself_and_waits_when_it_was_too_fast() {
     let mut service = Service::new(url);
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.setting("HEYA_METADATA_URL", origin);
-    // An empty one, as a Compose file passes it, is none.
-    service.setting("HEYA_METADATA_TOKEN", "");
     service.cli(&["migrate"]).await;
     let folder = data.path().join("Films");
     std::fs::create_dir_all(&folder).unwrap();
@@ -288,9 +333,6 @@ async fn a_server_names_itself_and_waits_when_it_was_too_fast() {
     let seen = seen.lock().unwrap();
     assert!(seen.refused > 0);
     assert_eq!(seen.early, 0, "asked again during the pause");
-    assert_eq!(seen.tokens.len(), 1, "one identity");
-    let token = seen.tokens.first().unwrap();
-    let identity = token.strip_prefix("Bearer open_").unwrap();
-    assert!(identity.len() == 64 && identity.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(seen.tokens.is_empty());
     upstream.abort();
 }

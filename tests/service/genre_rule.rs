@@ -62,7 +62,6 @@ async fn a_new_rule_for_genres_reaches_titles_that_are_matched_already() {
     let mut service = Service::new(url);
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.setting("HEYA_METADATA_URL", origin);
-    service.setting("HEYA_METADATA_TOKEN", "genre-fixture");
     service.cli(&["migrate"]).await;
     let folder = data.path().join("Films");
     std::fs::create_dir_all(&folder).unwrap();

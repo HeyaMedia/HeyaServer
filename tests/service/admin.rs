@@ -125,7 +125,6 @@ async fn administrator_contract() {
     let mut service = Service::new(url.clone());
     let fixture = MetadataFixture::start().await;
     service.setting("HEYA_METADATA_URL", &fixture.origin);
-    service.setting("HEYA_METADATA_TOKEN", "fixture-review");
     let temp = tempfile::tempdir().unwrap();
     let temp = temp.path().canonicalize().unwrap();
     let root = temp.join("approved");

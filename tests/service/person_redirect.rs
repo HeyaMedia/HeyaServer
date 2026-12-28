@@ -80,15 +80,8 @@ async fn two_people_who_are_one_are_joined() {
     let data = tempfile::tempdir().unwrap();
     let feed = Shared::default();
     feed.lock().unwrap().stream = Uuid::new_v4();
-    let stream = feed.lock().unwrap().stream;
     let app = Router::new()
         .route("/v1/changes", get(changes))
-        .route(
-            "/v1/completions",
-            get(move || async move {
-                Json(json!({"stream_id":stream,"head":0,"next":0,"completions":[]}))
-            }),
-        )
         .with_state(feed.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -96,7 +89,6 @@ async fn two_people_who_are_one_are_joined() {
     let mut service = Service::new(url);
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.setting("HEYA_METADATA_URL", origin);
-    service.setting("HEYA_METADATA_TOKEN", "redirect-fixture");
     service.cli(&["migrate"]).await;
     let folder = data.path().join("Films");
     std::fs::create_dir_all(&folder).unwrap();

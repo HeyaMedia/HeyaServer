@@ -321,7 +321,6 @@ async fn two_entries_of_one_record_are_joined() {
     .await
     .unwrap();
     service.setting("HEYA_METADATA_URL", "http://127.0.0.1:1");
-    service.setting("HEYA_METADATA_TOKEN", "join-fixture");
     let _running = service.start("worker").await;
     let artists = async || -> Vec<i64> {
         sqlx::query_scalar(

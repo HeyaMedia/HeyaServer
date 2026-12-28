@@ -131,7 +131,6 @@ async fn entries_of_one_record_join_by_their_names_and_a_new_folder_follows() {
     let mut service = Service::new(url);
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.setting("HEYA_METADATA_URL", &catalogue().await);
-    service.setting("HEYA_METADATA_TOKEN", "join-fixture");
     service.cli(&["migrate"]).await;
     song(&music, "Night Band", "First").await;
     song(&music, "Night Band", "Second").await;

@@ -2,11 +2,11 @@
 
 This Rust library calls the API of Heya Metadata. Heya Server uses it.
 
-`heya-metadata-client` uses the request and response types in `heya-metadata-api`. It accepts a server root and an installation token. Keep the token on the Heya server. Use HTTPS for remote deployments. The standalone client has no SQLx or River dependency.
+`heya-metadata-client` uses the request and response types in `heya-metadata-api`. Pass the service address to `Client::new`. Anyone with a receipt ID can read its result, so keep IDs on your server. Use HTTPS for remote deployments. The standalone client has no SQLx or River dependency.
 
 ## Try it through Heya
 
-With [Heya Server](https://github.com/HeyaMedia/HeyaServer) installed, use its `heya metadata` commands. Supply `HEYA_METADATA_TOKEN` through your environment. The default root is `http://127.0.0.1:3071`. Override it with `HEYA_METADATA_URL` or `heya metadata --url URL`.
+With [Heya Server](https://github.com/HeyaMedia/HeyaServer) installed, use its `heya metadata` commands. The default root is `http://127.0.0.1:3071`. Override it with `HEYA_METADATA_URL` or `heya metadata --url URL`.
 
 ```sh
 heya metadata search 'Ado' --kind artist
@@ -25,17 +25,17 @@ Search and status checks stay passive.
 
 ## Limits and pacing
 
-The service publishes a queue limit for lookups that wait on providers and a limit on requests in progress. `Client::limits` reads them, and every lookup answer updates them. All clients of one server root and token share one pacer, so requests wait for a free slot.
+The service publishes a queue limit for lookups that wait on providers and a limit on requests in progress. `Client::limits` reads them, and every lookup answer updates them. All clients of one server root share one pacer, so requests wait for a free slot.
 
 Mark unattended work with `Client::background`. It leaves 10 queue places and 4 request slots for what a person asks for. When the queue has no place, its lookup is still answered from what the service holds. One that needs a new provider request records nothing and returns `Error::Service` with code `needs_place`. After a 429 from the service, background lookups are held for `Retry-After`, and `Client::take_refusal` reports the hold once. A service without published limits gets at most 4 lookups and 12 requests at once.
 
-A background client gathers its lookups, receipts, saved searches and record reads for a short time and sends them as one exchange. It waits 50 ms for record reads, 100 ms for lookups and 1 second for searches. It reads records, links and bulk trees from [complete documents](../../docs/api.md#many-questions-at-once-whole-documents), each loaded once and held in memory. Call `keep_documents_in` at the start to keep them in a folder between restarts. `Client::changes` and `Client::completions` make it ask again for the records they name.
+A background client gathers its lookups, receipts, saved searches and record reads for a short time and sends them as one exchange. It waits 50 ms for record reads, 100 ms for lookups and 1 second for searches. It reads records, links and bulk trees from [complete documents](../../docs/api.md#many-questions-at-once-whole-documents), each loaded once and held in memory. Call `keep_documents_in` at the start to keep them in a folder between restarts. `Client::changes` and `Client::lookup_results` make it ask again for the records they name.
 
 ## Durable library requests
 
-Persist a `Lookup` and reuse its key on transport errors. `Client::lookup` returns `Submission<LookupResult>`. Save a pending ID before polling `Client::completions` or `Client::lookup_status`. Once ready, read the entity via `Client::record`.
+Persist a `Lookup` and reuse its key on transport errors. `Client::lookup` returns `Submission<LookupResult>`. Save a pending ID before polling `Client::lookup_results` or `Client::lookup_status`. Once ready, read the entity via `Client::record`.
 
-Persist separate `Cursor` values for `Client::completions` and `Client::changes`. Each cursor stores the returned stream ID and uses the returned `next` as `after`. The [flow guide](../../docs/api.md#library-lookups) covers selection, retention, reset recovery and the Heya consumer.
+Ask for up to 64 receipt IDs together. Repeat the original lookup when its result is missing. Only `Client::changes` needs a cursor. It stores the returned stream ID and uses the returned `next` as `after`. The [flow guide](../../docs/api.md#library-lookups) covers selection, retention, reset recovery and the Heya consumer.
 
 ```no_run
 use heya_metadata_client::{Client, Submission, api::Lookup};

@@ -53,12 +53,6 @@ async fn metadata(proof: Arc<AtomicBool>) -> String {
                     Json(json!({"stream_id":stream,"head":0,"next":0,"changes":[]}))
                 }),
             )
-            .route(
-                "/v1/completions",
-                get(move || async move {
-                    Json(json!({"stream_id":stream,"head":0,"next":0,"completions":[]}))
-                }),
-            )
             .route("/v1/catalog/{id}", get(record))
             .route(
                 "/v1/catalog/{id}/links",
@@ -161,7 +155,6 @@ async fn a_whole_entry_moves_on_proof_and_can_be_taken_back() {
 
     let proof = Arc::new(AtomicBool::new(false));
     service.setting("HEYA_METADATA_URL", metadata(proof.clone()).await);
-    service.setting("HEYA_METADATA_TOKEN", "namesake-fixture");
     service.setting("HEYA_DATA_DIR", cache.path().to_str().unwrap());
 
     // The checks run in the worker, or in a sync that is asked for.
@@ -326,7 +319,6 @@ async fn an_entry_with_held_albums_stays_and_only_its_other_album_moves() {
         "HEYA_METADATA_URL",
         metadata(Arc::new(AtomicBool::new(true))).await,
     );
-    service.setting("HEYA_METADATA_TOKEN", "namesake-fixture");
     service.setting("HEYA_DATA_DIR", cache.path().to_str().unwrap());
     let log = service.cli_log(&["metadata", "sync"]).await;
 

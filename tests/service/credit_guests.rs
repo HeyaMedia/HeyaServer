@@ -71,7 +71,6 @@ async fn catalogue(shared: Shared) -> String {
     let app = Router::new()
         .route("/v1/artists/{id}/guests", guests)
         .route("/v1/changes", feed("changes"))
-        .route("/v1/completions", feed("completions"))
         .route("/v1/search", search);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -135,7 +134,6 @@ async fn a_guest_is_linked_when_one_artist_has_the_name() {
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     let shared = Shared::default();
     service.setting("HEYA_METADATA_URL", catalogue(shared.clone()).await);
-    service.setting("HEYA_METADATA_TOKEN", "guest-fixture");
     service.cli(&["migrate"]).await;
     // Tags without a track number are not trusted.
     for (number, (owner, title, artist)) in [

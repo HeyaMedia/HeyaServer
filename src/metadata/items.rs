@@ -1057,7 +1057,7 @@ async fn submit_one(
             Ok(_) => work::failure(pool, &job, "invalid_response", false).await?,
             Err(Error::Service {
                 status: 404 | 410, ..
-            }) => restart(pool, &job, "request_expired").await?,
+            }) => search_again(pool, &job).await?,
             Err(error) => {
                 work::failure(pool, &job, work::code(&error), work::transient(&error)).await?
             }
@@ -1223,10 +1223,8 @@ async fn submit_one(
     Ok(step)
 }
 
-/// When to ask about a lookup that is still open: the first time, and the
-/// pause that doubles from there. The feed of finished lookups answers within
-/// seconds, so asking is only for an answer that the feed did not bring. A
-/// match that a person chose is asked about sooner.
+/// Retry individual lookups less often than the batched polls. Check
+/// matches chosen by a person sooner.
 fn fallback(job: &Job) -> (f64, f64) {
     if choice(job).is_some() {
         (120.0, 120.0)
@@ -1249,6 +1247,15 @@ async fn save_receipt(pool: &PgPool, job: &mut Job, receipt: Uuid, delay: f64) -
     job.match_state = "pending".to_owned();
     job.lookup_request_key = Some(receipt);
     Ok(true)
+}
+
+/// An expired receipt cannot be recovered by polling it again. Reuse
+/// the local evidence, even when the previous scan had exhausted its retries.
+pub(super) async fn forgotten(pool: &PgPool, receipt: Uuid) -> Result<()> {
+    for job in Job::for_receipt(pool, receipt).await? {
+        search_again(pool, &job).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn completed(
@@ -1564,19 +1571,29 @@ async fn later(pool: &PgPool, job: &Job, error: &str) -> Result<()> {
     Ok(())
 }
 
-/// The answer that a choice was made from is gone. Nobody has to look at that:
-/// a new search matches the item or brings new suggestions.
+/// Reissue a forgotten question from local evidence. A choice already sent
+/// to the service was checked against its candidates before it became pending.
+/// Replay that item by ID. An unverified choice needs fresh suggestions.
 async fn search_again(pool: &PgPool, job: &Job) -> Result<()> {
+    let intent = if job.match_state == "pending" {
+        match choice(job) {
+            Some(("select", id)) => Some(format!("entity:{id}")),
+            _ => job.review_choice_key.clone(),
+        }
+    } else {
+        None
+    };
     let mut tx = pool.begin().await?;
     if job.lock(&mut tx).await? {
         sqlx::query(
             "UPDATE entity_metadata SET match_state='queued',attempts=0,last_error=NULL,
-                review_choice_key=NULL,lookup_request_key=NULL,refresh_request_key=NULL,
+                review_choice_key=$3,lookup_request_key=NULL,refresh_request_key=NULL,
                 lookup_retry_key=$2,next_retry_at=now()
              WHERE entity_id=$1",
         )
         .bind(job.id)
         .bind(Uuid::now_v7())
+        .bind(intent)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

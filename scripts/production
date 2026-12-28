@@ -167,10 +167,6 @@ records=$!
 follow=$!
 trap 'kill "$forward" "$records" "$follow" 2>/dev/null || true' EXIT
 
-# Kept in the environment of the server only.
-HEYA_METADATA_TOKEN=$(on_nas get secret heya-server-secrets \
-    -o 'go-template={{index .data "HEYA_METADATA_TOKEN" | base64decode}}')
-export HEYA_METADATA_TOKEN
 export HEYA_METADATA_URL="$METADATA_URL"
 export HEYA_DATABASE_URL="postgres://heya@127.0.0.1:$port/heya"
 export HEYA_DATA_DIR="$data"

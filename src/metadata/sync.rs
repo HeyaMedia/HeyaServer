@@ -1,4 +1,4 @@
-//! Ordered, replayable metadata feeds and one local consumer per database.
+//! Follow catalog changes and poll outstanding receipts once per database.
 use super::{
     Tx, acoustic, ahead, album_editions, artist_names, barcode, episodes, explicit, genres,
     hierarchy, items, joint_artists, listed, music_credits, music_series, other_names, person_join,
@@ -38,6 +38,7 @@ pub(super) struct Consumer {
     track_lists: items::TrackLists,
     /// When the feed of finished lookups is read again.
     next_completions: Option<std::time::Instant>,
+    after_receipt: Uuid,
 }
 
 impl Consumer {
@@ -201,28 +202,12 @@ async fn changes(
     Ok(count)
 }
 
-async fn completion_reset(pool: &PgPool, client: &Client, feed: &mut Feed) -> Result<()> {
-    let page = client.completions(&head_query()).await?;
-    let mut tx = pool.begin().await?;
-    // A missed receipt is recoverable by status after the reset. A completion
-    // racing this transaction remains visible after the captured head as well.
-    sqlx::query(
-        "UPDATE entity_metadata SET next_retry_at=now()
-        WHERE match_state='pending' AND lookup_request_key IS NOT NULL",
-    )
-    .execute(&mut *tx)
-    .await?;
-    feed.advance(&mut tx, page.stream_id, page.head, page.head)
-        .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 async fn completions(
     pool: &PgPool,
     client: &Client,
     force: bool,
     due: &mut Option<std::time::Instant>,
+    after: &mut Uuid,
     cache: &mut hierarchy::EditionCache,
 ) -> Result<usize> {
     let now = std::time::Instant::now();
@@ -243,45 +228,43 @@ async fn completions(
     let pause = if pending >= 20 { 5_000 } else { 30_000 };
     let spread = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) * pause / 2_560;
     *due = Some(now + Duration::from_millis(pause + spread));
-    let mut feed = Feed::load(pool, "completed").await?;
-    if feed.stream.is_none() {
-        completion_reset(pool, client, &mut feed).await?;
-        return Ok(0);
-    }
+    // A restart starts at the beginning. The receipt and the evidence
+    // remain in the database until the guarded update succeeds.
+    let sql = format!(
+        "SELECT DISTINCT m.lookup_request_key FROM entity_metadata m {}
+         WHERE e.available AND m.match_state='pending' AND m.lookup_request_key>$1
+           AND NOT EXISTS (SELECT FROM acoustid_answers a WHERE a.receipt=m.lookup_request_key)
+         ORDER BY m.lookup_request_key LIMIT 640",
+        super::work::ACTIVE
+    );
+    let waiting: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(*after)
+        .fetch_all(pool)
+        .await?;
     let mut count = 0;
-    for _ in 0..10 {
-        let page = match client.completions(&feed.cursor()).await {
-            Err(err) if reset(&err) => {
-                completion_reset(pool, client, &mut feed).await?;
-                break;
+    for batch in waiting.chunks(64) {
+        let answers = client.lookup_results(batch).await?;
+        let mut results = Vec::new();
+        for (id, result) in batch.iter().zip(answers) {
+            match result {
+                None => items::forgotten(pool, *id).await?,
+                Some(r) if !matches!(r.state, heya_metadata_client::api::LookupState::Pending) => {
+                    results.push(r)
+                }
+                Some(_) => (),
             }
-            other => other?,
-        };
-        feed.validate(
-            page.stream_id,
-            page.next,
-            page.head,
-            page.completions.iter().map(|event| event.seq),
-        )?;
-        if Some(page.next) == feed.cursor().after && !feed.due {
-            break;
         }
-        // Applying an event may read a record. Each effect is committed before the
-        // cursor, and replay checks that the same receipt is still pending.
-        let results: Vec<_> = page.completions.into_iter().map(|e| e.result).collect();
-        // One question for all of their records, instead of one after another.
         let ids: Vec<_> = results.iter().filter_map(|r| r.entity_id).collect();
-        if let Err(error) = client.preload(&ids, None, true).await {
+        if !ids.is_empty()
+            && let Err(error) = client.preload(&ids, None, true).await
+        {
             tracing::debug!(%error, "could not read finished records ahead");
         }
         count += items::completed(pool, client, &results, cache).await?;
-        let mut tx = pool.begin().await?;
-        feed.advance(&mut tx, page.stream_id, page.next, page.head)
-            .await?;
-        tx.commit().await?;
-        if page.next == page.head {
-            break;
-        }
+        *after = *batch.last().unwrap();
+    }
+    if waiting.len() < 640 {
+        *after = Uuid::nil();
     }
     Ok(count)
 }
@@ -314,6 +297,7 @@ pub(super) async fn tick(
             client,
             force,
             &mut state.next_completions,
+            &mut state.after_receipt,
             &mut state.finished_editions
         ),
         async {

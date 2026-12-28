@@ -197,7 +197,7 @@ pub struct Hit {
     pub kind: String,
     pub title: String,
     pub date: Option<String>,
-    /// Installation-private token for a provider hit. Select within 15 minutes.
+    /// Candidate ID for a provider hit. Select within 15 minutes.
     pub candidate: Option<Uuid>,
     /// What AcoustID reported. A media server fills it in for the candidates
     /// that it found by sound. The service never sends it.
@@ -692,7 +692,7 @@ pub struct ItemGenres {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CatalogBulkPage {
     pub items: Vec<CatalogBundle>,
-    /// Requested root to installation-private receipt. Poll before reading the edition again.
+    /// Requested root to private receipt ID. Poll before reading the edition again.
     #[serde(default)]
     pub pending: std::collections::BTreeMap<Uuid, Uuid>,
     /// No receipt was created. Back off before requesting these roots again.
@@ -1193,7 +1193,7 @@ pub struct Search {
 
 #[derive(Deserialize, JsonSchema, Debug, Clone, Serialize)]
 pub struct Selection {
-    /// The candidate token from a provider hit, scoped to this installation.
+    /// The candidate token from a provider hit.
     pub candidate: Uuid,
 }
 

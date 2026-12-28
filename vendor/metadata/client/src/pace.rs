@@ -116,12 +116,12 @@ impl Drop for Taken<'_> {
 }
 
 impl Pacer {
-    pub(crate) fn shared(base: &Url, token: &str) -> Arc<Self> {
-        type Registry = Mutex<HashMap<(String, String), Arc<Pacer>>>;
+    pub(crate) fn shared(base: &Url) -> Arc<Self> {
+        type Registry = Mutex<HashMap<String, Arc<Pacer>>>;
         static ALL: LazyLock<Registry> = LazyLock::new(Default::default);
         ALL.lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry((base.to_string(), token.to_owned()))
+            .entry(base.to_string())
             .or_default()
             .clone()
     }

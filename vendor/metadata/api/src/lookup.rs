@@ -7,10 +7,10 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Lookup {
-    /// A non-nil UUID unique to this intent and installation.
+    /// A non-nil UUID unique to this intent.
     pub key: Uuid,
     pub evidence: Discovery,
-    /// Token from this installation's provider search. Supply a fresh key and
+    /// Token from a provider search. Supply a fresh key and
     /// evidence.kind, and omit entity_id, evidence.ids and evidence.query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<Uuid>,
@@ -52,19 +52,19 @@ pub struct Completion {
     pub seq: i64,
     pub result: LookupResult,
 }
-/// The limits of one installation and what it has open now. Lookup answers
+/// The limits of one network address and what it has open now. Lookup answers
 /// repeat them in the Heya-Queue-Open, Heya-Queue-Limit, Heya-Request-Limit
 /// and Heya-Requests-Remaining headers.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
 pub struct ClientLimits {
-    /// Requests of this installation that are waiting on providers.
+    /// Requests from this address that are waiting on providers.
     pub queue_open: u32,
     /// A lookup that needs a new provider request is refused from this many
     /// on. Lookups answered from what the service holds or already asks are not.
     pub queue_limit: u32,
     /// Requests being served now.
     pub requests_open: u32,
-    /// Requests this installation may have in progress at once.
+    /// Requests this address may have in progress at once.
     pub request_limit: u32,
 }
 

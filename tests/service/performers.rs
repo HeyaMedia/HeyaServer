@@ -72,7 +72,6 @@ async fn a_compilation_names_the_performers_of_its_records() {
     let mut service = Service::new(url);
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.setting("HEYA_METADATA_URL", &service_of_records().await);
-    service.setting("HEYA_METADATA_TOKEN", "fixture-performers");
     service.cli(&["migrate"]).await;
     let folder = data.path().join("Music");
     std::fs::create_dir_all(&folder).unwrap();

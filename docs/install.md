@@ -56,7 +56,7 @@ HEYA_LIBRARIES=Films=movies:/media/Films;Series=tv:/media/Series;Music=music:/me
 
 After the first sign-in, remove the password from `.env`.
 
-To keep the password out of the environment, put it in a file and set `HEYA_ADMIN_PASSWORD_FILE` to its path in the container. User `10001` must be able to read it. `HEYA_DATABASE_URL_FILE` and `HEYA_METADATA_TOKEN_FILE` work in the same way. Add this file as `compose.override.yaml`:
+To keep the password out of the environment, put it in a file and set `HEYA_ADMIN_PASSWORD_FILE` to its path in the container. User `10001` must be able to read it. `HEYA_DATABASE_URL_FILE` works in the same way. Add this file as `compose.override.yaml`:
 
 ```yaml
 services:

@@ -65,7 +65,6 @@ async fn albums_are_queued_to_be_compared_when_their_songs_change() {
     let mut service = Service::new(url);
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.setting("HEYA_METADATA_URL", origin);
-    service.setting("HEYA_METADATA_TOKEN", "edition-fixture");
     service.cli(&["migrate"]).await;
     let folder = data.path().join("Music");
     std::fs::create_dir_all(&folder).unwrap();
