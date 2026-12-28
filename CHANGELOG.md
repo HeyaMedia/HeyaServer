@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- `GET /v1/items/{id}/share` gives the public address of a song, an album or an artist at heya.media. It is null for one without a match. The address says nothing about this server or its accounts.
+
 ## 0.1.34 (2026-12-28)
 
 ### Added

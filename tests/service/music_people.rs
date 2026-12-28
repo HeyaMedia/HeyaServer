@@ -165,6 +165,25 @@ async fn music_people_and_works_follow_identity_and_grants() {
     let server = service.start("serve").await;
     let api = Api::login(&service, &server, &viewer).await;
     let bach = format!("mbid:{BACH}");
+
+    // A song with a match has a public address, one without has none, and
+    // nobody hears of a song in a library that is not theirs.
+    sqlx::query(
+        "INSERT INTO entity_metadata(entity_id,kind,match_state,provider_entity_key)
+         VALUES(md5('a')::uuid,'track','ready',$1::uuid)
+         ON CONFLICT(entity_id) DO UPDATE SET match_state='ready',provider_entity_key=$1::uuid",
+    )
+    .bind(WORK)
+    .execute(&db)
+    .await
+    .unwrap();
+    let share = |id: Value| format!("/v1/items/{}/share", id.as_str().unwrap());
+    let shared = api.get(&share(id(&db, "a").await)).await;
+    assert_eq!(shared["url"], format!("https://heya.media/share/{WORK}"));
+    let alone = api.get(&share(id(&db, "b").await)).await;
+    assert_eq!(alone["url"], Value::Null);
+    let hidden = share(id(&db, "s").await);
+    assert_eq!(api.answer(Method::GET, &hidden).await.0, 404);
     let anna = "name:anna / nameless";
 
     // The worker lists the people of the Credits page a minute after its start.

@@ -67,6 +67,7 @@ pub(in crate::http) use waveform::{Audible, audible, audible_of};
 mod music_people;
 pub(crate) use music_people::lists::{edited as credits_edited, follow as list_credits};
 mod recording;
+mod share;
 use aide::{
     OperationInput,
     axum::{
@@ -267,6 +268,9 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/items/{id}/lyrics/choice",put_with(lyrics::choose,|op|protected(op).id("chooseSongLyrics").tag("Playback")
             .summary("Choose, hide or shift the lyrics of a track for this account")
             .response::<200,Json<lyrics::Sheet>>().response::<400,Json<Problem>>().response::<503,Json<Problem>>()))
+        .api_route("/v1/items/{id}/share",get_with(share::read,|op|protected(op).id("shareLink").tag("Library")
+            .summary("Read the public address of a song, an album or an artist at heya.media")
+            .response::<200,Json<share::ShareLink>>().response::<404,Json<Problem>>()))
         .api_route("/v1/items/{id}/waveform",get_with(waveform::read,|op|protected(op).id("trackWaveform").tag("Playback")
             .summary("Read the loudness shape of a granted track; 202 while the server reads it")
             .response::<200,Json<waveform::Waveform>>().response::<202,Json<waveform::Waveform>>().response::<404,Json<Problem>>()))
