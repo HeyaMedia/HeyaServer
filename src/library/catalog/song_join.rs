@@ -456,6 +456,11 @@ const MOVES: &[&str] = &[
          SELECT FROM song_lyrics k WHERE k.entity_id=$1)",
     "UPDATE song_lyrics_choices c SET entity_id=$1 WHERE c.entity_id=$2 AND NOT EXISTS (
          SELECT FROM song_lyrics_choices k WHERE k.entity_id=$1 AND k.account_id=c.account_id)",
+    // A child must not see the song because its other copy was the marked one.
+    "UPDATE explicit_songs x SET entity_id=$1 WHERE x.entity_id=$2 AND NOT EXISTS (
+         SELECT FROM explicit_songs k WHERE k.entity_id=$1 AND k.source=x.source)",
+    "SELECT set_explicit(ARRAY[$1::uuid],ARRAY[$1::uuid],x.source) FROM explicit_songs x
+     WHERE x.entity_id=$1 AND $1<>$2::uuid",
     // An ID that led to the song that goes now leads on.
     "UPDATE song_joins SET into_id=$1 WHERE into_id=$2 AND undone_at IS NULL",
     "UPDATE entities k SET added_at=least(k.added_at,g.added_at),changed_at=clock_timestamp() FROM entities g

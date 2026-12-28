@@ -227,6 +227,13 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
         .unwrap();
     }
 
+    // Only the song that goes is marked as explicit.
+    sqlx::query("SELECT set_explicit($1,$1,'name')")
+        .bind([gone])
+        .execute(&db)
+        .await
+        .unwrap();
+
     let worker = service.start("worker").await;
     for _ in 0..300 {
         if songs(&db).await.len() == 2 {
@@ -235,6 +242,12 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     worker.stop().await;
+    let age: i16 = sqlx::query_scalar("SELECT min_age FROM entities WHERE id=$1")
+        .bind(kept)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(age, 18);
     let joined = [(before[0].1, 1), (kept, 2)];
     let now =
         async || -> Vec<(Uuid, i64)> { songs(&db).await.into_iter().map(|s| (s.1, s.2)).collect() };

@@ -12,13 +12,13 @@ use axum::{
     body::{Body, to_bytes},
     extract::Request,
     http::{Method, StatusCode, header},
-    response::{IntoResponse, Response},
+    response::IntoResponse,
 };
 use sqlx::PgPool;
 use tokio::sync::OnceCell;
 use tower::ServiceExt;
 
-use super::{ApiError, events, jellyfin, subsonic};
+use super::{events, jellyfin, subsonic};
 use crate::{account, db};
 
 /// Whether any account has such a limit. Most servers have none, and then no
@@ -36,11 +36,8 @@ pub(super) fn fork(pool: PgPool, build: impl Fn(PgPool) -> Router) -> Router {
     let looked = std::sync::Arc::new(OnceCell::new());
     Router::new().fallback(move |request: Request| async move {
         let again = first_read(&request);
-        let (router, request) = match choose(&pool, &looked, request).await {
-            Ok((true, request)) => (below.clone(), request),
-            Ok((false, request)) => (all, request),
-            Err(refusal) => return refusal,
-        };
+        let (below_18, request) = choose(&pool, &looked, request).await;
+        let router = if below_18 { below.clone() } else { all };
         let answer = router.oneshot(request).await.into_response();
         // Somebody wrote the first limit straight into the database, and
         // `rights::bearer` has just found it.
@@ -68,40 +65,27 @@ fn first_read(request: &Request) -> Option<Request> {
     Some(copy)
 }
 
-async fn choose(
-    pool: &PgPool,
-    looked: &OnceCell<()>,
-    request: Request,
-) -> Result<(bool, Request), Response> {
-    let failed = |error| ApiError::unavailable(error).into_response();
-    looked
-        .get_or_try_init(|| async {
-            let any = "SELECT EXISTS(SELECT FROM accounts WHERE max_age<18)";
-            if sqlx::query_scalar(any).fetch_one(pool).await? {
-                note();
-            }
-            Ok(())
-        })
-        .await
-        .map_err(failed)?;
-    if !ANY.load(Ordering::Relaxed) {
-        return Ok((false, request));
+/// Whether the request goes to the copy for accounts below 18. A request that
+/// names nobody asks the database nothing, so that Heya answers those also while
+/// the database is away.
+async fn choose(pool: &PgPool, looked: &OnceCell<()>, request: Request) -> (bool, Request) {
+    if looked.initialized() && !ANY.load(Ordering::Relaxed) {
+        return (false, request);
     }
-    let (asker, request) = asker(request).await?;
+    let (asker, request) = asker(request).await;
     if asker.digests.is_empty() && asker.name.is_none() {
-        return Ok((false, request));
+        return (false, request);
     }
-    let below = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM account_sessions s JOIN accounts a ON a.id=s.account_id
-                WHERE s.token_hash=ANY($1) AND a.max_age<18)
-            OR EXISTS(SELECT FROM accounts WHERE username=$2 AND max_age<18)",
-    )
-    .bind(asker.digests)
-    .bind(asker.name)
-    .fetch_one(pool)
-    .await
-    .map_err(failed)?;
-    Ok((below, request))
+    let below = asker
+        .is_below_18(pool, looked)
+        .await
+        .unwrap_or_else(|error| {
+            // Closed, not open: the copy without explicit songs answers, and
+            // `rights::bearer` refuses the other accounts there with a 503.
+            tracing::warn!(%error, "could not read the age limit of an account");
+            true
+        });
+    (below, request)
 }
 
 /// Whom a request names, before anything is checked.
@@ -111,7 +95,33 @@ struct Asker {
     name: Option<String>,
 }
 
-async fn asker(request: Request) -> Result<(Asker, Request), Response> {
+impl Asker {
+    async fn is_below_18(self, pool: &PgPool, looked: &OnceCell<()>) -> sqlx::Result<bool> {
+        looked
+            .get_or_try_init(|| async {
+                let any = "SELECT EXISTS(SELECT FROM accounts WHERE max_age<18)";
+                if sqlx::query_scalar::<_, bool>(any).fetch_one(pool).await? {
+                    note();
+                }
+                Ok::<_, sqlx::Error>(())
+            })
+            .await?;
+        if !ANY.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM account_sessions s JOIN accounts a ON a.id=s.account_id
+                    WHERE s.token_hash=ANY($1) AND a.max_age<18)
+                OR EXISTS(SELECT FROM accounts WHERE username=$2 AND max_age<18)",
+        )
+        .bind(self.digests)
+        .bind(self.name)
+        .fetch_one(pool)
+        .await
+    }
+}
+
+async fn asker(request: Request) -> (Asker, Request) {
     let mut asker = Asker::default();
     let headers = request.headers();
     let bearer = headers
@@ -131,9 +141,8 @@ async fn asker(request: Request) -> Result<(Asker, Request), Response> {
         // Music apps may send their values in the body.
         let (text, body) = match form {
             true => {
-                let bytes = to_bytes(body, 2 * 1024 * 1024)
-                    .await
-                    .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())?;
+                // Nobody signs in with more than this. The usual answer follows.
+                let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap_or_default();
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 (format!("{query}&{text}"), Body::from(bytes))
             }
@@ -142,10 +151,10 @@ async fn asker(request: Request) -> Result<(Asker, Request), Response> {
         let (name, digest) = subsonic::asker(&text);
         asker.name = name;
         asker.digests.extend(digest);
-        return Ok((asker, Request::from_parts(parts, body)));
+        return (asker, Request::from_parts(parts, body));
     }
     asker
         .digests
         .extend(jellyfin::asker(method, uri.path(), uri.query(), headers));
-    Ok((asker, request))
+    (asker, request)
 }

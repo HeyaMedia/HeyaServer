@@ -103,7 +103,16 @@ async fn step(pool: &PgPool, client: &Client) -> Result<bool> {
             tx.commit().await?;
             last.id.to_string()
         }
-        None => "done".into(),
+        None => {
+            // An album may have lost its last clean song.
+            sqlx::query(
+                "SELECT set_album_ages(array_agg(DISTINCT parent_id)) FROM entities
+                 WHERE kind='track' AND min_age>=18",
+            )
+            .execute(pool)
+            .await?;
+            "done".into()
+        }
     };
     sqlx::query(
         "INSERT INTO config(account_id,key,value) VALUES(NULL,$1,$2)
