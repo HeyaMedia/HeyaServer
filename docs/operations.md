@@ -70,7 +70,13 @@ docker compose exec -T db pg_dump -U heya -Fc heya > heya.dump
 docker compose exec -T db pg_restore --list < heya.dump
 ```
 
-The second command checks that the file can be read.
+The second command checks that the file can be read. Then tell Heya that the backup is good:
+
+```sh
+docker compose exec -T db psql -U heya -c 'INSERT INTO backups DEFAULT VALUES' heya
+```
+
+**Administration** shows the date of the last good backup under **Storage**, and warns on the dashboard when it is older than two days. Heya cannot look into your backup folder, so let your own backup script run this command after each copy that it checked.
 
 ### Scheduled archives
 
@@ -82,7 +88,7 @@ The second command checks that the file can be read.
 4. Run `python3 scripts/database.py FOLDER prune --days 30` to list old archives.
 5. Add `--apply` to delete them.
 
-The script checks the free space first and gives an archive its final name only after it could read it. Pruning keeps the two newest archives.
+The script checks the free space first and gives an archive its final name only after it could read it. Pruning keeps the two newest archives. It also tells Heya about each good archive.
 
 ## Restore
 

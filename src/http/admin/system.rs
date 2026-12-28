@@ -318,6 +318,7 @@ struct StorageReport {
     folders: Vec<DataFolder>,
     measured_at: crate::Timestamp,
     database_bytes: i64,
+    backup: Backup,
     disks: Vec<Disk>,
     libraries: Vec<LibrarySize>,
 }
@@ -472,6 +473,24 @@ pub(super) fn disks(data: &FilePath, roots: &[(String, String)]) -> Vec<Disk> {
     found.into_iter().map(|(_, disk)| disk).collect()
 }
 
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+pub(super) struct Backup {
+    /// When the last good copy of the database was reported. Null when none was.
+    last_at: Option<crate::Timestamp>,
+    /// Whether that is more than two days ago. False when none was reported:
+    /// then nobody set up reports.
+    overdue: bool,
+}
+
+pub(super) async fn backup(pool: &PgPool) -> Result<Backup> {
+    Ok(sqlx::query_as(
+        "SELECT last_at,last_at<now()-interval '2 days' IS TRUE AS overdue
+         FROM (SELECT max(finished_at) AS last_at FROM backups) b",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
 async fn storage_report(_: Admin, State(pool): State<PgPool>) -> Result<Json<StorageReport>> {
     let libraries: Vec<LibrarySize> = sqlx::query_as(
         "SELECT l.id,l.name,l.kind,coalesce(f.files,0) AS files,coalesce(f.bytes,0) AS bytes
@@ -508,6 +527,7 @@ async fn storage_report(_: Admin, State(pool): State<PgPool>) -> Result<Json<Sto
         folders: measured.folders,
         measured_at: measured.at,
         database_bytes,
+        backup: backup(&pool).await?,
         disks,
         libraries,
     }))

@@ -101,6 +101,7 @@ struct Overview {
     /// When the certificate for HTTPS runs out, if that is within 14 days or
     /// has happened already.
     certificate_ends: Option<crate::Timestamp>,
+    backup: system::Backup,
     queues: Vec<operations::Queue>,
     metadata: Synchronization,
     activity: Vec<Event>,
@@ -226,6 +227,7 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
         database,
         counts,
         certificate_ends: crate::http::certificate::ending(&pool).await?,
+        backup: system::backup(&pool).await?,
         queues: queues?,
         metadata,
         activity: recent(&pool, None, 15, 0).await?,

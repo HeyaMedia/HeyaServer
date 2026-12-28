@@ -8,6 +8,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Added
 
 - Accounts can request films, series, seasons and albums that the libraries lack. An administrator connects HeyArr once and gives `may_request` to the accounts that may: see [Requests](docs/requests.md).
+- **Administration** warns when the last good backup is older than two days, and shows its date under **Storage**. Your backup script tells Heya about each good copy: see [Back up](docs/operations.md#back-up).
 
 ## 0.1.31 (2026-12-28)
 

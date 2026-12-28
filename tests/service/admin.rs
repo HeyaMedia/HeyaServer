@@ -189,6 +189,7 @@ async fn administrator_contract() {
     assert_eq!(route["requests"], 14);
     let activity = admin.0.get("/v1/admin/overview").await;
     assert!(activity.to_string().contains("account.sign_in_failed"));
+    check_backups(&db, &admin).await;
     let profile = admin.0.get("/v1/sessions/current").await;
     assert_eq!(profile["admin"], true);
     assert_eq!(profile["username"], "owner");
@@ -403,6 +404,24 @@ async fn administrator_contract() {
     admin.send(&viewer_path, Method::DELETE, None, 404).await;
     admin.send(&library, Method::DELETE, None, 404).await;
     server.stop().await;
+}
+
+/// The page warns when the last reported copy is older than two days.
+async fn check_backups(db: &sqlx::PgPool, admin: &Admin<'_>) {
+    let backup = || async { admin.0.get("/v1/admin/overview").await["backup"].take() };
+    assert_eq!(backup().await, json!({"last_at":null,"overdue":false}));
+    for (hours, overdue) in [(49, true), (47, false)] {
+        sqlx::query("INSERT INTO backups(finished_at) VALUES (now()-make_interval(hours=>$1))")
+            .bind(hours)
+            .execute(db)
+            .await
+            .unwrap();
+        assert_eq!(backup().await["overdue"], overdue);
+    }
+    assert_eq!(
+        admin.0.get("/v1/admin/storage").await["backup"],
+        backup().await
+    );
 }
 
 async fn check_contract(

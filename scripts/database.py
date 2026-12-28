@@ -64,6 +64,9 @@ def backup(root):
         os.fsync(archive.fileno())
         postgres("pg_restore", "--list", archive.name, output=subprocess.DEVNULL)
         os.link(archive.name, destination)
+    # Administration warns when the last report is older than two days.
+    postgres("psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-c", "INSERT INTO backups DEFAULT VALUES",
+             database=database)
     print(destination.name)
 
 
