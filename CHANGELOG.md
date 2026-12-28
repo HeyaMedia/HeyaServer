@@ -15,6 +15,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- **Finding the beats** of songs takes as many songs at once as the music analysis (`sonic_tracks`), and no longer two. The graphics chip then works all the time. While somebody plays something, it still gives way.
 - The page of an **artist** shows `cutout`, `clearart`, `banner` and `landscape` pictures from its own folder, before those of others. **Films and series** have `clearart` and `banner` too, from their folder or the catalog. All names are those of Kodi, and no scan is needed.
 
 ### Fixed

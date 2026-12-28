@@ -429,12 +429,16 @@ pub fn loaded() -> bool {
 pub fn audio_loaded() -> bool {
     AUDIO.try_lock().is_ok_and(|s| s.is_some())
 }
-/// The two networks of the beat finder.
-pub(super) struct Beats {
+/// The two networks of the beat finder, for one song. Songs share the network
+/// that finds beats and take turns for each piece. All else runs side by side,
+/// so that a graphics chip does not wait for the processor.
+pub(super) struct Beats<'a> {
+    dir: &'a Path,
     mel: Session,
-    net: Engine,
 }
-static BEATS: LazyLock<Mutex<Option<Beats>>> = LazyLock::new(Default::default);
+static BEATS: LazyLock<Mutex<Option<Engine>>> = LazyLock::new(Default::default);
+/// The small network before it, one for each song at once.
+static MELS: Mutex<Vec<Session>> = Mutex::new(Vec::new());
 
 /// Bands and frames of one piece: 15 seconds at 50 frames.
 const BANDS: usize = 128;
@@ -455,7 +459,7 @@ fn predict_beats(session: &mut Session, input: &[f32]) -> Result<Output> {
     Ok((read("beat")?, read("downbeat")?))
 }
 
-impl heya_audio::beats::Networks for Beats {
+impl heya_audio::beats::Networks for Beats<'_> {
     fn mel(&mut self, wave: &[f32]) -> Result<Vec<f32>> {
         let tensor = TensorRef::from_array_view(([1, wave.len()], wave))?;
         let out = self.mel.run(ort::inputs![tensor])?;
@@ -463,35 +467,47 @@ impl heya_audio::beats::Networks for Beats {
     }
 
     fn beats(&mut self, piece: &[f32]) -> Result<Output> {
-        self.net.run(piece, predict_beats)
+        let mut slot = BEATS.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            let net = Engine::select(
+                self.dir,
+                &heya_audio::beats::sample(),
+                models::BEATS,
+                FRAMES,
+                predict_beats,
+            )?;
+            tracing::info!(provider = net.selected, timings = %net.timings, "beat finder");
+            *slot = Some(net);
+        }
+        slot.as_mut()
+            .expect("just loaded")
+            .run(piece, predict_beats)
     }
 }
 
-/// Let `work` use the beat finder, one song at a time.
+/// Let `work` use the beat finder for a song. Others may do so at the same time.
 pub(super) fn beats<T>(dir: &Path, work: impl FnOnce(&mut Beats) -> Result<T>) -> Result<T> {
-    let mut slot = BEATS.lock().unwrap_or_else(PoisonError::into_inner);
-    if slot.is_none() {
-        let mel = session(environment()?, &models::path(dir, models::MEL), None)?;
-        let net = Engine::select(
-            dir,
-            &heya_audio::beats::sample(),
-            models::BEATS,
-            FRAMES,
-            predict_beats,
-        )?;
-        tracing::info!(provider = net.selected, timings = %net.timings, "beat finder");
-        *slot = Some(Beats { mel, net });
-    }
-    work(slot.as_mut().expect("just loaded"))
+    let ready = MELS.lock().unwrap_or_else(PoisonError::into_inner).pop();
+    let mel = match ready {
+        Some(mel) => mel,
+        None => session(environment()?, &models::path(dir, models::MEL), None)?,
+    };
+    let mut nets = Beats { dir, mel };
+    let found = work(&mut nets);
+    MELS.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(nets.mel);
+    found
 }
 
 pub fn unload() {
     if let Ok(mut beats) = BEATS.try_lock()
         && beats
             .as_ref()
-            .is_some_and(|b| b.net.last_used.elapsed() > Duration::from_secs(900))
+            .is_some_and(|net| net.last_used.elapsed() > Duration::from_secs(900))
     {
         *beats = None;
+        MELS.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
     for model in [&MODEL, &AUDIO] {
         if let Ok(mut engine) = model.try_lock()

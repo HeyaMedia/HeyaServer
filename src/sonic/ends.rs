@@ -4,6 +4,7 @@
 use super::{beats, edges, inference, mix, models};
 use crate::{
     background,
+    jobs::settings,
     library::{
         inventory::Source,
         volume::{File, MediaInput, Purpose},
@@ -11,12 +12,12 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use beats::Sound;
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{PgPool, postgres::PgAdvisoryLock};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         LazyLock, Mutex, PoisonError,
@@ -32,8 +33,9 @@ pub(crate) const TASK: &str = "song_edges";
 const RUN: Duration = Duration::from_secs(55 * 60);
 /// Songs between two looks at what else the server does.
 const BATCH: i64 = 24;
-/// Songs at once. One while somebody plays something.
-const WIDTH: usize = 2;
+/// Songs at once while somebody plays something. Else as many as the analysis
+/// takes, and [`background::turn`] lets fewer read when the machine is busy.
+const GIVING_WAY: usize = 2;
 /// Songs that somebody loves or plays, which a run looks at before all others.
 const FIRST: i64 = 20_000;
 /// Seconds of the beginning, and the least of the end: as much as the beats
@@ -106,32 +108,47 @@ pub(crate) async fn run(pool: &PgPool) -> Result<i64> {
     let mut first = wanted(pool, finder).await?;
     // A file that cannot be read gets its next try with the next run.
     let mut after = Uuid::nil();
-    while started.elapsed() < RUN && !analyzing(pool).await? {
-        let files: Vec<(Uuid, String)> = if first.is_empty() {
-            let query = missing!(
-                "(SELECT * FROM sonic_analysis WHERE file_id>$3) s",
-                "s.file_id LIMIT $4"
-            );
-            let files = sqlx::query_as(query)
-                .bind(edges::VERSION)
-                .bind(finder.then_some(beats::VERSION))
-                .bind(after)
-                .bind(BATCH)
-                .fetch_all(pool)
-                .await?;
-            let Some((last, _)) = files.last() else {
-                THROUGH.store(true, Ordering::Relaxed);
-                break;
+    let mut waiting: VecDeque<(Uuid, String)> = VecDeque::new();
+    let mut running = FuturesUnordered::new();
+    let (mut open, mut width) = (true, GIVING_WAY);
+    loop {
+        if open && waiting.is_empty() {
+            if started.elapsed() >= RUN || analyzing(pool).await? {
+                open = false;
+            } else if first.is_empty() {
+                let query = missing!(
+                    "(SELECT * FROM sonic_analysis WHERE file_id>$3) s",
+                    "s.file_id LIMIT $4"
+                );
+                waiting = sqlx::query_as(query)
+                    .bind(edges::VERSION)
+                    .bind(finder.then_some(beats::VERSION))
+                    .bind(after)
+                    .bind(BATCH)
+                    .fetch_all(pool)
+                    .await?
+                    .into();
+                match waiting.back() {
+                    Some((last, _)) => after = *last,
+                    None => {
+                        THROUGH.store(true, Ordering::Relaxed);
+                        open = false;
+                    }
+                }
+            } else {
+                waiting = first.drain(..first.len().min(BATCH as usize)).collect();
+            }
+            width = if crate::http::playing(pool, false).await? > 0 {
+                GIVING_WAY
+            } else {
+                settings::load(pool).await?.sonic_tracks.max(GIVING_WAY)
             };
-            after = *last;
-            files
-        } else {
-            first.drain(..first.len().min(BATCH as usize)).collect()
-        };
-        let plays = crate::http::playing(pool, false).await? > 0;
-        let width = if plays { 1 } else { WIDTH };
-        let measured: Vec<bool> = stream::iter(files)
-            .map(|(file, stamp)| async move {
+        }
+        // The next song begins when one is through, and not when all of them are.
+        while running.len() < width
+            && let Some((file, stamp)) = waiting.pop_front()
+        {
+            running.push(async move {
                 match measure(pool, file, &stamp).await {
                     Ok(saved) => saved,
                     Err(error) => {
@@ -139,11 +156,13 @@ pub(crate) async fn run(pool: &PgPool) -> Result<i64> {
                         false
                     }
                 }
-            })
-            .buffer_unordered(width)
-            .collect()
-            .await;
-        done += measured.into_iter().filter(|saved| *saved).count() as i64;
+            });
+        }
+        match running.next().await {
+            Some(saved) => done += i64::from(saved),
+            None if open => {}
+            None => break,
+        }
     }
     if done > 0 {
         let seconds = started.elapsed().as_secs();
