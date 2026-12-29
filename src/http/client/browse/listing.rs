@@ -101,9 +101,10 @@ pub fn detail_filter(sql: &mut QueryBuilder<Postgres>, key: &'static str, value:
         sql.push_bind(key);
     }
     if key == "genre" {
-        sql.push(" AND d.value=heya_genre(")
+        // Resolve the spelling once, even when a fresh scan has no statistics yet.
+        sql.push(" AND d.value=(SELECT heya_genre(")
             .push_bind(value.to_owned())
-            .push("))");
+            .push(")))");
     } else {
         sql.push(" AND d.value=")
             .push_bind(value.to_owned())
