@@ -154,8 +154,8 @@ pub(super) async fn read(
     let sql = format!(
         "{CATALOG}{REVIEW_ONE}{ISSUES}{REVIEW_QUEUE}
          SELECT version,document_key,
-                ARRAY(SELECT key FROM entity_overrides WHERE entity_id=q.id ORDER BY key),
-                ARRAY(SELECT value FROM entity_overrides WHERE entity_id=q.id ORDER BY key)
+                ARRAY(SELECT key FROM entity_fields WHERE field_type='edit' AND entity_id=q.id ORDER BY key),
+                ARRAY(SELECT value FROM entity_fields WHERE field_type='edit' AND entity_id=q.id ORDER BY key)
          FROM review_queue q"
     );
     let (version, key, names, values): (String, Option<String>, Vec<String>, Vec<String>) =
@@ -256,8 +256,8 @@ pub(super) async fn edit(conn: &mut PgConnection, id: Uuid, input: &ReviewDecisi
             .map_err(ApiError::unavailable)?;
     } else if let Some(value) = value {
         sqlx::query(
-            "INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,$2,$3)
-                     ON CONFLICT(entity_id,key) DO UPDATE SET value=excluded.value",
+            "INSERT INTO entity_fields(field_type,entity_id,key,value) VALUES('edit',$1,$2,$3)
+                     ON CONFLICT(entity_id,key) WHERE field_type='edit' DO UPDATE SET value=excluded.value",
         )
         .bind(id)
         .bind(key)
@@ -265,11 +265,13 @@ pub(super) async fn edit(conn: &mut PgConnection, id: Uuid, input: &ReviewDecisi
         .execute(&mut *conn)
         .await?;
     } else {
-        sqlx::query("DELETE FROM entity_overrides WHERE entity_id=$1 AND key=$2")
-            .bind(id)
-            .bind(key)
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(
+            "DELETE FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND key=$2",
+        )
+        .bind(id)
+        .bind(key)
+        .execute(&mut *conn)
+        .await?;
     }
     sqlx::query("UPDATE entities SET changed_at=now() WHERE id=$1")
         .bind(id)

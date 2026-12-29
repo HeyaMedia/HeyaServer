@@ -121,7 +121,7 @@ fn slots(kind: &str) -> &'static [&'static str] {
     }
 }
 
-/// The key that `entity_overrides` and `entities_details` use for a field.
+/// The key for details and edits in `entity_fields`.
 fn stored(name: &str) -> &str {
     match name {
         "genres" => "genre",
@@ -208,14 +208,14 @@ async fn load(pool: &PgPool, id: Uuid) -> Result<ItemFields> {
                 heya_search_fold(e.display_title) AS default_sort,e.year,e.release_date,
                 a.release_type,e.changed_at AS revision
          FROM entities e JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
-         LEFT JOIN music_albums a ON a.id=e.id WHERE e.id=$1 AND e.available",
+         LEFT JOIN entity_specs a ON a.kind='album' AND a.id=e.id WHERE e.id=$1 AND e.available",
     )
     .bind(id)
     .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(hidden)?;
     let edits: BTreeMap<String, String> = sqlx::query_as::<_, (String, String)>(
-        "SELECT key,value FROM entity_overrides WHERE entity_id=$1",
+        "SELECT key,value FROM entity_fields WHERE field_type='edit' AND entity_id=$1",
     )
     .bind(id)
     .fetch_all(&mut *conn)
@@ -226,7 +226,7 @@ async fn load(pool: &PgPool, id: Uuid) -> Result<ItemFields> {
     let year =
         match edits.contains_key("year") {
             true => sqlx::query_scalar(
-                "SELECT original::integer FROM entity_overrides WHERE entity_id=$1 AND key='year'",
+                "SELECT original::integer FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND key='year'",
             )
             .bind(id)
             .fetch_one(&mut *conn)
@@ -234,7 +234,7 @@ async fn load(pool: &PgPool, id: Uuid) -> Result<ItemFields> {
             false => item.year,
         };
     let rows: Vec<(String, i32, String)> = sqlx::query_as(
-        "SELECT key,ordinal,value FROM entities_details WHERE entity_id=$1 AND ordinal<$2
+        "SELECT key,ordinal,value FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND ordinal<$2
          ORDER BY ordinal",
     )
     .bind(id)
@@ -546,7 +546,7 @@ async fn read_artwork(
     let actor = editor.item(&pool, id).await?;
     let kind = kind_of(&pool, id).await?;
     let edits: BTreeMap<String, String> = sqlx::query_as::<_, (String, String)>(
-        "SELECT key,value FROM entity_overrides WHERE entity_id=$1 AND key LIKE 'artwork_%'",
+        "SELECT key,value FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND key LIKE 'artwork_%'",
     )
     .bind(id)
     .fetch_all(&pool)
@@ -786,8 +786,8 @@ async fn choose(
             for (place, one) in ids.iter().enumerate() {
                 if place == 0 && one == "upload" {
                     main = sqlx::query_scalar(
-                        "SELECT value FROM entity_overrides
-                         WHERE entity_id=$1 AND key='artwork_backdrop' AND value LIKE 'upload:%'",
+                        "SELECT value FROM entity_fields
+                         WHERE field_type='edit' AND entity_id=$1 AND key='artwork_backdrop' AND value LIKE 'upload:%'",
                     )
                     .bind(id)
                     .fetch_optional(&pool)

@@ -199,11 +199,11 @@ async fn set_hidden(
     .await?
     .ok_or_else(hidden)?;
     let sql = if hide {
-        "INSERT INTO library_files_details(file_id,key,ordinal,value) VALUES($1,$2,0,$3)
+        "INSERT INTO file_details(file_id,key,ordinal,value) VALUES($1,$2,0,$3)
          ON CONFLICT(file_id,key,ordinal) DO UPDATE SET value=excluded.value
-         WHERE library_files_details.value<>excluded.value"
+         WHERE file_details.value<>excluded.value"
     } else {
-        "DELETE FROM library_files_details WHERE file_id=$1 AND key=$2 AND $3::text IS NOT NULL"
+        "DELETE FROM file_details WHERE file_id=$1 AND key=$2 AND $3::text IS NOT NULL"
     };
     let changed = sqlx::query(sql)
         .bind(target.file_id)

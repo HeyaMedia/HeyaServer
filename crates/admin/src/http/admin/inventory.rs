@@ -150,13 +150,13 @@ async fn read(
              WHEN 'track' THEN up.id ELSE e.id END
          LEFT JOIN entities a ON a.id=t.parent_id
          LEFT JOIN entity_metadata m ON m.entity_id=t.id
-         LEFT JOIN tv_episodes ep ON ep.id=e.id LEFT JOIN tv_seasons s ON s.id=up.id
-         LEFT JOIN music_tracks mt ON mt.id=e.id
+         LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id=e.id LEFT JOIN entity_specs s ON s.kind='season' AND s.id=up.id
+         LEFT JOIN entity_specs mt ON mt.kind='track' AND mt.id=e.id
          CROSS JOIN LATERAL (SELECT min(value) FILTER (WHERE key='tmdb') AS tmdb,
                  min(value) FILTER (WHERE key='tvdb') AS tvdb,
                  min(value) FILTER (WHERE key='musicbrainz') AS musicbrainz
-             FROM entities_details
-             WHERE entity_id=t.id AND ordinal=0 AND key IN ('tmdb','tvdb','musicbrainz')) n
+             FROM entity_fields
+             WHERE field_type='detail' AND entity_id=t.id AND ordinal=0 AND key IN ('tmdb','tvdb','musicbrainz')) n
          WHERE ef.file_id=ANY($1)
          ORDER BY ef.file_id,s.season_number,mt.disc_number,number,e.id",
     )

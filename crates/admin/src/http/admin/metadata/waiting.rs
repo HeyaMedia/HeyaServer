@@ -228,13 +228,13 @@ pub(super) async fn explain(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()>
          FROM entities e JOIN entity_metadata m ON m.entity_id=e.id
          LEFT JOIN entities p ON p.id=e.parent_id AND e.kind='track'
          LEFT JOIN entity_metadata pm ON pm.entity_id=p.id
-         LEFT JOIN entities_details d ON d.entity_id=e.id AND d.key='album_list_reason'
+         LEFT JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=e.id AND d.key='album_list_reason'
          LEFT JOIN LATERAL (
              SELECT count(*) AS linked,
                     count(*) FILTER (WHERE om.entity_id IS NULL
                         OR om.match_state IN ('queued','pending')) AS queued
-             FROM (SELECT id FROM music_albums WHERE primary_artist_id=e.id
-                   UNION SELECT entity_id FROM music_credits WHERE artist_id=e.id) own
+             FROM (SELECT id FROM entity_specs WHERE kind='album' AND primary_artist_id=e.id
+                   UNION SELECT entity_id FROM item_credits WHERE credit_type='artist' AND artist_id=e.id) own
              LEFT JOIN entity_metadata om ON om.entity_id=own.id
          ) o ON e.kind='artist'
          WHERE e.id=ANY($1)",

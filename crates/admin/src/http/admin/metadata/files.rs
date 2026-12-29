@@ -162,7 +162,7 @@ async fn files(
              UNION ALL SELECT e.id FROM tree t JOIN entities e ON e.parent_id=t.id
          ), listed AS (
              SELECT f.id AS file_id,f.path,f.size_bytes,f.duration_ms,f.last_error AS reason,
-                    EXISTS (SELECT FROM library_files_details d
+                    EXISTS (SELECT FROM file_details d
                             WHERE d.file_id=f.id AND d.key='assigned') AS assigned,
                     EXISTS (SELECT FROM entity_files ef WHERE ef.file_id=f.id) AS linked,
                     f.inspection_pending
@@ -179,14 +179,14 @@ async fn files(
              ORDER BY path,file_id LIMIT $5 OFFSET $6
          )
          SELECT p.*,
-             coalesce(item.artist,(SELECT d.value FROM library_files_details d WHERE d.file_id=p.file_id
+             coalesce(item.artist,(SELECT d.value FROM file_details d WHERE d.file_id=p.file_id
                  AND d.key IN ('probe_music_tag_albumartist','probe_music_tag_artist') AND btrim(d.value)<>''
                  ORDER BY d.key,d.ordinal LIMIT 1)) AS album_artist,
-             coalesce(item.album,(SELECT d.value FROM library_files_details d WHERE d.file_id=p.file_id
+             coalesce(item.album,(SELECT d.value FROM file_details d WHERE d.file_id=p.file_id
                  AND d.key='probe_music_tag_album' AND btrim(d.value)<>'' ORDER BY d.ordinal LIMIT 1)) AS album
          FROM page p LEFT JOIN LATERAL (
              SELECT ar.display_title AS artist,a.display_title AS album FROM entity_files ef
-             JOIN music_tracks t ON t.id=ef.entity_id JOIN entities e ON e.id=t.id
+             JOIN entity_specs t ON t.kind='track' AND t.id=ef.entity_id JOIN entities e ON e.id=t.id
              JOIN entities a ON a.id=e.parent_id JOIN entities ar ON ar.id=a.parent_id
              WHERE ef.file_id=p.file_id ORDER BY e.id LIMIT 1
          ) item ON true ORDER BY p.path,p.file_id",
@@ -209,8 +209,8 @@ async fn files(
              ELSE concat_ws(' · ',e.display_title,e.year::text) END
          FROM entity_files ef JOIN entities e ON e.id=ef.entity_id
          LEFT JOIN entities p ON p.id=e.parent_id LEFT JOIN entities g ON g.id=p.parent_id
-         LEFT JOIN tv_seasons s ON s.id=p.id LEFT JOIN tv_episodes ep ON ep.id=e.id
-         LEFT JOIN music_tracks t ON t.id=e.id
+         LEFT JOIN entity_specs s ON s.kind='season' AND s.id=p.id LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id=e.id
+         LEFT JOIN entity_specs t ON t.kind='track' AND t.id=e.id
          WHERE ef.file_id=ANY($1) ORDER BY ef.file_id,4",
     )
     .bind(ids)
@@ -795,17 +795,17 @@ async fn keep_albums(
     let ids: Vec<_> = files.iter().map(|file| file.file_id).collect();
     let rows: Vec<Current> = sqlx::query_as(
         "SELECT DISTINCT ON (f.id) f.id AS file_id,t.entity_key AS song_key,
-             coalesce(t.title,(SELECT value FROM library_files_details d WHERE d.file_id=f.id
+             coalesce(t.title,(SELECT value FROM file_details d WHERE d.file_id=f.id
                  AND d.key='probe_music_tag_title' AND d.ordinal=0)) AS song,
              mt.disc_number AS disc,mt.track_number AS track,a.entity_key AS album_key,
-             coalesce(a.title,(SELECT value FROM library_files_details d WHERE d.file_id=f.id
+             coalesce(a.title,(SELECT value FROM file_details d WHERE d.file_id=f.id
                  AND d.key='probe_music_tag_album' AND d.ordinal=0)) AS album,
              a.year,m.provider_entity_key AS provider,ar.entity_key AS artist_key,
-             (SELECT value FROM library_files_details d WHERE d.file_id=f.id
+             (SELECT value FROM file_details d WHERE d.file_id=f.id
                  AND d.key='probe_music_tag_artist' AND d.ordinal=0) AS track_artist
          FROM library_files f
          LEFT JOIN (entity_files ef JOIN entities t ON t.id=ef.entity_id AND t.kind='track'
-             JOIN music_tracks mt ON mt.id=t.id JOIN entities a ON a.id=t.parent_id
+             JOIN entity_specs mt ON mt.kind='track' AND mt.id=t.id JOIN entities a ON a.id=t.parent_id
              JOIN entities ar ON ar.id=a.parent_id) ON ef.file_id=f.id
          LEFT JOIN entity_metadata m ON m.entity_id=a.id
          WHERE f.id=ANY($1) ORDER BY f.id,t.id",
@@ -878,7 +878,7 @@ async fn leaf(
             choice.episodes.clone_from(&file.episodes);
             choice.episode_title = title;
             let found: Option<(Uuid, String)> = sqlx::query_as(
-                "SELECT e.id,e.entity_key FROM entities e JOIN tv_seasons s ON s.id=e.id
+                "SELECT e.id,e.entity_key FROM entities e JOIN entity_specs s ON s.kind='season' AND s.id=e.id
                  WHERE e.parent_id=$1 AND s.season_number=$2
                  ORDER BY e.available DESC,e.id LIMIT 1",
             )
@@ -890,7 +890,7 @@ async fn leaf(
                 choice.anchor.season = Some(key);
                 if let [number] = file.episodes[..] {
                     let found: Option<(String, String)> = sqlx::query_as(
-                        "SELECT e.entity_key,e.title FROM entities e JOIN tv_episodes t ON t.id=e.id
+                        "SELECT e.entity_key,e.title FROM entities e JOIN entity_specs t ON t.kind='episode' AND t.id=e.id
                          WHERE e.parent_id=$1 AND t.episode_number=$2
                          ORDER BY e.available DESC,e.id LIMIT 1",
                     )
@@ -917,7 +917,7 @@ async fn leaf(
             choice.track = Some(number);
             choice.track_artist = text(file.track_artist.as_deref())?;
             let found: Option<(String, String)> = sqlx::query_as(
-                "SELECT e.entity_key,e.title FROM entities e JOIN music_tracks t ON t.id=e.id
+                "SELECT e.entity_key,e.title FROM entities e JOIN entity_specs t ON t.kind='track' AND t.id=e.id
                  WHERE e.parent_id=$1 AND t.disc_number=$2 AND t.track_number=$3
                  ORDER BY e.available DESC,e.id LIMIT 1",
             )

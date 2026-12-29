@@ -342,7 +342,7 @@ async fn change(
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "DELETE FROM playback_sessions t USING library_files f,library_paths l
+            "DELETE FROM playbacks t USING library_files f,library_paths l
              WHERE t.account_id=$1 AND t.file_id=f.id AND l.id=f.library_path_id
                AND NOT(l.library_id=ANY($2))",
         )
@@ -419,7 +419,7 @@ async fn sessions(
 ) -> Result<Json<Vec<SignIn>>> {
     Ok(Json(sqlx::query_as("SELECT s.id,s.device_name AS client_name,s.account_id user_id,a.username,s.id=$1 AS current,s.created_at,s.expires_at,s.api_token,s.app,
         d.av1,d.hevc,d.ten_bit,d.hdr,d.dts,d.truehd,d.max_height,
-        (SELECT count(*) FROM playback_sessions t WHERE t.account_session_id=s.id AND t.expires_at>now()) valid_tickets
+        (SELECT count(*) FROM playbacks t WHERE t.account_session_id=s.id AND t.expires_at>now()) valid_tickets
         FROM account_sessions s JOIN accounts a ON a.id=s.account_id
         LEFT JOIN device_abilities d ON d.account_id=s.account_id AND d.app=coalesce(s.app,'') AND d.device_name=s.device_name
         WHERE s.revoked_at IS NULL AND s.expires_at>now() ORDER BY s.created_at DESC")

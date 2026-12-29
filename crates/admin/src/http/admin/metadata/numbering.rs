@@ -314,17 +314,17 @@ async fn season_rows(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<SeasonRow>
         "SELECT p.id AS series_id,p.display_title AS series_title,s.id AS season_id,
                 n.season_number,s.display_title AS season_title,
                 coalesce(
-                    (SELECT d.value FROM entities_details d WHERE d.entity_id=s.id
+                    (SELECT d.value FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=s.id
                      AND d.key='artwork_poster' ORDER BY d.ordinal DESC LIMIT 1),
-                    (SELECT d.value FROM entities_details d WHERE d.entity_id=p.id
+                    (SELECT d.value FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=p.id
                      AND d.key='artwork_poster' ORDER BY d.ordinal DESC LIMIT 1)) AS poster,
                 c.files,c.kept
-         FROM entities s JOIN tv_seasons n ON n.id=s.id JOIN entities p ON p.id=s.parent_id
+         FROM entities s JOIN entity_specs n ON n.kind='season' AND n.id=s.id JOIN entities p ON p.id=s.parent_id
          CROSS JOIN LATERAL (
              SELECT count(DISTINCT f.id) AS files,count(DISTINCT k.file_id) AS kept
              FROM entities e JOIN entity_files ef ON ef.entity_id=e.id
              JOIN library_files f ON f.id=ef.file_id AND f.class='primary' AND f.status<>'missing'
-             LEFT JOIN library_files_details k ON k.file_id=f.id AND k.key='numbering_kept'
+             LEFT JOIN file_details k ON k.file_id=f.id AND k.key='numbering_kept'
                  AND k.ordinal=0
              WHERE e.parent_id=s.id AND e.kind='episode' AND e.available
          ) c
@@ -486,14 +486,14 @@ impl Local {
 async fn local_episodes(pool: &PgPool, series: Uuid) -> sqlx::Result<Vec<Local>> {
     sqlx::query_as(
         "SELECT e.id,n.season_number AS season,t.episode_number AS number,e.display_title AS title,
-                (SELECT d.value FROM entities_details d WHERE d.entity_id=e.id AND d.key='overview'
+                (SELECT d.value FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key='overview'
                  ORDER BY d.ordinal DESC LIMIT 1) AS overview,
-                (SELECT d.value FROM entities_details d WHERE d.entity_id=e.id
+                (SELECT d.value FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id
                  AND d.key='artwork_still' ORDER BY d.ordinal DESC LIMIT 1) AS still,
                 e.duration_ms,m.provider_entity_key AS record
-         FROM entities s JOIN tv_seasons n ON n.id=s.id
+         FROM entities s JOIN entity_specs n ON n.kind='season' AND n.id=s.id
          JOIN entities e ON e.parent_id=s.id AND e.kind='episode'
-         JOIN tv_episodes t ON t.id=e.id LEFT JOIN entity_metadata m ON m.entity_id=e.id
+         JOIN entity_specs t ON t.kind='episode' AND t.id=e.id LEFT JOIN entity_metadata m ON m.entity_id=e.id
          WHERE s.parent_id=$1 AND s.kind='season'
          ORDER BY n.season_number,t.episode_number,e.available DESC,e.id",
     )
@@ -516,12 +516,12 @@ async fn season_files(pool: &PgPool, season: Uuid) -> sqlx::Result<Vec<SeasonFil
         "WITH linked AS (
              SELECT ef.file_id,array_agg(e.id ORDER BY t.episode_number) AS episodes,
                     min(t.episode_number) AS first
-             FROM entities e JOIN tv_episodes t ON t.id=e.id
+             FROM entities e JOIN entity_specs t ON t.kind='episode' AND t.id=e.id
              JOIN entity_files ef ON ef.entity_id=e.id
              WHERE e.parent_id=$1 AND e.kind='episode' GROUP BY ef.file_id
          )
          SELECT f.id AS file_id,f.path,f.duration_ms,l.episodes,
-                EXISTS(SELECT FROM library_files_details d WHERE d.file_id=f.id AND d.key='assigned')
+                EXISTS(SELECT FROM file_details d WHERE d.file_id=f.id AND d.key='assigned')
                     AS assigned
          FROM linked l JOIN library_files f ON f.id=l.file_id AND f.class='primary'
              AND f.status<>'missing'
@@ -653,7 +653,7 @@ async fn read(
     let file_ids: Vec<_> = files.iter().map(|file| file.file_id).collect();
     let mut infos = read_infos(&pool, season.library_id, &file_ids).await?;
     let tags: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT file_id,value FROM library_files_details
+        "SELECT file_id,value FROM file_details
          WHERE file_id=ANY($1) AND key='probe_format_tag_title' AND ordinal=0",
     )
     .bind(&file_ids)

@@ -574,8 +574,8 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow], songs: bool)
                 ep.episode_number AS episode,t.disc_number AS disc,t.track_number AS track
          FROM entities e JOIN libraries l ON l.id=e.library_id
          LEFT JOIN entities p ON p.id=e.parent_id LEFT JOIN entities g ON g.id=p.parent_id
-         LEFT JOIN tv_seasons s ON s.id=e.id LEFT JOIN tv_seasons ps ON ps.id=p.id
-         LEFT JOIN tv_episodes ep ON ep.id=e.id LEFT JOIN music_tracks t ON t.id=e.id
+         LEFT JOIN entity_specs s ON s.kind='season' AND s.id=e.id LEFT JOIN entity_specs ps ON ps.kind='season' AND ps.id=p.id
+         LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id=e.id LEFT JOIN entity_specs t ON t.kind='track' AND t.id=e.id
          LEFT JOIN held h ON h.root=e.id WHERE e.id=ANY($1)",
     )
     .bind(&ids)

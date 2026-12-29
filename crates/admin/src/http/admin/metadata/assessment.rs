@@ -154,13 +154,13 @@ pub(super) async fn read(
                 WHERE link.entity_id=e.id AND f.class='primary' AND f.status='ok'
                   AND sibling.kind='episode') shared_file,
             coalesce(tv.episode_order='thexem' OR pm.season_order='absolute',false) ordered,
-            ARRAY(SELECT d.value FROM entities_details d WHERE d.entity_id=e.id AND d.ordinal<10000
+            ARRAY(SELECT d.value FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id AND d.ordinal<10000
                   AND d.key IN ('musicbrainz','musicbrainz_release')) music_ids,
             ep.episode_number number
          FROM entities e JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
          LEFT JOIN entities p ON p.id=e.parent_id AND p.available AND p.library_id=l.id
          LEFT JOIN entities g ON g.id=p.parent_id AND g.available AND g.library_id=l.id
-         LEFT JOIN tv_series tv ON tv.id=g.id LEFT JOIN tv_episodes ep ON ep.id=e.id
+         LEFT JOIN entity_specs tv ON tv.kind='series' AND tv.id=g.id LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id=e.id
          LEFT JOIN entity_metadata m ON m.entity_id=e.id
          LEFT JOIN entity_metadata pm ON pm.entity_id=p.id
          LEFT JOIN entity_metadata gm ON gm.entity_id=g.id WHERE e.id=$1 AND e.available",
@@ -170,8 +170,8 @@ pub(super) async fn read(
     .await?
     .ok_or_else(hidden)?;
     let mut identifiers: Vec<IdentifierComparison> = sqlx::query_as(
-        "SELECT DISTINCT d.key scheme,d.value local,p.value provider FROM entities_details d
-         JOIN entities_details p ON p.entity_id=d.entity_id AND p.key=d.key AND p.ordinal=10000
+        "SELECT DISTINCT d.key scheme,d.value local,p.value provider FROM entity_fields d
+         JOIN entity_fields p ON d.field_type='detail' AND p.field_type='detail' AND p.entity_id=d.entity_id AND p.key=d.key AND p.ordinal=10000
          WHERE d.entity_id=$1 AND d.ordinal<10000
            AND d.key IN ('imdb','tmdb','tvdb','tvmaze','anidb','musicbrainz','apple','deezer')
          ORDER BY 1,2,3",
@@ -186,7 +186,7 @@ pub(super) async fn read(
         && !identifiers.iter().any(|pair| pair.scheme == "musicbrainz")
         && let Some(tag) = crate::metadata::performer(&pool, id).await?
         && let Some(provider) = sqlx::query_scalar::<_, String>(
-            "SELECT value FROM entities_details WHERE entity_id=$1 AND key='musicbrainz' AND ordinal=10000",
+            "SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz' AND ordinal=10000",
         ).bind(id).fetch_optional(&pool).await?
     {
         identifiers.push(IdentifierComparison {
@@ -209,10 +209,10 @@ pub(super) async fn read(
                   AND n.class='sidecar' AND n.path=left(f.path,length(f.path)-strpos(reverse(f.path),'.'))||'.nfo'
                 WHERE link.entity_id=$1 ORDER BY n.id LIMIT 8
              ) SELECT DISTINCT substr(d.key,5),left(d.value,512),p.value
-               FROM nfos n JOIN library_files_details d ON d.file_id=n.id AND d.ordinal=0
-               LEFT JOIN entities_details p ON p.entity_id=$1 AND p.key=substr(d.key,5) AND p.ordinal=10000
+               FROM nfos n JOIN file_details d ON d.file_id=n.id AND d.ordinal=0
+               LEFT JOIN entity_fields p ON p.field_type='detail' AND p.entity_id=$1 AND p.key=substr(d.key,5) AND p.ordinal=10000
                WHERE d.key='nfo_title' OR (NOT $2 AND d.key IN ('nfo_tvdb','nfo_imdb','nfo_tmdb','nfo_tvmaze')
-                 AND EXISTS (SELECT FROM library_files_details k WHERE k.file_id=n.id AND k.key='nfo_kind'
+                 AND EXISTS (SELECT FROM file_details k WHERE k.file_id=n.id AND k.key='nfo_kind'
                    AND k.ordinal=0 AND k.value='episodedetails')) ORDER BY 1,2,3",
         ).bind(id).bind(item.shared_file).fetch_all(&pool).await?;
         for (scheme, local, provider) in sidecars {

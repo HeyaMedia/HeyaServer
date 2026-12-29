@@ -285,8 +285,8 @@ pub(super) async fn take_back(
            AND u.match_state IS DISTINCT FROM 'ready' AND m.match_state='ready'
            AND m.review_choice_key IS NULL
            AND (e.parent_id=$2 OR m.lookup_request_key IS NOT DISTINCT FROM u.lookup_request_key)
-           AND NOT (e.kind='artist' AND EXISTS (SELECT FROM music_albums a
-               JOIN entity_metadata am ON am.entity_id=a.id AND am.match_state='ready'
+           AND NOT (e.kind='artist' AND EXISTS (SELECT FROM entity_specs a
+               JOIN entity_metadata am ON a.kind='album' AND am.entity_id=a.id AND am.match_state='ready'
                WHERE a.primary_artist_id=e.id AND a.id<>$2))
          ORDER BY e.kind='artist',u.entity_id
          FOR UPDATE OF m",
@@ -368,7 +368,7 @@ async fn restore(
          WHERE u.batch_id=$1 AND u.root_id=$2 AND u.entity_id=$3 AND e.id=$3
            -- Rows of an older version know only that there was no year.
            AND (u.no_year OR u.year IS NOT NULL) AND e.year IS DISTINCT FROM u.year
-           AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=$3 AND o.key='year')",
+           AND NOT EXISTS (SELECT FROM entity_fields o WHERE o.field_type='edit' AND o.entity_id=$3 AND o.key='year')",
     )
     .bind(batch)
     .bind(root)

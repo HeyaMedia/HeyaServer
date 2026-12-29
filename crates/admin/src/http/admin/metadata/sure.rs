@@ -94,11 +94,11 @@ async fn pass(pool: &PgPool, later: &mut HashMap<Uuid, Instant>) -> anyhow::Resu
                  t.id::text || t.title || ':' || coalesce(t.duration_ms,0),',' ORDER BY t.id),''))
              AS version FROM entities t
              WHERE t.parent_id=e.id AND t.kind='track' AND t.available) v
-         LEFT JOIN background_checks b ON b.job=$1 AND b.entity_id=e.id
-         WHERE split_part(coalesce(b.state,''),' ',1)<>v.version
+         LEFT JOIN steps b ON b.family='check' AND b.step=$1 AND b.entity_id=e.id
+         WHERE split_part(coalesce(b.input_state,''),' ',1)<>v.version
            AND e.id NOT IN (SELECT unnest($2::uuid[]))
            AND NOT EXISTS (SELECT FROM entities t JOIN entity_files f ON f.entity_id=t.id
-               JOIN library_files_details d ON d.file_id=f.file_id AND d.key='assigned'
+               JOIN file_details d ON d.file_id=f.file_id AND d.key='assigned'
                WHERE t.parent_id=e.id)
            AND ({}) IS NULL
          ORDER BY e.id LIMIT $3",
@@ -309,8 +309,8 @@ async fn again(pool: &PgPool) -> anyhow::Result<()> {
          JOIN entities e ON e.id=u.entity_id AND e.available
          JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
          WHERE u.batch_id=$1 AND u.entity_id=u.root_id AND u.undone_at IS NULL
-           AND NOT EXISTS (SELECT FROM background_checks b
-               WHERE b.job=$2 AND b.entity_id=e.id)
+           AND NOT EXISTS (SELECT FROM steps b
+               WHERE b.family='check' AND b.step=$2 AND b.entity_id=e.id)
          ORDER BY e.id LIMIT $3",
     )
     .bind(BATCH)

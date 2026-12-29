@@ -26,13 +26,13 @@ pub fn settles(id: &str, parent: &str, kind: &str, chooses: &str) -> String {
          WHEN 'artist' THEN CASE
              WHEN {id} IN (
                      SELECT ma.primary_artist_id FROM entity_metadata om
-                     JOIN music_albums ma ON ma.id=om.entity_id WHERE {WAITS} AND {KEPT}
+                     JOIN entity_specs ma ON ma.kind='album' AND ma.id=om.entity_id WHERE {WAITS} AND {KEPT}
                      UNION ALL SELECT mc.artist_id FROM entity_metadata om
-                     JOIN music_credits mc ON mc.entity_id=om.entity_id WHERE {WAITS} AND {KEPT})
+                     JOIN item_credits mc ON mc.credit_type='artist' AND mc.entity_id=om.entity_id WHERE {WAITS} AND {KEPT})
                  THEN 'open_work'
              WHEN {chooses}
-                 AND NOT EXISTS (SELECT FROM music_albums ma WHERE ma.primary_artist_id={id})
-                 AND EXISTS (SELECT FROM music_credits mc WHERE mc.artist_id={id})
+                 AND NOT EXISTS (SELECT FROM entity_specs ma WHERE ma.kind='album' AND ma.primary_artist_id={id})
+                 AND EXISTS (SELECT FROM item_credits mc WHERE mc.credit_type='artist' AND mc.artist_id={id})
                  THEN 'guest' END
          END"
     )

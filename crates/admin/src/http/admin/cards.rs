@@ -89,8 +89,8 @@ struct Volume {
 async fn cards(_: Admin, State(pool): State<PgPool>) -> Result<Json<Cards>> {
     let rows: Vec<(Uuid, String, String, i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT l.id,l.name,l.kind,
-             coalesce((SELECT sum(files) FROM library_sizes s WHERE s.library_id=l.id),0)::bigint,
-             coalesce((SELECT sum(bytes) FROM library_sizes s WHERE s.library_id=l.id),0)::bigint,
+             coalesce((SELECT sum(files) FROM library_deltas s WHERE s.measure='files' AND s.library_id=l.id),0)::bigint,
+             coalesce((SELECT sum(bytes) FROM library_deltas s WHERE s.measure='files' AND s.library_id=l.id),0)::bigint,
              x.problems,x.notes
          FROM libraries l CROSS JOIN LATERAL (
              SELECT count(*) FILTER (WHERE f.status<>'ok') AS problems,
@@ -107,7 +107,7 @@ async fn cards(_: Admin, State(pool): State<PgPool>) -> Result<Json<Cards>> {
     let copies = crate::http::client::left_out(&pool, &libraries, Default::default()).await?;
     let counts: Vec<(Uuid, String, i64)> = sqlx::query_as(
         "SELECT library_id,kind,sum(n)::bigint FROM (
-             SELECT library_id,kind,items AS n FROM library_counts
+             SELECT library_id,kind,items AS n FROM library_deltas WHERE measure='titles'
              UNION ALL
              SELECT library_id,kind,-1 FROM entities WHERE id=ANY($1)
          ) counted GROUP BY library_id,kind HAVING sum(n)>0",
@@ -132,7 +132,7 @@ async fn cards(_: Admin, State(pool): State<PgPool>) -> Result<Json<Cards>> {
         let last_scan = sqlx::query_as(
             "SELECT started_at,finished_at,outcome,added_count AS added,
                  changed_count AS changed,missing_count AS missing,failed_count AS failed
-             FROM task_runs WHERE library_id=$1 AND task='library_scan'
+             FROM task_runs WHERE record_type='task' AND library_id=$1 AND task='library_scan'
              ORDER BY started_at DESC,id LIMIT 1",
         )
         .bind(id)
@@ -200,7 +200,7 @@ async fn sample(pool: &PgPool, library: Uuid, kind: &str, art: &str) -> sqlx::Re
         }
         let more: Vec<(Uuid, String, String)> = sqlx::query_as(
             "SELECT e.id,e.display_title,d.value FROM entities e
-             JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id=e.id
+             JOIN LATERAL (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=e.id
                  AND key='artwork_'||$3 AND ordinal>=0 ORDER BY ordinal LIMIT 1) d ON true
              WHERE e.id>=$4 AND e.library_id=$1 AND e.kind=$2 AND e.available
              ORDER BY e.id LIMIT $5",

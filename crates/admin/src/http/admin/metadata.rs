@@ -353,7 +353,7 @@ const CATALOG: &str = r#"
         LEFT JOIN libraries_config cfg ON cfg.library_id = l.id AND cfg.library_path_id IS NULL
             AND cfg.key = 'metadata_lookups'
         LEFT JOIN entity_metadata m ON m.entity_id = e.id
-        LEFT JOIN tv_series s ON s.id = e.id
+        LEFT JOIN entity_specs s ON s.kind='series' AND s.id = e.id
         WHERE e.available AND ($1::uuid IS NULL OR e.library_id = $1)
                           AND ($2::uuid IS NULL OR e.id = $2)
     )"#;
@@ -384,9 +384,9 @@ macro_rules! edition_asks {
             plain_title!($title),
             " = ",
             plain_title!("x.record_title"),
-            " OR EXISTS (SELECT FROM entities_details o JOIN entities_details r
-                    ON r.entity_id = o.entity_id AND r.key = o.key AND r.value = o.value AND r.ordinal >= 10000
-                WHERE o.entity_id = x.album_id AND o.key = 'musicbrainz' AND o.ordinal < 10000)
+            " OR EXISTS (SELECT FROM entity_fields o JOIN entity_fields r
+                    ON r.field_type='detail' AND r.entity_id = o.entity_id AND r.key = o.key AND r.value = o.value AND r.ordinal >= 10000
+                WHERE o.field_type='detail' AND o.entity_id = x.album_id AND o.key = 'musicbrainz' AND o.ordinal < 10000)
              OR ((",
             $title,
             r" ~ '[\u0370-\u1dff\u2e80-\uffff]') <> (x.record_title ~ '[\u0370-\u1dff\u2e80-\uffff]')
@@ -407,9 +407,9 @@ const REVIEW_ONE: &str = ", selected AS (SELECT *,false AS part_conflict FROM ca
 const REVIEW_QUEUE: &str = concat!(
     r#",
     review_facts AS (
-        SELECT q.*, coalesce((SELECT season_number FROM tv_seasons WHERE id = q.id),
-                   (SELECT episode_number FROM tv_episodes WHERE id = q.id),
-                   (SELECT track_number FROM music_tracks WHERE id = q.id)) AS number,
+        SELECT q.*, coalesce((SELECT season_number FROM entity_specs WHERE kind='season' AND id = q.id),
+                   (SELECT episode_number FROM entity_specs WHERE kind='episode' AND id = q.id),
+                   (SELECT track_number FROM entity_specs WHERE kind='track' AND id = q.id)) AS number,
                q.state IS NOT NULL AS has_lookup,
                q.entity_id IS NOT NULL AND q.state IN ('queued', 'pending') AS replacing,
                coalesce(q.season_order = 'absolute', false) AS absolute_order,
@@ -421,17 +421,17 @@ const REVIEW_QUEUE: &str = concat!(
                CASE WHEN q.state = 'ready' THEN q.last_error END AS refresh_error,
                CASE WHEN q.state IS DISTINCT FROM 'ready' THEN q.last_error END AS error_code,
                coalesce(f.issue, CASE WHEN q.part_conflict THEN 'embedded_title_conflict' END) AS issue,
-               (SELECT value FROM entity_overrides WHERE entity_id = q.id AND key = 'title') AS local_title,
+               (SELECT value FROM entity_fields WHERE field_type='edit' AND entity_id = q.id AND key = 'title') AS local_title,
                coalesce(q.evidence_fingerprint, md5(ROW(q.entity_key, q.title, q.year,
                    f.issue, f.content_stamp,
-                   (SELECT season_number FROM tv_seasons WHERE id = q.id),
-                   (SELECT episode_number FROM tv_episodes WHERE id = q.id),
-                   (SELECT track_number FROM music_tracks WHERE id = q.id))::text)) AS fingerprint,
+                   (SELECT season_number FROM entity_specs WHERE kind='season' AND id = q.id),
+                   (SELECT episode_number FROM entity_specs WHERE kind='episode' AND id = q.id),
+                   (SELECT track_number FROM entity_specs WHERE kind='track' AND id = q.id))::text)) AS fingerprint,
                md5(ROW(q.entity_version, q.metadata_version, q.enabled, f.issue, f.content_stamp,
-                   (SELECT season_number FROM tv_seasons WHERE id = q.id),
-                   (SELECT episode_number FROM tv_episodes WHERE id = q.id),
-                   (SELECT track_number FROM music_tracks WHERE id = q.id),
-                   (SELECT value FROM entity_overrides WHERE entity_id = q.id AND key = 'title'))::text) AS version
+                   (SELECT season_number FROM entity_specs WHERE kind='season' AND id = q.id),
+                   (SELECT episode_number FROM entity_specs WHERE kind='episode' AND id = q.id),
+                   (SELECT track_number FROM entity_specs WHERE kind='track' AND id = q.id),
+                   (SELECT value FROM entity_fields WHERE field_type='edit' AND entity_id = q.id AND key = 'title'))::text) AS version
         FROM selected q
         LEFT JOIN review_issues f ON f.entity_id=q.id
     ), review_queue AS (
@@ -460,10 +460,10 @@ const REVIEW_OPEN: &str = concat!(
         WHERE NOT (m.match_state = 'ready' AND m.last_error IS NULL
                    AND m.dismissed_fingerprint IS NULL)
         -- One title at a time: the list is short, the titles are many.
-        UNION SELECT e.id FROM entities_unlisted u
+        UNION SELECT e.id FROM work u
         CROSS JOIN LATERAL (SELECT id, library_id, available FROM entities
                             WHERE id = u.entity_id OFFSET 0) e
-        WHERE e.library_id = $1 AND e.available
+        WHERE u.queue='unlisted' AND e.library_id = $1 AND e.available
           AND NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id = e.id)
         UNION SELECT link.entity_id FROM library_files f
         JOIN entity_files link ON link.file_id = f.id
@@ -710,7 +710,7 @@ async fn review_page(
     let mut counts = ReviewCounts::default();
     if open && !counts_pending {
         let items: i64 = sqlx::query_scalar(
-            "SELECT coalesce(sum(items),0)::bigint FROM library_counts WHERE library_id=$1",
+            "SELECT coalesce(sum(items),0)::bigint FROM library_deltas WHERE measure='titles' AND library_id=$1",
         )
         .bind(id)
         .fetch_one(&mut *tx)
@@ -811,7 +811,7 @@ async fn review_page(
                    FROM entity_files link
                    JOIN library_files n ON n.primary_file_id = link.file_id
                        AND n.class = 'sidecar' AND n.status <> 'missing'
-                   JOIN library_files_details d ON d.file_id = n.id
+                   JOIN file_details d ON d.file_id = n.id
                    WHERE link.entity_id = q.id AND q.issue IS NOT NULL AND d.key IN
                        ('nfo_kind', 'nfo_title', 'nfo_year', 'nfo_season', 'nfo_tmdb', 'nfo_imdb',
                         'nfo_tvdb', 'nfo_anidb', 'nfo_musicbrainz_album', 'nfo_musicbrainz_track')
@@ -828,8 +828,8 @@ async fn review_page(
         LEFT JOIN activity a ON a.object_key = q.id::text
         LEFT JOIN LATERAL (
             SELECT string_agg(d.key || ': ' || d.value, ' · ' ORDER BY d.key) AS evidence
-            FROM (SELECT DISTINCT ON (key) key, value FROM entities_details
-                WHERE entity_id = q.id AND ordinal < 10000 AND key IN ('tmdb', 'imdb', 'tvdb',
+            FROM (SELECT DISTINCT ON (key) key, value FROM entity_fields
+                WHERE field_type='detail' AND entity_id = q.id AND ordinal < 10000 AND key IN ('tmdb', 'imdb', 'tvdb',
                     'tvmaze', 'anidb', 'musicbrainz', 'musicbrainz_release', 'apple', 'isbn', 'openlibrary', 'asin')
                 ORDER BY key, ordinal) d
         ) ids ON true ORDER BY q.place"#
@@ -1101,7 +1101,7 @@ async fn decide(
             if absolute
                 && !sqlx::query_scalar::<_, bool>(
                     "SELECT count(*) > 0 AND count(*) = count(DISTINCT ep.absolute_number)
-                     FROM entities e LEFT JOIN tv_episodes ep ON ep.id = e.id
+                     FROM entities e LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id = e.id
                      WHERE e.parent_id = $1 AND e.kind = 'episode' AND e.available",
                 )
                 .bind(id)
@@ -1224,8 +1224,8 @@ fn lookup_items(state: Option<&str>) -> String {
             let ids = match state {
                 // An item without a lookup row counts as one without a match.
                 "no_match" | "blocked" => format!(
-                    "{listed} 'no_match' UNION ALL SELECT u.entity_id FROM entities_unlisted u
-                     WHERE NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id = u.entity_id)"
+                    "{listed} 'no_match' UNION ALL SELECT u.entity_id FROM work u
+                     WHERE u.queue='unlisted' AND NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id = u.entity_id)"
                 ),
                 "needs_selection" => format!("{listed} 'needs_review'"),
                 _ => format!("{listed} $3"),
@@ -1242,7 +1242,7 @@ fn lookup_items(state: Option<&str>) -> String {
             WHERE {among} ($3::text IS NULL OR coalesce(q.state, 'no_match') = $3
                    OR ($3 = 'blocked' AND q.state IS NULL))
               AND (q.state IS NOT NULL OR q.kind <> 'season'
-                   OR EXISTS (SELECT FROM tv_seasons s WHERE s.id = q.id))
+                   OR EXISTS (SELECT FROM entity_specs s WHERE s.kind='season' AND s.id = q.id))
         )"
     )
 }
@@ -1278,8 +1278,8 @@ async fn read(pool: PgPool, f: Filter, id: Option<Uuid>) -> Result<Vec<Lookup>> 
                        THEN CASE WHEN i.state = 'no_match' THEN 'no_match' END
                    WHEN NOT i.enabled THEN 'enrichment_disabled'
                    WHEN i.kind IN ('book', 'audiobook') AND NOT (i.kind = ANY($6)) THEN 'unsupported_kind'
-                   WHEN i.kind IN ('album', 'track') AND EXISTS (SELECT FROM entities_details d
-                       WHERE d.entity_id = i.id AND d.key IN ('musicbrainz', 'musicbrainz_release', 'apple'))
+                   WHEN i.kind IN ('album', 'track') AND EXISTS (SELECT FROM entity_fields d
+                       WHERE d.field_type='detail' AND d.entity_id = i.id AND d.key IN ('musicbrainz', 'musicbrainz_release', 'apple'))
                        THEN 'lookup_not_queued'
                    WHEN i.kind = 'track' AND (t.disc_number IS NULL OR t.track_number IS NULL)
                        THEN 'missing_track_position'
@@ -1301,7 +1301,7 @@ async fn read(pool: PgPool, f: Filter, id: Option<Uuid>) -> Result<Vec<Lookup>> 
                CASE WHEN i.state = 'ready' THEN i.last_error END AS refresh_error
         FROM page i LEFT JOIN entities p ON p.id = i.parent_id
         LEFT JOIN entity_metadata pm ON pm.entity_id = p.id
-        LEFT JOIN music_tracks t ON t.id = i.id
+        LEFT JOIN entity_specs t ON t.kind='track' AND t.id = i.id
         ORDER BY i.next_retry_at DESC NULLS LAST, i.id"#
     );
     let mut rows = sqlx::query_as::<_, Lookup>(sqlx::AssertSqlSafe(sql))
@@ -1390,7 +1390,7 @@ async fn matches_for_review(
     }
     let (library, current, series): (Uuid, Option<Uuid>, Option<String>) = sqlx::query_as(
         "SELECT e.library_id,m.provider_entity_key,
-            (SELECT value FROM entities_details WHERE entity_id=CASE e.kind
+            (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=CASE e.kind
                 WHEN 'season' THEN e.parent_id WHEN 'episode' THEN p.parent_id END
               AND key='tmdb' ORDER BY ordinal DESC LIMIT 1)
          FROM entities e JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
@@ -1499,9 +1499,9 @@ async fn retry(
             "UPDATE entity_metadata pm SET next_retry_at = now(), attempts = 0, last_error = NULL
              FROM entities e JOIN entities p ON p.id = e.parent_id AND p.available
              LEFT JOIN entity_metadata m ON m.entity_id = e.id
-             LEFT JOIN music_tracks t ON t.id = e.id
-             LEFT JOIN tv_episodes ep ON ep.id = e.id
-             LEFT JOIN tv_seasons s ON s.id = e.id
+             LEFT JOIN entity_specs t ON t.kind='track' AND t.id = e.id
+             LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id = e.id
+             LEFT JOIN entity_specs s ON s.kind='season' AND s.id = e.id
              WHERE e.id = $1 AND pm.entity_id = p.id AND pm.match_state = 'ready' AND pm.next_retry_at IS NULL
                AND (m.entity_id IS NULL OR (m.match_state = 'no_match' AND m.provider_entity_key IS NULL
                     AND m.dismissed_fingerprint IS NULL AND m.review_choice_key IS NULL))

@@ -100,7 +100,7 @@ pub(in super::super) async fn infos(
     ids.sort_unstable();
     let rows = by_key(
         pool,
-        "SELECT file_id,key,value FROM library_files_details
+        "SELECT file_id,key,value FROM file_details
          WHERE file_id=ANY($1) AND key IN ('nfo_kind','nfo_title','nfo_tvdb','nfo_imdb')
            AND ordinal=0",
         &ids,
@@ -138,7 +138,7 @@ pub(super) async fn read(
     series: Option<Uuid>,
 ) -> sqlx::Result<Stored> {
     let seasons: Vec<(Uuid, Uuid, i32)> = sqlx::query_as(
-        "SELECT s.id,s.parent_id,n.season_number FROM entities s JOIN tv_seasons n ON n.id=s.id
+        "SELECT s.id,s.parent_id,n.season_number FROM entities s JOIN entity_specs n ON n.kind='season' AND n.id=s.id
          WHERE s.library_id=$1 AND s.kind='season' AND ($2::uuid IS NULL OR s.parent_id=$2)",
     )
     .bind(library)
@@ -153,7 +153,7 @@ pub(super) async fn read(
     type Episode = (Uuid, Uuid, i32, String, bool, Option<Uuid>);
     let episodes: Vec<Episode> = sqlx::query_as(
         "SELECT e.id,e.parent_id,t.episode_number,e.display_title,e.available,m.provider_entity_key
-         FROM entities e JOIN tv_episodes t ON t.id=e.id
+         FROM entities e JOIN entity_specs t ON t.kind='episode' AND t.id=e.id
          LEFT JOIN entity_metadata m ON m.entity_id=e.id
          WHERE e.parent_id=ANY($1) AND e.kind='episode'",
     )
@@ -197,7 +197,7 @@ pub(super) async fn read(
     }
     // The key is a literal so that the partial index on assigned rows serves it.
     let assigned: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT d.file_id FROM library_files_details d JOIN library_files f ON f.id=d.file_id
+        "SELECT d.file_id FROM file_details d JOIN library_files f ON f.id=d.file_id
          WHERE d.key='assigned' AND d.ordinal=0 AND f.library_id=$1",
     )
     .bind(library)
@@ -208,7 +208,7 @@ pub(super) async fn read(
     }
     let tags: HashMap<Uuid, String> = by_key(
         pool,
-        "SELECT file_id,key,value FROM library_files_details
+        "SELECT file_id,key,value FROM file_details
          WHERE file_id=ANY($1) AND key='probe_format_tag_title' AND ordinal=0",
         &files,
     )
@@ -249,8 +249,8 @@ pub(super) async fn read(
     keyed.sort_unstable();
     let identified = by_key(
         pool,
-        "SELECT entity_id,key,value FROM entities_details
-         WHERE entity_id=ANY($1) AND key IN ('tvdb','imdb')",
+        "SELECT entity_id,key,value FROM entity_fields
+         WHERE field_type='detail' AND entity_id=ANY($1) AND key IN ('tvdb','imdb')",
         &keyed,
     )
     .await?;

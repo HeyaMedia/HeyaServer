@@ -25,12 +25,12 @@ macro_rules! judged {
                        CASE WHEN s.kind = 'episodedetails' THEN n.file_id END AS shared
                 FROM noted n JOIN entities e ON e.id = n.entity_id
                 LEFT JOIN entities p ON p.id = e.parent_id
-                JOIN library_files_details c ON c.file_id = n.file_id AND c.key = 'companion_path'
-                    AND (c.value ILIKE '%.nfo' OR c.value ILIKE '%.plexmatch')
+                JOIN file_companions c ON c.file_id = n.file_id
+                    AND (c.path ILIKE '%.nfo' OR c.path ILIKE '%.plexmatch')
                 CROSS JOIN LATERAL (
                     SELECT s.id, k.value AS kind FROM library_files s
-                    JOIN library_files_details k ON k.file_id = s.id AND k.key = 'nfo_kind' AND k.ordinal = 0
-                    WHERE s.library_path_id = n.library_path_id AND s.path = c.value AND s.status <> 'missing'
+                    JOIN file_details k ON k.file_id = s.id AND k.key = 'nfo_kind' AND k.ordinal = 0
+                    WHERE s.library_path_id = n.library_path_id AND s.path = c.path AND s.status <> 'missing'
                     OFFSET 0) s
                 WHERE s.kind IN ('movie', 'tvshow', 'season', 'episodedetails', 'album', 'artist')
             ), judged AS MATERIALIZED (
@@ -39,8 +39,8 @@ macro_rules! judged {
                     -- One provider that names the same title is enough. Others
                     -- have doubles and renumbered episodes. The NFO of a file
                     -- with several episodes names the first.
-                    SELECT bool_or(r.value = d.value) FROM library_files_details d
-                    JOIN entities_details r ON r.ordinal >= 10000
+                    SELECT bool_or(r.value = d.value) FROM file_details d
+                    JOIN entity_fields r ON r.field_type='detail' AND r.ordinal >= 10000
                         AND r.entity_id IN (SELECT t.target UNION ALL
                             SELECT o.entity_id FROM entity_files o WHERE o.file_id = t.shared)
                         AND r.key = CASE WHEN d.key LIKE 'nfo_musicbrainz%' THEN 'musicbrainz'
@@ -51,21 +51,21 @@ macro_rules! judged {
                     -- Without an ID to compare, the numbers or the ID in the
                     -- path must be the same.
                     WHEN t.kind = 'episodedetails' THEN EXISTS (
-                        SELECT FROM entity_files o JOIN tv_episodes ep ON ep.id = o.entity_id
-                        JOIN entities e ON e.id = ep.id JOIN tv_seasons s ON s.id = e.parent_id
-                        JOIN library_files_details en ON en.file_id = t.nfo AND en.key = 'nfo_episode'
+                        SELECT FROM entity_files o JOIN entity_specs ep ON ep.kind='episode' AND ep.id = o.entity_id
+                        JOIN entities e ON e.id = ep.id JOIN entity_specs s ON s.kind='season' AND s.id = e.parent_id
+                        JOIN file_details en ON en.file_id = t.nfo AND en.key = 'nfo_episode'
                             AND en.ordinal = 0 AND en.value = ep.episode_number::text
-                        JOIN library_files_details sn ON sn.file_id = t.nfo AND sn.key = 'nfo_season'
+                        JOIN file_details sn ON sn.file_id = t.nfo AND sn.key = 'nfo_season'
                             AND sn.ordinal = 0 AND sn.value = s.season_number::text
                         WHERE o.file_id = t.shared)
                     WHEN t.kind = 'season' THEN NOT EXISTS (
-                        SELECT FROM library_files_details sn JOIN tv_seasons s ON s.id = t.target
+                        SELECT FROM file_details sn JOIN entity_specs s ON s.kind='season' AND s.id = t.target
                         WHERE sn.file_id = t.nfo AND sn.key = 'nfo_season' AND sn.ordinal = 0
                           AND sn.value <> s.season_number::text)
                     WHEN t.kind IN ('movie', 'tvshow') THEN EXISTS (
-                        SELECT FROM entities_details o JOIN entities_details r
-                            ON r.entity_id = o.entity_id AND r.key = o.key AND r.ordinal >= 10000 AND r.value = o.value
-                        WHERE o.entity_id = t.target AND o.ordinal < 10000
+                        SELECT FROM entity_fields o JOIN entity_fields r
+                            ON r.field_type='detail' AND r.entity_id = o.entity_id AND r.key = o.key AND r.ordinal >= 10000 AND r.value = o.value
+                        WHERE o.field_type='detail' AND o.entity_id = t.target AND o.ordinal < 10000
                           AND o.key IN ('imdb', 'tmdb', 'tvdb', 'tvmaze', 'anidb'))
                 END, false) AS agrees
                 FROM (SELECT DISTINCT nfo, kind, target, shared FROM told) t
@@ -131,20 +131,20 @@ const AGAINST: &str = concat!(
     SELECT a.entity_id AS id, a.kind AS about, l.kind AS library_kind, f.path, e.title,
            coalesce(e.display_title, e.title) AS shown, e.year,
            coalesce(s.season_number, ps.season_number) AS season, ep.episode_number AS episode,
-           (SELECT coalesce(jsonb_object_agg(substr(d.key, 5), d.value), '{}') FROM library_files_details d
+           (SELECT coalesce(jsonb_object_agg(substr(d.key, 5), d.value), '{}') FROM file_details d
             WHERE d.file_id = a.nfo AND d.ordinal = 0 AND d.key IN ('nfo_title', 'nfo_year', 'nfo_season',
                 'nfo_episode', 'nfo_imdb', 'nfo_tmdb', 'nfo_tvdb', 'nfo_tvmaze', 'nfo_anidb',
                 'nfo_musicbrainz_release_group', 'nfo_musicbrainz_artist')) AS nfo,
-           (SELECT coalesce(jsonb_object_agg(d.key, d.value), '{}') FROM entities_details d
-            WHERE d.entity_id = e.id AND d.ordinal < 10000 AND d.key IN
+           (SELECT coalesce(jsonb_object_agg(d.key, d.value), '{}') FROM entity_fields d
+            WHERE d.field_type='detail' AND d.entity_id = e.id AND d.ordinal < 10000 AND d.key IN
                 ('imdb', 'tmdb', 'tvdb', 'tvmaze', 'anidb', 'musicbrainz')) AS local,
-           (SELECT coalesce(jsonb_object_agg(d.key, d.value), '{}') FROM entities_details d
-            WHERE d.entity_id = e.id AND d.ordinal >= 10000 AND d.key IN
+           (SELECT coalesce(jsonb_object_agg(d.key, d.value), '{}') FROM entity_fields d
+            WHERE d.field_type='detail' AND d.entity_id = e.id AND d.ordinal >= 10000 AND d.key IN
                 ('imdb', 'tmdb', 'tvdb', 'tvmaze', 'anidb', 'musicbrainz')) AS record
     FROM against a JOIN library_files f ON f.id = a.file_id JOIN libraries l ON l.id = f.library_id
     JOIN entities e ON e.id = a.target
-    LEFT JOIN tv_seasons s ON s.id = e.id LEFT JOIN tv_seasons ps ON ps.id = e.parent_id
-    LEFT JOIN tv_episodes ep ON ep.id = e.id"
+    LEFT JOIN entity_specs s ON s.kind='season' AND s.id = e.id LEFT JOIN entity_specs ps ON ps.kind='season' AND ps.id = e.parent_id
+    LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id = e.id"
 );
 
 #[derive(Serialize, JsonSchema)]

@@ -39,9 +39,9 @@ async fn keep(
              UNION SELECT id FROM entities WHERE parent_id=$3
              UNION SELECT g.id FROM entities c JOIN entities g ON g.parent_id=c.id
                  WHERE c.parent_id=$3
-             UNION SELECT id FROM music_albums WHERE primary_artist_id=$3
-             UNION SELECT primary_artist_id FROM music_albums
-                 WHERE id=$3 AND primary_artist_id IS NOT NULL
+             UNION SELECT id FROM entity_specs WHERE kind='album' AND primary_artist_id=$3
+             UNION SELECT primary_artist_id FROM entity_specs
+                 WHERE kind='album' AND id=$3 AND primary_artist_id IS NOT NULL
          )
          INSERT INTO metadata_undo AS u (batch_id,root_id,entity_id,account_id,choice_key,had_row,
              match_state,provider_entity_key,language,refreshed_at,attempts,next_retry_at,

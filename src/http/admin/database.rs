@@ -214,16 +214,16 @@ const GROUPS: &str = r"WITH named AS (
         WHEN relname LIKE 'river\_%' THEN 'jobs'
         WHEN relname LIKE 'music\_%' OR relname LIKE 'sonic\_%' OR relname LIKE 'radio\_%'
             THEN 'music'
-        WHEN relname IN ('entity_metadata','metadata_sync','artist_credit_reads','artist_credits',
-            'album_editions','background_checks','background_rounds','rating_ages','age_due')
+        WHEN relname IN ('entity_metadata','passes','artist_credit_reads','artist_credits',
+            'album_editions','steps','work','rating_ages','age_due')
             THEN 'metadata'
         WHEN relname IN ('audit_log','task_runs','server_history','server_job_hours','play_events',
-            'playback_sessions','entity_progress','service_status') THEN 'activity'
+            'playbacks','account_items','service_status') THEN 'activity'
         WHEN relname LIKE 'library%' OR relname LIKE 'libraries%' OR relname LIKE 'entit%'
             OR relname LIKE 'file\_%' OR relname LIKE 'tv\_%'
-            OR relname IN ('credits','people','scan_checkpoints','scan_missing') THEN 'catalog'
+            OR relname IN ('item_credits','segments','people','scan_checkpoints','scan_missing') THEN 'catalog'
         END AS name, pg_total_relation_size(relid) AS bytes
-    FROM pg_stat_user_tables),
+    FROM pg_stat_user_tables WHERE schemaname=current_schema()),
  grouped AS (SELECT name,sum(bytes)::bigint AS bytes FROM named WHERE name IS NOT NULL GROUP BY name)
  SELECT name,bytes FROM grouped
  UNION ALL
@@ -276,6 +276,7 @@ pub async fn report(_: Admin, State(pool): State<PgPool>) -> Result<Json<Databas
             greatest(s.last_vacuum,s.last_autovacuum) AS last_vacuum,
             greatest(s.last_analyze,s.last_autoanalyze) AS last_analyze
          FROM pg_stat_user_tables s JOIN pg_class c ON c.oid=s.relid
+         WHERE s.schemaname=current_schema()
          ORDER BY pg_total_relation_size(s.relid) DESC,s.relname LIMIT $1",
     )
     .bind(TABLES)
@@ -285,7 +286,7 @@ pub async fn report(_: Admin, State(pool): State<PgPool>) -> Result<Json<Databas
         "SELECT r.job_key AS job_id,coalesce(r.outcome,j.state::text,'interrupted') AS state,
             r.queued_at,r.started_at,r.finished_at
          FROM task_runs r LEFT JOIN river_job j ON j.id=r.job_key
-         WHERE r.task='vacuum' AND r.library_id IS NULL AND r.job_key IS NOT NULL
+         WHERE r.record_type='task' AND r.task='vacuum' AND r.library_id IS NULL AND r.job_key IS NOT NULL
          ORDER BY r.job_key DESC LIMIT 1",
     )
     .fetch_optional(&pool)

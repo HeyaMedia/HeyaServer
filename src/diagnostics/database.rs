@@ -111,16 +111,17 @@ async fn statements(pool: &PgPool) -> sqlx::Result<Vec<StatementStats>> {
                 CASE
                   WHEN sql LIKE '%river_job%skip locked%' THEN 'Claim queue jobs'
                   WHEN sql LIKE '%content_stamp%object_key%library_files%' THEN 'Read file inventory'
-                  WHEN sql LIKE '%inspection_pending%entity_files%companion_path%' THEN 'Find unpublished videos'
+                  WHEN sql LIKE '%inspection_pending%entity_files%file_companions%' THEN 'Find unpublished videos'
                   WHEN sql LIKE '%count(*)%entity_metadata%next_retry_at%' THEN 'Count metadata work'
                   WHEN sql LIKE '%pg_stat_statements%' THEN 'Database diagnostics'
                   ELSE coalesce(upper(substring(ltrim(sql) from '^(select|insert|delete|update|with|fetch|copy|merge)')), 'Query')
                     || coalesce(' · ' || (SELECT string_agg(name, ', ' ORDER BY pos) FROM (
                          SELECT name, strpos(sql,name) AS pos FROM unnest(ARRAY[
-                            'library_files_details','library_files','entities_details','entity_files',
+                            'file_details','library_files','entity_fields','entity_files',
                             'entities','entity_metadata','libraries','library_paths','scan_checkpoints',
                             'river_job','river_queue','task_runs','service_status','sonic_analysis',
-                            'music_tracks','music_credits','tv_episodes','tv_seasons','file_segments'
+                            'entity_specs','item_credits','segments','file_companions','file_stream_facts',
+                            'account_items','playbacks','library_deltas','work','steps','passes','file_mix'
                          ]) AS names(name) WHERE sql ~ ('\\m' || name || '\\M') ORDER BY pos LIMIT 2
                     ) matched), '')
                 END AS label

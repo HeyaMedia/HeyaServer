@@ -147,7 +147,7 @@ async fn work(_: Admin, State(pool): State<PgPool>) -> Result<Json<Work>> {
             (SELECT count(*) FROM entity_metadata m WHERE match_state IN ('queued','pending')
                 AND (SELECT e.available FROM entities e WHERE e.id=m.entity_id)) pending,
             (SELECT count(*) FROM entity_metadata WHERE match_state='failed') failed,
-            (SELECT max(last_sync_at) FROM metadata_sync) last_sync_at,
+            (SELECT max(last_sync_at) FROM passes WHERE pass_type='feed') last_sync_at,
             (SELECT next_retry_at FROM entity_metadata m
                 WHERE next_retry_at IS NOT NULL AND (SELECT e.available FROM entities e WHERE e.id=m.entity_id)
                 ORDER BY next_retry_at LIMIT 1) next_poll",

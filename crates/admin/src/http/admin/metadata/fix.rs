@@ -402,11 +402,11 @@ async fn look(
          CROSS JOIN LATERAL (SELECT id,parent_id,kind FROM entities
              WHERE id=m.entity_id AND library_id=$2 AND available OFFSET 0) e
          WHERE ($3::text IS NULL OR e.kind=$3) AND ({}) IS NULL
-           AND NOT EXISTS (SELECT FROM entity_files f JOIN library_files_details d
+           AND NOT EXISTS (SELECT FROM entity_files f JOIN file_details d
                    ON d.file_id=f.file_id AND d.key='assigned'
                WHERE f.entity_id=e.id)
            AND NOT EXISTS (SELECT FROM entities c JOIN entity_files f ON f.entity_id=c.id
-               JOIN library_files_details d ON d.file_id=f.file_id AND d.key='assigned'
+               JOIN file_details d ON d.file_id=f.file_id AND d.key='assigned'
                WHERE c.parent_id=e.id)
          UNION ALL
          SELECT $1,e.id,NULL FROM album_editions x

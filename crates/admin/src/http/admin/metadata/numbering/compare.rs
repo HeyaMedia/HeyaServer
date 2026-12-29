@@ -535,7 +535,7 @@ fn video_target(series: &Series, show: Option<&Title>, name: &str) -> Option<Vec
 /// The provider's season lists of these series, from their saved documents.
 async fn lists(pool: &PgPool, series: &[Uuid]) -> sqlx::Result<HashMap<Uuid, Vec<SeasonList>>> {
     let documents: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT t.id,m.document_key FROM tv_series t JOIN entity_metadata m ON m.entity_id=t.id
+        "SELECT t.id,m.document_key FROM entity_specs t JOIN entity_metadata m ON t.kind='series' AND m.entity_id=t.id
          WHERE t.id=ANY($1) AND NOT t.anime AND t.episode_order IS NULL
            AND m.season_order IS NULL AND m.document_key IS NOT NULL",
     )

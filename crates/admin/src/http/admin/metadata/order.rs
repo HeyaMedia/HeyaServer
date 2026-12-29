@@ -57,7 +57,7 @@ async fn read(
 ) -> Result<Json<Order>> {
     let (by_files, reordered): (bool, bool) = sqlx::query_as(
         "SELECT s.order_choice IS NOT NULL,s.episode_order IS NOT NULL
-         FROM tv_series s JOIN entities e ON e.id=s.id WHERE s.id=$1 AND e.available",
+         FROM entity_specs s JOIN entities e ON s.kind='series' AND e.id=s.id WHERE s.id=$1 AND e.available",
     )
     .bind(id)
     .fetch_optional(&pool)
@@ -80,8 +80,8 @@ async fn set(
     let mut tx = pool.begin().await?;
     let choice = (input.order == Choice::Files).then_some("files");
     let changed: Option<bool> = sqlx::query_scalar(
-        "UPDATE tv_series s SET order_choice=$2 FROM tv_series old, entities e
-         WHERE s.id=$1 AND old.id=s.id AND e.id=s.id AND e.available
+        "UPDATE entity_specs s SET order_choice=$2 FROM entity_specs old, entities e
+         WHERE s.kind='series' AND old.kind='series' AND s.id=$1 AND old.id=s.id AND e.id=s.id AND e.available
          RETURNING old.order_choice IS DISTINCT FROM $2",
     )
     .bind(id)

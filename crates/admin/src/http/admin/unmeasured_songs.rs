@@ -72,17 +72,17 @@ async fn list(
         return Err(hidden());
     }
     let total = sqlx::query_scalar(
-        "SELECT count(*) FROM unmeasured_songs u
+        "SELECT count(*) FROM steps u
          JOIN library_files f ON f.id=u.file_id AND f.content_stamp=u.stamp AND f.status='ok'
-         WHERE f.library_id=$1 AND u.result IN ('partly','unreadable')",
+         WHERE u.family='diagnosis' AND f.library_id=$1 AND u.result IN ('partly','unreadable')",
     )
     .bind(id)
     .fetch_one(&pool)
     .await?;
     let songs = sqlx::query_as(
         "SELECT t.id,t.title,t.artist,t.album,t.album_id,f.id AS file_id,f.library_path_id,f.path,
-                u.result,u.decoded_ms,f.duration_ms,u.reason,u.noted_at
-         FROM unmeasured_songs u
+                u.result,u.decoded_ms,f.duration_ms,u.reason,u.done_at AS noted_at
+         FROM steps u
          JOIN library_files f ON f.id=u.file_id AND f.content_stamp=u.stamp AND f.status='ok'
          LEFT JOIN LATERAL (
              SELECT e.id,coalesce(e.display_title,e.title) AS title,
@@ -91,7 +91,7 @@ async fn list(
              FROM entity_files x JOIN entities e ON e.id=x.entity_id AND e.kind='track'
              LEFT JOIN entities a ON a.id=e.parent_id LEFT JOIN entities g ON g.id=a.parent_id
              WHERE x.file_id=f.id ORDER BY e.id LIMIT 1) t ON true
-         WHERE f.library_id=$1 AND u.result IN ('partly','unreadable')
+         WHERE u.family='diagnosis' AND f.library_id=$1 AND u.result IN ('partly','unreadable')
          ORDER BY t.artist NULLS LAST,t.album,f.path,f.id OFFSET $2 LIMIT $3",
     )
     .bind(id)

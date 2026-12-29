@@ -147,7 +147,7 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
         "SELECT (SELECT count(*) FROM accounts) users,
                 (SELECT count(*) FROM account_sessions WHERE NOT api_token AND revoked_at IS NULL AND expires_at>now()) sessions,
                 (SELECT count(*) FROM river_job WHERE kind='library_scan' AND state='running') running_scans,
-                (SELECT count(*) FROM task_runs WHERE task='library_scan' AND outcome='failed'
+                (SELECT count(*) FROM task_runs WHERE record_type='task' AND task='library_scan' AND outcome='failed'
                    AND finished_at>now()-interval '1 day') failed_scans_24h",
     )
     .fetch_one(&pool)
@@ -180,12 +180,12 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
                 max(last_sync_at) AS last_sync_at,
                 (SELECT max(refreshed_at) FROM entity_metadata) AS last_activity_at,
                 (SELECT max(finished_at) FROM task_runs
-                 WHERE task='metadata_refresh' AND outcome='failed') AS last_error_at,
+                 WHERE record_type='task' AND task='metadata_refresh' AND outcome='failed') AS last_error_at,
                 (SELECT coalesce(sum(n),0)::bigint FROM states
                  WHERE match_state IN ('queued','pending')) AS pending_snapshots,
                 (SELECT coalesce(sum(n),0)::bigint FROM states WHERE match_state='failed') AS failed_snapshots,
                 (SELECT coalesce(json_object_agg(match_state,n),'{{}}') FROM states) AS lookup_counts
-         FROM metadata_sync",
+         FROM passes WHERE pass_type='feed'",
             super::metadata::settles("e.id", "e.parent_id", "e.kind", "true")
         )),
     )

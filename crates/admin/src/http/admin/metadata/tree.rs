@@ -208,9 +208,9 @@ const BELOW: &str = "SELECT id,major,minor,title FROM (
                  WHEN 'track' THEN coalesce(t.track_number,1000000) ELSE 0 END::bigint AS minor,
             e.sort_title AS title
         FROM entities e
-        LEFT JOIN tv_seasons s ON s.id=e.id
-        LEFT JOIN tv_episodes p ON p.id=e.id
-        LEFT JOIN music_tracks t ON t.id=e.id
+        LEFT JOIN entity_specs s ON s.kind='season' AND s.id=e.id
+        LEFT JOIN entity_specs p ON p.kind='episode' AND p.id=e.id
+        LEFT JOIN entity_specs t ON t.kind='track' AND t.id=e.id
         WHERE e.parent_id=$2 AND e.library_id=$1 AND e.available
     ) c
     WHERE $3::text IS NULL OR (major,minor,title,id)>($6,$7,$3,$4)
@@ -220,11 +220,11 @@ const BELOW: &str = "SELECT id,major,minor,title FROM (
 macro_rules! missing_picture {
     () => {
         "e.kind<>'track'
-          AND NOT EXISTS (SELECT FROM entities_details d WHERE d.entity_id=e.id
+          AND NOT EXISTS (SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id
               AND d.key=CASE e.kind WHEN 'artist' THEN 'artwork_portrait'
                   WHEN 'episode' THEN 'artwork_still' WHEN 'album' THEN 'artwork_cover'
                   WHEN 'book' THEN 'artwork_cover' ELSE 'artwork_poster' END)
-          AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=e.id
+          AND NOT EXISTS (SELECT FROM entity_fields o WHERE o.field_type='edit' AND o.entity_id=e.id
               AND o.key IN ('artwork_poster','artwork_still'))"
     };
 }
@@ -271,7 +271,7 @@ fn passing(sql: &mut QueryBuilder<Postgres>, library: Uuid, query: &SearchQuery)
         } else {
             " AND e.id NOT IN"
         })
-        .push(" (SELECT entity_id FROM entity_overrides)");
+        .push(" (SELECT entity_id FROM entity_fields WHERE field_type='edit')");
     }
     if let Some(missing) = query.missing_picture {
         sql.push(concat!(" AND (", missing_picture!(), ")="))
@@ -287,7 +287,7 @@ const ROWS: &str = concat!(
         CASE m.match_state WHEN 'ready' THEN 'matched' WHEN 'needs_review' THEN 'review'
              WHEN 'queued' THEN 'searching' WHEN 'pending' THEN 'searching'
              WHEN 'failed' THEN 'failed' ELSE 'none' END AS state,
-        EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=e.id) AS edited,
+        EXISTS (SELECT FROM entity_fields o WHERE o.field_type='edit' AND o.entity_id=e.id) AS edited,
         ",
     missing_picture!(),
     " AS missing_picture,
@@ -295,10 +295,10 @@ const ROWS: &str = concat!(
     FROM unnest($1::uuid[]) WITH ORDINALITY w(id,n)
     JOIN entities e ON e.id=w.id
     LEFT JOIN entity_metadata m ON m.entity_id=e.id
-    LEFT JOIN tv_seasons s ON s.id=e.id
-    LEFT JOIN tv_seasons above ON above.id=e.parent_id AND e.kind='episode'
-    LEFT JOIN tv_episodes p ON p.id=e.id
-    LEFT JOIN music_tracks t ON t.id=e.id
+    LEFT JOIN entity_specs s ON s.kind='season' AND s.id=e.id
+    LEFT JOIN entity_specs above ON above.kind='season' AND above.id=e.parent_id AND e.kind='episode'
+    LEFT JOIN entity_specs p ON p.kind='episode' AND p.id=e.id
+    LEFT JOIN entity_specs t ON t.kind='track' AND t.id=e.id
     ORDER BY w.n"
 );
 
@@ -502,10 +502,10 @@ async fn above(pool: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, Vec<PathStep
              coalesce(s.season_number,above.season_number) AS season,p.episode_number AS episode,
              t.disc_number AS disc,t.track_number AS track
          FROM up JOIN entities e ON e.id=up.id
-         LEFT JOIN tv_seasons s ON s.id=e.id
-         LEFT JOIN tv_seasons above ON above.id=e.parent_id AND e.kind='episode'
-         LEFT JOIN tv_episodes p ON p.id=e.id
-         LEFT JOIN music_tracks t ON t.id=e.id
+         LEFT JOIN entity_specs s ON s.kind='season' AND s.id=e.id
+         LEFT JOIN entity_specs above ON above.kind='season' AND above.id=e.parent_id AND e.kind='episode'
+         LEFT JOIN entity_specs p ON p.kind='episode' AND p.id=e.id
+         LEFT JOIN entity_specs t ON t.kind='track' AND t.id=e.id
          ORDER BY up.item,up.depth DESC",
     )
     .bind(ids)
