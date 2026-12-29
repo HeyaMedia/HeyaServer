@@ -434,7 +434,8 @@ const MOVES: &[&str] = &[
      WHERE k.entity_id=$1 AND g.entity_id=$2 AND k.account_id=g.account_id
      AND k.position_unit IS NULL AND k.shift_ms IS NOT NULL AND g.position_unit IS NOT NULL",
     "UPDATE account_items p SET entity_id=$1 WHERE p.position_unit IS NOT NULL AND p.entity_id=$2
-     AND NOT EXISTS (SELECT FROM account_items k WHERE k.entity_id=$1 AND k.account_id=p.account_id)",
+     AND NOT EXISTS (SELECT FROM account_items k WHERE k.position_unit IS NOT NULL
+         AND k.entity_id=$1 AND k.account_id=p.account_id)",
     "UPDATE lists l SET current_item_id=k.id FROM list_items i JOIN list_items k
          ON k.origin='saved' AND i.origin='saved' AND k.list_id=i.list_id AND k.entity_id=$1
      WHERE l.origin='saved' AND l.current_item_id=i.id AND i.entity_id=$2",
@@ -510,6 +511,17 @@ async fn apply(
     if waits || affected.len() != songs.len() {
         return Ok(false);
     }
+    // The entity locks stop new rows, but a listener can still edit an
+    // existing lyric choice. Lock both halves before taking the snapshot
+    // and moving progress so we cannot copy a choice and delete a newer one.
+    sqlx::query(
+        "SELECT FROM account_items WHERE entity_id=ANY($1)
+             AND (position_unit IS NOT NULL OR shift_ms IS NOT NULL)
+         ORDER BY account_id,entity_id FOR UPDATE",
+    )
+    .bind(&songs)
+    .execute(&mut *tx)
+    .await?;
     affected.push(album);
     // The credits of a song that goes, go with it.
     affected.extend(

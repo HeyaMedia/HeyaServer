@@ -1,5 +1,70 @@
 use super::*;
 
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn joining_songs_keeps_a_lyric_change_in_progress() -> Result<()> {
+    let postgres = crate::test_postgres::Postgres::start().await;
+    let (_, pool) = postgres.database("join_lyrics").await;
+    crate::db::migrate(&pool).await?;
+    sqlx::raw_sql(
+        "INSERT INTO accounts(id,username,password_hash) VALUES(md5('me')::uuid,'me','x');
+         INSERT INTO libraries(id,name,kind) VALUES(md5('music')::uuid,'music','music');
+         INSERT INTO entities(id,library_id,entity_key,kind,title,sort_title,display_title,parent_id)
+           SELECT md5(k)::uuid,md5('music')::uuid,k,kind,k,k,k,md5(parent)::uuid FROM (VALUES
+             ('artist','artist',NULL),('album','album','artist'),
+             ('kept','track','album'),('gone','track','album')) AS songs(k,kind,parent);
+         INSERT INTO account_items(account_id,entity_id,hidden,shift_ms)
+           VALUES(md5('me')::uuid,md5('kept')::uuid,'{}',25);
+         INSERT INTO account_items(account_id,entity_id,position_unit,play_count)
+           VALUES(md5('me')::uuid,md5('gone')::uuid,'ms',4);",
+    )
+    .execute(&pool)
+    .await?;
+    let (library, album, kept, gone): (Uuid, Uuid, Uuid, Uuid) = sqlx::query_as(
+        "SELECT md5('music')::uuid,md5('album')::uuid,md5('kept')::uuid,md5('gone')::uuid",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let track = |id| Song {
+        id,
+        ..song(1, 1, 1, 180000, "one.flac", None)
+    };
+    let joins = [(track(kept), vec![track(gone)])];
+    let mut conn = pool.acquire().await?;
+    let join_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let mut choice = pool.begin().await?;
+    sqlx::query("UPDATE account_items SET shift_ms=75 WHERE entity_id=$1 AND shift_ms IS NOT NULL")
+        .bind(kept)
+        .execute(&mut *choice)
+        .await?;
+    let finish = async {
+        crate::test_postgres::eventually("the join waits for the lyric choice", async || {
+            sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))")
+                .bind(join_pid)
+                .fetch_one(&mut *choice)
+                .await
+                .unwrap()
+                .then_some(())
+        })
+        .await;
+        choice.commit().await
+    };
+    let (joined, saved) = tokio::join!(apply(&mut conn, library, album, &joins), finish);
+    saved?;
+    assert!(joined?);
+    let result: (i32, i32) = sqlx::query_as(
+        "SELECT shift_ms,play_count FROM account_items
+         WHERE entity_id=$1 AND shift_ms IS NOT NULL AND position_unit IS NOT NULL",
+    )
+    .bind(kept)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(result, (75, 4));
+    Ok(())
+}
+
 fn song(n: u128, disc: i32, number: i32, ms: i64, file: &str, release: Option<u128>) -> Song {
     Song {
         id: Uuid::from_u128(n),
