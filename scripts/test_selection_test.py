@@ -58,6 +58,33 @@ class Selection(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
+    def test_shared_routes_do_not_select_a_whole_server_for_one_handler(self):
+        ranges = [(1, 8, [0, 1]), (11, 20, [0]), (21, 28, [1])]
+        names = ["casting", "trash"]
+        self.assertEqual(plan.covered_hunks("@@ -12 +12 @@", ranges, names), {"casting"})
+        self.assertEqual(plan.covered_hunks("@@ -20,0 +21 @@", ranges, names), set(names))
+        self.assertEqual(plan.covered_hunks("@@ -2,3 +2,5 @@", ranges, names), set(names))
+        self.assertIsNone(plan.covered_hunks("@@ -12 +12 @@\n@@ -30 +30 @@", ranges, names))
+
+    def test_publish_and_load_the_coverage_of_a_common_file(self):
+        names = {f"case_{n}" for n in range(30)}
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Path(folder) / "coverage.gz"
+            db = Path(folder) / "coverage.db"
+            with sqlite3.connect(db) as conn:
+                conn.execute("CREATE TABLE test_regions(test_name,source_file,binary_id,collect_sha,line_start,line_end)")
+                conn.executemany("INSERT INTO test_regions VALUES(?,?,'heya::service',?,?,?)",
+                                 [(t, f, "1" * 40, 1, 9) for t in names for f in ("src/main.rs", "src/a.rs")]
+                                 + [("case_1", "src/a.rs", "1" * 40, 10, 15)])
+            with patch.object(plan, "git", return_value="1" * 40):
+                plan.publish(db, cache, names)
+            with patch.object(plan.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                run.return_value.stdout = "@@ -11,2 +11,3 @@"
+                self.assertEqual(plan.recording(cache, ["src/a.rs"])[0]["src/a.rs"], ["case_1"])
+                run.return_value.stdout = "@@ -16 +16,2 @@"
+                self.assertEqual(set(plan.recording(cache, ["src/a.rs"])[0]["src/a.rs"]), names)
+
     def test_incomplete_or_stale_recordings_cannot_replace_module_checks(self):
         with tempfile.TemporaryDirectory() as folder:
             cache = Path(folder) / "coverage.gz"

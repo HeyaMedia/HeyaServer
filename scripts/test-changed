@@ -138,7 +138,7 @@ def main():
         publish(args.publish or record(eligible, alone), MAP, eligible)
         print(f"Recorded {len(eligible)} service tests in {MAP} ({MAP.stat().st_size} bytes)")
         return
-    files, reason = recording(MAP)
+    files, reason = recording(MAP, paths)
     selected, units, notes = local_plan(
         paths, service, names(progs["heya"]) if unit else set(), files, alone | (service - eligible), unit
     )

@@ -76,18 +76,47 @@ def publish(database, cache, expected):
         for name, path in records:
             if name in expected:
                 files.setdefault(path, []).append(name)
+        # Registering HTTP routes touches almost every handler file, even
+        # when only a handful of tests exercise the handler. Keep line ranges
+        # for widely shared files so an edit within one function can be narrow.
+        common = {f for f, names in files.items() if f.startswith("src/") and len(names) >= 30}
+        indices = {n: i for i, n in enumerate(sorted(expected))}
+        regions = {}
+        if common:
+            rows = db.execute(
+                "SELECT source_file,line_start,line_end,test_name FROM test_regions "
+                "WHERE collect_sha=? AND binary_id='heya::service' AND line_end<1000000", (sha,)
+            )
+            for path, first, last, name in rows:
+                if path in common and name in indices:
+                    regions.setdefault(path, {}).setdefault((first, last), []).append(indices[name])
     missing = expected - {name for names in files.values() for name in names}
     if not expected or missing or "src/main.rs" not in files:
         raise ValueError(f"incomplete server coverage ({len(missing)} tests missing)")
     data = {"recorded": database.stat().st_mtime, "base": git("rev-parse", BASE),
-            "sha": sha, "files": files}
+            "sha": sha, "files": files, "tests": sorted(expected),
+            "regions": {f: [[a, b, ids] for (a, b), ids in rows.items()]
+                        for f, rows in regions.items()}}
     cache.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as tmp:
         tmp.write(gzip.compress(json.dumps(data, separators=(",", ":")).encode()))
     os.replace(tmp.name, cache)
 
 
-def recording(cache):
+def covered_hunks(diff, ranges, names):
+    """Match old lines in a zero-context diff. Insertions touch both neighbours."""
+    chosen = set()
+    for start, count in re.findall(r"^@@ -(\d+)(?:,(\d+))? \+", diff, re.M):
+        lo = int(start)
+        hi = lo + (1 if count == "0" else int(count or 1) - 1)
+        hits = {names[i] for a, b, ids in ranges if b >= lo and a <= hi for i in ids}
+        if not hits:
+            return None  # An uncovered hunk can change a type or macro used anywhere.
+        chosen.update(hits)
+    return chosen or None
+
+
+def recording(cache, paths=()):
     try:
         data = json.loads(gzip.decompress(cache.read_bytes()))
         if not 0 <= time.time() - data["recorded"] <= MAX_AGE:
@@ -99,10 +128,21 @@ def recording(cache):
                 isinstance(v, list) and all(isinstance(n, str) for n in v)
                 for v in data["files"].values()):
             return {}, "invalid recording"
+        shared = set(paths).intersection(data.get("regions", {}))
+        if shared and re.fullmatch(r"[a-f0-9]{40,64}", data["sha"]):
+            for path in shared:
+                diff = subprocess.run(
+                    ["git", "diff", "--no-renames", "--unified=0", data["sha"], "--", path],
+                    text=True, capture_output=True,
+                )
+                if diff.returncode == 0:
+                    hits = covered_hunks(diff.stdout, data["regions"][path], data["tests"])
+                    if hits:
+                        data["files"][path] = sorted(hits)
         return data["files"], "recording"
     except FileNotFoundError:
         return {}, "no recording"
-    except (OSError, EOFError, ValueError, KeyError, TypeError):
+    except (OSError, EOFError, ValueError, KeyError, TypeError, IndexError):
         return {}, "invalid recording"
 
 
