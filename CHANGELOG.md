@@ -6,6 +6,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ## Unreleased
 
 - Music Analysis shows the last 24 hours faster after a large import.
+- When music analysis switches to the CPU after an error, the log names the model and gives the input dimensions.
 
 ## 0.1.48 (2026-12-29)
 

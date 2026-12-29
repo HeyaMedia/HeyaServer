@@ -226,8 +226,23 @@ pub fn small(
     Ok((cpu, chip))
 }
 
+const STYLE_INPUT: [usize; 3] = [BATCH, 128, 96];
+const BEAT_INPUT: [usize; 3] = [1, FRAMES, BANDS];
+const AUDIO_INPUT: [usize; 3] = [1, super::semantic::PATCHES, super::semantic::PATCH];
+
+// Identify a failed prediction without logging the samples or a file name.
+fn input_description(model: &str, values: usize) -> String {
+    let shape = match model {
+        models::BASE => STYLE_INPUT,
+        models::BEATS => BEAT_INPUT,
+        models::AUDIO => AUDIO_INPUT,
+        _ => return format!("{values} f32 values"),
+    };
+    format!("f32 {shape:?} ({values} values)")
+}
+
 fn predict(session: &mut Session, input: &[f32]) -> Result<Output> {
-    let tensor = TensorRef::from_array_view(([BATCH, 128, 96], input))?;
+    let tensor = TensorRef::from_array_view((STYLE_INPUT, input))?;
     let out = session.run(ort::inputs![tensor])?;
     let embedding = out
         .get("embeddings")
@@ -274,6 +289,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 }
 
 struct Engine {
+    model: String,
     primary: Session,
     backup: Option<Session>,
     heads: Vec<(String, Session)>,
@@ -349,6 +365,7 @@ impl Engine {
             heads.push((name.clone(), session(env, &models::path(dir, &name), None)?));
         }
         Ok(Self {
+            model: model.to_owned(),
             primary,
             backup,
             heads,
@@ -366,7 +383,13 @@ impl Engine {
                 let Some(cpu) = self.backup.take() else {
                     return Err(err);
                 };
-                tracing::warn!(target: "heya::sonic::inference", provider = self.selected, error = %format!("{err:#}"), "a model failed on this device, the processor takes over");
+                tracing::warn!(target: "heya::sonic::inference",
+                    model = self.model,
+                    input = %input_description(&self.model, input.len()),
+                    provider = self.selected,
+                    error = %format!("{err:#}"),
+                    "a model failed on this device, the processor takes over"
+                );
                 self.primary = cpu;
                 self.selected = "cpu".into();
                 predict(&mut self.primary, input)
@@ -457,7 +480,7 @@ const BANDS: usize = 128;
 const FRAMES: usize = 750;
 
 fn predict_beats(session: &mut Session, input: &[f32]) -> Result<Output> {
-    let tensor = TensorRef::from_array_view(([1, FRAMES, BANDS], input))?;
+    let tensor = TensorRef::from_array_view((BEAT_INPUT, input))?;
     let out = session.run(ort::inputs![tensor])?;
     let read = |name: &str| -> Result<Vec<f32>> {
         let found = out.get(name).context("missing beats")?;
@@ -533,8 +556,7 @@ pub fn unload() {
 }
 
 fn predict_audio(session: &mut Session, input: &[f32]) -> Result<Output> {
-    let shape = [1, super::semantic::PATCHES, super::semantic::PATCH];
-    let tensor = TensorRef::from_array_view((shape, input))?;
+    let tensor = TensorRef::from_array_view((AUDIO_INPUT, input))?;
     let out = session.run(ort::inputs!["patches" => tensor])?;
     let embedding = out
         .get("audio_embeds")
@@ -574,4 +596,26 @@ pub fn analyze(dir: &Path, input: &[f32]) -> Result<(Vec<f32>, Value)> {
         *session = Some(Engine::load(dir, input)?);
     }
     session.as_mut().unwrap().analyze(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_reports_the_shape_and_the_actual_input_length() {
+        let sample = heya_audio::beats::sample();
+        assert_eq!(
+            input_description(models::BEATS, sample.len()),
+            "f32 [1, 750, 128] (96000 values)"
+        );
+        assert_eq!(
+            input_description(models::BASE, 0),
+            "f32 [8, 128, 96] (0 values)"
+        );
+        assert_eq!(
+            input_description(models::AUDIO, 2),
+            format!("f32 {AUDIO_INPUT:?} (2 values)")
+        );
+    }
 }
