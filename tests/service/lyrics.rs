@@ -231,10 +231,19 @@ async fn lyrics_from_services_and_what_a_person_chooses() {
         .unwrap()
     };
     assert_eq!(progress().await, None);
-    sqlx::query("UPDATE account_items SET position_unit='ms',position=420 WHERE shift_ms=-300")
-        .execute(&db)
-        .await
-        .unwrap();
+    put(json!({"reset": true}), 200).await;
+    assert_eq!(progress().await, None);
+    put(json!({"show": "lrclib:5", "shift_ms": -300}), 200).await;
+    api.request(
+        Method::PUT,
+        &format!("/v1/items/{id}/progress"),
+        Some(&json!({"position":420,"unit":"ms","finished":false})),
+        204,
+    )
+    .await;
+    // A song keeps its position on the play, not on the shared progress row.
+    assert_eq!(progress().await, Some(0));
+    assert_eq!(api.get(&sheet).await["shift_ms"], -300);
     let neighbour = Api::login(&service, &running, &other).await;
     assert_eq!(neighbour.get(&sheet).await["source"]["key"], "unison:1");
     let outside = Api::login(&service, &running, &stranger).await;
@@ -269,7 +278,7 @@ async fn lyrics_from_services_and_what_a_person_chooses() {
         (&shown["source"]["key"], &shown["hidden"]),
         (&json!("unison:1"), &json!(0))
     );
-    assert_eq!(progress().await, Some(420));
+    assert_eq!(progress().await, Some(0));
     put(json!({"show": "lrclib:6"}), 404).await;
     put(json!({"show": "file"}), 404).await;
     put(json!({"shift_ms": 10_001}), 400).await;

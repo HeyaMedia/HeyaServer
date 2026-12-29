@@ -81,43 +81,67 @@ async fn mixed_profile_writes_count_only_the_visible_rows() {
         ("INSERT INTO account_items(account_id,entity_id,position_unit,play_count,hidden,shift_ms)
           VALUES('$A',md5('song')::uuid,'ms',2,'{}',25),
                 (md5('two')::uuid,md5('song')::uuid,NULL,NULL,'{}',0)",
-            "progress",vec![(true,2)]),
+            "progress", vec![(true, 2)]),
         ("UPDATE account_items SET shift_ms=shift_ms+1 WHERE shift_ms IS NOT NULL AND entity_id=md5('song')::uuid",
-            "",vec![(true,2)]),
+            "", vec![(true, 2)]),
         ("UPDATE account_items SET play_count=play_count+1 WHERE position_unit IS NOT NULL AND account_id='$A'",
-            "progress",vec![(true,3)]),
+            "progress", vec![(true, 3)]),
         ("UPDATE entities SET parent_id=md5('other')::uuid WHERE id=md5('song')::uuid",
-            "",vec![(false,3)]),
+            "", vec![(false, 3)]),
         ("UPDATE account_items SET position_unit=NULL WHERE position_unit IS NOT NULL AND shift_ms IS NOT NULL AND account_id='$A'",
-            "progress",vec![]),
+            "progress", vec![]),
         ("UPDATE account_items SET position_unit='ms',play_count=4 WHERE account_id='$A' AND shift_ms=26 AND position_unit IS NULL",
-            "progress",vec![(false,4)]),
+            "progress", vec![(false, 4)]),
         ("DELETE FROM account_items WHERE entity_id=md5('song')::uuid AND shift_ms IS NOT NULL",
-            "progress",vec![]),
+            "progress", vec![]),
     ] {
-        assert_eq!(moved(&db,a,b,sql).await,section,"{sql}");
-        assert_eq!(plays().await,expected,"{sql}");
-        let other: i64 = sqlx::query_scalar("SELECT count(*) FROM work WHERE queue='plays' AND account_id=$1")
-            .bind(b).fetch_one(&db).await.unwrap();
-        assert_eq!(other,0,"{sql}");
+        assert_eq!(moved(&db, a, b, sql).await, section, "{sql}");
+        assert_eq!(plays().await, expected, "{sql}");
+        let other: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM work WHERE queue='plays' AND account_id=$1",
+        )
+        .bind(b)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(other, 0, "{sql}");
     }
     for (sql, section) in [
         ("INSERT INTO lists(origin,id,account_id,type,name,shuffle,repeat_mode,queue_music_approximate,
             updated_at,tags,unlearned,round,round_rules,until)
           VALUES('saved',md5('list')::uuid,'$A','playlist','One',false,'off',false,now(),'{}',false,1,'rules',now())",
-         "playlists"),
-        ("UPDATE lists SET until=now()+interval '1 day' WHERE origin='saved' AND id=md5('list')::uuid AND round IS NOT NULL",""),
+            "playlists"),
+        ("UPDATE lists SET until=now()+interval '1 day' WHERE origin='saved' AND id=md5('list')::uuid AND round IS NOT NULL",
+            ""),
         ("INSERT INTO list_items(origin,entity_id,list_id,position,id,queue_removed,queue_shuffle_added,
                 queue_dj_added,round_list_id,round,round_position)
           VALUES ('saved',md5('song')::uuid,md5('list')::uuid,0,uuidv7(),false,false,false,NULL,NULL,NULL),
                  ('round',md5('song')::uuid,NULL,NULL,NULL,NULL,NULL,NULL,md5('list')::uuid,1,0)",
-         "playlists"),
-        ("UPDATE list_items SET round_position=1 WHERE origin='round' AND round_list_id=md5('list')::uuid AND round=1",""),
-        ("UPDATE list_items SET note='sample' WHERE origin IN ('round','saved') AND entity_id=md5('song')::uuid","playlists"),
-        ("DELETE FROM list_items WHERE origin IN ('round','saved') AND entity_id=md5('song')::uuid","playlists"),
+            "playlists"),
+        ("UPDATE list_items SET round_position=1 WHERE origin='round' AND round_list_id=md5('list')::uuid AND round=1",
+            ""),
+        ("UPDATE list_items SET note='sample' WHERE origin IN ('round','saved') AND entity_id=md5('song')::uuid",
+            "playlists"),
+        ("DELETE FROM list_items WHERE origin IN ('round','saved') AND entity_id=md5('song')::uuid",
+            "playlists"),
     ] {
-        assert_eq!(moved(&db,a,b,sql).await,section,"{sql}");
+        assert_eq!(moved(&db, a, b, sql).await, section, "{sql}");
     }
+    // The target of a cascading delete is gone when the progress trigger runs.
+    sqlx::query(
+        "INSERT INTO account_items(account_id,entity_id,position_unit,play_count)
+         VALUES($1,md5('song')::uuid,'ms',5)",
+    )
+    .bind(a)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(plays().await, [(false, 5)]);
+    sqlx::query("DELETE FROM entities WHERE id=md5('song')::uuid")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(plays().await.is_empty());
 }
 
 async fn event(response: &mut reqwest::Response, wait: u64) -> Option<Value> {
