@@ -33,21 +33,32 @@ async fn attempt(service: &Service, admin: &Api<'_>, db: &PgPool, queue: &str, e
         .unwrap();
     admin.request(Method::POST, queue, None, 202).await;
     let worker = service.start("worker").await;
-    // Three attempts, with River's pauses between them.
+    // Keep all three real attempts. When River schedules another, ask for
+    // it now under the row lock so a completed job cannot be retried.
+    let jobs = riverqueue::Client::builder(db.clone()).build().unwrap();
     let finished = timeout(Duration::from_secs(120), async {
         loop {
-            let ended: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT FROM river_job
-                 WHERE kind='video_trickplay' AND state::text=$1)",
+            let mut tx = riverqueue::database::begin_postgres(db).await.unwrap();
+            let row: Option<(i64, String, i32)> = sqlx::query_as(
+                "SELECT id,state::text,attempt::integer FROM river_job
+                 WHERE kind='video_trickplay' AND (state::text=$1 OR state='retryable')
+                 FOR UPDATE",
             )
             .bind(end)
-            .fetch_one(db)
+            .fetch_optional(&mut *tx)
             .await
             .unwrap();
-            if ended {
-                break;
+            if let Some((id, state, attempts)) = row {
+                if state == end {
+                    if end == "discarded" {
+                        assert_eq!(attempts, 3);
+                    }
+                    break;
+                }
+                jobs.jobs().retry(id).tx(&mut tx).await.unwrap();
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tx.commit().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     });
     finished.await.expect("the preview job did not end");

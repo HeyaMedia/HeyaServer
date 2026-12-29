@@ -12,8 +12,6 @@ use uuid::Uuid;
 use super::play_tracks::ffmpeg;
 use super::support::{Api, Postgres, Service, eventually, eventually_within};
 
-// A queue that a test resumes in the database is seen at the next look of the
-// worker, up to a minute later.
 const WAIT: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(100);
 const SIDECARS: [&str; 7] = [
@@ -77,8 +75,20 @@ pub(super) async fn processed(db: &PgPool, library: Uuid) {
 }
 
 pub(super) async fn processing(db: &PgPool, paused: bool) {
-    sqlx::query("INSERT INTO river_queue(name,paused_at) VALUES('library_processing',CASE WHEN $1 THEN now() END)
-        ON CONFLICT(name) DO UPDATE SET paused_at=EXCLUDED.paused_at").bind(paused).execute(db).await.unwrap();
+    if paused {
+        // The worker has not necessarily registered the queue yet.
+        sqlx::query(
+            "INSERT INTO river_queue(name,paused_at) VALUES('library_processing',now())
+            ON CONFLICT(name) DO UPDATE SET paused_at=EXCLUDED.paused_at",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+    } else {
+        // Resume as an administrator does. A bare UPDATE misses River's notification.
+        let jobs = riverqueue::Client::builder(db.clone()).build().unwrap();
+        jobs.queues().resume("library_processing").await.unwrap();
+    }
 }
 
 async fn process_count(db: &PgPool) -> i64 {
