@@ -148,13 +148,16 @@ pub async fn preview_names() -> Result<HashSet<String>> {
     .await?
 }
 
+// Ask for the first key in the preview index. An unordered EXISTS can
+// scan every row in the other queues before it finds a preview.
+const PREVIEWS_PENDING: &str =
+    "SELECT (SELECT file_id FROM work WHERE queue='previews' ORDER BY file_id LIMIT 1) IS NOT NULL";
+
 /// The seek indexes and previews that were made for no file that a library has.
 /// None while the name of a file is still to be worked out.
 pub async fn unused(pool: &PgPool) -> Result<Vec<PathBuf>> {
     let files = spawn_blocking(|| entries(&crate::storage::dir("video"))).await??;
-    let waits: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM work WHERE queue='previews')")
-        .fetch_one(pool)
-        .await?;
+    let waits: bool = sqlx::query_scalar(PREVIEWS_PENDING).fetch_one(pool).await?;
     if waits {
         return Ok(Vec::new());
     }
@@ -844,6 +847,50 @@ fn make_room(dir: &Path, path: &Path, max: u64, bytes: u64, room: bool) -> Resul
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn preview_check_skips_other_queues() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("preview_check").await;
+        crate::db::migrate(&pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO work(queue,album_id)
+               SELECT 'labels',uuidv7() FROM generate_series(1,20000);",
+        )
+        .execute(&pool)
+        .await?;
+        assert!(
+            !sqlx::query_scalar::<_, bool>(PREVIEWS_PENDING)
+                .fetch_one(&pool)
+                .await?
+        );
+        sqlx::raw_sql(
+            "INSERT INTO libraries(id,name,kind) VALUES(md5('l')::uuid,'video','movies');
+             INSERT INTO library_paths(id,library_id,path) VALUES(md5('p')::uuid,md5('l')::uuid,'/example');
+             INSERT INTO library_files(id,library_id,library_path_id,path,class,size_bytes,modified_at,content_stamp,probed_at)
+               SELECT uuidv7(),md5('l')::uuid,md5('p')::uuid,n::text,'primary',1,now(),'stamp',now()
+               FROM generate_series(1,1000) n;
+             ANALYZE work;",
+        )
+        .execute(&pool)
+        .await?;
+        assert!(
+            sqlx::query_scalar::<_, bool>(PREVIEWS_PENDING)
+                .fetch_one(&pool)
+                .await?
+        );
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {PREVIEWS_PENDING}"
+        )))
+        .fetch_one(&pool)
+        .await?;
+        let root = &plan[0]["Plan"];
+        let blocks = root["Shared Hit Blocks"].as_u64().unwrap()
+            + root["Shared Read Blocks"].as_u64().unwrap();
+        assert!(blocks < 50, "preview check visited {blocks} blocks: {plan}");
+        Ok(())
+    }
 
     #[test]
     fn work_ahead_never_pushes_out_what_is_there() {
