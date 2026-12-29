@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.44 (2026-12-29)
+
 ### Changed
 
 - The images carry jellyfin-ffmpeg 8.1.4-1. Burning in picture subtitles no longer stalls in some cases, and jumping by key frames works on more HEVC files.
