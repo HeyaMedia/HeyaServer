@@ -224,8 +224,8 @@ pub async fn remove(
         // no file in the trash is ever unknown.
         let ids: Vec<Uuid> = files.iter().map(|file| file.id).collect();
         sqlx::query(
-            "INSERT INTO trashed_files(removal_id,library_path_id,file_id,path,size_bytes,modified_us,removed_by)
-             SELECT $1,f.library_path_id,f.id,f.path,f.size_bytes,
+            "INSERT INTO file_operations(operation,removed_at,removal_id,library_path_id,file_id,path,size_bytes,modified_us,removed_by)
+             SELECT 'trash',now(),$1,f.library_path_id,f.id,f.path,f.size_bytes,
                  (extract(epoch FROM f.modified_at)*1000000)::bigint,$3
              FROM library_files f WHERE f.id=ANY($2)",
         )
@@ -256,7 +256,7 @@ pub async fn remove(
         })
         .await?;
         let stayed: Vec<Uuid> = failed.iter().map(|(file, _)| file.id).collect();
-        sqlx::query("DELETE FROM trashed_files WHERE removal_id=$1 AND file_id=ANY($2)")
+        sqlx::query("DELETE FROM file_operations WHERE operation='trash' AND removal_id=$1 AND file_id=ANY($2)")
             .bind(removal)
             .bind(stayed)
             .execute(&mut *tx)
@@ -294,7 +294,7 @@ async fn arrived(
         return Ok(());
     }
     mark_missing(tx, library, path_id, files).await?;
-    sqlx::query("UPDATE trashed_files SET moved_at=now() WHERE removal_id=$1 AND file_id=ANY($2)")
+    sqlx::query("UPDATE file_operations SET moved_at=now() WHERE operation='trash' AND removal_id=$1 AND file_id=ANY($2)")
         .bind(removal)
         .bind(files)
         .execute(&mut **tx)
@@ -325,7 +325,7 @@ impl Lying {
 
 const LYING: &str = "SELECT t.id,t.removal_id,p.library_id,t.library_path_id,t.file_id,t.path,
         t.size_bytes,t.modified_us
-    FROM trashed_files t JOIN library_paths p ON p.id=t.library_path_id
+    FROM file_operations t JOIN library_paths p ON t.operation='trash' AND p.id=t.library_path_id
     JOIN libraries l ON l.id=p.library_id AND l.removed_at IS NULL";
 
 /// Move the files of a removal back to where they were. `None` when there is
@@ -411,7 +411,7 @@ pub async fn restore(pool: &PgPool, by: Uuid, removal: Uuid) -> Result<Option<Ou
             continue;
         }
         let ids: Vec<Uuid> = back.iter().map(|row| row.id).collect();
-        sqlx::query("DELETE FROM trashed_files WHERE id=ANY($1)")
+        sqlx::query("DELETE FROM file_operations WHERE operation='trash' AND id=ANY($1)")
             .bind(ids)
             .execute(&mut *tx)
             .await?;
@@ -439,7 +439,7 @@ pub async fn lying(
 ) -> Result<Vec<Lying>> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{LYING} WHERE t.moved_at IS NOT NULL AND (t.removal_id=ANY($1) OR t.removal_id IN (
-             SELECT removal_id FROM trashed_files GROUP BY removal_id
+             SELECT removal_id FROM file_operations WHERE operation='trash' GROUP BY removal_id
              HAVING max(removed_at)<now()-make_interval(days=>$2)))
          ORDER BY t.removal_id,t.library_path_id,t.path"
     )))
@@ -524,7 +524,7 @@ pub async fn delete(pool: &PgPool, by: Uuid, rows: Vec<Lying>) -> Result<Deleted
         })
         .await?;
         let ids: Vec<Uuid> = gone.iter().map(|(id, _)| *id).collect();
-        sqlx::query("DELETE FROM trashed_files WHERE id=ANY($1)")
+        sqlx::query("DELETE FROM file_operations WHERE operation='trash' AND id=ANY($1)")
             .bind(ids)
             .execute(&mut *tx)
             .await?;
@@ -597,13 +597,15 @@ pub async fn settle(pool: &PgPool) -> Result<()> {
                 .await?;
             }
             None if there => {
-                sqlx::query("UPDATE trashed_files SET moved_at=now() WHERE id=$1")
-                    .bind(row.id)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "UPDATE file_operations SET moved_at=now() WHERE operation='trash' AND id=$1",
+                )
+                .bind(row.id)
+                .execute(&mut *tx)
+                .await?;
             }
             _ => {
-                sqlx::query("DELETE FROM trashed_files WHERE id=$1")
+                sqlx::query("DELETE FROM file_operations WHERE operation='trash' AND id=$1")
                     .bind(row.id)
                     .execute(&mut *tx)
                     .await?;
@@ -640,7 +642,7 @@ pub async fn list(pool: &PgPool, limit: i64, offset: i64) -> sqlx::Result<(Vec<R
              array_agg(DISTINCT rtrim(coalesce(p.local_path,p.path),'/')||'/'||$1||'/'||t.removal_id) AS folders,
              (array_agg(t.path ORDER BY t.path))[1:5] AS examples,
              min(t.removed_at)<now()-make_interval(days=>$2) AS old
-         FROM trashed_files t JOIN library_paths p ON p.id=t.library_path_id
+         FROM file_operations t JOIN library_paths p ON t.operation='trash' AND p.id=t.library_path_id
          JOIN libraries l ON l.id=p.library_id AND l.removed_at IS NULL
          WHERE t.moved_at IS NOT NULL GROUP BY t.removal_id
          ORDER BY removed_at DESC,t.removal_id LIMIT $3 OFFSET $4",
@@ -652,7 +654,7 @@ pub async fn list(pool: &PgPool, limit: i64, offset: i64) -> sqlx::Result<(Vec<R
     .fetch_all(pool)
     .await?;
     let total = sqlx::query_scalar(
-        "SELECT count(DISTINCT removal_id) FROM trashed_files WHERE moved_at IS NOT NULL",
+        "SELECT count(DISTINCT removal_id) FROM file_operations WHERE operation='trash' AND moved_at IS NOT NULL",
     )
     .fetch_one(pool)
     .await?;

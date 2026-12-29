@@ -9,8 +9,8 @@ pub async fn written(
     hash: &[u8; 32],
 ) -> sqlx::Result<Option<Option<Vec<u8>>>> {
     sqlx::query_scalar(
-        "SELECT original_sha256 FROM saved_files
-         WHERE library_path_id=$1 AND path=$2 AND $3 IN (sha256,before_sha256)",
+        "SELECT original_sha256 FROM file_operations
+         WHERE operation='save' AND library_path_id=$1 AND path=$2 AND $3 IN (sha256,before_sha256)",
     )
     .bind(path_id)
     .bind(path)

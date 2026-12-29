@@ -38,7 +38,7 @@ pub async fn check_endings(pool: &PgPool) -> Result<()> {
 async fn check_round(pool: &PgPool, skipped: &mut HashSet<Uuid>) -> sqlx::Result<()> {
     let round = rounds::begin(pool, "short_songs", 1).await?;
     let retries: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT entity_id FROM background_checks WHERE job=$1 AND due_at<=now()",
+        "SELECT entity_id FROM steps WHERE family='check' AND step=$1 AND due_at<=now()",
     )
     .bind(UNREACHED)
     .fetch_all(pool)
@@ -75,7 +75,7 @@ async fn check_round(pool: &PgPool, skipped: &mut HashSet<Uuid>) -> sqlx::Result
     }
     // Those that were reached this time are done with.
     sqlx::query(
-        "DELETE FROM background_checks WHERE job=$1 AND due_at<=now() AND entity_id=ANY($2)",
+        "DELETE FROM steps WHERE family='check' AND step=$1 AND due_at<=now() AND entity_id=ANY($2)",
     )
     .bind(UNREACHED)
     .bind(&retries)

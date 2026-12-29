@@ -108,8 +108,8 @@ pub async fn load(conn: &mut PgConnection, file_ids: &[Uuid]) -> Result<HashMap<
             }
         }
         let segments = sqlx::query_as::<_, (Uuid, i32, Option<String>, i64, i64)>(
-            "SELECT file_id,ordinal,title,start_ms,end_ms FROM file_segments
-             WHERE file_id=ANY($1) AND kind IN ('chapter','audiobook_chapter') ORDER BY file_id,ordinal",
+            "SELECT file_id,ordinal,title,start_ms,end_ms FROM segments
+             WHERE owner='file' AND file_id=ANY($1) AND kind IN ('chapter','audiobook_chapter') ORDER BY file_id,ordinal",
         )
         .bind(ids)
         .fetch_all(&mut *conn)
@@ -392,7 +392,7 @@ async fn save_chapters(conn: &mut PgConnection, id: Uuid, kind: Kind, probe: &Va
         .collect();
     let ordinals: Vec<_> = chapters.iter().map(|v| v.0).collect();
     sqlx::query(
-        "DELETE FROM file_segments WHERE file_id=$1 AND kind IN ('chapter','audiobook_chapter')
+        "DELETE FROM segments WHERE owner='file' AND file_id=$1 AND kind IN ('chapter','audiobook_chapter')
                  AND (kind<>$2 OR NOT ordinal=ANY($3))",
     )
     .bind(id)
@@ -402,10 +402,13 @@ async fn save_chapters(conn: &mut PgConnection, id: Uuid, kind: Kind, probe: &Va
     .await?;
     for batch in chapters.chunks(512) {
         let mut query = QueryBuilder::<Postgres>::new(
-            "INSERT INTO file_segments (file_id,kind,ordinal,title,start_ms,end_ms) ",
+            "INSERT INTO segments (owner,id,source,file_id,kind,ordinal,title,start_ms,end_ms) ",
         );
         query.push_values(batch, |mut row, (ordinal, title, start, end)| {
-            row.push_bind(id)
+            row.push("'file'")
+                .push("uuidv7()")
+                .push("'local'")
+                .push_bind(id)
                 .push_bind(kind)
                 .push_bind(ordinal)
                 .push_bind(title)
@@ -414,7 +417,7 @@ async fn save_chapters(conn: &mut PgConnection, id: Uuid, kind: Kind, probe: &Va
         });
         query.push(
             " ON CONFLICT (file_id,kind,ordinal) DO UPDATE SET
-            title=excluded.title,start_ms=excluded.start_ms,end_ms=excluded.end_ms",
+            title=excluded.title,start_ms=excluded.start_ms,end_ms=excluded.end_ms WHERE segments.owner='file'",
         );
         query.build().execute(&mut *conn).await?;
     }

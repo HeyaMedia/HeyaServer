@@ -1308,7 +1308,7 @@ async fn write_changes(
             .bind(&reset)
             .execute(&mut *conn)
             .await?;
-        sqlx::query("DELETE FROM file_segments WHERE file_id=ANY($1)")
+        sqlx::query("DELETE FROM segments WHERE owner='file' AND file_id=ANY($1)")
             .bind(&reset)
             .execute(&mut *conn)
             .await?;

@@ -92,8 +92,8 @@ pub async fn known(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<(Uuid,
                 CASE WHEN s.kind<>'chapter' THEN s.kind
                      WHEN lower(btrim(s.title))=ANY($2) THEN 'intro' ELSE 'credits' END,
                 bool_and(s.source<>'local')
-         FROM file_segments s JOIN library_files f ON f.id=s.file_id
-         WHERE s.file_id=ANY($1) AND s.end_ms>s.start_ms AND s.end_ms<=f.duration_ms
+         FROM segments s JOIN library_files f ON f.id=s.file_id
+         WHERE s.owner='file' AND s.file_id=ANY($1) AND s.end_ms>s.start_ms AND s.end_ms<=f.duration_ms
            AND (s.kind='chapter' AND lower(btrim(s.title))=ANY($2||$3)
                     AND NOT (s.start_ms=0 AND s.end_ms=f.duration_ms)
                 OR s.kind IN ('intro','credits') AND s.source<>'local'
@@ -185,7 +185,7 @@ async fn due(pool: &PgPool, file: Uuid) -> sqlx::Result<Option<Target>> {
                     AND episode.id IS NOT NULL)
            AND (f.markers_checked_at IS NULL OR f.markers_checked_at < now() - CASE
                 WHEN f.markers_check_failed THEN interval '1 hour'
-                WHEN EXISTS (SELECT FROM file_segments s WHERE s.file_id=f.id
+                WHEN EXISTS (SELECT FROM segments s WHERE s.owner='file' AND s.file_id=f.id
                     AND s.source<>'local' AND s.detection_signature=f.content_stamp)
                     THEN interval '30 days'
                 ELSE interval '7 days' END)
@@ -261,7 +261,7 @@ async fn save(
     let mut lost = false;
     if let Some(found) = found {
         let before: Vec<String> = sqlx::query_scalar(
-            "DELETE FROM file_segments WHERE file_id=$1 AND source<>'local' RETURNING kind",
+            "DELETE FROM segments WHERE owner='file' AND file_id=$1 AND source<>'local' RETURNING kind",
         )
         .bind(file)
         .fetch_all(&mut *tx)
@@ -272,9 +272,8 @@ async fn save(
         });
         for segment in found {
             sqlx::query(
-                "INSERT INTO file_segments
-                     (file_id,kind,ordinal,start_ms,end_ms,detection_signature,source)
-                 VALUES ($1,$2,1,$3,$4,$5,$6)",
+                "INSERT INTO segments(owner,id,file_id,kind,ordinal,start_ms,end_ms,detection_signature,source)
+                 VALUES ('file',uuidv7(),$1,$2,1,$3,$4,$5,$6)",
             )
             .bind(file)
             .bind(segment.kind)
@@ -304,8 +303,8 @@ async fn save(
 pub(super) async fn read(pool: &PgPool, file: Uuid) -> sqlx::Result<Vec<Marker>> {
     sqlx::query_as(
         "SELECT s.kind, s.start_ms, s.end_ms, 'online' AS origin
-         FROM file_segments s JOIN library_files f ON f.id=s.file_id
-         WHERE s.file_id=$1 AND s.source<>'local' AND s.detection_signature=f.content_stamp
+         FROM segments s JOIN library_files f ON f.id=s.file_id
+         WHERE s.owner='file' AND s.file_id=$1 AND s.source<>'local' AND s.detection_signature=f.content_stamp
            AND (f.duration_ms IS NULL OR s.end_ms<=f.duration_ms)
          ORDER BY s.start_ms, s.kind",
     )

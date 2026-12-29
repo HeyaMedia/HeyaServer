@@ -451,7 +451,7 @@ const PREVIEWS: &str = "
         JOIN preview_names p ON p.file_id=f.id AND p.stamp=f.content_stamp
         LEFT JOIN sheets s ON s.id=f.id
         LEFT JOIN trickplay_sets t ON t.file_id=f.id AND t.video_stamp=f.content_stamp
-        LEFT JOIN video_made m ON m.file_id=f.id AND m.kind='trickplay'
+        LEFT JOIN steps m ON m.family='video' AND m.file_id=f.id AND m.step='trickplay'
           AND m.stamp=$3||':'||f.content_stamp
         WHERE f.library_id=ANY($1) AND f.status='ok' AND f.class='primary'
           AND f.probed_at IS NOT NULL AND NOT f.rescan_needed AND NOT f.inspection_pending
@@ -460,7 +460,7 @@ const PREVIEWS: &str = "
                       AND l.kind IN ('movies','tv','anime'))
           AND EXISTS (SELECT FROM libraries_config c WHERE c.library_id=f.library_id
                       AND c.library_path_id=f.library_path_id AND c.key='share_type')
-          AND NOT EXISTS (SELECT FROM preview_names_due d WHERE d.file_id=f.id)
+          AND NOT EXISTS (SELECT FROM work d WHERE d.queue='previews' AND d.file_id=f.id)
     )";
 
 /// Work out up to two batches of the picture names that are due, unless
@@ -506,12 +506,12 @@ pub async fn previews(pool: &PgPool, libraries: &[Uuid]) -> Result<HashMap<Uuid,
     tx.commit().await?;
     let uncounted: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT l.id,count(*)
-         FROM preview_names_due d
+         FROM work d
          JOIN library_files f ON f.id=d.file_id
          JOIN libraries l ON l.id=f.library_id
          JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id=f.library_path_id
            AND c.key='share_type'
-         WHERE l.id=ANY($1) AND l.removed_at IS NULL AND l.kind IN ('movies','tv','anime')
+         WHERE d.queue='previews' AND l.id=ANY($1) AND l.removed_at IS NULL AND l.kind IN ('movies','tv','anime')
            AND f.status='ok' AND f.class='primary' AND f.probed_at IS NOT NULL
            AND NOT f.rescan_needed AND NOT f.inspection_pending
            AND NOT f.verification_needed AND f.duration_ms>0 GROUP BY l.id",
@@ -712,10 +712,10 @@ impl Cursor {
         if let Some(kind) = video_kind.filter(|_| !page.is_empty()) {
             let ids: Vec<_> = page.iter().map(|t| t.item_id).collect();
             let stamps: Vec<_> = page.iter().map(|t| &t.stamp).collect();
-            // River forgets a finished job after a day; `video_made` does not.
+            // River forgets a finished job after a day; the video step does not.
             let seen = sqlx::query_scalar::<_, Uuid>(
                 "SELECT p.id FROM unnest($1::uuid[], $2::text[]) p(id,stamp)
-                 WHERE EXISTS (SELECT FROM video_made m WHERE m.file_id=p.id AND m.kind=$4
+                 WHERE EXISTS (SELECT FROM steps m WHERE m.family='video' AND m.file_id=p.id AND m.step=$4
                     AND m.stamp=$5||':'||p.stamp)
                     OR EXISTS (SELECT FROM river_job j WHERE j.kind=$3
                     AND j.args @> jsonb_build_object('item_id',p.id,'stamp',p.stamp))",

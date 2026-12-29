@@ -124,8 +124,8 @@ pub(super) async fn replace(
 
     let ids: Vec<_> = rows.iter().map(|file| file.id).collect();
     sqlx::query(
-        "DELETE FROM file_segments
-         WHERE file_id = ANY($1) AND kind IN ('intro', 'credits') AND source = 'local'",
+        "DELETE FROM segments
+         WHERE owner='file' AND file_id = ANY($1) AND kind IN ('intro', 'credits') AND source = 'local'",
     )
     .bind(&ids)
     .execute(&mut *tx)
@@ -144,8 +144,8 @@ pub(super) async fn replace(
         signatures.push(evidence_digest(season, file, peer));
     }
     sqlx::query(
-        "INSERT INTO file_segments (file_id, kind, start_ms, end_ms, detection_signature)
-         SELECT * FROM unnest($1::uuid[], $2::text[], $3::bigint[], $4::bigint[], $5::text[])",
+        "INSERT INTO segments(owner,id,ordinal,source,file_id, kind, start_ms, end_ms, detection_signature)
+         SELECT 'file',uuidv7(),0,'local',* FROM unnest($1::uuid[], $2::text[], $3::bigint[], $4::bigint[], $5::text[])",
     )
     .bind(&files)
     .bind(&kinds)

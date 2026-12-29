@@ -40,8 +40,8 @@ pub const EVIDENCE_VERSION: &[u8] = b"heya-chromaprint-v1";
 pub(super) async fn guessed(pool: &PgPool, file: Uuid) -> sqlx::Result<Vec<Marker>> {
     sqlx::query_as(
         "SELECT s.kind, s.start_ms, s.end_ms, 'blackframe' AS origin
-         FROM file_segments s JOIN library_files f ON f.id=s.file_id
-         WHERE s.file_id=$1 AND s.source='local'
+         FROM segments s JOIN library_files f ON f.id=s.file_id
+         WHERE s.owner='file' AND s.file_id=$1 AND s.source='local'
            AND s.detection_signature='blackframe:'||f.content_stamp
            AND s.end_ms<=f.duration_ms",
     )
@@ -53,8 +53,8 @@ pub(super) async fn guessed(pool: &PgPool, file: Uuid) -> sqlx::Result<Vec<Marke
 pub(super) async fn read(pool: &PgPool, file: Uuid) -> sqlx::Result<Vec<Marker>> {
     // Many files have none, and the question below is long to plan.
     let any: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM file_segments
-             WHERE file_id = $1 AND source = 'local' AND kind IN ('intro', 'credits'))",
+        "SELECT EXISTS (SELECT FROM segments
+             WHERE owner='file' AND file_id = $1 AND source = 'local' AND kind IN ('intro', 'credits'))",
     )
     .bind(file)
     .fetch_one(pool)
@@ -76,8 +76,8 @@ pub(super) async fn read(pool: &PgPool, file: Uuid) -> sqlx::Result<Vec<Marker>>
         "episode.parent_id IN (SELECT season_id FROM current_file) AND file.id <> $1
          )
          SELECT segment.kind, segment.start_ms, segment.end_ms, 'chromaprint' AS origin
-         FROM file_segments segment JOIN current_file own ON own.id = segment.file_id
-         WHERE segment.file_id = $1 AND segment.kind IN ('intro', 'credits')
+         FROM segments segment JOIN current_file own ON own.id = segment.file_id
+         WHERE segment.owner='file' AND segment.file_id = $1 AND segment.kind IN ('intro', 'credits')
            AND segment.source = 'local'
            AND segment.end_ms <= own.duration_ms
            AND EXISTS (

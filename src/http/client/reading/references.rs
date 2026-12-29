@@ -15,16 +15,16 @@ pub async fn resolve_chapters(
     let mut query = QueryBuilder::new(
         "WITH requested(id) AS (SELECT unnest($2::uuid[])), chapter_files AS (
             SELECT segment.id, segment.file_id FROM requested r
-            JOIN file_segments segment ON segment.chapter_ref=r.id
+            JOIN segments segment ON segment.owner='file' AND segment.chapter_ref=r.id
             JOIN library_files file ON file.id=segment.file_id
             WHERE segment.start_ms<coalesce(nullif(file.duration_ms,0),segment.end_ms)
               AND (segment.kind='audiobook_chapter' OR NOT EXISTS (
-                SELECT FROM file_segments newer WHERE newer.file_id=segment.file_id AND newer.kind='audiobook_chapter'
+                SELECT FROM segments newer WHERE newer.owner='file' AND newer.file_id=segment.file_id AND newer.kind='audiobook_chapter'
                   AND newer.start_ms<coalesce(nullif(file.duration_ms,0),newer.end_ms)
               ))
             UNION ALL
             SELECT file.id, file.id FROM requested r JOIN library_files file ON file.id=r.id
-            WHERE NOT EXISTS (SELECT FROM file_segments segment WHERE segment.file_id=file.id
+            WHERE NOT EXISTS (SELECT FROM segments segment WHERE segment.owner='file' AND segment.file_id=file.id
                 AND segment.kind IN ('audiobook_chapter','chapter')
                 AND segment.start_ms<coalesce(nullif(file.duration_ms,0),segment.end_ms))
          )

@@ -64,8 +64,8 @@ async fn app_skip_times_are_those_of_the_version_that_plays() {
     service.cli(&["library", "scan", "films"]).await;
     for (file, start) in [(lower, 1_000_i64), (higher, 3_000)] {
         sqlx::query(
-            "INSERT INTO file_segments(file_id,kind,title,start_ms,end_ms,detection_signature)
-             VALUES($1,'intro','Intro',$2,$2+1000,'test')",
+            "INSERT INTO segments(owner,id,ordinal,source,file_id,kind,title,start_ms,end_ms,detection_signature)
+             VALUES('file',uuidv7(),0,'local',$1,'intro','Intro',$2,$2+1000,'test')",
         )
         .bind(file)
         .bind(start)

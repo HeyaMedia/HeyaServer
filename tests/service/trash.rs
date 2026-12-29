@@ -241,7 +241,7 @@ async fn unwanted_files_go_to_the_trash_and_come_back() {
     let older = json!({"older_than_days":30});
     let none = api.request(Method::POST, &list, Some(&older), 200).await;
     assert_eq!(none["count"], 0, "it is not old yet");
-    sqlx::query("UPDATE trashed_files SET removed_at=removed_at-interval '31 days'")
+    sqlx::query("UPDATE file_operations SET removed_at=removed_at-interval '31 days' WHERE operation='trash'")
         .execute(&db)
         .await
         .unwrap();

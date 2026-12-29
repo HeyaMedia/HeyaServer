@@ -436,9 +436,9 @@ async fn perform(pool: &PgPool, side: &Side, step: &Step) -> Result<()> {
         .map(|before| Mark::of(before).sha256.to_vec());
     let row = |finished: bool| {
         sqlx::query(
-            "INSERT INTO saved_files(library_path_id,path,kind,entity_id,original_sha256,size_bytes,sha256,before_sha256,source,file_id,finished_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,(SELECT id FROM library_files WHERE id=$11),CASE WHEN $10 THEN now() END)
-             ON CONFLICT (library_path_id,path) DO UPDATE SET kind=excluded.kind,source=excluded.source,entity_id=excluded.entity_id,
+            "INSERT INTO file_operations(operation,library_path_id,path,kind,entity_id,original_sha256,size_bytes,sha256,before_sha256,source,file_id,finished_at)
+             VALUES ('save',$1,$2,$3,$4,$5,$6,$7,$8,$9,(SELECT id FROM library_files WHERE id=$11),CASE WHEN $10 THEN now() END)
+             ON CONFLICT (library_path_id,path) WHERE operation='save' DO UPDATE SET kind=excluded.kind,source=excluded.source,entity_id=excluded.entity_id,
                  original_sha256=excluded.original_sha256,size_bytes=excluded.size_bytes,sha256=excluded.sha256,
                  before_sha256=excluded.before_sha256,file_id=excluded.file_id,finished_at=excluded.finished_at",
         )
@@ -555,7 +555,7 @@ async fn pictures(pool: &PgPool, side: &Side, path_id: Uuid, target: &Target) ->
         };
         // A picture of ours can have another ending than the new one.
         let ours: Option<String> = sqlx::query_scalar(
-            "SELECT path FROM saved_files WHERE library_path_id=$1 AND entity_id=$2
+            "SELECT path FROM file_operations WHERE operation='save' AND library_path_id=$1 AND entity_id=$2
              AND kind='picture' AND starts_with(path,$3) AND path<>$4",
         )
         .bind(path_id)
@@ -599,8 +599,8 @@ async fn sheets(pool: &PgPool, file: &Held) -> Result<Vec<(String, PathBuf)>> {
                  SELECT f.path FROM library_files f
                  WHERE f.library_path_id=$1 AND f.status<>'missing'
                    AND f.path>=folder||'/' AND f.path<folder||'0' OFFSET 0) f
-             WHERE NOT EXISTS (SELECT FROM saved_files s
-                 WHERE s.library_path_id=$1 AND s.path=f.path AND s.kind='trickplay'))",
+             WHERE NOT EXISTS (SELECT FROM file_operations s
+                 WHERE s.operation='save' AND s.library_path_id=$1 AND s.path=f.path AND s.kind='trickplay'))",
     )
     .bind(file.library_path_id)
     .bind(vec![folder.clone(), format!("{}.trickplay", file.path)])

@@ -16,7 +16,7 @@ pub const HIDDEN: &str = "short_hidden";
 pub const ENDING: &str = "ending";
 /// When the end of a reachable file could not be read, and of which version.
 pub const FAILED: &str = "ending_failed";
-/// Songs whose file was out of reach, in `background_checks`.
+/// Songs whose file was out of reach, in the background checks.
 pub const UNREACHED: &str = "short_ending";
 
 // A file is listed when it is at least this much shorter than its record.

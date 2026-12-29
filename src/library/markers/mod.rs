@@ -165,8 +165,8 @@ pub async fn coverage(pool: &PgPool) -> sqlx::Result<Vec<Coverage>> {
         "WITH marked AS (
              SELECT file_id, bool_or(kind='chapter') AS chapters,
                     bool_or(kind<>'chapter' AND source='local') AS detected
-             FROM file_segments
-             WHERE kind IN ('intro','credits')
+             FROM segments
+             WHERE owner='file' AND kind IN ('intro','credits')
                 OR kind='chapter' AND lower(btrim(title))=ANY($1||$2)
              GROUP BY file_id
          )

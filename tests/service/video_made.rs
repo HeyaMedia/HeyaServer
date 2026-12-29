@@ -19,7 +19,7 @@ fn broken_tools(folder: &Path, says: &str) {
 }
 
 async fn noted(db: &PgPool) -> Vec<String> {
-    sqlx::query_scalar("SELECT outcome FROM video_made WHERE kind='trickplay'")
+    sqlx::query_scalar("SELECT outcome FROM steps WHERE family='video' AND step='trickplay'")
         .fetch_all(db)
         .await
         .unwrap()
@@ -173,10 +173,12 @@ async fn a_video_is_prepared_once_and_only_its_own_fault_is_kept() {
     // The queue has forgotten the job and the cache the pictures, and the walk
     // still leaves the file alone. The other index has no mark, so it shows
     // that the walk has run.
-    sqlx::raw_sql("DELETE FROM river_job; DELETE FROM video_made WHERE kind='keyframes'")
-        .execute(&db)
-        .await
-        .unwrap();
+    sqlx::raw_sql(
+        "DELETE FROM river_job; DELETE FROM steps WHERE family='video' AND step='keyframes'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
     // Without this choice nothing is prepared ahead, in a local folder either.
     workers.setting("HEYA_VIDEO_PREPARE", "all");
     let worker = workers.start("worker").await;

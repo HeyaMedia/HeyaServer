@@ -248,7 +248,7 @@ async fn a_library_that_asks_for_it_is_saved_beside_and_files_follow_their_video
     ready().await;
     let first = folder.join("Quiet Hill (2021).nfo");
     let looked = async || -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM saved_titles")
+        sqlx::query_scalar("SELECT count(*) FROM steps WHERE family='sidecar'")
             .fetch_one(&db)
             .await
             .unwrap()
@@ -283,13 +283,13 @@ async fn a_library_that_asks_for_it_is_saved_beside_and_files_follow_their_video
         fs::write(&first, text).unwrap();
         scan().await;
         ready().await;
-        sqlx::query("UPDATE saved_titles SET looked_at=now()-interval '2 days'")
+        sqlx::query("UPDATE steps SET done_at=now()-interval '2 days' WHERE family='sidecar'")
             .execute(&db)
             .await
             .unwrap();
         if text == theirs {
             // Only the second time is there an addition that can be lost.
-            sqlx::query("DELETE FROM saved_titles")
+            sqlx::query("DELETE FROM steps WHERE family='sidecar'")
                 .execute(&db)
                 .await
                 .unwrap();
@@ -314,12 +314,12 @@ async fn a_library_that_asks_for_it_is_saved_beside_and_files_follow_their_video
         );
     }
     fs::remove_file(&first).unwrap();
-    sqlx::query("DELETE FROM saved_files")
+    sqlx::query("DELETE FROM file_operations WHERE operation='save'")
         .execute(&db)
         .await
         .unwrap();
     scan().await;
-    sqlx::query("DELETE FROM saved_titles")
+    sqlx::query("DELETE FROM steps WHERE family='sidecar'")
         .execute(&db)
         .await
         .unwrap();
@@ -341,7 +341,7 @@ async fn a_library_that_asks_for_it_is_saved_beside_and_files_follow_their_video
     .unwrap();
     assert_eq!(videos, ["Quiet Hill (2021)/Quiet Hill (2021) [1080p].mkv"]);
     ready().await;
-    sqlx::query("DELETE FROM saved_titles")
+    sqlx::query("DELETE FROM steps WHERE family='sidecar'")
         .execute(&db)
         .await
         .unwrap();
@@ -483,7 +483,7 @@ async fn pictures_and_sheets_go_along_with_a_moved_video() {
     let worker = service.start("worker").await;
     eventually("the sheets are drawn", async || {
         let made: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM video_made WHERE kind='trickplay' AND outcome='made')",
+            "SELECT EXISTS(SELECT FROM steps WHERE family='video' AND step='trickplay' AND outcome='made')",
         )
         .fetch_one(&db)
         .await
@@ -492,7 +492,7 @@ async fn pictures_and_sheets_go_along_with_a_moved_video() {
     })
     .await;
     worker.stop().await;
-    // Not by the row in `saved_titles`: new sheets take it away again.
+    // Not by the sidecar step: new sheets take it away again.
     let saved = async || -> bool {
         sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM river_job WHERE kind='save_beside' AND state='completed')",
@@ -502,7 +502,7 @@ async fn pictures_and_sheets_go_along_with_a_moved_video() {
         .unwrap()
     };
     let save = async || {
-        sqlx::raw_sql("DELETE FROM saved_titles; DELETE FROM river_job")
+        sqlx::raw_sql("DELETE FROM steps WHERE family='sidecar'; DELETE FROM river_job")
             .execute(&db)
             .await
             .unwrap();

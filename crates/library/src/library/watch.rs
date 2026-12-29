@@ -216,7 +216,7 @@ async fn foreign_of(
 ) -> sqlx::Result<Vec<String>> {
     let names: Vec<&str> = places.iter().map(|(inside, _)| &inside[..]).collect();
     let saved: HashMap<String, i64> = sqlx::query_as(
-        "SELECT path,size_bytes FROM saved_files WHERE library_path_id=$1 AND path=ANY($2)",
+        "SELECT path,size_bytes FROM file_operations WHERE operation='save' AND library_path_id=$1 AND path=ANY($2)",
     )
     .bind(path_id)
     .bind(&names)
@@ -227,7 +227,7 @@ async fn foreign_of(
     // The folders that Heya makes hold the pictures of the seek bar.
     let ours: HashSet<String> = sqlx::query_scalar(
         "SELECT name FROM unnest($2::text[]) name WHERE name LIKE '%.trickplay%'
-           AND EXISTS (SELECT FROM saved_files WHERE library_path_id=$1
+           AND EXISTS (SELECT FROM file_operations WHERE operation='save' AND library_path_id=$1
                AND path>name||'/' AND path<name||'0')",
     )
     .bind(path_id)
@@ -456,8 +456,8 @@ mod tests {
              VALUES('00000000-0000-0000-0000-000000000001','Films','movies');
              INSERT INTO library_paths(id,library_id,path)
              VALUES('00000000-0000-0000-0000-000000000007','00000000-0000-0000-0000-000000000001','');
-             INSERT INTO saved_files(library_path_id,path,kind,size_bytes,sha256,source,finished_at)
-             SELECT '00000000-0000-0000-0000-000000000007',path,kind,4,sha256('text'),'test',now()
+             INSERT INTO file_operations(operation,library_path_id,path,kind,size_bytes,sha256,source,finished_at)
+             SELECT 'save','00000000-0000-0000-0000-000000000007',path,kind,4,sha256('text'),'test',now()
              FROM (VALUES ('Alpha/movie.nfo','nfo'),
                  ('Alpha/film.trickplay/320 - 10x10/0.jpg','trickplay')) v(path,kind);",
         )

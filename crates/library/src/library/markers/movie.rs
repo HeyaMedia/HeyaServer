@@ -36,7 +36,7 @@ const FILES: &str = "
       AND ($2::uuid IS NOT NULL OR file.markers_detected_stamp IS DISTINCT FROM file.content_stamp)
       AND EXISTS (SELECT FROM file_streams stream
           WHERE stream.file_id = file.id AND stream.source = 'embedded' AND stream.kind = 'video')
-      AND NOT EXISTS (SELECT FROM file_segments mark WHERE mark.file_id = file.id
+      AND NOT EXISTS (SELECT FROM segments mark WHERE mark.owner='file' AND mark.file_id = file.id
           AND (mark.kind = 'chapter' AND lower(btrim(mark.title)) = ANY($3)
             OR mark.kind = 'credits' AND mark.source <> 'local'
                AND mark.detection_signature = file.content_stamp))
@@ -180,15 +180,15 @@ async fn publish(pool: &PgPool, movie: &Episode, found: Option<(i64, i64)>) -> R
     .await?;
     ensure!(current.rows_affected() == 1, "source changed");
     sqlx::query(
-        "DELETE FROM file_segments WHERE file_id = $1 AND kind = 'credits' AND source = 'local'",
+        "DELETE FROM segments WHERE owner='file' AND file_id = $1 AND kind = 'credits' AND source = 'local'",
     )
     .bind(movie.id)
     .execute(&mut *tx)
     .await?;
     if let Some((start, end)) = found {
         sqlx::query(
-            "INSERT INTO file_segments (file_id, kind, start_ms, end_ms, detection_signature)
-             VALUES ($1, 'credits', $2, $3, 'blackframe:' || $4)",
+            "INSERT INTO segments(owner,id,ordinal,source,file_id, kind, start_ms, end_ms, detection_signature)
+             VALUES ('file',uuidv7(),0,'local',$1, 'credits', $2, $3, 'blackframe:' || $4)",
         )
         .bind(movie.id)
         .bind(start)

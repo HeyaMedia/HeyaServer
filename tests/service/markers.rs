@@ -180,8 +180,8 @@ async fn chapter_and_fingerprint_markers() {
     );
     // Local detection replaces only its own rows.
     sqlx::query(
-        "INSERT INTO file_segments(file_id,kind,ordinal,start_ms,end_ms,detection_signature,source)
-         SELECT id,'intro',1,1000,9000,content_stamp,'theintrodb' FROM library_files WHERE id=$1::uuid",
+        "INSERT INTO segments(owner,id,file_id,kind,ordinal,start_ms,end_ms,detection_signature,source)
+         SELECT 'file',uuidv7(),id,'intro',1,1000,9000,content_stamp,'theintrodb' FROM library_files WHERE id=$1::uuid",
     )
     .bind(source(&api, &episodes, 2).await["id"].as_str().unwrap())
     .execute(&db)
@@ -213,11 +213,12 @@ async fn chapter_and_fingerprint_markers() {
         );
     }
     assert!(credits["end_ms"].as_u64().unwrap() < 168_500);
-    let online: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM file_segments WHERE source='theintrodb'")
-            .fetch_one(&db)
-            .await
-            .unwrap();
+    let online: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM segments WHERE owner='file' AND source='theintrodb'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert_eq!(online, 1);
     assert_eq!(source(&api, &episodes, 3).await["markers"], json!([]));
     let file = format!("/v1/files/{}/playback", details["id"].as_str().unwrap());
@@ -417,7 +418,7 @@ async fn a_library_run_asks_online_first() {
     };
     let stored = async |source: &str| -> i64 {
         sqlx::query_scalar(
-            "SELECT count(*) FROM file_segments WHERE kind IN ('intro','credits') AND source=$1",
+            "SELECT count(*) FROM segments WHERE owner='file' AND kind IN ('intro','credits') AND source=$1",
         )
         .bind(source)
         .fetch_one(&db)

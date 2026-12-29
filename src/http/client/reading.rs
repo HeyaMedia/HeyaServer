@@ -120,10 +120,10 @@ async fn sources(
         let mut sql = QueryBuilder::new(
             "SELECT chapter.id,chapter.file_id,chapter.title,chapter.start_ms,
                     least(chapter.end_ms,nullif(f.duration_ms,0)) AS end_ms
-             FROM file_segments chapter JOIN library_files f ON f.id=chapter.file_id
-             WHERE chapter.file_id=ANY($1) AND chapter.start_ms<coalesce(nullif(f.duration_ms,0),chapter.end_ms)
+             FROM segments chapter JOIN library_files f ON f.id=chapter.file_id
+             WHERE chapter.owner='file' AND chapter.file_id=ANY($1) AND chapter.start_ms<coalesce(nullif(f.duration_ms,0),chapter.end_ms)
                AND (chapter.kind='audiobook_chapter' OR (chapter.kind='chapter' AND NOT EXISTS (
-                   SELECT FROM file_segments preferred WHERE preferred.file_id=chapter.file_id
+                   SELECT FROM segments preferred WHERE preferred.owner='file' AND preferred.file_id=chapter.file_id
                        AND preferred.kind='audiobook_chapter'
                        AND preferred.start_ms<coalesce(nullif(f.duration_ms,0),preferred.end_ms))))
              ORDER BY chapter.file_id,chapter.ordinal,chapter.id",

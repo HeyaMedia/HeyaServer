@@ -129,10 +129,10 @@ fn measure(paths: &[PathBuf], remove: bool) -> (i64, i64) {
 
 /// Details, pictures and previews that Heya wrote beside media that is gone,
 /// with everything in their folder. They stay: only their number is told.
-const BESIDE: &str = "SELECT count(*),coalesce(sum(s.size_bytes),0)::bigint FROM saved_files s
+const BESIDE: &str = "SELECT count(*),coalesce(sum(s.size_bytes),0)::bigint FROM file_operations s
     CROSS JOIN LATERAL (SELECT CASE WHEN s.path LIKE '%/%'
         THEN regexp_replace(s.path,'/[^/]*$','') ELSE '' END COLLATE \"C\" AS folder) d
-    WHERE s.finished_at IS NOT NULL AND d.folder<>'' AND s.original_sha256 IS NULL
+    WHERE s.operation='save' AND s.finished_at IS NOT NULL AND d.folder<>'' AND s.original_sha256 IS NULL
       AND NOT EXISTS (SELECT FROM library_files v WHERE v.library_path_id=s.library_path_id
           AND v.status<>'missing' AND v.class IN ('primary','extra')
           AND v.path>=d.folder||'/' AND v.path<d.folder||'0')";

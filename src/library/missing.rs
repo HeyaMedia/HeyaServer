@@ -30,8 +30,7 @@ const PAUSE: &str = "36 hours";
 /// The items that a file plays. The others only contain them.
 const PLAYED: &str = "('movie','episode','track','book','audiobook')";
 /// Missing files whose rows may go. What lies in the trash can come back.
-const MISSING: &str =
-    "f.status='missing' AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id)";
+const MISSING: &str = "f.status='missing' AND NOT EXISTS (SELECT FROM file_operations t WHERE t.operation='trash' AND t.file_id=f.id)";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Removed {
@@ -418,7 +417,7 @@ async fn remove(
         sqlx::query(
             "UPDATE list_items i SET bookmark_file_id=CASE WHEN e.kind='track' THEN NULL ELSE r.other END
              FROM entities e, unnest($1::uuid[],$2::uuid[]) r(file,other)
-             WHERE e.id=i.entity_id AND i.bookmark_file_id=r.file AND (e.kind='track' OR EXISTS (
+             WHERE i.origin='saved' AND e.id=i.entity_id AND i.bookmark_file_id=r.file AND (e.kind='track' OR EXISTS (
                  SELECT FROM entity_files m WHERE m.file_id=r.other AND m.entity_id=e.id))",
         )
         .bind(&files)
@@ -432,10 +431,10 @@ async fn remove(
                 .await?;
         removed.files += sqlx::query(
             "DELETE FROM library_files f WHERE f.id=ANY($1) AND f.status='missing'
-               AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id)
-               AND NOT EXISTS (SELECT FROM list_items i WHERE i.bookmark_file_id=f.id)
-               AND NOT EXISTS (SELECT FROM file_segments s JOIN list_items i
-                               ON i.bookmark_chapter_id=s.chapter_ref WHERE s.file_id=f.id)",
+               AND NOT EXISTS (SELECT FROM file_operations t WHERE t.operation='trash' AND t.file_id=f.id)
+               AND NOT EXISTS (SELECT FROM list_items i WHERE i.origin='saved' AND i.bookmark_file_id=f.id)
+               AND NOT EXISTS (SELECT FROM segments s JOIN list_items i
+                               ON i.origin='saved' AND i.bookmark_chapter_id=s.chapter_ref WHERE s.owner='file' AND s.file_id=f.id)",
         )
         .bind(&files)
         .execute(&mut *tx)

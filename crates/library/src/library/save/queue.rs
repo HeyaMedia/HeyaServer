@@ -89,26 +89,26 @@ async fn fill(pool: &PgPool, client: &Client, all: bool) -> Result<()> {
             "WITH due AS (
                  SELECT e.library_id,e.id FROM entities e
                  WHERE e.library_id=ANY($1) AND e.parent_id IS NULL AND e.available
-                   AND NOT EXISTS (SELECT FROM saved_titles t WHERE t.entity_id=e.id)
+                   AND NOT EXISTS (SELECT FROM steps t WHERE t.family='sidecar' AND t.entity_id=e.id)
                  UNION
                  SELECT c.library_id,coalesce(p.parent_id,c.parent_id,c.id) FROM entities c
                  LEFT JOIN entities p ON p.id=c.parent_id
-                 JOIN saved_titles t ON t.entity_id=coalesce(p.parent_id,c.parent_id,c.id)
+                 JOIN steps t ON t.family='sidecar' AND t.entity_id=coalesce(p.parent_id,c.parent_id,c.id)
                  WHERE c.library_id=ANY($1) AND c.available
                    AND c.changed_at>now()-interval '3 days'
-                   AND c.changed_at>t.looked_at AND t.looked_at<now()-interval '1 day'
+                   AND c.changed_at>t.done_at AND t.done_at<now()-interval '1 day'
                  UNION
                  -- Radarr writes its files anew each day, without what Heya added.
-                 SELECT e.library_id,t.entity_id FROM saved_files s
-                 JOIN library_files f ON f.library_path_id=s.library_path_id AND f.path=s.path
+                 SELECT e.library_id,t.entity_id FROM file_operations s
+                 JOIN library_files f ON s.operation='save' AND f.library_path_id=s.library_path_id AND f.path=s.path
                    AND f.status<>'missing' AND f.size_bytes<>s.size_bytes
                  JOIN entities e ON e.id=s.entity_id LEFT JOIN entities p ON p.id=e.parent_id
-                 JOIN saved_titles t ON t.entity_id=coalesce(p.parent_id,e.parent_id,e.id)
+                 JOIN steps t ON t.family='sidecar' AND t.entity_id=coalesce(p.parent_id,e.parent_id,e.id)
                  WHERE s.original_sha256 IS NOT NULL AND s.finished_at IS NOT NULL
-                   AND e.library_id=ANY($1) AND t.looked_at<now()-interval '1 day'
+                   AND e.library_id=ANY($1) AND t.done_at<now()-interval '1 day'
                  UNION
-                 SELECT e.library_id,e.id FROM saved_titles t JOIN entities e ON e.id=t.entity_id
-                 WHERE t.looked_at<now()-interval '30 days' AND e.available
+                 SELECT e.library_id,e.id FROM steps t JOIN entities e ON e.id=t.entity_id
+                 WHERE t.family='sidecar' AND t.done_at<now()-interval '30 days' AND e.available
                    AND e.library_id=ANY($1)) ",
             queued!()
         )
@@ -117,7 +117,7 @@ async fn fill(pool: &PgPool, client: &Client, all: bool) -> Result<()> {
             "WITH due AS (
                  SELECT e.library_id,e.id FROM entities e
                  WHERE e.library_id=ANY($1) AND e.parent_id IS NULL AND e.available
-                   AND NOT EXISTS (SELECT FROM saved_titles t WHERE t.entity_id=e.id)) ",
+                   AND NOT EXISTS (SELECT FROM steps t WHERE t.family='sidecar' AND t.entity_id=e.id)) ",
             queued!()
         )
     };
@@ -213,7 +213,7 @@ async fn move_sheets(
     let rows: Vec<(Uuid, Uuid, String, i64, Vec<u8>, String)> = sqlx::query_as(concat!(
         parts!(),
         "SELECT s.id,s.library_path_id,s.path,s.size_bytes,s.sha256,f.path FROM parts
-         JOIN saved_files s ON s.entity_id=parts.id
+         JOIN file_operations s ON s.operation='save' AND s.entity_id=parts.id
          JOIN library_files f ON f.id=s.file_id AND f.library_path_id=s.library_path_id
            AND f.status<>'missing'
          WHERE s.kind='trickplay' AND s.finished_at IS NOT NULL ORDER BY s.path",
@@ -252,7 +252,7 @@ async fn move_sheets(
         match moved {
             Ok(true) => {
                 let mut tx = crate::db::begin_kept(pool).await?;
-                sqlx::query("UPDATE saved_files SET path=$2 WHERE id=$1")
+                sqlx::query("UPDATE file_operations SET path=$2 WHERE operation='save' AND id=$1")
                     .bind(row)
                     .bind(&to)
                     .execute(&mut *tx)
@@ -299,7 +299,7 @@ async fn follow(
     let old: Vec<Saved> = sqlx::query_as(concat!(
         parts!(),
         "SELECT s.id,s.library_path_id,s.path,s.kind,s.entity_id,s.size_bytes,s.sha256
-         FROM parts JOIN saved_files s ON s.entity_id=parts.id
+         FROM parts JOIN file_operations s ON s.operation='save' AND s.entity_id=parts.id
          WHERE s.original_sha256 IS NULL AND s.finished_at IS NOT NULL",
     ))
     .bind(id)
@@ -357,7 +357,7 @@ async fn follow(
             Ok(taken) => {
                 gone += usize::from(taken);
                 // Gone already, or taken now: Heya keeps no file there.
-                sqlx::query("DELETE FROM saved_files WHERE id=$1")
+                sqlx::query("DELETE FROM file_operations WHERE operation='save' AND id=$1")
                     .bind(row)
                     .execute(pool)
                     .await?;
@@ -417,19 +417,19 @@ async fn save(pool: &PgPool, args: &Save) -> Result<serde_json::Value> {
         parts!(),
         "SELECT EXISTS(SELECT FROM parts WHERE changed_at>=$2)
              OR EXISTS(SELECT FROM parts JOIN entity_files x ON x.entity_id=parts.id
-                 JOIN video_made m ON m.file_id=x.file_id AND m.kind='trickplay'
-                 WHERE m.outcome='made' AND m.at>=$2)",
+                 JOIN steps m ON m.family='video' AND m.file_id=x.file_id AND m.step='trickplay'
+                 WHERE m.outcome='made' AND m.done_at>=$2)",
     ))
     .bind(args.item_id)
     .bind(started)
     .fetch_one(pool)
     .await?;
     let note = if stale {
-        sqlx::query("DELETE FROM saved_titles WHERE entity_id=$1").bind(args.item_id)
+        sqlx::query("DELETE FROM steps WHERE family='sidecar' AND entity_id=$1").bind(args.item_id)
     } else {
         sqlx::query(
-            "INSERT INTO saved_titles(entity_id,looked_at) VALUES($1,$2)
-             ON CONFLICT (entity_id) DO UPDATE SET looked_at=excluded.looked_at",
+            "INSERT INTO steps(family,entity_id,done_at) VALUES('sidecar',$1,$2)
+             ON CONFLICT (entity_id) WHERE family='sidecar' DO UPDATE SET done_at=excluded.done_at",
         )
         .bind(args.item_id)
         .bind(looked)

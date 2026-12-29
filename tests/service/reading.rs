@@ -236,7 +236,7 @@ async fn audiobook(
     )
     .await;
     assert_eq!(stale["next"]["position"], 800);
-    sqlx::query("UPDATE file_segments SET start_ms=100,title='Retagged' WHERE id=$1")
+    sqlx::query("UPDATE segments SET start_ms=100,title='Retagged' WHERE owner='file' AND id=$1")
         .bind(uuid(&c1["id"]))
         .execute(db)
         .await
