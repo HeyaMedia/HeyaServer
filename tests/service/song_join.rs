@@ -63,7 +63,7 @@ async fn songs(db: &PgPool) -> Vec<(String, Uuid, i64)> {
 /// Play counts of an account, by song.
 async fn plays(db: &PgPool, account: Uuid) -> Vec<(Uuid, i32)> {
     sqlx::query_as(
-        "SELECT entity_id,play_count FROM entity_progress WHERE account_id=$1 ORDER BY entity_id",
+        "SELECT entity_id,play_count FROM account_items WHERE position_unit IS NOT NULL AND account_id=$1 ORDER BY entity_id",
     )
     .bind(account)
     .fetch_all(db)
@@ -74,7 +74,7 @@ async fn plays(db: &PgPool, account: Uuid) -> Vec<(Uuid, i32)> {
 /// The songs of the lists of a kind, in order.
 async fn listed(db: &PgPool, kind: &str) -> Vec<Uuid> {
     sqlx::query_scalar(
-        "SELECT i.entity_id FROM list_items i JOIN lists l ON l.id=i.list_id
+        "SELECT i.entity_id FROM list_items i JOIN lists l ON i.origin='saved' AND l.origin='saved' AND l.id=i.list_id
          WHERE l.type=$1 ORDER BY i.position",
     )
     .bind(kind)
@@ -96,11 +96,11 @@ async fn codecs(db: &PgPool) -> Vec<(String, String)> {
              UNION SELECT parent_id,codec FROM songs WHERE available
              UNION SELECT a.parent_id,s.codec FROM songs s JOIN entities a ON a.id=s.parent_id
                  WHERE s.available AND a.available
-             UNION SELECT c.artist_id,s.codec FROM songs s JOIN music_credits c ON c.entity_id=s.id
+             UNION SELECT c.artist_id,s.codec FROM songs s JOIN item_credits c ON c.credit_type='artist' AND c.entity_id=s.id
                  WHERE s.available
          )
          SELECT (SELECT coalesce(string_agg(entity_id||codec,' ' ORDER BY entity_id,codec),'')
-                 FROM item_audio_codecs),
+                 FROM entity_facets WHERE facet='codec'),
                 (SELECT coalesce(string_agg(id||codec,' ' ORDER BY id,codec),'') FROM found)",
     )
     .fetch_one(db)
@@ -108,7 +108,7 @@ async fn codecs(db: &PgPool) -> Vec<(String, String)> {
     .unwrap();
     assert_eq!(kept, counted);
     sqlx::query_as(
-        "SELECT e.title,x.codec FROM item_audio_codecs x JOIN entities e ON e.id=x.entity_id
+        "SELECT e.title,x.codec FROM entity_facets x JOIN entities e ON x.facet='codec' AND e.id=x.entity_id
          WHERE e.kind='track' ORDER BY 1,2",
     )
     .fetch_all(db)
@@ -124,7 +124,7 @@ fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
 
 async fn list(db: &PgPool, account: Uuid, kind: &str, items: &[Uuid]) {
     let list: Uuid = sqlx::query_scalar(
-        "INSERT INTO lists(account_id,type,name) VALUES($1,$2,'x') RETURNING id",
+        "INSERT INTO lists(origin,id,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,account_id,type,name) VALUES('saved',uuidv7(),false,'off',false,now(),ARRAY[]::text[],false,$1,$2,'x') RETURNING id",
     )
     .bind(account)
     .bind(kind)
@@ -132,7 +132,7 @@ async fn list(db: &PgPool, account: Uuid, kind: &str, items: &[Uuid]) {
     .await
     .unwrap();
     for (position, item) in items.iter().enumerate() {
-        sqlx::query("INSERT INTO list_items(list_id,entity_id,position) VALUES($1,$2,$3)")
+        sqlx::query("INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,list_id,entity_id,position) VALUES('saved',uuidv7(),false,false,false,$1,$2,$3)")
             .bind(list)
             .bind(item)
             .bind(position as i32)
@@ -191,8 +191,8 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
         .unwrap();
     for (item, count) in [(gone, 1), (kept, 3)] {
         sqlx::query(
-            "INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count)
-             VALUES($1,$2,'ms',$3)",
+            "INSERT INTO account_items(position,finished,continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,account_id,entity_id,position_unit,play_count)
+             VALUES(0,false,false,now(),now(),false,false,$1,$2,'ms',$3)",
         )
         .bind(account)
         .bind(item)
@@ -216,8 +216,8 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
             "WITH guest AS (
                  INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title,available)
                  SELECT library_id,$1,'artist',$1,$1,$1,true FROM entities WHERE id=$2 RETURNING id
-             ), artist AS (INSERT INTO music_artists(id) SELECT id FROM guest RETURNING id)
-             INSERT INTO music_credits(entity_id,artist_id,role) SELECT $2,id,'performer' FROM artist",
+             ), artist AS (INSERT INTO entity_specs(kind,id) SELECT 'artist',id FROM guest RETURNING id)
+             INSERT INTO item_credits(credit_type,entity_id,artist_id,role) SELECT 'artist',$2,id,'performer' FROM artist",
         )
         .bind(guest)
         .bind(song)
@@ -367,72 +367,44 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
 /// its files and matches and built again, or tell what was done with it. A new
 /// table that refers to songs belongs here or in the moves of the join.
 const GOES: &[&str] = &[
-    // Summed again from the progress of the songs.
+    // Current measurements, provider facts and derived totals follow the song.
     "account_album_plays.album_id",
-    // Faces of films and shows only.
-    "named_faces.entity_id",
-    // Hold artists only.
-    "artist_releases.artist_id",
-    "artist_releases_read.artist_id",
-    // Read again from the tags of the files.
-    "album_labels.album_id",
+    "album_editions.album_id",
     "artist_credit_reads.entity_id",
-    "background_checks.entity_id",
-    "barcode_due.entity_id",
-    "credits.entity_id",
+    "artist_releases.artist_id",
+    "credit_entries.album_id",
+    "credit_entries.entity_id",
     "entities.parent_id,library_id,parent_kind",
-    "entities_unlisted.entity_id",
     "entity_copies.entity_id",
+    "entity_facets.entity_id",
     "entity_metadata.entity_id",
-    // The song that stays has names of its own, by its own record.
-    "entity_names.entity_id",
-    // A song with an edit by hand is never joined away.
-    "entity_overrides.entity_id",
-    "entity_progress.undo_root_id",
-    // Read again from the files of the song that stays.
-    "item_audio_codecs.entity_id",
+    "entity_specs.id,kind",
+    "entity_specs.id,primary_artist_id",
+    "entity_specs.primary_artist_id",
+    "face_examples.entity_id",
+    "face_examples.series_id",
+    "file_operations.entity_id",
+    "item_credits.artist_id",
+    "item_credits.entity_id",
     "metadata_undo.entity_id",
     "metadata_undo.root_id",
-    "music_albums.id,kind",
-    "music_albums.id,primary_artist_id",
-    "music_artists.id,kind",
+    "music_collection_albums.album_id",
+    "music_contributors.artist_id",
     "music_contributors.entity_id",
-    // Holds series only.
-    "known_faces.series_id",
-    // MusicBrainz says these of a recording and an album. The song that stays
-    // has its own.
+    "music_cover_choices.entity_id",
     "music_covers.track_id",
     "music_labels.album_id",
-    "music_places.entity_id",
-    // Holds albums only.
-    "music_cover_choices.entity_id",
-    "music_credits.entity_id",
-    "music_credits_due.entity_id",
     "music_name_people.scope_id",
-    "music_person_credits.album_id",
-    "music_person_credits.entity_id",
-    "music_tracks.id,kind",
-    "music_work_credits.album_id",
-    "music_work_credits.entity_id",
-    // The progress of the two songs is put together, so it is no longer what
-    // an import left, and its undo would pass the title by.
-    "play_import_items.entity_id",
-    // The row stays without its title. A song never has one.
-    "review_fix_items.entity_id",
-    "saved_files.entity_id",
-    // Holds films, series and artists only.
-    "saved_titles.entity_id",
-    // Holds seasons only.
-    "season_counts.season_id",
-    // Holds albums only.
-    "music_collection_albums.album_id",
-    // Hold films and series only.
-    "title_streams.title_id",
-    "video_embeddings.entity_id",
+    "music_places.entity_id",
     "music_works.entity_id",
-    "tv_episodes.id,kind",
-    "tv_seasons.id,kind",
-    "tv_series.id,kind",
+    // The combined play count invalidates the import and progress undo records.
+    "account_items.undo_root_id",
+    "play_import_items.entity_id",
+    "review_fix_items.entity_id",
+    "season_counts.season_id",
+    "steps.entity_id",
+    "video_embeddings.entity_id",
+    "work.entity_id",
 ];
 
 #[tokio::test]
@@ -447,7 +419,7 @@ async fn every_key_to_a_song_is_moved_or_goes_with_it() {
          CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY k(attnum,n)
          JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.attnum
          WHERE c.contype='f'
-           AND c.confrelid IN ('entities'::regclass,'music_tracks'::regclass)
+           AND c.confrelid IN ('entities'::regclass,'entity_specs'::regclass)
          GROUP BY c.oid,c.conrelid",
     )
     .fetch_all(&db)
