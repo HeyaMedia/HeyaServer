@@ -21,7 +21,7 @@ pub(super) enum Error {
 }
 
 #[derive(Clone)]
-pub(super) struct Feed {
+pub struct Feed {
     pub title: String,
     pub publisher: String,
     pub summary: String,
@@ -34,7 +34,7 @@ pub(super) struct Feed {
 }
 
 #[derive(Clone)]
-pub(super) struct Entry {
+pub struct Entry {
     pub source_key: String,
     pub title: String,
     pub summary: String,

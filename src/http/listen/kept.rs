@@ -12,14 +12,14 @@ struct Slot<T> {
     cell: Arc<OnceCell<(Instant, Arc<T>)>>,
 }
 
-pub(super) struct Kept<T> {
+pub struct Kept<T> {
     age: Duration,
     limit: usize,
     slots: Mutex<Option<HashMap<String, Slot<T>>>>,
 }
 
 impl<T> Kept<T> {
-    pub(super) const fn new(age: Duration, limit: usize) -> Self {
+    pub const fn new(age: Duration, limit: usize) -> Self {
         Self {
             age,
             limit,
@@ -38,7 +38,7 @@ impl<T> Kept<T> {
     }
 
     /// The kept copy, or the answer of `read`. A failed read keeps nothing.
-    pub(super) async fn read<E>(
+    pub async fn read<E>(
         &self,
         key: &str,
         read: impl AsyncFnOnce() -> Result<T, E>,

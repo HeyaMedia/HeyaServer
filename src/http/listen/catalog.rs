@@ -189,7 +189,7 @@ fn both(text: &str) -> String {
 }
 
 /// The spellings of each word of a query.
-pub(super) fn terms(query: &str) -> Vec<Vec<String>> {
+pub fn terms(query: &str) -> Vec<Vec<String>> {
     let words = |long| folded(query, long);
     let (short, long) = (words(false), words(true));
     short
@@ -682,7 +682,7 @@ fn secure(listed: &str) -> Option<Url> {
 
 /// Note that somebody looks at these stations. Those without HTTPS are asked
 /// for it soon, and again after a month.
-pub(super) async fn want_https(pool: &PgPool, stations: &[Uuid]) -> sqlx::Result<()> {
+pub async fn want_https(pool: &PgPool, stations: &[Uuid]) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE radio_catalog SET https_wanted=true
          WHERE id=ANY($1) AND listed_url LIKE 'http:%' AND NOT https_wanted
@@ -786,10 +786,7 @@ pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> 
 }
 
 /// The names that people gave a station. None when there is no such station.
-pub(super) async fn names(
-    db: &mut PgConnection,
-    station: Uuid,
-) -> sqlx::Result<Option<Vec<String>>> {
+pub async fn names(db: &mut PgConnection, station: Uuid) -> sqlx::Result<Option<Vec<String>>> {
     sqlx::query_scalar(
         "SELECT ARRAY(SELECT name FROM radio_names WHERE station_id=r.id ORDER BY name)
          FROM radio_catalog r WHERE id=$1",
@@ -801,7 +798,7 @@ pub(super) async fn names(
 
 /// Give a station another name that a search finds, or take one away. Answers
 /// whether the station exists.
-pub(super) async fn set_name(
+pub async fn set_name(
     pool: &PgPool,
     station: Uuid,
     name: &str,

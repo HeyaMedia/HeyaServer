@@ -64,7 +64,7 @@ pub struct Progress {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct PodcastBrowse {
+pub struct PodcastBrowse {
     total: i64,
     subscriptions: Vec<Uuid>,
     in_progress: i64,
@@ -99,7 +99,7 @@ pub struct ProgressSummary {
 }
 
 #[derive(sqlx::FromRow)]
-pub(super) struct FeedState {
+pub struct FeedState {
     pub feed_key: String,
     pub feed_url: String,
     subscribed: bool,
@@ -232,7 +232,7 @@ const NEWEST: &str = "e.published_at DESC NULLS LAST,e.id";
 
 /// Which episodes a page holds.
 #[derive(Default)]
-pub(super) struct Wanted {
+pub struct Wanted {
     pub offset: i64,
     pub limit: i64,
     pub filter: EpisodeFilter,
@@ -375,11 +375,7 @@ async fn feeds<'e>(db: impl PgExecutor<'e>, owner: Uuid) -> Result<Vec<FeedState
     .await?)
 }
 
-pub(super) async fn owned_feed<'e>(
-    db: impl PgExecutor<'e>,
-    owner: Uuid,
-    id: Uuid,
-) -> Result<FeedState> {
+pub async fn owned_feed<'e>(db: impl PgExecutor<'e>, owner: Uuid, id: Uuid) -> Result<FeedState> {
     feeds(db, owner)
         .await?
         .into_iter()
@@ -423,7 +419,7 @@ pub async fn episode_ref(
         .find(|saved| episode_id(&saved.feed_key, &saved.episode_key) == episode))
 }
 
-pub(super) async fn podcast_browse(pool: &PgPool, user: Uuid) -> Result<PodcastBrowse> {
+pub async fn podcast_browse(pool: &PgPool, user: Uuid) -> Result<PodcastBrowse> {
     let shows: Vec<(String, bool)> = sqlx::query_as(concat!(
         "SELECT s.feed_key,s.subscribed FROM podcast_state s
          LEFT JOIN podcast_feeds f ON f.feed_key=s.feed_key
@@ -530,11 +526,7 @@ struct Named {
 }
 
 /// Episodes of every show that the account follows.
-pub(super) async fn listed(
-    pool: &PgPool,
-    owner: Uuid,
-    wanted: &Wanted,
-) -> Result<(Vec<Listed>, i64)> {
+pub async fn listed(pool: &PgPool, owner: Uuid, wanted: &Wanted) -> Result<(Vec<Listed>, i64)> {
     let (rows, total) = all(pool, owner, wanted).await?;
     let keys: Vec<_> = rows.iter().map(|row| row.feed_key.as_str()).collect();
     let feeds: Vec<(String, String, Option<String>)> =
@@ -625,7 +617,7 @@ pub async fn arrival(
 }
 
 /// The account's shows, all or those of one category.
-pub(super) async fn podcast_page(
+pub async fn podcast_page(
     pool: &PgPool,
     owner: Uuid,
     offset: i64,
@@ -646,7 +638,7 @@ pub(super) async fn podcast_page(
 }
 
 /// A feed as a podcast, whether the account has it or not.
-pub(super) async fn podcast(pool: &PgPool, owner: Uuid, key: &str) -> Result<Podcast> {
+pub async fn podcast(pool: &PgPool, owner: Uuid, key: &str) -> Result<Podcast> {
     let row: PodcastRow = sqlx::query_as(concat!(
         "SELECT f.feed_key,f.feed_url,f.title,f.publisher,f.summary,f.website,f.image_url,
                 f.language,f.categories,f.explicit,f.checked_at,EXISTS(
@@ -663,7 +655,7 @@ pub(super) async fn podcast(pool: &PgPool, owner: Uuid, key: &str) -> Result<Pod
     Ok(row.into())
 }
 
-pub(super) async fn existing(pool: &PgPool, owner: Uuid, url: &str) -> Result<Option<Podcast>> {
+pub async fn existing(pool: &PgPool, owner: Uuid, url: &str) -> Result<Option<Podcast>> {
     let row: Option<PodcastRow> = sqlx::query_as(podcast_sql!("AND s.feed_url=$2"))
         .bind(owner)
         .bind(url)
@@ -683,12 +675,7 @@ async fn owned(pool: &PgPool, owner: Uuid, key: &str) -> Result<Podcast> {
     Ok(row.into())
 }
 
-pub(super) async fn subscription(
-    pool: &PgPool,
-    owner: Uuid,
-    id: Uuid,
-    value: bool,
-) -> Result<Podcast> {
+pub async fn subscription(pool: &PgPool, owner: Uuid, id: Uuid, value: bool) -> Result<Podcast> {
     let mut tx = pool.begin().await?;
     lock(&mut tx, owner).await?;
     let state = owned_feed(&mut *tx, owner, id).await?;
@@ -709,7 +696,7 @@ pub(super) async fn subscription(
     owned(pool, owner, &state.feed_key).await
 }
 
-pub(super) async fn remove_podcast(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<()> {
+pub async fn remove_podcast(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<()> {
     let mut tx = pool.begin().await?;
     lock(&mut tx, owner).await?;
     let state = owned_feed(&mut *tx, owner, id).await?;
@@ -723,7 +710,7 @@ pub(super) async fn remove_podcast(pool: &PgPool, owner: Uuid, id: Uuid) -> Resu
     Ok(())
 }
 
-pub(super) async fn refresh_state(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<FeedState> {
+pub async fn refresh_state(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<FeedState> {
     let state = owned_feed(pool, owner, id).await?;
     if feeds::recent(pool, &state.feed_key, Duration::from_secs(60)).await? {
         return Err(ApiError::new(
@@ -734,7 +721,7 @@ pub(super) async fn refresh_state(pool: &PgPool, owner: Uuid, id: Uuid) -> Resul
     Ok(state)
 }
 
-pub(super) async fn allow_new_podcast(pool: &PgPool, owner: Uuid) -> Result<()> {
+pub async fn allow_new_podcast(pool: &PgPool, owner: Uuid) -> Result<()> {
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM podcast_state WHERE account_id=$1 AND episode_key IS NULL",
     )
@@ -761,7 +748,7 @@ pub(super) fn consume_import_slot(owner: Uuid) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn save_podcast(
+pub async fn save_podcast(
     pool: &PgPool,
     owner: Uuid,
     id: Option<Uuid>,
@@ -804,7 +791,7 @@ pub(super) async fn save_podcast(
 }
 
 /// A page of a feed's episodes, and how many the filter lets through.
-pub(super) async fn episode_page(
+pub async fn episode_page(
     pool: &PgPool,
     owner: Uuid,
     key: &str,
@@ -825,7 +812,7 @@ pub(super) async fn episode_page(
     Ok((rows.into_iter().map(Episode::from).collect(), total))
 }
 
-pub(super) async fn progress(
+pub async fn progress(
     pool: &PgPool,
     owner: Uuid,
     show: Uuid,
@@ -855,7 +842,7 @@ pub(super) async fn progress(
     Ok(progress)
 }
 
-pub(super) async fn summary(pool: &PgPool, user: Uuid, show: Uuid) -> Result<ProgressSummary> {
+pub async fn summary(pool: &PgPool, user: Uuid, show: Uuid) -> Result<ProgressSummary> {
     let state = owned_feed(pool, user, show).await?;
     let mut counts = QueryBuilder::new(format!(
         "SELECT count(*),count(*) FILTER (WHERE p.played),count(*) FILTER (WHERE {STARTED}),

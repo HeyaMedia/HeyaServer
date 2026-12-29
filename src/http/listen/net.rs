@@ -23,7 +23,7 @@ static PICTURES: Semaphore = Semaphore::const_new(8);
 static DNS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(16)));
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Error {
+pub enum Error {
     Url,
     Unreachable,
     /// The server answered that it does not want this now.
@@ -54,7 +54,7 @@ pub(super) fn stream(raw: &str) -> Result<Url, Error> {
 
 /// An address that a person typed. It may be at home, so the server keeps it
 /// for the player and never opens it without the check of `stream`.
-pub(super) fn typed_stream(raw: &str) -> Result<Url, Error> {
+pub fn typed_stream(raw: &str) -> Result<Url, Error> {
     let url = address(raw)?;
     let port = url.port_or_known_default().ok_or(Error::Url)?;
     if !matches!(port, 80 | 443 | 1024..) {
@@ -227,7 +227,7 @@ pub(super) async fn open(
 }
 
 /// The same for the address of a radio stream.
-pub(super) async fn open_stream(
+pub async fn open_stream(
     target: Url,
     headers: &[(header::HeaderName, &str)],
 ) -> Result<(Url, Response), Error> {

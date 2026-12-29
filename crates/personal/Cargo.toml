@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["form", "rustls"] }
 aide = { version = "=0.16.0-alpha.4", features = ["axum", "axum-json", "axum-query", "axum-ws"] }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }

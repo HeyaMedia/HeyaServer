@@ -24,7 +24,7 @@ struct Source {
     kept: bool,
 }
 
-pub(super) async fn of(pool: &PgPool, episode: Uuid) -> Result<Vec<Chapter>> {
+pub async fn of(pool: &PgPool, episode: Uuid) -> Result<Vec<Chapter>> {
     let source: Option<Source> = sqlx::query_as(
         "SELECT chapters_url,audio_url,summary,duration_seconds,chapters_at IS NOT NULL AS kept
          FROM podcast_episodes WHERE id=$1",

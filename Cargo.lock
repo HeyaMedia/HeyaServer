@@ -2135,6 +2135,7 @@ dependencies = [
  "axum",
  "chrono",
  "heya-engine",
+ "reqwest",
  "schemars",
  "serde",
  "serde_json",

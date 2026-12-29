@@ -21,13 +21,7 @@ const LATE: chrono::TimeDelta = chrono::TimeDelta::days(7);
 
 /// Write a feed. Episodes that it no longer names stay. Those that come once the
 /// whole feed was read are new, and the accounts that follow it hear of them.
-pub(super) async fn save(
-    pool: &PgPool,
-    key: &str,
-    url: &str,
-    feed: Feed,
-    whole: bool,
-) -> Result<()> {
+pub async fn save(pool: &PgPool, key: &str, url: &str, feed: Feed, whole: bool) -> Result<()> {
     let mut tx = pool.begin().await?;
     let (now, known_since): (DateTime<Utc>, Option<DateTime<Utc>>) = sqlx::query_as(
         "INSERT INTO podcast_feeds AS f(feed_key,feed_url,title,publisher,summary,website,image_url,
@@ -104,7 +98,7 @@ pub(super) async fn save(
 }
 
 /// Whether the feed answered within this time.
-pub(super) async fn recent(pool: &PgPool, key: &str, within: Duration) -> Result<bool> {
+pub async fn recent(pool: &PgPool, key: &str, within: Duration) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM podcast_feeds
              WHERE feed_key=$1 AND checked_at>now()-make_interval(secs=>$2))",
@@ -219,6 +213,6 @@ pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> anyhow::Res
 }
 
 /// The key of a feed by its address.
-pub(super) fn key(url: &Url) -> String {
+pub fn key(url: &Url) -> String {
     feed_key(url.as_str())
 }

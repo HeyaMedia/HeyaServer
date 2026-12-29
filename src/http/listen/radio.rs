@@ -22,7 +22,7 @@ pub struct Station {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct RadioBrowse {
+pub struct RadioBrowse {
     total: usize,
     favorites: Vec<Uuid>,
     genres: Vec<StationGroup>,
@@ -42,7 +42,7 @@ struct StationAction {
     related: Vec<Uuid>,
 }
 
-pub(super) async fn radio_browse(pool: &PgPool, user: Uuid) -> Result<RadioBrowse> {
+pub async fn radio_browse(pool: &PgPool, user: Uuid) -> Result<RadioBrowse> {
     let stations = station_page(pool, user, 0, STATION_LIMIT).await?;
     let mut groups = BTreeMap::<String, Vec<Uuid>>::new();
     let mut favorites = Vec::new();
@@ -92,7 +92,7 @@ macro_rules! station_sql {
     };
 }
 
-pub(super) async fn station_page(
+pub async fn station_page(
     pool: &PgPool,
     owner: Uuid,
     offset: i64,
@@ -110,7 +110,7 @@ pub(super) async fn station_page(
     .await?)
 }
 
-pub(super) async fn save_station(
+pub async fn save_station(
     pool: &PgPool,
     owner: Uuid,
     url: &str,
@@ -145,7 +145,7 @@ pub(super) async fn save_station(
     Ok(station)
 }
 
-pub(super) async fn favorite(pool: &PgPool, owner: Uuid, id: Uuid, value: bool) -> Result<Station> {
+pub async fn favorite(pool: &PgPool, owner: Uuid, id: Uuid, value: bool) -> Result<Station> {
     Ok(sqlx::query_as(station_sql!(
         "UPDATE radio_stations SET favorite=$3 WHERE account_id=$1 AND id=$2 AND station_key IS NULL
          RETURNING "
@@ -157,7 +157,7 @@ pub(super) async fn favorite(pool: &PgPool, owner: Uuid, id: Uuid, value: bool) 
     .await?)
 }
 
-pub(super) async fn remove_station(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<()> {
+pub async fn remove_station(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<()> {
     let result = sqlx::query(
         "DELETE FROM radio_stations WHERE account_id=$1 AND id=$2 AND station_key IS NULL",
     )

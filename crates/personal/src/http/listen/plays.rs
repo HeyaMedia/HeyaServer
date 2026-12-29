@@ -37,7 +37,7 @@ pub struct Play {
     station_uuid: Option<Uuid>,
     title: String,
     stream_url: String,
-    #[serde(serialize_with = "crate::http::cover_address")]
+    #[serde(serialize_with = "::server::http::client::cover_address")]
     image_url: Option<String>,
     played_at: DateTime<Utc>,
 }

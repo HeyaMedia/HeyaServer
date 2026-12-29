@@ -73,7 +73,7 @@ pub(super) struct DirectoryStation {
     votes: i32,
     /// Plays that the directory counted within a day.
     clicks: i32,
-    #[serde(serialize_with = "crate::http::cover_address")]
+    #[serde(serialize_with = "::server::http::client::cover_address")]
     image_url: Option<String>,
     /// The account's station with the same stream.
     saved: Option<Uuid>,

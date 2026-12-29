@@ -121,7 +121,7 @@ fn search(query: Option<&String>) -> Result<Option<&str>> {
 /// Apple's main podcast categories.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum PodcastCategory {
+pub enum PodcastCategory {
     Arts,
     Business,
     Comedy,
