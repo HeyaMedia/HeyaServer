@@ -344,13 +344,16 @@ impl Page {
             related.retain(|key| *key != id);
             related.truncate(16);
             if related.is_empty() {
+                *related = search::similar(pool, libs, f, id, root_kind).await;
+            }
+            if related.is_empty() {
                 *related = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                     "SELECT b.id FROM entities b JOIN entities_details d ON d.entity_id=b.id AND d.key='genre'
-                     WHERE b.available AND b.id<>$1 AND b.library_id=ANY($2) AND b.kind=$3{}
+                     WHERE b.available AND b.id<>$1 AND b.library_id=ANY($2) AND b.kind=$3{} AND b.id<>ALL($4::uuid[])
                        AND d.value IN (SELECT value FROM entities_details WHERE entity_id=$1 AND key='genre')
                      GROUP BY b.id,b.rating ORDER BY count(DISTINCT d.value) DESC,b.rating DESC NULLS LAST,b.id LIMIT 16",
                     f.copies.age_condition("b")
-                ))).bind(id).bind(libs).bind(root_kind).fetch_all(pool).await?;
+                ))).bind(id).bind(libs).bind(root_kind).bind(f.copies.hidden()).fetch_all(pool).await?;
             }
             if !related.is_empty() {
                 detail.sections.push(DetailSection {

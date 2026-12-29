@@ -5,6 +5,8 @@ use futures_util::{StreamExt, TryStreamExt};
 
 mod matching;
 mod meaning;
+pub(super) use meaning::similar;
+pub(in crate::http) use meaning::{VideoMatches, video_matches};
 mod top;
 use matching::{Close, Terms};
 use top::{Candidate, TopHit};

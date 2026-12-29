@@ -1,6 +1,6 @@
 # Assistant and radio host
 
-Heya can use an AI provider to answer questions about your library, suggest titles, tell what happened in a show, paint covers and present a radio show. Every feature is off until an administrator sets up an [AI provider](admin.md#ai-provider) and allows it for an account. The provider costs money.
+Heya can use an AI provider to answer questions about your library, suggest titles, tell what happened in a show, paint covers and present a radio show. An administrator chooses who can use these features. Finding a film from its story works locally. The other features need an [AI provider](admin.md#ai-provider), which can cost money.
 
 This page explains each feature, what the provider gets, and the routes for client developers.
 
@@ -15,7 +15,8 @@ This page explains each feature, what the provider gets, and the routes for clie
 
 ## Before you start
 
-`GET /v1/account/ai` says whether the account can use it: `state` is `ready`, and `tasks` lists what the server can be asked for.
+Check `GET /v1/account/ai`. When `state` is `ready`, the account can use the features in `tasks`.
+If `state` is `off` or `no_key`, the account can still search locally when `on` is true and `tasks` includes `titles`.
 
 What the provider gets is the question, and what the tools below return for it. Statistics, and what the account watched or played, are sent only with `may_use_history`.
 
@@ -69,10 +70,9 @@ An account has one answer at a time.
 `POST /v1/assistant/titles` takes `description`, such as "the one where a man lives the same day again and again". It can take some seconds. Ending the request stops it.
 
 `titles` has at most eight entries with `kind` (`film` or `show`), `id`, `title`, `year` and `why`.
-Those that the account can open come first. A title without `id` is not in the libraries of the account.
-The list is empty when nothing fits. The errors are those above.
+Only titles the account can open appear. The server searches names and stories locally. It checks library access and age limits and groups copies as in normal search.
 
-Only the description is sent, and no list of the library. An account with an [age limit](admin.md#age-limit) gets only what the limit lets through.
+With no language model configured, the results come directly from search and `why` is empty. With a provider, only your description is sent. The provider orders and phrases the clues. Heya checks them against the local matches. It never sends a list of library titles for this question.
 
 ## Choose what to watch tonight
 
@@ -87,7 +87,7 @@ Only the description is sent, and no list of the library. An account with an [ag
 
 `titles` has `kind`, `id`, `begun` and `why`, the best first. `begun` tells whether the account that asked has begun the show.
 
-Heya chooses up to 120 titles that both accounts can open and that fit the time. The provider gets their names, years, lengths, ratings and genres, and picks from them. Each request looks at other titles.
+Heya prefers titles and stories that fit the wish, then considers genres and themes. It chooses up to 120 titles that both accounts can open and that fit the time. The provider gets their names, years, lengths, ratings and genres, and picks from them. Each request looks at other titles.
 What the account that asked has seen to the end is left out. That of the other account is left out only when it has `may_use_history` on.
 
 `GET /v1/assistant/people` lists the accounts for `with`: those that accept room invitations and use AI themselves. Any other one gives HTTP 404 with `person_not_available`.

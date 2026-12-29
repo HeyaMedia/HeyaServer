@@ -551,7 +551,9 @@ The server checks library access, age limits and search filters before it compar
 
 This feature needs the PostgreSQL `vector` extension (pgvector) and the Heya worker.
 The worker uses the title, overview, tagline, genres, keywords and themes that are already in the library.
-It checks for changes every 15 minutes. A new library can take longer to index.
+It encodes the plot separately from genres, keywords and themes, then combines them into one vector. A long plot can no longer crowd out its keywords. Titles and taglines still count for shared words.
+It checks for changes every 15 minutes. Existing vectors remain available during the refresh.
+When a film or show has no related titles from the catalog, **More like this** compares these vectors within the same kind. If it finds none, it compares genres and ratings.
 Each vector has 384 numbers. As with music, PostgreSQL stores the numbers in an array and pgvector compares them by cosine distance.
 
 The worker downloads [Multilingual MiniLM](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2) and its tokenizer, about 479 MB in total.

@@ -486,6 +486,23 @@ async fn the_assistant_answers_from_the_own_library() {
     let hello = json!({"question": "Something calm, please"});
     let refused = owner.request(Method::POST, ask, Some(&hello), 409).await;
     assert_eq!(refused["code"], "off");
+    // No provider has been set up. The title feature still searches the
+    // account's own library, and never opens a conversation.
+    sqlx::query("INSERT INTO entities(library_id,entity_key,title,sort_title,display_title,search_terms,kind)
+        SELECT id,'mist','Fog Lantern','fog lantern','Fog Lantern','fog lantern','movie'
+        FROM libraries WHERE name='films'")
+        .execute(&db).await.unwrap();
+    let local = young
+        .request(
+            Method::POST,
+            "/v1/assistant/titles",
+            Some(&json!({"description":"Fog Lantern"})),
+            200,
+        )
+        .await;
+    assert_eq!(local["titles"][0]["title"], "Fog Lantern");
+    assert_eq!(local["titles"][0]["why"], "");
+    assert!(told.lock().unwrap().asked.is_empty());
     let settings =
         |tasks: Value| json!({"on": true, "address": base, "cents_per_month": 100, "tasks": tasks});
     owner
@@ -588,7 +605,7 @@ async fn the_assistant_answers_from_the_own_library() {
     })
     .await;
 
-    // Films from a description: own ones first, and none above the age limit.
+    // The local search owns every candidate. A provider can only word clues.
     for (title, library, age) in [
         ("Der Fluss", "films", Some(7_i16)),
         ("Dark House", "films", Some(17)),
@@ -612,15 +629,11 @@ async fn the_assistant_answers_from_the_own_library() {
             .await
             .unwrap();
     }
-    let guess = |title: &str, year: i32| json!({"film": true, "title": title, "original_title": title, "year": year, "why": "It fits."});
-    told.lock().unwrap().says = Some(
-        json!({"titles": [guess("Unknown", 1990), guess("Hidden", 2001),
-            guess("Dark House", 2002), guess("Down the River", 2001), guess("Der Fluß", 1950)]})
-        .to_string(),
-    );
+    told.lock().unwrap().says =
+        Some(json!({"clues": [{"words":"river","why":"A long river."}]}).to_string());
     told.lock().unwrap().looks_up = false;
     let titles = "/v1/assistant/titles";
-    let wanted = json!({"description": "the one with the long river"});
+    let wanted = json!({"description": "down the river"});
     let named = async |api: &Api<'_>| -> Vec<(String, bool)> {
         let found = api.request(Method::POST, titles, Some(&wanted), 200).await;
         found["titles"]
@@ -630,22 +643,12 @@ async fn the_assistant_answers_from_the_own_library() {
             .map(|one| (one["title"].as_str().unwrap().into(), !one["id"].is_null()))
             .collect()
     };
-    let one = |title: &str, own| (title.to_owned(), own);
+    assert_eq!(named(&young).await, [("Der Fluss".to_string(), true)]);
+    let mut found = named(&owner).await;
+    found.sort();
     assert_eq!(
-        named(&young).await,
-        [
-            one("Der Fluss", true),
-            one("Unknown", false),
-            one("Der Fluß", false)
-        ]
-    );
-    assert_eq!(
-        named(&owner).await[..3],
-        [
-            one("Hidden", true),
-            one("Dark House", true),
-            one("Der Fluss", true)
-        ]
+        found,
+        ["Dark House", "Der Fluss", "Hidden"].map(|name| (name.to_string(), true))
     );
     {
         let told = told.lock().unwrap();

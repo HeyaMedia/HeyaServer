@@ -239,6 +239,8 @@ pub(crate) fn terms(text: &str) -> Vec<String> {
 struct Document {
     id: Uuid,
     text: Option<String>,
+    story: Option<String>,
+    words: Option<String>,
     previous: Option<Vec<u8>>,
 }
 
@@ -253,6 +255,7 @@ async fn page(pool: &PgPool, after: Option<Uuid>) -> Result<Vec<Document>> {
          )
          SELECT p.id,CASE WHEN d.overview IS NOT NULL OR d.words IS NOT NULL OR d.tagline IS NOT NULL
            THEN concat_ws('. ',d.overview,d.words,d.tagline,p.display_title) END AS text,
+           d.overview AS story,d.words,
            CASE WHEN v.model=$2 THEN v.fingerprint END AS previous
          FROM page p LEFT JOIN video_embeddings v ON v.entity_id=p.id
          CROSS JOIN LATERAL (
@@ -263,6 +266,46 @@ async fn page(pool: &PgPool, after: Option<Uuid>) -> Result<Vec<Document>> {
              AND key IN ('overview','tagline','keyword','genre','theme') AND btrim(value)<>''
          ) d ORDER BY p.id"
     ).bind(after).bind(VERSION).fetch_all(pool).await?)
+}
+
+// Keep the same embedding space available during the background refresh.
+// The recipe marker and separators distinguish a new split even if the
+// flattened text did not change.
+fn fingerprint(text: &str, story: Option<&str>, words: Option<&str>) -> Vec<u8> {
+    let mut hash = Sha256::new();
+    for field in [
+        "story+words/1",
+        text,
+        story.unwrap_or_default(),
+        words.unwrap_or_default(),
+    ] {
+        hash.update(field.as_bytes());
+        hash.update([0]);
+    }
+    hash.finalize().to_vec()
+}
+
+async fn document_vector(
+    text: &str,
+    story: Option<String>,
+    words: Option<String>,
+) -> Result<Vec<f32>> {
+    // Separate token windows keep a long plot from crowding out the themes.
+    // Normalize their mean, so one existing pgvector entry still suffices.
+    let mut parts = Vec::with_capacity(WIDTH * 2);
+    for part in [story.as_deref(), words.as_deref()].into_iter().flatten() {
+        parts.extend(
+            embed(part.chars().take(8192).collect(), true)
+                .await
+                .context("video encoder unavailable")?,
+        );
+    }
+    if parts.is_empty() {
+        return embed(text.to_owned(), true)
+            .await
+            .context("video encoder unavailable");
+    }
+    pool_tokens(&parts)
 }
 
 async fn index(pool: &PgPool) -> Result<()> {
@@ -291,7 +334,7 @@ async fn index(pool: &PgPool) -> Result<()> {
                 }
                 continue;
             };
-            let fingerprint = Sha256::digest(text.as_bytes()).to_vec();
+            let fingerprint = fingerprint(&text, row.story.as_deref(), row.words.as_deref());
             if row.previous.as_ref() == Some(&fingerprint) {
                 continue;
             }
@@ -301,9 +344,7 @@ async fn index(pool: &PgPool) -> Result<()> {
             }
             let text: String = text.chars().take(8192).collect();
             let keys = terms(&text);
-            let vector = embed(text, true)
-                .await
-                .context("video encoder unavailable")?;
+            let vector = document_vector(&text, row.story, row.words).await?;
             sqlx::query(
                 "INSERT INTO video_embeddings(entity_id,model,fingerprint,embedding,terms)
                  SELECT id,$2,$3,$4,$5 FROM entities WHERE id=$1 AND available
@@ -373,6 +414,12 @@ mod tests {
             first.text.as_deref(),
             Some("A storm approaches. Drama, flood. Quiet Harbour")
         );
+        assert_eq!(first.story.as_deref(), Some("A storm approaches"));
+        assert_eq!(first.words.as_deref(), Some("Drama, flood"));
+        assert_ne!(
+            fingerprint("A. B", Some("A"), Some("B")),
+            fingerprint("A. B", Some("A. B"), None)
+        );
         assert!(first.previous.is_none());
         assert!(page(&pool, Some(first.id)).await?.is_empty());
         // A preinstalled fixture permits a full round without a network request.
@@ -391,7 +438,11 @@ mod tests {
             let fingerprint = page(&pool, None).await?.pop().unwrap().previous.unwrap();
             assert_eq!(
                 fingerprint,
-                Sha256::digest(first.text.unwrap().as_bytes()).to_vec()
+                super::fingerprint(
+                    first.text.as_deref().unwrap(),
+                    first.story.as_deref(),
+                    first.words.as_deref()
+                )
             );
             let query = query("en storm ved havnen")
                 .await

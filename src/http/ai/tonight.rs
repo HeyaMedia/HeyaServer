@@ -18,7 +18,7 @@ use super::{Shaped, Task, account, ask_shaped, refused};
 use crate::http::{
     ApiError,
     admin::errors,
-    client::{Session, protected, show_places},
+    client::{Session, VideoMatches, protected, show_places, video_matches},
 };
 
 /// The most characters of a mood.
@@ -197,7 +197,13 @@ async fn choose(
         }
         accounts.push(other);
     }
-    let fitting = candidates(&pool, &wish, mood, &accounts, &known).await?;
+    let kind = match wish.of {
+        Kind::Films => Some("movie"),
+        Kind::Shows => Some("series"),
+        Kind::Both => None,
+    };
+    let matches = video_matches(&pool, &session, wish.with, mood, kind).await?;
+    let fitting = candidates(&pool, &wish, mood, &accounts, &known, &matches).await?;
     if fitting.is_empty() {
         return Ok(Json(Evening { titles: Vec::new() }));
     }
@@ -231,6 +237,7 @@ async fn candidates(
     mood: &str,
     accounts: &[Uuid],
     known: &[Uuid],
+    matches: &VideoMatches,
 ) -> sqlx::Result<Vec<Candidate>> {
     let mut all: Vec<Candidate> = sqlx::query_as(
         "SELECT c.id,c.kind='movie' AS film,c.display_title AS title,c.year,c.rating,
@@ -239,24 +246,26 @@ async fn candidates(
                  ORDER BY d.ordinal LIMIT 3) AS genres
          FROM unnest($1::text[]) k(kind) CROSS JOIN LATERAL (
              SELECT e.id,e.kind,e.display_title,e.year,e.rating,e.duration_ms,
+                 array_position($7::uuid[],e.id) AS preferred,
                  EXISTS (SELECT FROM (SELECT value FROM entities_details
                          WHERE entity_id=e.id AND key IN ('genre','keyword') OFFSET 0) d
                      WHERE length(d.value)>=4 AND position(lower(d.value) IN lower($2))>0) AS named,
                  random()*(coalesce(e.rating,50)+20) AS luck
-             FROM entities e WHERE e.available AND e.kind=k.kind
+             FROM entities e WHERE e.available AND e.kind=k.kind AND e.id<>ALL($8::uuid[])
+               AND EXISTS (SELECT FROM libraries l WHERE l.id=e.library_id AND l.removed_at IS NULL)
                AND NOT EXISTS (SELECT FROM unnest($3::uuid[]) a(id) WHERE NOT (
                    EXISTS (SELECT FROM library_access l WHERE l.library_id=e.library_id AND l.account_id=a.id)
                    AND coalesce(e.min_age,age_unrated(a.id))<=age_ceiling(a.id)))
                AND (e.kind<>'movie' OR ($5::int IS NULL OR e.duration_ms<=$5*60000::bigint)
                    AND NOT EXISTS (SELECT FROM entity_progress p WHERE p.entity_id=e.id
                        AND p.account_id=ANY($4) AND (p.finished OR p.play_count>0)))
-             ORDER BY named DESC,luck DESC LIMIT $6) c
+             ORDER BY preferred NULLS LAST,named DESC,luck DESC LIMIT $6) c
          -- The length of a show is that of an episode in the middle.
          LEFT JOIN LATERAL (SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY e.duration_ms) AS ms
              FROM entities s JOIN entities e ON e.parent_id=s.id AND e.kind='episode' AND e.available
              WHERE c.kind='series' AND s.parent_id=c.id AND s.kind='season') episode ON true
          WHERE c.kind='movie' OR $5::int IS NULL OR episode.ms<=$5*60000::bigint
-         ORDER BY c.named DESC,c.luck DESC",
+         ORDER BY c.preferred NULLS LAST,c.named DESC,c.luck DESC",
     )
     .bind(match wish.of {
         Kind::Films => vec!["movie"],
@@ -268,6 +277,8 @@ async fn candidates(
     .bind(known)
     .bind(wish.minutes)
     .bind(LOOKED_AT)
+    .bind(&matches.ids)
+    .bind(&matches.hidden)
     .fetch_all(pool)
     .await?;
     let shows: Vec<Uuid> = all

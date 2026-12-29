@@ -22,6 +22,7 @@ mod refreshing;
 mod request;
 mod saved;
 mod search;
+pub(in crate::http) use search::{VideoMatches, video_matches};
 mod shelves;
 mod smart;
 mod sound;

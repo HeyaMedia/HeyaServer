@@ -42,7 +42,7 @@ Each token belongs to one account. The app sees only the libraries of that accou
 
 | Tool | Needs changes | What it does |
 | --- | --- | --- |
-| `search` | No | Finds songs, albums, artists, films, shows and episodes by name |
+| `search` | No | Finds songs, albums, artists, films, shows and episodes by name, and films and shows by story |
 | `find_songs` | No | Finds songs by genre, year, mood, tempo, energy, length or sound. Gives the energy, tempo and key of each |
 | `similar_music` | No | Finds what sounds like a song, an album or an artist |
 | `list_genres` | No | Lists the genres of songs, films or shows |

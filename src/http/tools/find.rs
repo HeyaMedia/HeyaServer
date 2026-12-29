@@ -18,8 +18,8 @@ use crate::http::{client, sonic};
 pub(super) const SEARCH: Entry = Entry {
     name: "search",
     title: "Search",
-    description: "Find songs, albums, artists, films, shows and episodes by their name. \
-        Use it to get the ID of something that the person names. For songs of a kind, such as \
+    description: "Find titles by name or find films and shows by what happens in the story. \
+        Pass a remembered scene as described, without guessing the name. For songs of a kind, such as \
         a genre or a mood, use find_songs.",
     input: schema::<Search>,
     needs: Change::None,
@@ -41,7 +41,7 @@ enum Named {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Search {
-    /// Words of the name. An artist and a title together also work.
+    /// A name or a description of a film or show. An artist and a title together also work.
     query: String,
     /// Only titles of this kind. Null looks for all kinds.
     kind: Option<Named>,
