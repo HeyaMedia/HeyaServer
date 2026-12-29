@@ -118,13 +118,24 @@ async fn the_list_is_filled_from_what_was_there() -> Result<()> {
     )
     .execute(&pool)
     .await?;
-    // Asking for one song fills in that one, so that nothing is done twice.
+    // A transfer can have receipts even for songs beyond the fill cursor.
     assert!(
         missing(&pool, file(&pool, 1).await?, &ALL[..6])
             .await?
             .is_empty()
     );
     assert_eq!(count().await?, 7);
+    // Asking for a silent song fills only its own diagnosis.
+    assert!(
+        missing(&pool, file(&pool, 4).await?, &[&LOUDNESS])
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        state(&pool, 4, "loudness").await?.as_deref(),
+        Some("1 unfit")
+    );
+    assert_eq!(state(&pool, 5, "loudness").await?, None);
 
     sqlx::raw_sql(
         "INSERT INTO file_steps(file_id,step,version,stamp,state)
@@ -303,5 +314,70 @@ async fn each_hour_counts_songs_and_their_finished_steps() -> Result<()> {
     assert_eq!(hours[23].steps["styles"], 1);
     assert_eq!(hours[23].steps["clap"], 1);
     assert_eq!(hours.iter().map(|h| h.songs).sum::<i64>(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn empty_beats_and_edges_survive_each_other_in_both_orders() -> Result<()> {
+    use crate::sonic::{beats, edges};
+    let pg = crate::test_postgres::Postgres::start().await;
+    let (_, pool) = pg.database("mix_test").await;
+    library(&pool, 2).await?;
+    let empty = beats::Beats {
+        tempo_bpm: None,
+        start: None,
+        end: None,
+    };
+    let edges = edges::Follower::default().edges(48000);
+    let mut conn = pool.acquire().await?;
+    for n in 1..=2 {
+        let id = file(&pool, n).await?;
+        if n == 1 {
+            beats::save(&empty, &mut conn, id).await?;
+            assert!(edges::known(&pool, &[id]).await?.is_empty());
+        } else {
+            edges.save(&mut conn, id).await?;
+            let measured: bool =
+                sqlx::query_scalar("SELECT has_beats FROM file_mix WHERE file_id=$1")
+                    .bind(id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            assert!(!measured);
+        }
+        // Neither the length nor the presence of a beat row completes a step.
+        assert_eq!(missing(&pool, id, &[&EDGES, &BEATS]).await?.len(), 2);
+        if n == 1 {
+            edges.save(&mut conn, id).await?;
+        } else {
+            beats::save(&empty, &mut conn, id).await?;
+        }
+        let both: bool = sqlx::query_scalar(
+            "SELECT has_beats AND tempo_bpm IS NULL AND length_ms=0 AND opening IS NOT NULL
+             FROM file_mix WHERE file_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+        assert!(both);
+        assert!(edges::known(&pool, &[id]).await?.contains_key(&id));
+        assert!(beats::known(&pool, &[id]).await?.is_empty());
+        note(
+            &mut conn,
+            id,
+            &[(&EDGES, State::Done), (&BEATS, State::Nothing)],
+        )
+        .await?;
+        assert!(missing(&pool, id, &[&EDGES, &BEATS]).await?.is_empty());
+        let recorded: bool = sqlx::query_scalar(
+            "SELECT version=$2 AND done_at IS NOT NULL AND state='nothing' FROM file_steps
+             WHERE file_id=$1 AND step='beats'",
+        )
+        .bind(id)
+        .bind(BEATS.version())
+        .fetch_one(&mut *conn)
+        .await?;
+        assert!(recorded);
+    }
     Ok(())
 }
