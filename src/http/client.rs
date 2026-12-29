@@ -530,7 +530,7 @@ async fn counted_libraries(
             age_open!("b", "$1"),
             ") END AS roots
              FROM library_access g JOIN libraries l ON l.id=g.library_id
-             LEFT JOIN library_counts c ON c.library_id=l.id
+             LEFT JOIN library_deltas c ON c.measure='titles' AND c.library_id=l.id
              WHERE g.account_id=$1 AND l.id=ANY($3) AND l.removed_at IS NULL
              GROUP BY l.id ORDER BY lower(l.name),l.id"
         ),
@@ -740,12 +740,12 @@ macro_rules! visible {
         AND series.library_id=i.library_id AND series.available
     LEFT JOIN entities artist ON artist.id=parent.parent_id AND i.kind='track'
         AND artist.library_id=i.library_id AND artist.available
-    LEFT JOIN tv_series tv ON tv.id=i.id
-    LEFT JOIN tv_seasons se ON se.id=i.id
-    LEFT JOIN tv_seasons ps ON i.kind='episode' AND ps.id=parent.id
-    LEFT JOIN tv_episodes ep ON ep.id=i.id
-    LEFT JOIN music_tracks tr ON tr.id=i.id
-    LEFT JOIN entity_progress p ON p.entity_id=i.id AND p.account_id=$1
+    LEFT JOIN entity_specs tv ON tv.kind='series' AND tv.id=i.id
+    LEFT JOIN entity_specs se ON se.kind='season' AND se.id=i.id
+    LEFT JOIN entity_specs ps ON ps.kind='season' AND i.kind='episode' AND ps.id=parent.id
+    LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id=i.id
+    LEFT JOIN entity_specs tr ON tr.kind='track' AND tr.id=i.id
+    LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.entity_id=i.id AND p.account_id=$1
     LEFT JOIN entity_metadata m ON m.entity_id=i.id
     LEFT JOIN LATERAL (
       SELECT f.id,f.duration_ms FROM entity_files s JOIN library_files f ON f.id=s.file_id
@@ -865,7 +865,7 @@ pub async fn video_neighbors(pool: &PgPool, account: Uuid, item: &mut Item) -> s
                 SELECT s.id,lag(s.id) OVER listing AS previous,lead(s.id) OVER listing AS following
                 FROM entities s JOIN library_access a USING(library_id)
                 JOIN libraries lib ON lib.id=s.library_id AND lib.removed_at IS NULL
-                JOIN tv_seasons ts ON ts.id=s.id
+                JOIN entity_specs ts ON ts.kind='season' AND ts.id=s.id
                 WHERE a.account_id=$1 AND s.parent_id=$2 AND s.library_id=$3 AND s.kind='season' AND s.available
                 WINDOW listing AS (ORDER BY ts.season_number,s.sort_title,s.id)
             ) ordered WHERE id=$4",
@@ -889,7 +889,7 @@ pub async fn video_neighbors(pool: &PgPool, account: Uuid, item: &mut Item) -> s
                    s.library_id, CASE WHEN ts.season_number=0 THEN 'season' ELSE 'series' END AS kind
             FROM entities s JOIN library_access a USING(library_id)
             JOIN libraries lib ON lib.id=s.library_id AND lib.removed_at IS NULL
-            JOIN tv_seasons ts ON ts.id=s.id
+            JOIN entity_specs ts ON ts.kind='season' AND ts.id=s.id
             JOIN entities r ON r.id=s.parent_id AND r.available AND r.library_id=s.library_id
             WHERE a.account_id=$1 AND s.id=$2 AND s.kind='season' AND s.available AND r.kind='series'
          ), ",

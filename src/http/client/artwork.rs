@@ -102,7 +102,7 @@ pub(crate) async fn in_use(pool: &PgPool) -> sqlx::Result<bool> {
         return Ok(true);
     }
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM playback_sessions
+        "SELECT EXISTS (SELECT FROM playbacks
          WHERE expires_at>clock_timestamp()
            AND last_read_at>clock_timestamp()-interval '2 minutes')",
     )

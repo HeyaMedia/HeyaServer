@@ -284,8 +284,8 @@ pub async fn owned(
          JOIN libraries l ON l.id=t.library_id AND l.removed_at IS NULL
          JOIN library_access g ON g.library_id=t.library_id AND g.account_id=$1
          JOIN entities al ON al.id=t.parent_id AND al.available
-         LEFT JOIN music_albums ma ON ma.id=al.id
-         LEFT JOIN entity_progress p ON p.entity_id=t.id AND p.account_id=$1
+         LEFT JOIN entity_specs ma ON ma.kind='album' AND ma.id=al.id
+         LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.entity_id=t.id AND p.account_id=$1
          ORDER BY plays DESC,(al.parent_id=ANY($2)) DESC,
                   (lower(ma.release_type)='album') DESC NULLS LAST,al.year NULLS LAST,al.id,t.id",
     )
@@ -323,7 +323,7 @@ pub async fn albums(pool: &PgPool, user: Uuid, artists: &[Uuid]) -> sqlx::Result
          FROM entities al
          JOIN libraries l ON l.id=al.library_id AND l.removed_at IS NULL
          JOIN library_access g ON g.library_id=al.library_id AND g.account_id=$1
-         LEFT JOIN music_albums ma ON ma.id=al.id
+         LEFT JOIN entity_specs ma ON ma.kind='album' AND ma.id=al.id
          LEFT JOIN entity_metadata m ON m.entity_id=al.id AND m.match_state='ready'
          WHERE al.parent_id=ANY($2) AND al.kind='album' AND al.available
          ORDER BY al.year NULLS LAST,al.id",

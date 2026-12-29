@@ -169,8 +169,8 @@ impl Item {
         };
         let artwork = sqlx::query_as(
             "SELECT key,value,ordinal<0 FROM (
-                SELECT key,value,-1 AS ordinal FROM entity_overrides WHERE entity_id=$1
-                UNION ALL SELECT key,value,ordinal FROM entities_details WHERE entity_id=$1
+                SELECT key,value,-1 AS ordinal FROM entity_fields WHERE field_type='edit' AND entity_id=$1
+                UNION ALL SELECT key,value,ordinal FROM entity_fields WHERE field_type='detail' AND entity_id=$1
              ) images WHERE key IN ('artwork_poster','artwork_cover','artwork_portrait',
                                     'artwork_backdrop','artwork_logo','artwork_still',
                                     'artwork_cutout','artwork_clearart','artwork_banner',
@@ -313,8 +313,8 @@ impl Item {
                    AND regexp_replace(path,'(^|/)[^/]*$','')=dirs.folder
                  OFFSET 0) f
              -- A picture that Heya saved there is a copy of the provider's.
-             WHERE f.library_id=$3 AND NOT EXISTS (SELECT FROM saved_files s
-                 WHERE s.library_path_id=f.library_path_id AND s.path=f.path
+             WHERE f.library_id=$3 AND NOT EXISTS (SELECT FROM file_operations s
+                 WHERE s.operation='save' AND s.library_path_id=f.library_path_id AND s.path=f.path
                    AND s.kind='picture' AND s.size_bytes=f.size_bytes)
                AND NOT EXISTS (SELECT FROM libraries_config c
                  WHERE c.library_id=$3 AND c.library_path_id IS NULL

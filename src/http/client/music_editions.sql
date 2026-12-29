@@ -2,8 +2,8 @@
 -- A local key alone never proves that two albums are the same release group.
 -- tag_mbid leaves out store numbers in the form of UUIDs.
 WITH groups AS NOT MATERIALIZED (
-    SELECT entity_id,tag_mbid(value) AS mb_group FROM entities_details
-    WHERE key='musicbrainz' AND ordinal=0 AND tag_mbid(value) IS NOT NULL
+    SELECT entity_id,tag_mbid(value) AS mb_group FROM entity_fields
+    WHERE field_type='detail' AND key='musicbrainz' AND ordinal=0 AND tag_mbid(value) IS NOT NULL
 ), requested AS MATERIALIZED (
     SELECT a.id,a.entity_key,m.provider_entity_key,d.mb_group
     FROM entities a
@@ -38,31 +38,30 @@ WITH groups AS NOT MATERIALIZED (
            tr.disc_number,tr.track_number,s.codec,s.bitrate_bps,
            coalesce(s.codec IN ('flac','alac','ape','tak','tta','truehd','mlp')
                     OR starts_with(s.codec,'pcm_'),false) AS lossless,
-           p.preferred_file_id=f.id AS chosen,tags.*
+           p.preferred_file_id=f.id AS chosen,tags.*,
+           CASE WHEN facts.sample_rate ~ '^[1-9][0-9]{0,6}$' THEN facts.sample_rate::int END AS sample_rate,
+           greatest(CASE WHEN facts.bits_per_raw_sample ~ '^[1-9][0-9]?$' THEN facts.bits_per_raw_sample::int END,
+                    CASE WHEN facts.bits_per_sample ~ '^[1-9][0-9]?$' THEN facts.bits_per_sample::int END) AS bit_depth
     FROM albums a
     JOIN entities t ON t.parent_id=a.id AND t.library_id=a.library_id AND t.available AND t.kind='track'
-    JOIN music_tracks tr ON tr.id=t.id
+    JOIN entity_specs tr ON tr.kind='track' AND tr.id=t.id
     JOIN entity_files x ON x.entity_id=t.id AND x.library_id=a.library_id
     JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
     JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=a.library_id
-    LEFT JOIN entity_progress p ON p.entity_id=t.id AND p.account_id=$1
+    LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.entity_id=t.id AND p.account_id=$1
     JOIN LATERAL (
         SELECT codec,stream_index,bitrate_bps FROM file_streams
         WHERE file_id=f.id AND kind='audio' ORDER BY is_default DESC,stream_index LIMIT 1
     ) s ON true
+    LEFT JOIN file_stream_facts facts ON facts.file_id=f.id AND facts.ordinal=s.stream_index
     CROSS JOIN LATERAL (
         SELECT CASE WHEN count(DISTINCT lower(value)) FILTER (WHERE key='probe_music_tag_musicbrainz_albumid')=1
                    THEN tag_mbid(min(value) FILTER (WHERE key='probe_music_tag_musicbrainz_albumid'))
                END AS release_id,
                max(value) FILTER (WHERE key='probe_music_tag_label') AS label,
-               max(value) FILTER (WHERE key='probe_music_tag_media') AS media,
-               max(value::int) FILTER (WHERE key='probe_stream_sample_rate' AND ordinal=s.stream_index
-                   AND value ~ '^[1-9][0-9]{0,6}$') AS sample_rate,
-               max(value::int) FILTER (WHERE key IN ('probe_stream_bits_per_raw_sample','probe_stream_bits_per_sample')
-                   AND ordinal=s.stream_index AND value ~ '^[1-9][0-9]?$') AS bit_depth
-        FROM library_files_details WHERE file_id=f.id AND key IN ('probe_music_tag_musicbrainz_albumid',
-            'probe_music_tag_label','probe_music_tag_media','probe_stream_sample_rate',
-            'probe_stream_bits_per_raw_sample','probe_stream_bits_per_sample')
+               max(value) FILTER (WHERE key='probe_music_tag_media') AS media
+        FROM file_details WHERE file_id=f.id AND key IN ('probe_music_tag_musicbrainz_albumid',
+            'probe_music_tag_label','probe_music_tag_media')
     ) tags
 ), best AS (
     SELECT DISTINCT ON (album_id,release_id,track_id) * FROM sources

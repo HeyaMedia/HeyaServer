@@ -37,9 +37,9 @@ macro_rules! node_columns {
 
 macro_rules! node_joins {
     () => {
-        " LEFT JOIN tv_series tv ON tv.id=c.id
-          LEFT JOIN tv_seasons se ON se.id=c.id
-          LEFT JOIN tv_episodes ep ON ep.id=c.id "
+        " LEFT JOIN entity_specs tv ON tv.kind='series' AND tv.id=c.id
+          LEFT JOIN entity_specs se ON se.kind='season' AND se.id=c.id
+          LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id=c.id "
     };
 }
 

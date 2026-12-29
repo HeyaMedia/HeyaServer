@@ -324,12 +324,12 @@ impl Library {
         let mut books = HashMap::new();
         if !works.is_empty() {
             let editions: Vec<(String, Uuid, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT d.value,e.id,(true{}) FROM entities_details d
-                 JOIN entities e ON e.id=d.entity_id AND e.available AND e.kind IN ('book','audiobook')
+                "SELECT d.value,e.id,(true{}) FROM entity_fields d
+                 JOIN entities e ON d.field_type='detail' AND e.id=d.entity_id AND e.available AND e.kind IN ('book','audiobook')
                  JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
                  JOIN library_access g ON g.library_id=l.id AND g.account_id=$1
                  WHERE d.key='openlibrary_work' AND d.value=ANY($2)
-                   AND NOT EXISTS(SELECT FROM entities_details x WHERE x.entity_id=e.id
+                   AND NOT EXISTS(SELECT FROM entity_fields x WHERE x.field_type='detail' AND x.entity_id=e.id
                        AND (x.key='book_conflict' AND x.value='true' OR x.key=d.key AND x.value<>d.value))
                  ORDER BY e.kind='book' DESC,e.id", age.condition("e")
             ))).bind(user).bind(works).fetch_all(pool).await?;
@@ -353,7 +353,7 @@ impl Library {
              UNION ALL
              SELECT w.record,p.id,true FROM unnest($2::uuid[]) w(record)
              JOIN people p ON p.external_keys @> ARRAY['provider:person:'||w.record]
-             WHERE (SELECT true FROM credits c JOIN entities e ON e.id=c.entity_id AND e.available
+             WHERE (SELECT true FROM item_credits c JOIN entities e ON c.credit_type='person' AND e.id=c.entity_id AND e.available
                JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
                JOIN library_access g ON g.library_id=l.id AND g.account_id=$1
                WHERE c.person_id=p.id{} LIMIT 1)

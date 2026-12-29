@@ -33,8 +33,8 @@ async fn local_versions(
             UNION SELECT unnest($3::uuid[])
          ), own AS (
             SELECT ar.primary_artist_id AS id, lower(d.value) AS mbid
-            FROM entities e JOIN music_albums ar ON ar.id=e.parent_id
-            LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id=ar.primary_artist_id
+            FROM entities e JOIN entity_specs ar ON ar.kind='album' AND ar.id=e.parent_id
+            LEFT JOIN LATERAL (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=ar.primary_artist_id
                 AND key='musicbrainz' ORDER BY ordinal DESC LIMIT 1) d ON true
             WHERE e.id=$2
          ) SELECT DISTINCT ON (w.work,a.id) e.id AS item,e.title,album.year,
@@ -46,9 +46,9 @@ async fn local_versions(
          JOIN entities a ON a.id=album.parent_id AND a.kind='artist' AND a.available
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
          JOIN library_access g ON g.library_id=l.id AND g.account_id=$1
-         LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id=a.id
+         LEFT JOIN LATERAL (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=a.id
             AND key='musicbrainz' ORDER BY ordinal DESC LIMIT 1) aid ON true
-         LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id=e.id
+         LEFT JOIN LATERAL (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=e.id
             AND key='musicbrainz' ORDER BY ordinal DESC LIMIT 1) rid ON true
          LEFT JOIN music_covers c ON c.track_id=e.id AND c.work=w.work
          CROSS JOIN own
@@ -75,11 +75,11 @@ async fn exact_matches(
         "WITH wanted(kind,mbid) AS (
             SELECT 'track',unnest($2::text[]) UNION SELECT 'artist',unnest($3::text[])
          ) SELECT DISTINCT ON (w.kind,w.mbid) w.kind,w.mbid,e.id FROM wanted w
-         JOIN entities_details d ON d.key='musicbrainz' AND lower(d.value)=w.mbid
+         JOIN entity_fields d ON d.field_type='detail' AND d.key='musicbrainz' AND lower(d.value)=w.mbid
          JOIN entities e ON e.id=d.entity_id AND e.available AND e.kind=w.kind
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
          JOIN library_access g ON g.library_id=l.id AND g.account_id=$1
-         WHERE NOT EXISTS (SELECT FROM entities_details x WHERE x.entity_id=d.entity_id
+         WHERE NOT EXISTS (SELECT FROM entity_fields x WHERE x.field_type='detail' AND x.entity_id=d.entity_id
             AND x.key=d.key AND x.ordinal>d.ordinal)",
         crate::rights::age_open!("e", "$1"),
         " ORDER BY w.kind,w.mbid,(e.id=$4) DESC,e.id"
@@ -127,7 +127,7 @@ pub(super) async fn fill(
     id: Uuid,
 ) -> Result<bool, ApiError> {
     let (recording, lookups): (Option<String>, bool) = sqlx::query_as(
-        "SELECT (SELECT value FROM entities_details WHERE entity_id=e.id AND key='musicbrainz'
+        "SELECT (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=e.id AND key='musicbrainz'
             ORDER BY ordinal DESC LIMIT 1), EXISTS (SELECT FROM libraries_config c
             WHERE c.library_id=e.library_id AND c.library_path_id IS NULL
               AND c.key='metadata_lookups' AND c.value='true') FROM entities e WHERE e.id=$1",

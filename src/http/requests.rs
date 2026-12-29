@@ -497,7 +497,7 @@ pub async fn ask(
         }
         (Kind::Series, (None, Some(item), None, None)) => {
             let number: Option<Option<String>> = sqlx::query_scalar(concat!(
-                "SELECT (SELECT d.value FROM entities_details d WHERE d.entity_id=e.id
+                "SELECT (SELECT d.value FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id
                      AND d.key='tmdb' ORDER BY d.value LIMIT 1)
                  FROM entities e JOIN library_access a ON a.library_id=e.library_id AND a.account_id=$1
                  WHERE e.id=$2 AND e.kind='series' AND e.available",
@@ -712,7 +712,7 @@ async fn held(pool: &PgPool, user: Uuid, marks: &[Mark]) -> sqlx::Result<Vec<Opt
     let records: Vec<Option<Uuid>> = marks.iter().map(|mark| mark.record).collect();
     sqlx::query_scalar(concat!(
         "SELECT (SELECT e.id FROM (
-                 SELECT d.entity_id FROM entities_details d WHERE d.key=w.key AND d.value=w.number
+                 SELECT d.entity_id FROM entity_fields d WHERE d.field_type='detail' AND d.key=w.key AND d.value=w.number
                  UNION SELECT m.entity_id FROM entity_metadata m WHERE m.provider_entity_key=w.record
              ) f JOIN entities e ON e.id=f.entity_id
              JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL

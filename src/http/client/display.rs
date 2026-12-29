@@ -542,10 +542,10 @@ async fn catalog_fields(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) -> 
         "SELECT e.id,to_char(e.release_date,'YYYY-MM-DD') AS release_date,e.duration_ms,e.rating,
                 a.release_type,s.status,
                 coalesce(nullif(btrim(o.value),''),nullif(btrim(summary.value),'')) AS overview
-         FROM entities e LEFT JOIN music_albums a ON a.id=e.id
-         LEFT JOIN tv_series s ON s.id=e.id
-         LEFT JOIN entity_overrides o ON o.entity_id=e.id AND o.key='overview'
-         LEFT JOIN entity_overrides summary ON summary.entity_id=e.id AND summary.key='summary'
+         FROM entities e LEFT JOIN entity_specs a ON a.kind='album' AND a.id=e.id
+         LEFT JOIN entity_specs s ON s.kind='series' AND s.id=e.id
+         LEFT JOIN entity_fields o ON o.field_type='edit' AND o.entity_id=e.id AND o.key='overview'
+         LEFT JOIN entity_fields summary ON summary.field_type='edit' AND summary.entity_id=e.id AND summary.key='summary'
          WHERE e.id=ANY($1)",
     )
     .bind(&ids)
@@ -609,9 +609,9 @@ async fn catalog_details(
     let ids: Vec<_> = items.keys().copied().collect();
     let details = sqlx::query_as::<_, (Uuid, String, String, bool)>(
         "SELECT entity_id,key,value,ordinal<0 FROM (
-            SELECT entity_id,key,value,ordinal FROM entities_details WHERE entity_id=ANY($1)
+            SELECT entity_id,key,value,ordinal FROM entity_fields WHERE field_type='detail' AND entity_id=ANY($1)
             UNION ALL
-            SELECT entity_id,key,value,-1 FROM entity_overrides WHERE entity_id=ANY($1)
+            SELECT entity_id,key,value,-1 FROM entity_fields WHERE field_type='edit' AND entity_id=ANY($1)
                 AND key IN ('artwork_poster','artwork_backdrop','artwork_logo','artwork_still')
          ) fields WHERE key IN ('overview','original_title','country','studio',
                      'genre','tagline','network','publisher','label','pages','language',
@@ -733,7 +733,7 @@ async fn book_credits(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) -> sq
     }
     let credits = sqlx::query_as::<_, (Uuid, String, Vec<String>)>(
         "SELECT c.entity_id,c.role,array_agg(p.name ORDER BY c.ordinal,p.name,p.id)
-         FROM credits c JOIN people p ON p.id=c.person_id
+         FROM item_credits c JOIN people p ON c.credit_type='person' AND p.id=c.person_id
          WHERE c.entity_id=ANY($1) AND c.role IN ('author','narrator') GROUP BY c.entity_id,c.role",
     )
     .bind(ids)
@@ -769,7 +769,7 @@ pub async fn detail_credits(pool: &PgPool, item: &mut Item) -> sqlx::Result<()> 
     }
     let credits = sqlx::query_as::<_, PersonCredit>(
         "SELECT c.role,p.id AS person_id,p.name,p.photo,c.character,c.job
-         FROM credits c JOIN people p ON p.id=c.person_id
+         FROM item_credits c JOIN people p ON c.credit_type='person' AND p.id=c.person_id
          WHERE c.entity_id=$1 AND c.role IN ('cast','crew') ORDER BY c.ordinal,p.id,c.job",
     )
     .bind(item.id)
@@ -1227,7 +1227,7 @@ async fn music_creators(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) -> 
     }
     let rows = sqlx::query_as::<_, (Uuid, Uuid, String)>(
         "SELECT c.entity_id,a.id,a.display_title
-         FROM music_credits c JOIN entities track ON track.id=c.entity_id
+         FROM item_credits c JOIN entities track ON c.credit_type='artist' AND track.id=c.entity_id
          JOIN entities a ON a.id=c.artist_id AND a.library_id=track.library_id AND a.available
          LEFT JOIN LATERAL (
              SELECT min(k.ordinal) AS place FROM music_contributors k
@@ -1300,7 +1300,9 @@ struct StreamRow {
     language: Option<String>,
     title: Option<String>,
     hdr: bool,
-    stream_index: i32,
+    dolby: bool,
+    plus: bool,
+    atmos: bool,
 }
 
 /// What a card shows of these files, in the shape of a probe.
@@ -1309,43 +1311,22 @@ async fn card_facts(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid,
     if files.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<StreamRow> = sqlx::query_as(
+    let rows: Vec<StreamRow> = sqlx::query_as(concat!(
         "SELECT s.file_id,f.duration_ms::bigint AS duration_ms,s.kind,s.codec,s.width,s.height,
-                s.channels,s.language,s.title,s.hdr,s.stream_index
-         FROM library_files f JOIN file_streams s ON s.file_id=f.id
-         WHERE f.id=ANY($1) AND s.source='embedded' AND s.kind<>'subtitle'
-         ORDER BY s.file_id,s.stream_index",
-    )
-    .bind(files)
-    .fetch_all(pool)
-    .await?;
-    // Dolby Vision, HDR10+ and Atmos are not columns of a stream. Few files
-    // have one of them. The names of the streams are in the rows above.
-    let flags: Vec<(Uuid, i32, String)> = sqlx::query_as(concat!(
-        "SELECT file_id,ordinal::int,key FROM library_files_details
-         WHERE file_id=ANY($1) AND (key='probe_stream_dv_profile'
-             OR (key='probe_stream_codec_tag_string' AND value IN ",
+                s.channels,s.language,s.title,s.hdr,
+                d.dv_profile IS NOT NULL OR (d.codec_tag_string IN ",
         crate::library::probe::dolby_vision_tags!(),
-        ")
-             OR (key='probe_stream_hdr10plus' AND value='true')
-             OR (key='probe_stream_profile' AND value ILIKE '%atmos%'))"
+        ") IS TRUE AS dolby,(d.hdr10plus='true') IS TRUE AS plus,
+                (d.profile ILIKE '%atmos%') IS TRUE AS atmos
+         FROM library_files f JOIN file_streams s ON s.file_id=f.id
+         LEFT JOIN file_stream_facts d ON d.file_id=s.file_id AND d.ordinal=s.stream_index
+         WHERE f.id=ANY($1) AND s.source='embedded' AND s.kind<>'subtitle'
+         ORDER BY s.file_id,s.stream_index"
     ))
     .bind(files)
     .fetch_all(pool)
     .await?;
-    let flagged = |file: Uuid, stream: i32, wanted: &[&str]| {
-        flags.iter().any(|(id, ordinal, key)| {
-            *id == file && *ordinal == stream && wanted.contains(&key.as_str())
-        })
-    };
     for row in rows {
-        let dolby = flagged(
-            row.file_id,
-            row.stream_index,
-            &["probe_stream_dv_profile", "probe_stream_codec_tag_string"],
-        );
-        let plus = flagged(row.file_id, row.stream_index, &["probe_stream_hdr10plus"]);
-        let atmos = flagged(row.file_id, row.stream_index, &["probe_stream_profile"]);
         let cover = row.kind == "video"
             && matches!(
                 row.codec.as_deref(),
@@ -1354,9 +1335,9 @@ async fn card_facts(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid,
         let card = cards.entry(row.file_id).or_default();
         card.0 = row.duration_ms;
         card.1.push(json!({
-            "codec_tag_string": dolby.then_some("dvh1"),
-            "side_data_list": plus.then_some([json!({"side_data_type": "HDR10+"})]),
-            "profile": atmos.then_some("Atmos"),
+            "codec_tag_string": row.dolby.then_some("dvh1"),
+            "side_data_list": row.plus.then_some([json!({"side_data_type": "HDR10+"})]),
+            "profile": row.atmos.then_some("Atmos"),
             "codec_type": row.kind, "codec_name": row.codec, "width": row.width,
             "height": row.height, "channels": row.channels, "hdr": row.hdr,
             "tags": {"language": row.language, "title": row.title},
@@ -1448,8 +1429,8 @@ pub async fn decorate_selection(
             return Ok(Vec::new());
         }
         sqlx::query_as::<_, (Uuid, i32)>(
-            "SELECT id,absolute_number FROM tv_episodes
-             WHERE id=ANY($1) AND absolute_number IS NOT NULL",
+            "SELECT id,absolute_number FROM entity_specs
+             WHERE kind='episode' AND id=ANY($1) AND absolute_number IS NOT NULL",
         )
         .bind(&episodes)
         .fetch_all(pool)

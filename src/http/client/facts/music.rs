@@ -113,7 +113,7 @@ async fn credits(pool: &PgPool, account: Uuid, ids: &[Uuid]) -> sqlx::Result<Vec
              SELECT e.id FROM entities e JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
              JOIN library_access a ON a.library_id=e.library_id AND a.account_id=$1
              WHERE e.id=c.artist_id AND e.available AND e.kind='artist'
-               AND NOT EXISTS (SELECT FROM entities_details d WHERE d.entity_id=e.id
+               AND NOT EXISTS (SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id
                    AND d.key='musicbrainz' AND c.musicbrainz_key IS NOT NULL
                    AND lower(d.value)<>c.musicbrainz_key::text)",
         crate::rights::age_open!("e", "$1"),

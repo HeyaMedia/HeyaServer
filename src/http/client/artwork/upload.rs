@@ -91,8 +91,8 @@ pub(super) async fn read(value: &str) -> Option<Vec<u8>> {
 /// Delete the uploaded pictures of an item that no choice uses now.
 pub async fn prune_uploads(pool: &PgPool, item: Uuid) -> anyhow::Result<()> {
     let values: Vec<String> = sqlx::query_scalar(
-        "SELECT value FROM entity_overrides WHERE entity_id=$1 AND value LIKE 'upload:%'
-         UNION ALL SELECT cover FROM lists WHERE id=$1 AND cover IS NOT NULL",
+        "SELECT value FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND value LIKE 'upload:%'
+         UNION ALL SELECT cover FROM lists WHERE origin='saved' AND id=$1 AND cover IS NOT NULL",
     )
     .bind(item)
     .fetch_all(pool)
@@ -148,7 +148,7 @@ pub async fn sweep_uploads(pool: &PgPool) -> anyhow::Result<usize> {
     let gone: Vec<Uuid> = sqlx::query_scalar(
         "SELECT o.id FROM unnest($1::uuid[]) o(id)
          WHERE NOT EXISTS (SELECT FROM entities e WHERE e.id=o.id)
-           AND NOT EXISTS (SELECT FROM lists l WHERE l.id=o.id)",
+           AND NOT EXISTS (SELECT FROM lists l WHERE l.origin='saved' AND l.id=o.id)",
     )
     .bind(owners)
     .fetch_all(pool)

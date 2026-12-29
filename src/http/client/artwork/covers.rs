@@ -315,8 +315,8 @@ pub(crate) async fn rejudge(pool: &PgPool) -> Result<usize> {
         "SELECT c.entity_id,c.library_path_id,c.path,c.url,d.value
          FROM music_cover_choices c
          CROSS JOIN LATERAL (
-             SELECT value FROM entities_details
-             WHERE entity_id=c.entity_id AND key='artwork_cover'
+             SELECT value FROM entity_fields
+             WHERE field_type='detail' AND entity_id=c.entity_id AND key='artwork_cover'
              ORDER BY ordinal LIMIT 1
          ) d
          WHERE d.value<>c.instead_of",
@@ -455,10 +455,10 @@ pub async fn run(pool: &PgPool, apply: bool, fronts: &str, only: Option<&str>) -
     let albums: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT a.id,a.value FROM (
              SELECT DISTINCT ON (e.id) e.id,d.value FROM entities e
-             JOIN entities_details d ON d.entity_id=e.id AND d.key='artwork_cover'
+             JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=e.id AND d.key='artwork_cover'
              WHERE e.kind='album' AND e.available
-               AND NOT EXISTS (SELECT FROM entity_overrides o
-                               WHERE o.entity_id=e.id AND o.key='artwork_cover')
+               AND NOT EXISTS (SELECT FROM entity_fields o
+                               WHERE o.field_type='edit' AND o.entity_id=e.id AND o.key='artwork_cover')
              ORDER BY e.id,d.ordinal) a
          WHERE NOT EXISTS (SELECT FROM music_cover_choices c
                            WHERE c.entity_id=a.id AND c.instead_of=a.value)",

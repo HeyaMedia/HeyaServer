@@ -169,13 +169,13 @@ async fn albums(
     collection: Option<Uuid>,
 ) -> sqlx::Result<Vec<Row>> {
     sqlx::query_as(concat!(
-        "SELECT p.collection_id,p.place,p.special,p.position,p.label,
+        "SELECT p.collection_id,p.place,p.special,p.volume_number AS position,p.label,
                 coalesce(p.year,extract(year FROM b.release_date)::integer,b.year) AS year,
                 b.id AS album_id,b.display_title AS title,r.id AS artist_id,r.display_title AS artist,
-                s.songs,s.duration_ms,EXISTS(SELECT FROM entities_details d
-                    WHERE d.entity_id=b.id AND d.key='artwork_cover' OFFSET 0) AS cover
-         FROM music_collection_places p
-         JOIN music_collection_albums a ON a.collection_id=p.collection_id AND a.place=p.place
+                s.songs,s.duration_ms,EXISTS(SELECT FROM entity_fields d
+                    WHERE d.field_type='detail' AND d.entity_id=b.id AND d.key='artwork_cover' OFFSET 0) AS cover
+         FROM collection_slots p
+         JOIN music_collection_albums a ON p.category='series' AND a.collection_id=p.collection_id AND a.place=p.place
          JOIN entities b ON b.id=a.album_id AND b.available
          JOIN libraries l ON l.id=b.library_id AND l.removed_at IS NULL
          JOIN library_access x ON x.library_id=l.id AND x.account_id=$1
@@ -260,10 +260,10 @@ async fn collections(
     let rows = albums(&mut conn, session.user, None).await?;
     let names: Vec<(Uuid, String, Option<String>, Option<i64>)> = sqlx::query_as(concat!(
         "SELECT c.id,c.title,c.artist,CASE WHEN c.musicbrainz_id IS NOT NULL THEN (
-                SELECT count(*) FROM music_collection_places p
-                WHERE p.collection_id=c.id AND NOT p.special AND NOT ",
+                SELECT count(*) FROM collection_slots p
+                WHERE p.category='series' AND p.collection_id=c.id AND NOT p.special AND NOT ",
         closed!(),
-        ") END FROM music_collections c WHERE c.id=ANY($2)"
+        ") END FROM collection_orders c WHERE c.category='series' AND c.id=ANY($2)"
     ))
     .bind(session.user)
     .bind(
@@ -332,7 +332,7 @@ async fn collection(
         return Err(hidden());
     }
     let (title, artist, sourced): (String, Option<String>, bool) = sqlx::query_as(
-        "SELECT title,artist,musicbrainz_id IS NOT NULL FROM music_collections WHERE id=$1",
+        "SELECT title,artist,musicbrainz_id IS NOT NULL FROM collection_orders WHERE category='series' AND id=$1",
     )
     .bind(id)
     .fetch_optional(&mut *conn)
@@ -340,8 +340,8 @@ async fn collection(
     .ok_or_else(hidden)?;
     let missing: Vec<Missing> = if sourced {
         sqlx::query_as(concat!(
-            "SELECT p.place,p.special,p.position,p.label,p.title,p.year
-             FROM music_collection_places p WHERE p.collection_id=$2 AND NOT ",
+            "SELECT p.place,p.special,p.volume_number AS position,p.label,p.title,p.year
+             FROM collection_slots p WHERE p.category='series' AND p.collection_id=$2 AND NOT ",
             closed!(),
             " AND p.place<>ALL($3) ORDER BY p.place"
         ))

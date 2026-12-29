@@ -9,14 +9,14 @@ season_scope AS MATERIALIZED (
         FROM roots r
         JOIN entities s ON s.library_id=r.library_id AND s.kind='season' AND s.available
             AND ((r.kind='season' AND s.id=r.id) OR (r.kind IN ('series','tv','anime') AND s.parent_id=r.id))
-        JOIN tv_seasons ts ON ts.id=s.id
+        JOIN entity_specs ts ON ts.kind='season' AND ts.id=s.id
         JOIN season_counts n ON n.season_id=s.id AND n.episodes>0) s
     WHERE s.kind='season' OR s.number <> 0 OR NOT s.regular
 ), account_places AS MATERIALIZED (
     -- Read once: the index `entity_progress_watched`.
     SELECT p.season_id, p.entity_id AS id, p.finished, p.position AS ms, p.updated_at, p.continue_hidden
-    FROM entity_progress p
-    WHERE p.account_id=(SELECT account_id FROM viewer) AND p.season_id IS NOT NULL
+    FROM account_items p
+    WHERE p.position_unit IS NOT NULL AND p.account_id=(SELECT account_id FROM viewer) AND p.season_id IS NOT NULL
       AND p.position_unit='ms' AND NOT p.of_song AND (p.finished OR p.position>0 OR p.reading_progression>0)
 ), show_places AS MATERIALIZED (
     -- A place at the start says nothing. Few are not finished, and only those
@@ -57,9 +57,9 @@ season_scope AS MATERIALIZED (
              CASE WHEN w.watched<t.total THEN (
                SELECT f.id FROM (
                  SELECT ts.season_number AS season, te.episode_number AS number, e.id
-                 FROM entities e JOIN tv_episodes te ON te.id=e.id JOIN tv_seasons ts ON ts.id=e.parent_id
+                 FROM entities e JOIN entity_specs te ON te.kind='episode' AND te.id=e.id JOIN entity_specs ts ON ts.kind='season' AND ts.id=e.parent_id
                  WHERE e.parent_id=w.last_season AND e.kind='episode' AND e.available AND EXISTS (
-                  SELECT FROM entity_progress p WHERE p.account_id=(SELECT account_id FROM viewer)
+                  SELECT FROM account_items p WHERE p.position_unit IS NOT NULL AND p.account_id=(SELECT account_id FROM viewer)
                   AND p.entity_id=e.id AND p.position_unit='ms' AND p.finished AND p.updated_at=w.last_at OFFSET 0)
                  ORDER BY te.episode_number DESC,e.id DESC LIMIT 1) l
                CROSS JOIN LATERAL (
@@ -67,18 +67,18 @@ season_scope AS MATERIALIZED (
                     (SELECT w.last_season AS id,l.season AS number)
                     UNION ALL
                     (SELECT id,number FROM season_scope WHERE root=t.root AND number>l.season ORDER BY number LIMIT 1)) s
-                 CROSS JOIN LATERAL (SELECT e.id,te.episode_number AS number FROM entities e JOIN tv_episodes te ON te.id=e.id
+                 CROSS JOIN LATERAL (SELECT e.id,te.episode_number AS number FROM entities e JOIN entity_specs te ON te.kind='episode' AND te.id=e.id
                     WHERE e.parent_id=s.id AND e.kind='episode' AND e.available OFFSET 0) e
                  WHERE (s.number,e.number,e.id)>(l.season,l.number,l.id)
                  ORDER BY s.number,e.number,e.id LIMIT 1) f
                WHERE NOT EXISTS (
-                  SELECT FROM entity_progress p WHERE p.account_id=(SELECT account_id FROM viewer)
+                  SELECT FROM account_items p WHERE p.position_unit IS NOT NULL AND p.account_id=(SELECT account_id FROM viewer)
                   AND p.entity_id=f.id AND p.position_unit='ms' AND p.finished OFFSET 0)) END,
              -- The first one that is not finished, or of all.
-             (SELECT e.id FROM entities e JOIN tv_episodes te ON te.id=e.id
+             (SELECT e.id FROM entities e JOIN entity_specs te ON te.kind='episode' AND te.id=e.id
               WHERE e.parent_id=(SELECT id FROM open_season WHERE root=t.root) AND e.kind='episode' AND e.available
                 AND (coalesce(w.watched,0)>=t.total OR NOT EXISTS (
-                  SELECT FROM entity_progress p WHERE p.account_id=(SELECT account_id FROM viewer)
+                  SELECT FROM account_items p WHERE p.position_unit IS NOT NULL AND p.account_id=(SELECT account_id FROM viewer)
                   AND p.entity_id=e.id AND p.position_unit='ms' AND p.finished OFFSET 0))
               ORDER BY te.episode_number,e.id LIMIT 1)) AS next_id
     FROM (SELECT root,sum(total)::bigint AS total FROM season_scope GROUP BY root) t

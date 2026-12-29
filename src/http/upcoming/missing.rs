@@ -68,14 +68,14 @@ macro_rules! series_sql {
                 -- From the few seasons with a place, read once. From the shows, it
                 -- asked for every episode that was never begun.
                 e.id IN (SELECT season.parent_id FROM (
-                        SELECT DISTINCT p.season_id FROM entity_progress p
-                        WHERE p.account_id=$1 AND p.season_id IS NOT NULL AND NOT p.of_song
+                        SELECT DISTINCT p.season_id FROM account_items p
+                        WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.season_id IS NOT NULL AND NOT p.of_song
                           -- The index `entity_progress_watched`.
                           AND (p.finished OR p.position>0 OR p.reading_progression>0)
                           AND (p.finished OR p.position>0) OFFSET 0) p
                     JOIN entities season ON season.id=p.season_id
                     WHERE season.parent_id IS NOT NULL OFFSET 0) AS started
-             FROM entities e JOIN tv_series t ON t.id=e.id
+             FROM entities e JOIN entity_specs t ON t.kind='series' AND t.id=e.id
              JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
              JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
              LEFT JOIN entity_metadata m ON m.entity_id=e.id
@@ -109,9 +109,9 @@ pub(super) async fn episodes(pool: &PgPool, series: &[Uuid]) -> sqlx::Result<Vec
             e.id,e.display_title AS title,e.release_date AS date,e.duration_ms,
             CASE WHEN tvdb.season=s.season_number
                 THEN m.document_key END AS season_key,m.season_order IS NOT NULL AS ordered
-         FROM entities season JOIN tv_seasons s ON s.id=season.id
+         FROM entities season JOIN entity_specs s ON s.kind='season' AND s.id=season.id
          JOIN entities e ON e.parent_id=season.id AND e.kind='episode' AND e.available
-         JOIN tv_episodes n ON n.id=e.id
+         JOIN entity_specs n ON n.kind='episode' AND n.id=e.id
          JOIN tvdb_episodes tvdb ON tvdb.id=e.id
          LEFT JOIN entity_metadata m ON m.entity_id=season.id
          WHERE season.parent_id=ANY($1) AND season.kind='season' AND season.available",

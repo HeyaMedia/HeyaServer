@@ -235,7 +235,7 @@ pub async fn load(
                 e.kind AS scope,a.id AS artist_id,c.musicbrainz_key AS mbid
          FROM music_contributors c JOIN entities e ON e.id=c.entity_id
          LEFT JOIN entities a ON a.id=c.artist_id AND a.library_id=$3 AND a.available
-              AND NOT EXISTS (SELECT FROM entities_details d WHERE d.entity_id=a.id
+              AND NOT EXISTS (SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=a.id
                   AND d.key='musicbrainz' AND lower(d.value)<>c.musicbrainz_key::text)
          WHERE (c.entity_id=ANY($1) OR c.entity_id=$2) AND e.available AND e.library_id=$3
          ORDER BY c.entity_id,CASE c.source WHEN 'user' THEN 0 WHEN 'local' THEN 1 ELSE 2 END,c.ordinal",
@@ -273,7 +273,7 @@ pub async fn load(
     let tags: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT DISTINCT x.entity_id,d.key,d.value FROM entity_files x
          JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
-         JOIN library_files_details d ON d.file_id=x.file_id
+         JOIN file_details d ON d.file_id=x.file_id
          WHERE x.entity_id=ANY($1) AND d.key IN ('probe_music_tag_discsubtitle',
                'probe_music_tag_musicbrainz_trackid','probe_music_tag_isrc') ORDER BY 1,2,3",
     )
