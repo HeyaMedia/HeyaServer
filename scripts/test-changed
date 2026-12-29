@@ -19,6 +19,8 @@ MAP = CACHE / "heya-service.json.gz"
 
 
 def run(*args, **kwargs):
+    if args[0] == "cargo" and (profile := os.environ.get("HEYA_CARGO_PROFILE_CONFIG")):
+        args = ("cargo", "--config", profile, *args[1:])
     proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs)
     if proc.returncode:
         # Keep test assertion messages, compiler diagnostics and the failing command.
