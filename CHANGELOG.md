@@ -5,6 +5,11 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.48 (2026-12-29)
+
+- The browser client has the limits for the background picture of the app 0.1.32.
+- File names are read by the public library `heya-names`, which other programs of Heya use too. The results are the same.
+
 ## 0.1.47 (2026-12-29)
 
 - The browser client has the fixes of the app 0.1.31: Undo in the queue, the remembered sort order and the filter menu.
