@@ -35,7 +35,7 @@ impl Run {
                 outcome = NULL, summary = NULL, processed_count = 0, reused_count = 0,
                 failed_count = 0, detected_count = 0, online_count = 0
              FROM libraries library
-             WHERE history.job_key = $1 AND history.task = 'detect_markers'
+             WHERE history.record_type='task' AND history.job_key = $1 AND history.task = 'detect_markers'
                AND history.library_id = $2 AND library.id = history.library_id
                AND library.removed_at IS NULL
              RETURNING history.started_at",
@@ -54,7 +54,7 @@ impl Run {
         let updated = sqlx::query(
             "UPDATE task_runs SET processed_count = processed_count + 1,
                 reused_count = reused_count + $3, failed_count = failed_count + $4
-             WHERE job_key = $1 AND started_at = $2 AND finished_at IS NULL",
+             WHERE record_type='task' AND job_key = $1 AND started_at = $2 AND finished_at IS NULL",
         )
         .bind(self.job)
         .bind(self.started_at)
@@ -69,7 +69,7 @@ impl Run {
     async fn detected(&self, pool: &PgPool, count: i64) -> sqlx::Result<()> {
         sqlx::query(
             "UPDATE task_runs SET detected_count = detected_count + $3
-             WHERE job_key = $1 AND started_at = $2 AND finished_at IS NULL",
+             WHERE record_type='task' AND job_key = $1 AND started_at = $2 AND finished_at IS NULL",
         )
         .bind(self.job)
         .bind(self.started_at)
@@ -83,7 +83,7 @@ impl Run {
     async fn online(&self, pool: &PgPool, count: i64) -> sqlx::Result<()> {
         sqlx::query(
             "UPDATE task_runs SET online_count = online_count + $3
-             WHERE job_key = $1 AND started_at = $2 AND finished_at IS NULL",
+             WHERE record_type='task' AND job_key = $1 AND started_at = $2 AND finished_at IS NULL",
         )
         .bind(self.job)
         .bind(self.started_at)
@@ -97,7 +97,7 @@ impl Run {
         sqlx::query(
             "UPDATE task_runs SET finished_at = greatest(clock_timestamp(), started_at),
                 outcome = $3, summary = $4
-             WHERE job_key = $1 AND started_at = $2 AND finished_at IS NULL",
+             WHERE record_type='task' AND job_key = $1 AND started_at = $2 AND finished_at IS NULL",
         )
         .bind(self.job)
         .bind(self.started_at)
@@ -230,7 +230,7 @@ async fn season(pool: &PgPool, season: Uuid, run: &Run) -> Result<Season> {
     segments::replace(&mut tx, season, &rows, &evidence).await?;
     let updated = sqlx::query(
         "UPDATE task_runs SET detected_count = detected_count + $3
-         WHERE job_key = $1 AND started_at = $2 AND finished_at IS NULL",
+         WHERE record_type='task' AND job_key = $1 AND started_at = $2 AND finished_at IS NULL",
     )
     .bind(run.job)
     .bind(run.started_at)

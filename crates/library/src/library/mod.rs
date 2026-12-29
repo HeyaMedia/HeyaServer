@@ -289,7 +289,7 @@ pub async fn command(
         Command::List => {
             let rows: Vec<Value> = sqlx::query_scalar(
                 "SELECT jsonb_build_object('id',l.id,'name',l.name,'kind',l.kind,'scanned_at',(
-                    SELECT finished_at FROM task_runs r WHERE r.library_id=l.id
+                    SELECT finished_at FROM task_runs r WHERE r.record_type='task' AND r.library_id=l.id
                       AND r.task='library_scan' AND r.outcome='completed'
                     ORDER BY r.started_at DESC,r.id LIMIT 1
                  )) FROM libraries l WHERE l.removed_at IS NULL ORDER BY l.name",

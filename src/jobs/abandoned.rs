@@ -203,7 +203,7 @@ pub async fn free(pool: &PgPool, only: Option<i64>) -> Result<Vec<(i64, String)>
             sqlx::query(
                 "UPDATE task_runs SET finished_at=greatest(clock_timestamp(),started_at),
                      outcome=CASE WHEN $2='cancelled' THEN 'cancelled' ELSE 'interrupted' END
-                 WHERE job_key=$1 AND finished_at IS NULL",
+                 WHERE record_type='task' AND job_key=$1 AND finished_at IS NULL",
             )
             .bind(id)
             .bind(&state)

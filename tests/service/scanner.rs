@@ -65,7 +65,7 @@ pub(super) async fn completed(db: &PgPool, job: &Value) {
 
 pub(super) async fn processed(db: &PgPool, library: Uuid) {
     eventually_within(WAIT, POLL, "library processing complete", async || {
-        let complete: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM task_runs WHERE library_id=$1 AND task='library_scan' AND outcome='completed')
+        let complete: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM task_runs WHERE record_type='task' AND library_id=$1 AND task='library_scan' AND outcome='completed')
             AND NOT EXISTS(SELECT FROM library_files WHERE library_id=$1 AND status<>'missing'
                 AND (inspection_pending OR verification_needed))
             AND NOT EXISTS(SELECT FROM river_job WHERE kind='library_process' AND args->>'id'=$1::uuid::text

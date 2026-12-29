@@ -110,7 +110,7 @@ async fn inventory(
     let (library, summary, added, changed, missing): (Uuid, String, i64, i64, i64) =
         sqlx::query_as(
             "SELECT library_id,summary,added_count,changed_count,missing_count FROM task_runs
-         WHERE job_key=$1 AND task='library_scan' AND outcome='completed'",
+         WHERE record_type='task' AND job_key=$1 AND task='library_scan' AND outcome='completed'",
         )
         .bind(job)
         .fetch_one(db)

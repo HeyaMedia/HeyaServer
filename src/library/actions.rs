@@ -47,7 +47,7 @@ pub async fn stop_scans(pool: &PgPool, by: By<'_>, library: Option<Uuid>) -> Res
         let job = jobs.jobs().cancel(id).tx(&mut tx).await?;
         if job.state.as_str() == "cancelled" {
             result.cancelled += 1;
-            sqlx::query("UPDATE task_runs SET finished_at=clock_timestamp(),outcome='cancelled' WHERE job_key=$1 AND finished_at IS NULL")
+            sqlx::query("UPDATE task_runs SET finished_at=clock_timestamp(),outcome='cancelled' WHERE record_type='task' AND job_key=$1 AND finished_at IS NULL")
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;

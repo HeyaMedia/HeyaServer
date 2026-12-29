@@ -599,8 +599,9 @@ mod tests {
         let claim_of = async |conn: &mut PgConnection, job: i64, args: &_| -> Result<Report> {
             let run = InventoryRun {
                 id: sqlx::query_scalar(
-                    "INSERT INTO task_runs(library_id,task,queued_at,manual)
-                     VALUES($1,'library_scan',now(),true) RETURNING id",
+                    "INSERT INTO task_runs(record_type,id,added_count,changed_count,missing_count,failed_count,
+                     processed_count,reused_count,detected_count,online_count,started_at,library_id,task,queued_at,manual)
+                     VALUES ('task',uuidv7(),0,0,0,0,0,0,0,0,now(),$1,'library_scan',now(),true) RETURNING id",
                 )
                 .bind(library.id)
                 .fetch_one(&mut *conn)
@@ -856,8 +857,9 @@ mod tests {
         let mut claim = async |job: i64| -> Result<(usize, usize)> {
             let run = InventoryRun {
                 id: sqlx::query_scalar(
-                    "INSERT INTO task_runs(library_id,task,queued_at,manual)
-                     VALUES($1,'library_scan',now(),true) RETURNING id",
+                    "INSERT INTO task_runs(record_type,id,added_count,changed_count,missing_count,failed_count,
+                     processed_count,reused_count,detected_count,online_count,started_at,library_id,task,queued_at,manual)
+                     VALUES ('task',uuidv7(),0,0,0,0,0,0,0,0,now(),$1,'library_scan',now(),true) RETURNING id",
                 )
                 .bind(library.id)
                 .fetch_one(&mut *conn)

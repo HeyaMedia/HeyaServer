@@ -95,8 +95,8 @@ async fn purge_batch(pool: &PgPool, id: Uuid) -> Result<Batch> {
         return Ok(Batch::More);
     }
     let history = sqlx::query(
-        "WITH batch AS (SELECT id FROM task_runs WHERE library_id=$1 ORDER BY started_at DESC,id LIMIT $2)
-         DELETE FROM task_runs r USING batch WHERE r.id=batch.id",
+        "WITH batch AS (SELECT id FROM task_runs WHERE record_type='task' AND library_id=$1 ORDER BY started_at DESC,id LIMIT $2)
+         DELETE FROM task_runs r USING batch WHERE r.record_type='task' AND r.id=batch.id",
     ).bind(id).bind(BATCH).execute(&mut *tx).await?.rows_affected();
     if history != 0 {
         tx.commit().await?;

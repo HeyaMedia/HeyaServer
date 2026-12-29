@@ -52,7 +52,7 @@ async fn fill(pool: &PgPool, client: &Client) -> Result<()> {
              RETURNING id
          )
          UPDATE task_runs SET finished_at=greatest(clock_timestamp(),started_at),outcome='cancelled'
-         WHERE job_key IN (SELECT id FROM dropped) AND finished_at IS NULL",
+         WHERE record_type='task' AND job_key IN (SELECT id FROM dropped) AND finished_at IS NULL",
     )
     .bind(&libraries)
     .execute(&mut *tx)

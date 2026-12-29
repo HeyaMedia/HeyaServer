@@ -653,7 +653,7 @@ async fn asked(pool: &PgPool) -> Result<Vec<Asked>> {
     let mut conn = pool.acquire().await?;
     let libraries: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
         "SELECT l.id,l.name,(SELECT CASE WHEN t.outcome='failed' THEN t.summary END FROM task_runs t
-             WHERE t.library_id=l.id AND t.task='library_scan' AND t.outcome IN ('completed','failed')
+             WHERE t.record_type='task' AND t.library_id=l.id AND t.task='library_scan' AND t.outcome IN ('completed','failed')
              ORDER BY t.started_at DESC LIMIT 1)
          FROM libraries l WHERE l.removed_at IS NULL ORDER BY l.name,l.id",
     )

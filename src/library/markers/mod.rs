@@ -236,8 +236,9 @@ pub async fn insert(
         .tx(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO task_runs (job_key, library_id, task, started_at)
-         VALUES ($1, $2, 'detect_markers', NULL) ON CONFLICT (job_key) DO NOTHING",
+        "INSERT INTO task_runs(record_type,id,added_count,changed_count,missing_count,failed_count,
+         processed_count,reused_count,detected_count,online_count,queued_at,manual,job_key, library_id, task, started_at)
+         VALUES ('task',uuidv7(),0,0,0,0,0,0,0,0,now(),false,$1, $2, 'detect_markers', NULL) ON CONFLICT (job_key) DO NOTHING",
     )
     .bind(result.id())
     .bind(library)

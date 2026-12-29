@@ -112,7 +112,7 @@ pub async fn run(
     if let Some(key) = job_key {
         sqlx::query(
             "UPDATE task_runs SET job_key=NULL
-             WHERE library_id=$1 AND job_key=$2 AND task='library_scan'
+             WHERE record_type='task' AND library_id=$1 AND job_key=$2 AND task='library_scan'
                AND outcome IN ('failed','interrupted')",
         )
         .bind(library.id)
@@ -123,12 +123,13 @@ pub async fn run(
     let run_id: Option<Uuid> = sqlx::query_scalar(
         "WITH previous AS (
             UPDATE task_runs SET outcome='interrupted',finished_at=clock_timestamp()
-            WHERE library_id=$1 AND task='library_scan' AND started_at IS NOT NULL AND finished_at IS NULL
+            WHERE record_type='task' AND library_id=$1 AND task='library_scan' AND started_at IS NOT NULL AND finished_at IS NULL
               AND ($2 IS NULL OR job_key IS DISTINCT FROM $2)
-        ) INSERT INTO task_runs (library_id,task,job_key,queued_at,manual)
-          VALUES ($1,'library_scan',$2,coalesce((SELECT created_at FROM river_job WHERE id=$2),now()),$2 IS NULL)
+        ) INSERT INTO task_runs(record_type,id,added_count,changed_count,missing_count,failed_count,
+          processed_count,reused_count,detected_count,online_count,started_at,library_id,task,job_key,queued_at,manual)
+          VALUES ('task',uuidv7(),0,0,0,0,0,0,0,0,now(),$1,'library_scan',$2,coalesce((SELECT created_at FROM river_job WHERE id=$2),now()),$2 IS NULL)
           ON CONFLICT (job_key) DO UPDATE SET started_at=coalesce(task_runs.started_at,excluded.started_at)
-          WHERE task_runs.finished_at IS NULL AND task_runs.task=excluded.task
+          WHERE task_runs.record_type='task' AND task_runs.finished_at IS NULL AND task_runs.task=excluded.task
             AND task_runs.library_id=excluded.library_id
           RETURNING id",
     )
@@ -201,7 +202,7 @@ pub async fn run(
             absent_folders: folders::absent_count(&mut *conn, library.id).await?,
         }
         .to_string();
-        sqlx::query("UPDATE task_runs SET failed_count=$2 WHERE id=$1")
+        sqlx::query("UPDATE task_runs SET failed_count=$2 WHERE record_type='task' AND id=$1")
             .bind(run_id)
             .bind(report.processing_failed as i64)
             .execute(&mut *conn)
@@ -243,7 +244,7 @@ async fn finish_task(
             outcome=CASE WHEN $2='cancelled' AND t.job_key IS NOT NULL AND NOT EXISTS (
                 SELECT FROM river_job j WHERE j.id=t.job_key AND j.metadata ? 'cancel_attempted_at'
             ) THEN 'interrupted' ELSE $2 END
-         WHERE t.id=$1 AND t.finished_at IS NULL",
+         WHERE t.record_type='task' AND t.id=$1 AND t.finished_at IS NULL",
     )
     .bind(id)
     .bind(outcome)
@@ -262,7 +263,7 @@ async fn add_counts(
 ) -> Result<()> {
     sqlx::query(
         "UPDATE task_runs SET added_count=added_count+$2,
-                 changed_count=changed_count+$3,missing_count=missing_count+$4 WHERE id=$1",
+                 changed_count=changed_count+$3,missing_count=missing_count+$4 WHERE record_type='task' AND id=$1",
     )
     .bind(id)
     .bind(added as i64)
@@ -1639,8 +1640,9 @@ mod tests {
             .execute(&mut *conn)
             .await?;
         let run_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO task_runs(library_id,task,queued_at,manual)
-             VALUES($1,'library_scan',now(),true) RETURNING id",
+            "INSERT INTO task_runs(record_type,id,added_count,changed_count,missing_count,failed_count,
+             processed_count,reused_count,detected_count,online_count,started_at,library_id,task,queued_at,manual)
+             VALUES ('task',uuidv7(),0,0,0,0,0,0,0,0,now(),$1,'library_scan',now(),true) RETURNING id",
         )
         .bind(library.id)
         .fetch_one(&mut *conn)
