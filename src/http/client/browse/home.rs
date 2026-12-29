@@ -1,8 +1,9 @@
 //! Home uses the account's row preferences and the grant-filtered, hydrated shelves.
 use super::*;
-use crate::http::say::{Heading, Say};
+use crate::http::say::Say;
+use std::collections::HashMap;
 
-pub(super) async fn banner_choice(pool: &PgPool, user: Uuid) -> sqlx::Result<Option<String>> {
+pub async fn banner_choice(pool: &PgPool, user: Uuid) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar("SELECT value FROM config WHERE account_id=$1 AND key='home_banner'")
         .bind(user)
         .fetch_optional(pool)
@@ -11,11 +12,7 @@ pub(super) async fn banner_choice(pool: &PgPool, user: Uuid) -> sqlx::Result<Opt
 
 /// Whether a part of Home shows films and shows alone. The copies in music are
 /// many, and such a part need not read them.
-pub(super) async fn only_video(
-    pool: &PgPool,
-    user: Uuid,
-    part: Option<&str>,
-) -> sqlx::Result<bool> {
+pub async fn only_video(pool: &PgPool, user: Uuid, part: Option<&str>) -> sqlx::Result<bool> {
     Ok(match part {
         Some("watching" | "for-you" | "top-rated" | "movies" | "series" | "anime") => true,
         Some("banner") => banner_choice(pool, user).await?.as_deref() != Some("music"),
@@ -24,7 +21,7 @@ pub(super) async fn only_video(
 }
 
 /// The candidates for the banner in order, by the account's choice.
-pub(super) async fn banner(
+pub async fn banner(
     pool: &PgPool,
     user: Uuid,
     shelves: &BTreeMap<String, Vec<Uuid>>,
@@ -52,12 +49,12 @@ pub(super) const CANDIDATES: usize = 12;
 
 /// A title that the banner can show.
 #[derive(Clone)]
-pub(super) struct Title {
-    pub(super) id: Uuid,
-    pub(super) kind: String,
+pub struct Title {
+    pub id: Uuid,
+    pub kind: String,
     /// The account is in the middle of it, so it keeps its place.
-    pub(super) watching: bool,
-    pub(super) trailer: bool,
+    pub watching: bool,
+    pub trailer: bool,
 }
 
 /// The first titles, with at least two that have a trailer if the next ones
@@ -106,12 +103,13 @@ const DEFAULT_ROWS: [&str; 9] = [
 const PLACED: [(&str, &str, bool); 2] =
     [("for-you", "watching", true), ("artists", "albums", false)];
 /// Files of one show that arrive with a shorter gap than this arrived together.
-const ARRIVAL_GAP_HOURS: i32 = 12;
+pub const ARRIVAL_GAP_HOURS: i32 = 12;
 
 /// Every show of the libraries in `$1`, without the copies in `$2`, with the
 /// time its newest episode got a file. `added_at` is the day on which that file
 /// came to the storage, so the order of the IDs says nothing about it. An index
 /// has the days of each season.
+#[macro_export]
 macro_rules! ranked_shows {
     () => {
         concat!(
@@ -151,7 +149,7 @@ pub(super) async fn recent_shows(
 }
 
 /// One list of shows per library in the given order, the newest arrival first.
-pub(super) async fn recent_shows_by_library(
+pub async fn recent_shows_by_library(
     pool: &PgPool,
     ids: &[Uuid],
     hidden: &[Uuid],
@@ -173,7 +171,7 @@ pub(super) async fn recent_shows_by_library(
 }
 
 /// Artists by their newest album, the order of the albums row, after their count.
-pub(super) async fn recent_artists(
+pub async fn recent_artists(
     pool: &PgPool,
     libs: &[Uuid],
     hidden: &[Uuid],
@@ -202,7 +200,7 @@ pub(super) async fn recent_artists(
 
 /// The first of `recent_artists` alone. The newest albums name them, so the
 /// rest of the catalog is read only when these belong to too few artists.
-pub(super) async fn newest_artists(
+pub async fn newest_artists(
     pool: &PgPool,
     libs: &[Uuid],
     hidden: &[Uuid],
@@ -289,7 +287,7 @@ pub(super) async fn arrived_artists(
 
 /// Unstarted movies and shows that match the account's recent genres, after
 /// their count. Without a match the list is empty: Home has its own rated row.
-async fn for_you(
+pub async fn for_you(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
@@ -305,9 +303,9 @@ async fn for_you(
 }
 
 /// Kinds on Home's Continue row.
-pub(super) const CONTINUE: [&str; 4] = ["movie", "episode", "book", "audiobook"];
+pub const CONTINUE: [&str; 4] = ["movie", "episode", "book", "audiobook"];
 /// Rows from listening history. They follow the albums row's preference.
-pub(super) const HISTORY: [(&str, media::MusicAlbumShelf); 6] = [
+pub const HISTORY: [(&str, media::MusicAlbumShelf); 6] = [
     ("on-this-day", media::MusicAlbumShelf::OnThisDay),
     ("not-lately", media::MusicAlbumShelf::NotLately),
     ("most-played", media::MusicAlbumShelf::MostPlayed),
@@ -316,7 +314,7 @@ pub(super) const HISTORY: [(&str, media::MusicAlbumShelf); 6] = [
     ("more-from-label", media::MusicAlbumShelf::MoreFromLabel),
 ];
 /// The rows of one kind, newest first.
-pub(super) const NEWEST: [(&str, &str); 6] = [
+pub const NEWEST: [(&str, &str); 6] = [
     ("movies", "movie"),
     ("series", "tv"),
     ("albums", "album"),
@@ -326,7 +324,7 @@ pub(super) const NEWEST: [(&str, &str); 6] = [
 ];
 
 /// Each kind's newest roots. Home's first page and a row's later pages share this order.
-pub(super) async fn newest(
+pub async fn newest(
     pool: &PgPool,
     libs: &[Uuid],
     kinds: &[&str],
@@ -376,7 +374,7 @@ pub(super) async fn newest(
 }
 
 /// Rated films and series, best first, after their count.
-pub(super) async fn top_rated(
+pub async fn top_rated(
     pool: &PgPool,
     libs: &[Uuid],
     hidden: &[Uuid],
@@ -398,21 +396,21 @@ pub(super) async fn top_rated(
 }
 
 #[derive(sqlx::FromRow)]
-struct Preference {
-    id: String,
-    shown: bool,
+pub struct Preference {
+    pub id: String,
+    pub shown: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct Home {
-    sections: Vec<HomeSection>,
-    hero: Vec<Uuid>,
-    empty: Option<HomeEmpty>,
+pub struct Home {
+    pub sections: Vec<HomeSection>,
+    pub hero: Vec<Uuid>,
+    pub empty: Option<HomeEmpty>,
 }
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum HomeEmpty {
+pub enum HomeEmpty {
     NoGrants,
     NoTitles,
     AllHidden,
@@ -420,7 +418,7 @@ enum HomeEmpty {
 
 #[derive(Clone, Copy, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum HomeLayout {
+pub enum HomeLayout {
     Continue,
     Posters,
     Squares,
@@ -429,48 +427,48 @@ pub(super) enum HomeLayout {
 }
 
 #[derive(Serialize, JsonSchema)]
-struct HomeSection {
-    id: std::borrow::Cow<'static, str>,
-    title: std::borrow::Cow<'static, str>,
+pub struct HomeSection {
+    pub id: std::borrow::Cow<'static, str>,
+    pub title: std::borrow::Cow<'static, str>,
     /// The title for other languages. Null when it has no value inside.
-    title_say: Option<Say>,
-    layout: HomeLayout,
-    shelf: Option<std::borrow::Cow<'static, str>>,
-    total: i64,
-    more: Option<HomeDestination>,
+    pub title_say: Option<Say>,
+    pub layout: HomeLayout,
+    pub shelf: Option<std::borrow::Cow<'static, str>>,
+    pub total: i64,
+    pub more: Option<HomeDestination>,
     /// In an outline: the row's titles, and whether it has any, come with its part.
-    pending: bool,
+    pub pending: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
-struct HomeDestination {
-    group: &'static str,
-    sort: &'static str,
+pub struct HomeDestination {
+    pub group: &'static str,
+    pub sort: &'static str,
     /// For a pinned list: the view that opens `list`, saved or smart.
     #[serde(skip_serializing_if = "Option::is_none")]
-    view: Option<&'static str>,
+    pub view: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    list: Option<String>,
+    pub list: Option<String>,
 }
 
 /// A pinned list with its row on Home.
-pub(super) struct PinnedRow {
-    key: String,
-    name: String,
+pub struct PinnedRow {
+    pub key: String,
+    pub name: String,
     /// The order of a smart list.
-    smart: Option<&'static str>,
-    ids: Vec<Uuid>,
+    pub smart: Option<&'static str>,
+    pub ids: Vec<Uuid>,
 }
 
 #[derive(sqlx::FromRow)]
-struct PinnedList {
-    id: Uuid,
-    name: String,
-    rules: Option<SqlJson<SmartRules>>,
+pub struct PinnedList {
+    pub id: Uuid,
+    pub name: String,
+    pub rules: Option<SqlJson<SmartRules>>,
 }
 
 /// Every title of a list's Home row, in the list's order.
-async fn list_titles(
+pub async fn list_titles(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
@@ -496,7 +494,7 @@ async fn list_titles(
 
 /// The account's pinned lists with their titles, in pinned order. A few are
 /// read at once, beside the rest of Home, so a slow rule adds little to it.
-pub(super) async fn pinned_lists(
+pub async fn pinned_lists(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
@@ -537,7 +535,7 @@ pub(super) async fn pinned_lists(
     Ok(rows)
 }
 
-fn visible(rows: Vec<Preference>) -> Vec<&'static str> {
+pub fn visible(rows: Vec<Preference>) -> Vec<&'static str> {
     let mut ordered = Vec::new();
     let mut seen = HashSet::new();
     for row in rows {
@@ -567,7 +565,7 @@ fn visible(rows: Vec<Preference>) -> Vec<&'static str> {
 }
 
 /// Albums for the `music` banner, one recently played and one new in turn.
-fn in_turn(played: &[Uuid], added: &[Uuid], limit: usize) -> Vec<Uuid> {
+pub fn in_turn(played: &[Uuid], added: &[Uuid], limit: usize) -> Vec<Uuid> {
     let mut seen = HashSet::new();
     (0..played.len().max(added.len()))
         .flat_map(|i| [played.get(i), added.get(i)])
@@ -579,45 +577,6 @@ fn in_turn(played: &[Uuid], added: &[Uuid], limit: usize) -> Vec<Uuid> {
 }
 
 impl Page {
-    /// The shelf of the `tonight` or `music` banner. Other choices have none.
-    pub(super) async fn banner_picks(
-        &mut self,
-        pool: &PgPool,
-        user: Uuid,
-        libs: &[Uuid],
-        copies: &copies::Copies,
-        choice: &str,
-    ) -> Result<(), ApiError> {
-        match choice {
-            "tonight" => {
-                let ids = progress::continuing(
-                    pool,
-                    user,
-                    libs,
-                    &mut BTreeMap::new(),
-                    &["movie", "episode"],
-                    0,
-                    4,
-                )
-                .await?;
-                self.put("tonight", ids);
-            }
-            "music" => {
-                let (played, _) = media::MusicAlbumShelf::RecentlyPlayed
-                    .read(pool, user, libs, copies, 0, 6)
-                    .await?;
-                let added = newest(pool, libs, &["album"], copies.hidden(), 0, 6)
-                    .await?
-                    .pop()
-                    .map(|row| row.1)
-                    .unwrap_or_default();
-                self.put("music_banner", in_turn(&played, &added, 6));
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
     /// Fill the banner from its candidates, and say for each of its titles
     /// whether it has a local trailer. Without candidates its picks stay.
     pub(super) async fn feature(
@@ -696,497 +655,6 @@ impl Page {
         ))
         .await?;
         Ok(found.into_iter().collect())
-    }
-
-    /// The first page of the For you and Recently added artists rows.
-    pub(super) async fn home_picks(
-        &mut self,
-        pool: &PgPool,
-        user: Uuid,
-        libs: &[Uuid],
-        copies: &copies::Copies,
-        part: Option<&str>,
-    ) -> sqlx::Result<()> {
-        if part.is_none_or(|part| part == "for-you") {
-            let (total, ids) = for_you(pool, user, libs, 0, 16).await?;
-            self.totals.insert("for_you".into(), total);
-            self.put("for_you", ids);
-        }
-        if part.is_none_or(|part| part == "artists") {
-            let (total, ids) = recent_artists(pool, libs, copies.hidden(), 0, 16).await?;
-            self.totals.insert("recent_artists".into(), total);
-            self.put("recent_artists", ids);
-        }
-        Ok(())
-    }
-
-    /// A shelf for each pinned list. An empty one gets no row.
-    pub(super) fn put_pinned(&mut self, rows: Vec<PinnedRow>) {
-        for mut row in rows {
-            self.totals.insert(row.key.clone(), row.ids.len() as i64);
-            row.ids.truncate(16);
-            self.put(&row.key, std::mem::take(&mut row.ids));
-            self.pinned.push(row);
-        }
-    }
-
-    /// The newest shows: all of them and each TV library's own shelf.
-    /// With `newest`, also the TV and anime rows of new arrivals: every show
-    /// is ranked by its newest episode once for all of them.
-    pub(super) async fn home_shows(
-        &mut self,
-        pool: &PgPool,
-        libs: &[Uuid],
-        hidden: &[Uuid],
-        newest: bool,
-    ) -> sqlx::Result<()> {
-        let kinds: &[&str] = if newest { &["tv", "anime"] } else { &[] };
-        let keys: Vec<String> = std::iter::once("shows".into())
-            .chain(kinds.iter().map(|kind| kind.to_string()))
-            .chain(
-                self.libraries
-                    .iter()
-                    .filter(|l| libs.contains(&l.id) && matches!(l.kind.as_str(), "tv" | "anime"))
-                    .take(36)
-                    .map(|l| l.id.to_string()),
-            )
-            .collect();
-        let rows: Vec<(String, Vec<Uuid>)> = sqlx::query_as(concat!(
-            ranked_shows!(),
-            "SELECT k,ARRAY(SELECT id FROM ranked r WHERE CASE k WHEN 'shows' THEN true
-                    WHEN 'tv' THEN NOT r.anime WHEN 'anime' THEN r.anime
-                    ELSE r.library_id::text=k END
-                ORDER BY at DESC,id DESC
-                LIMIT CASE WHEN k IN ('shows','tv','anime') THEN 16 ELSE 12 END)
-             FROM unnest($3::text[]) k"
-        ))
-        .bind(libs)
-        .bind(hidden)
-        .bind(keys)
-        .fetch_all(pool)
-        .await?;
-        self.shelves.extend(rows);
-        Ok(())
-    }
-
-    /// Say what is new in each show on a recently added shelf.
-    pub(super) async fn mark_arrivals(
-        &mut self,
-        pool: &PgPool,
-        libs: &[Uuid],
-        f: &Browse,
-    ) -> sqlx::Result<()> {
-        let section = f.section.as_deref();
-        let recent = |key: &str| key == "recent" || Uuid::parse_str(key).is_ok();
-        let library = |id: &str| id == "recent" || id.starts_with("library-");
-        let tv = f.group.as_deref() == Some("tv");
-        let shelves: Vec<&Vec<Uuid>> = match f.view {
-            View::Home if section.is_none() => self
-                .shelves
-                .iter()
-                .filter(|(key, _)| {
-                    matches!(key.as_str(), "tv" | "anime" | "shows") || Uuid::parse_str(key).is_ok()
-                })
-                .map(|(_, ids)| ids)
-                .collect(),
-            View::Home if matches!(section, Some("series" | "anime")) => {
-                self.shelves.get("results").into_iter().collect()
-            }
-            View::Dashboard if tv && section.is_none() => self
-                .shelves
-                .iter()
-                .filter(|(key, _)| recent(key))
-                .map(|(_, ids)| ids)
-                .collect(),
-            View::Dashboard if tv && section.is_some_and(library) => {
-                self.shelves.get("results").into_iter().collect()
-            }
-            _ => return Ok(()),
-        };
-        let shows: Vec<Uuid> = shelves.into_iter().flatten().copied().collect();
-        if shows.is_empty() {
-            return Ok(());
-        }
-        #[derive(sqlx::FromRow)]
-        struct Marked {
-            series: Uuid,
-            #[sqlx(flatten)]
-            addition: RecentlyAdded,
-        }
-        // The newest burst of a show decides. It is the whole show when nothing
-        // came before it, and a new season when the season has nothing older.
-        // Episodes whose files are gone still count as history.
-        let marked: Vec<Marked> = sqlx::query_as(
-            "WITH eps AS MATERIALIZED (
-                SELECT s.series,s.season,e.id,t.episode_number,s.season_number,e.added_at,e.available
-                FROM (SELECT s.parent_id AS series,s.id AS season,n.season_number
-                      FROM entities s JOIN tv_seasons n ON n.id=s.id
-                      WHERE s.parent_id=ANY($1) AND s.kind='season' AND s.library_id=ANY($2)
-                      OFFSET 0) s
-                JOIN entities e ON e.parent_id=s.season AND e.kind='episode'
-                JOIN tv_episodes t ON t.id=e.id
-             ), placed AS (
-                -- Every episode knows the newest one of its show. Joined to it, each
-                -- episode was compared with every show.
-                SELECT series,season,added_at,available,
-                       max(added_at) FILTER(WHERE available) OVER (PARTITION BY series) AS newest,
-                       first_value(id) OVER latest AS newest_id,
-                       first_value(season) OVER latest AS newest_season,
-                       min(added_at) OVER (PARTITION BY series) AS first,
-                       added_at-lag(added_at) OVER (PARTITION BY series ORDER BY added_at) AS gap
-                FROM eps
-                WINDOW latest AS (PARTITION BY series ORDER BY available DESC,added_at DESC,
-                                  season_number DESC,episode_number DESC)
-             ), bursts AS (
-                SELECT *,max(added_at) FILTER(WHERE (gap IS NULL OR gap>make_interval(hours=>$3))
-                           AND added_at<=newest) OVER (PARTITION BY series) AS since
-                FROM placed WHERE newest IS NOT NULL
-             ), counted AS (
-                SELECT series,since=first AS whole,
-                       min(added_at) FILTER(WHERE season=newest_season)>=since AS new_season,
-                       count(*) FILTER(WHERE available AND added_at>=since
-                           AND (since=first OR season=newest_season)) AS episodes,
-                       newest AS added_at,newest_season AS season,newest_id AS id
-                FROM bursts GROUP BY series,since,first,newest,newest_season,newest_id
-             ), named AS (
-                SELECT c.*,n.season_number,t.episode_number,e.display_title AS title,
-                       CASE WHEN whole THEN 'series' WHEN new_season THEN 'season'
-                            WHEN episodes>1 THEN 'episodes' ELSE 'episode' END AS kind
-                FROM counted c JOIN entities e ON e.id=c.id JOIN tv_episodes t ON t.id=c.id
-                JOIN tv_seasons n ON n.id=c.season
-             )
-             SELECT series,kind,added_at,episodes,
-                    CASE WHEN kind<>'series' THEN season END AS season_id,
-                    CASE WHEN kind<>'series' THEN season_number END AS season_number,
-                    CASE WHEN kind='episode' THEN id END AS episode_id,
-                    CASE WHEN kind='episode' THEN episode_number END AS episode_number,
-                    CASE WHEN kind='episode' THEN title END AS episode_title
-             FROM named",
-        )
-        .bind(shows)
-        .bind(libs)
-        .bind(ARRIVAL_GAP_HOURS)
-        .fetch_all(pool)
-        .await?;
-        let mut marked: std::collections::HashMap<_, _> = marked
-            .into_iter()
-            .map(|row| (row.series, row.addition))
-            .collect();
-        for item in &mut self.items {
-            item.recently_added = marked.remove(&item.id);
-        }
-        Ok(())
-    }
-
-    /// One page of a Home section, in the order of the row on Home.
-    pub(super) async fn home_section(
-        &mut self,
-        pool: &PgPool,
-        user: Uuid,
-        libs: &[Uuid],
-        f: &Browse,
-    ) -> Result<(), ApiError> {
-        let (limit, offset, take) = section_window(f);
-        let (total, ids) = match f.section.as_deref() {
-            Some("watching") => {
-                let mut totals = BTreeMap::new();
-                let ids =
-                    progress::continuing(pool, user, libs, &mut totals, &CONTINUE, offset, take)
-                        .await?;
-                (totals.values().sum(), ids)
-            }
-            Some("top-rated") => top_rated(pool, libs, f.copies.hidden(), offset, take).await?,
-            Some("for-you") => for_you(pool, user, libs, offset, take).await?,
-            Some(key) if key.starts_with("list-") => {
-                let id = crate::http::profile::named_id(key, "list").ok_or_else(invalid)?;
-                let list: PinnedList = sqlx::query_as(
-                    "SELECT id,coalesce(name,'List') AS name,rules FROM lists
-                     WHERE id=$1 AND account_id=$2 AND type='list'",
-                )
-                .bind(id)
-                .bind(user)
-                .fetch_optional(pool)
-                .await?
-                .ok_or_else(hidden)?;
-                let ids = list_titles(pool, user, libs, &f.copies, &list).await?;
-                let total = ids.len() as i64;
-                let page = ids
-                    .into_iter()
-                    .skip(offset as usize)
-                    .take(take as usize)
-                    .collect();
-                (total, page)
-            }
-            Some("artists") => recent_artists(pool, libs, f.copies.hidden(), offset, take).await?,
-            Some(id) if HISTORY.iter().any(|row| row.0 == id) => {
-                let (_, shelf) = HISTORY
-                    .into_iter()
-                    .find(|row| row.0 == id)
-                    .ok_or_else(invalid)?;
-                let (ids, total) = shelf
-                    .read(pool, user, libs, &f.copies, offset, take)
-                    .await?;
-                (total, ids)
-            }
-            section => {
-                let (_, kind) = NEWEST
-                    .into_iter()
-                    .find(|(id, _)| Some(*id) == section)
-                    .ok_or_else(invalid)?;
-                let total = sqlx::query_scalar(
-                    "SELECT count(*) FROM entities b WHERE b.available AND b.library_id=ANY($1)
-                     AND b.kind=CASE WHEN $2 IN ('tv','anime') THEN 'series' ELSE $2 END
-                     AND (b.kind<>'series' OR ($2='anime')=EXISTS(
-                         SELECT FROM tv_series s WHERE s.id=b.id AND s.anime))
-                     AND b.id NOT IN (SELECT unnest($3::uuid[]))",
-                )
-                .bind(libs)
-                .bind(kind)
-                .bind(f.copies.hidden())
-                .fetch_one(pool)
-                .await?;
-                let mut rows = newest(pool, libs, &[kind], f.copies.hidden(), offset, take).await?;
-                (total, rows.pop().map(|row| row.1).unwrap_or_default())
-            }
-        };
-        self.section_page(f, limit, total, ids);
-        Ok(())
-    }
-
-    pub(super) async fn home_layout(
-        &self,
-        pool: &PgPool,
-        user: Uuid,
-        part: Option<&str>,
-    ) -> sqlx::Result<Home> {
-        let outline = part == Some("outline");
-        let saved: Vec<Preference> = sqlx::query_as(
-            "SELECT r.value AS id,s.value IS DISTINCT FROM 'false' AS shown FROM config c
-             CROSS JOIN LATERAL generate_series(1,CASE WHEN c.value ~ '^[0-9]{1,2}$'
-                                                       THEN c.value::integer ELSE 0 END) i(n)
-             JOIN config r ON r.account_id=c.account_id AND r.key='home_row_'||i.n
-             LEFT JOIN config s ON s.account_id=r.account_id AND s.key=r.key||'_shown'
-             WHERE c.account_id=$1 AND c.key='home_rows' ORDER BY i.n",
-        )
-        .bind(user)
-        .fetch_all(pool)
-        .await?;
-        let rows = visible(saved);
-        let count = |key: &str| self.totals.get(key).copied().unwrap_or_default();
-        let in_progress: i64 = self
-            .totals
-            .iter()
-            .filter(|(k, _)| k.starts_with("in_progress_"))
-            .map(|(_, n)| n)
-            .sum();
-        let titles = ["movie", "tv", "anime", "artist", "book", "audiobook"]
-            .into_iter()
-            .map(count)
-            .sum::<i64>();
-        let mut sections = Vec::new();
-        let mut push = |id: &'static str,
-                        title: Heading,
-                        layout,
-                        key: Option<&'static str>,
-                        total,
-                        more: Option<(&'static str, &'static str)>| {
-            let shown = if outline {
-                // Leave out only what the catalog's counts rule out.
-                match id {
-                    "watching" => titles > 0,
-                    "artists" => count("artist") > 0,
-                    "for-you" | "top-rated" => count("movie") + count("tv") + count("anime") > 0,
-                    _ if HISTORY.iter().any(|row| row.0 == id) => count("album") > 0,
-                    _ => total > 0,
-                }
-            } else {
-                total > 0
-                    && key.is_none_or(|k| self.shelves.get(k).is_some_and(|ids| !ids.is_empty()))
-            };
-            if shown {
-                sections.push(HomeSection {
-                    id: id.into(),
-                    title: title.title,
-                    title_say: title.say,
-                    layout,
-                    shelf: key.map(Into::into),
-                    total,
-                    more: more.map(|(group, sort)| HomeDestination {
-                        group,
-                        sort,
-                        view: None,
-                        list: None,
-                    }),
-                    pending: outline,
-                });
-            }
-        };
-        use HomeLayout::*;
-        for row in rows {
-            match row {
-                "watching" => {
-                    let title = if count("in_progress_book") + count("in_progress_audiobook") > 0 {
-                        "Continue".into()
-                    } else {
-                        "Continue watching".into()
-                    };
-                    push(
-                        "watching",
-                        title,
-                        Continue,
-                        Some("continuing"),
-                        in_progress,
-                        None,
-                    );
-                }
-                "for-you" => push(
-                    "for-you",
-                    "For you".into(),
-                    Posters,
-                    Some("for_you"),
-                    count("for_you"),
-                    None,
-                ),
-                "artists" => push(
-                    "artists",
-                    "Recently added artists".into(),
-                    Squares,
-                    Some("recent_artists"),
-                    count("recent_artists"),
-                    Some(("music", "added")),
-                ),
-                "movies" => push(
-                    "movies",
-                    "Recently added movies".into(),
-                    Posters,
-                    Some("movie"),
-                    count("movie"),
-                    Some(("movies", "added")),
-                ),
-                "top-rated" => push(
-                    "top-rated",
-                    "Top rated in your library".into(),
-                    Ranked,
-                    Some("top"),
-                    count("top"),
-                    None,
-                ),
-                "series" => push(
-                    "series",
-                    "TV shows".into(),
-                    Posters,
-                    Some("tv"),
-                    count("tv"),
-                    Some(("series", "added")),
-                ),
-                "albums" => {
-                    push(
-                        "albums",
-                        "Recently added albums".into(),
-                        Squares,
-                        Some("album"),
-                        count("album"),
-                        Some(("albums", "added")),
-                    );
-                    for (id, shelf) in HISTORY {
-                        let (key, label) = shelf.label();
-                        let title = match self.headings.get(key) {
-                            Some(title) => title.clone(),
-                            None if outline => label.into(),
-                            None => continue,
-                        };
-                        push(
-                            id,
-                            title,
-                            Squares,
-                            Some(key),
-                            count(key),
-                            Some(("albums", key)),
-                        );
-                    }
-                }
-                "anime" => push(
-                    "anime",
-                    "Anime".into(),
-                    Posters,
-                    Some("anime"),
-                    count("anime"),
-                    Some(("anime", "added")),
-                ),
-                "books" => {
-                    push(
-                        "books",
-                        "On the bookshelf".into(),
-                        Posters,
-                        Some("book"),
-                        count("book"),
-                        Some(("books", "added")),
-                    );
-                    push(
-                        "audiobooks",
-                        "Audiobooks".into(),
-                        Squares,
-                        Some("audiobook"),
-                        count("audiobook"),
-                        Some(("audiobooks", "added")),
-                    );
-                }
-                _ => {}
-            }
-        }
-        // Pinned lists follow For you, or Continue when For you is hidden.
-        let at = sections
-            .iter()
-            .rposition(|row| matches!(row.id.as_ref(), "for-you" | "watching"))
-            .map_or(0, |n| n + 1);
-        let pinned: Vec<HomeSection> = self
-            .pinned
-            .iter()
-            .filter_map(|row| {
-                let total = count(&row.key);
-                let shown = self
-                    .shelves
-                    .get(&row.key)
-                    .is_some_and(|ids| !ids.is_empty());
-                (outline || total > 0 && shown).then(|| HomeSection {
-                    id: row.key.clone().into(),
-                    title: row.name.clone().into(),
-                    title_say: Heading::name(&row.name).say,
-                    layout: Posters,
-                    shelf: Some(row.key.clone().into()),
-                    total,
-                    more: Some(HomeDestination {
-                        group: "all",
-                        sort: row.smart.unwrap_or("manual"),
-                        view: Some(if row.smart.is_some() {
-                            "smart"
-                        } else {
-                            "saved"
-                        }),
-                        list: Some(row.key.clone()),
-                    }),
-                    pending: outline,
-                })
-            })
-            .collect();
-        sections.splice(at..at, pinned);
-        let hero = self.shelves["featured"].clone();
-        let empty = if part.is_some() && !outline {
-            None
-        } else if self.libraries.is_empty() {
-            Some(HomeEmpty::NoGrants)
-        } else if titles == 0 && sections.is_empty() {
-            Some(HomeEmpty::NoTitles)
-        } else if sections.is_empty() && hero.is_empty() {
-            Some(HomeEmpty::AllHidden)
-        } else {
-            None
-        };
-        Ok(Home {
-            sections,
-            hero,
-            empty,
-        })
     }
 }
 

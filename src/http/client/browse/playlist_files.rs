@@ -7,7 +7,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 /// The most entries a playlist holds.
 const MAX_ENTRIES: usize = 500;
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route(
         "/v1/music/playlists/{id}/m3u8",
         get_with(export, |op| {

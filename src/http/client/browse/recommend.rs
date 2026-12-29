@@ -43,14 +43,14 @@ enum Role {
     Maker,
 }
 
-pub(super) struct Row {
+pub struct Row {
     pub(super) id: String,
     pub(super) title: Heading,
     pub(super) total: i64,
     pub(super) items: Vec<Uuid>,
 }
 
-pub(super) struct Recommend<'a> {
+pub struct Recommend<'a> {
     pool: &'a PgPool,
     libs: &'a [Uuid],
     copies: &'a copies::Copies,
@@ -65,7 +65,7 @@ pub(super) struct Recommend<'a> {
 }
 
 impl<'a> Recommend<'a> {
-    pub(super) async fn load(
+    pub async fn load(
         pool: &'a PgPool,
         user: Uuid,
         libs: &'a [Uuid],
@@ -328,11 +328,7 @@ impl<'a> Recommend<'a> {
     /// The rows in page order. `shown` holds the titles of the rows above.
     /// `top` is false when the page already has a Top rated row of unstarted
     /// titles.
-    pub(super) async fn rows(
-        &self,
-        mut shown: HashSet<Uuid>,
-        top: bool,
-    ) -> Result<Vec<Row>, ApiError> {
+    pub async fn rows(&self, mut shown: HashSet<Uuid>, top: bool) -> Result<Vec<Row>, ApiError> {
         let mut rows = Vec::new();
         Self::row(
             &mut shown,
@@ -433,7 +429,7 @@ impl<'a> Recommend<'a> {
     }
 
     /// The whole list behind a row's section ID.
-    pub(super) async fn section(&self, id: &str) -> Result<Vec<Uuid>, ApiError> {
+    pub async fn section(&self, id: &str) -> Result<Vec<Uuid>, ApiError> {
         Ok(match id {
             "recently-released" => self.recently_released(),
             "top-unwatched" => self.top_unwatched(),

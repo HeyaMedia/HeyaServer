@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum CreditRole {
+pub enum CreditRole {
     Director,
     Actor,
     Writer,
@@ -22,7 +22,7 @@ impl CreditRole {
 
 #[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum FacetField {
+pub enum FacetField {
     Genre,
     Year,
     Decade,
@@ -110,7 +110,7 @@ pub(super) struct Counted {
 }
 
 #[derive(Default, Serialize, JsonSchema)]
-pub(super) struct FacetPage {
+pub struct FacetPage {
     pub(super) values: Vec<FacetValue>,
     pub(super) next_offset: Option<u32>,
     /// How many values there are, for the fields that are counted whole. Absent
@@ -168,7 +168,7 @@ pub(super) fn scope(
     }
 }
 
-pub(super) async fn facet_page(
+pub async fn facet_page(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],

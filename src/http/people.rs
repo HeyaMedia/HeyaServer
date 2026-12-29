@@ -194,7 +194,7 @@ struct Row {
 /// The ID that a person has now. One who was joined into another still answers
 /// to the old ID, as a page that is open asks for it. A cast that comes from a
 /// saved title record names people by their record ID, which works too.
-pub(crate) async fn kept(pool: &PgPool, id: Uuid) -> sqlx::Result<Uuid> {
+pub async fn kept(pool: &PgPool, id: Uuid) -> sqlx::Result<Uuid> {
     sqlx::query_scalar(
         "SELECT coalesce((SELECT id FROM people WHERE id=$1),
              (SELECT id FROM people WHERE external_keys @> ARRAY['local:'||$1::uuid::text] LIMIT 1),

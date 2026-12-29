@@ -211,7 +211,7 @@ impl Summary {
 // Keep the shelf and its counts in one snapshot, including the next unseen
 // episode of an unfinished show. Only expand series with account activity.
 // Every page of the shelf ranks the same way, so pages neither repeat nor skip.
-pub(super) async fn continuing(
+pub async fn continuing(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
@@ -321,7 +321,7 @@ pub struct ReturnItem {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct WatchedItem {
+pub struct WatchedItem {
     #[serde(flatten)]
     item: Item,
     #[serde(flatten)]

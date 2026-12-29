@@ -137,7 +137,7 @@ fn spellings(codes: &[String]) -> Vec<String> {
 /// A field holds any of its values. An empty or absent field does not filter.
 #[derive(Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct LibraryFilters {
+pub struct LibraryFilters {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     genre: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

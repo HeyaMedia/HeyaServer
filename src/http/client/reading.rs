@@ -19,9 +19,9 @@ pub use references::resolve_chapters;
 use state::{Cursor, prior};
 
 #[derive(Default)]
-pub(super) struct Selection {
+pub struct Selection {
     pub parents: HashMap<Uuid, Uuid>,
-    pub records: Vec<ResolvedChapter>,
+    pub(super) records: Vec<ResolvedChapter>,
     pub playback: Option<ChapterSequence>,
 }
 

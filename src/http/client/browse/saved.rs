@@ -224,7 +224,7 @@ pub(super) fn layout(
 }
 
 impl Page {
-    pub(super) async fn list_cards(
+    pub async fn list_cards(
         &mut self,
         pool: &PgPool,
         user: Uuid,

@@ -2,11 +2,11 @@ use super::*;
 
 #[derive(Default, Serialize, JsonSchema)]
 #[schemars(rename = "BrowsePage")]
-pub(super) struct Page {
+pub struct Page {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) music: Option<media::Music>,
+    pub music: Option<media::Music>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) reading: Option<media::ReadingDetail>,
+    pub reading: Option<media::ReadingDetail>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) saved: Option<saved::Saved>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -16,73 +16,73 @@ pub(super) struct Page {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) detail: Option<detail::VideoDetail>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) dashboard: Option<dashboard::Dashboard>,
+    pub dashboard: Option<dashboard::Dashboard>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) home: Option<home::Home>,
+    pub home: Option<home::Home>,
     /// A page of a dashboard's Collections section, with their covers in `results`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) collections: Option<Vec<dashboard::DashboardCollection>>,
+    pub collections: Option<Vec<dashboard::DashboardCollection>>,
     pub(super) people: Vec<PersonHit>,
-    pub(super) revision: Option<Revision>,
+    pub revision: Option<Revision>,
     /// Display records, including ancestors of the selected items.
-    pub(super) items: Vec<Item>,
+    pub items: Vec<Item>,
     /// Requested audiobook chapters. The parent books are in items.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) chapters: Vec<reading::ResolvedChapter>,
     /// Ordered, stable local item IDs. The server decides membership and order.
-    pub(super) shelves: BTreeMap<String, Vec<Uuid>>,
-    pub(super) totals: BTreeMap<String, i64>,
+    pub shelves: BTreeMap<String, Vec<Uuid>>,
+    pub totals: BTreeMap<String, i64>,
     /// Titles of Home's album shelves from listening history.
     #[serde(skip)]
-    pub(super) headings: BTreeMap<&'static str, crate::http::say::Heading>,
-    pub(super) libraries: Vec<Library>,
-    pub(super) genres: Vec<String>,
-    pub(super) next_offset: Option<u32>,
+    pub headings: BTreeMap<&'static str, crate::http::say::Heading>,
+    pub libraries: Vec<Library>,
+    pub genres: Vec<String>,
+    pub next_offset: Option<u32>,
     /// How many entries of a linked playlist have no song here.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) missing_count: Option<usize>,
+    pub missing_count: Option<usize>,
     /// Those of them that fall between the songs of this page.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) missing: Vec<crate::services::links::MissingRow>,
+    pub missing: Vec<crate::services::links::MissingRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) next_cursor: Option<Uuid>,
+    pub next_cursor: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) total: Option<i64>,
+    pub total: Option<i64>,
     /// The length of a whole playlist, on its first page.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) duration_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) letters: Option<Vec<Letter>>,
     /// The titles came first: ask for `total`, `letters` and `options` with
     /// `part=totals`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) totals_pending: Option<bool>,
+    pub totals_pending: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) options: Option<LibraryOptions>,
     /// Home's pinned lists, in order.
     #[serde(skip)]
-    pub(super) pinned: Vec<home::PinnedRow>,
+    pub pinned: Vec<home::PinnedRow>,
     /// The rules a smart view used.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) smart: Option<smart::SmartRules>,
+    pub smart: Option<smart::SmartRules>,
     /// The combined filters of a first page, with language codes normalized.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) filters: Option<filters::LibraryFilters>,
+    pub filters: Option<filters::LibraryFilters>,
 }
 
 /// A section page's limit and offset, and the rows to read: one past the page tells whether more follow.
-pub(super) fn section_window(f: &Browse) -> (u32, i64, i64) {
+pub fn section_window(f: &Browse) -> (u32, i64, i64) {
     let limit = f.limit.unwrap_or(SECTION_PAGE).clamp(1, 100);
     (limit, i64::from(f.offset), i64::from(limit) + 1)
 }
 
 impl Page {
-    pub(super) fn put(&mut self, key: &str, ids: Vec<Uuid>) {
+    pub fn put(&mut self, key: &str, ids: Vec<Uuid>) {
         self.shelves.insert(key.to_string(), ids);
     }
 
     /// One page of a section in `results`. `ids` may hold a row past the page.
-    pub(super) fn section_page(&mut self, f: &Browse, limit: u32, total: i64, mut ids: Vec<Uuid>) {
+    pub fn section_page(&mut self, f: &Browse, limit: u32, total: i64, mut ids: Vec<Uuid>) {
         if ids.len() > limit as usize {
             ids.truncate(limit as usize);
             self.next_offset = Some(f.offset + limit);
@@ -91,7 +91,7 @@ impl Page {
         self.put("results", ids);
     }
 
-    pub(super) async fn hydrate(
+    pub async fn hydrate(
         &mut self,
         pool: &PgPool,
         user: Uuid,
@@ -227,7 +227,7 @@ impl Page {
         Ok(())
     }
 
-    pub(super) async fn detail(
+    pub async fn detail(
         &mut self,
         pool: &PgPool,
         libs: &[Uuid],

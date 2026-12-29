@@ -2,11 +2,11 @@ use super::*;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ContinueVisibility {
+pub struct ContinueVisibility {
     pub(super) hidden: bool,
 }
 
-pub(super) async fn set_continue(
+pub async fn set_continue(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -46,13 +46,13 @@ pub(super) async fn set_continue(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CatalogWatched {
+pub struct CatalogWatched {
     pub(super) finished: bool,
     /// Limit an audiobook edit to this chapter.
     pub(super) chapter_id: Option<Uuid>,
 }
 
-pub(super) async fn watched(
+pub async fn watched(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -90,7 +90,7 @@ pub(super) struct PersonHit {
 }
 
 impl Page {
-    pub(super) async fn person(
+    pub async fn person(
         &mut self,
         pool: &PgPool,
         libs: &[Uuid],

@@ -43,7 +43,7 @@ struct Tile {
     value: String,
     label: String,
     count: i64,
-    #[serde(serialize_with = "crate::http::cover_address")]
+    #[serde(serialize_with = "::server::http::client::cover_address")]
     image_url: Option<String>,
 }
 

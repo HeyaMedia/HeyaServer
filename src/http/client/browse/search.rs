@@ -859,7 +859,7 @@ fn selected_groups(selected: &str, offset: u32) -> Result<&'static [Group], ApiE
 }
 
 impl Page {
-    pub(super) async fn search(
+    pub async fn search(
         &mut self,
         pool: &PgPool,
         user: Uuid,

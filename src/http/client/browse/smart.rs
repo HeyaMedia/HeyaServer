@@ -389,7 +389,7 @@ impl SmartRules {
     }
 
     /// The group whose copies a read merges, for a list of titles.
-    pub(super) fn group(&self) -> Option<&'static str> {
+    pub fn group(&self) -> Option<&'static str> {
         self.media.map(SmartMedia::group)
     }
 
@@ -407,7 +407,7 @@ impl SmartRules {
     }
 
     /// The rules of a request: a saved list, an automatic list or `rules`.
-    pub(super) async fn of(pool: &PgPool, user: Uuid, f: &Browse) -> Result<Self, ApiError> {
+    pub async fn of(pool: &PgPool, user: Uuid, f: &Browse) -> Result<Self, ApiError> {
         if let (Some(name), None) = (&f.list, &f.rules)
             && let Some(rules) = Self::saved(pool, user, name).await?
         {
@@ -786,7 +786,7 @@ fn condition(sql: &mut QueryBuilder<Postgres>, user: Uuid, rule: &SmartRule, fou
 }
 
 impl Page {
-    pub(super) async fn smart_page(
+    pub async fn smart_page(
         &mut self,
         pool: &PgPool,
         user: Uuid,

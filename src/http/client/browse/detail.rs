@@ -371,7 +371,7 @@ impl Page {
         Ok(())
     }
 
-    pub(super) fn finish_detail(&mut self, library_id: Option<Uuid>) -> Result<(), ApiError> {
+    pub fn finish_detail(&mut self, library_id: Option<Uuid>) -> Result<(), ApiError> {
         let Some(mut detail) = self.detail.take() else {
             return Ok(());
         };

@@ -437,6 +437,8 @@ pub struct Areas {
     pub rooms: Routes,
     pub cast: Routes,
     pub client: Routes,
+    pub browse_page: client::browse::Read,
+    pub play_stats: client::browse::Read,
     pub people: Routes,
     pub requests: Routes,
     pub upcoming: Routes,

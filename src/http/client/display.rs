@@ -22,7 +22,7 @@ use uuid::Uuid;
 pub(super) mod extras;
 
 #[derive(Default, Serialize, JsonSchema)]
-pub(super) struct Display {
+pub struct Display {
     overview: Option<String>,
     /// The language of an artist's biography, such as `da`. Only on the page
     /// of the artist, and absent when no source says it.
@@ -47,7 +47,7 @@ pub(super) struct Display {
     #[serde(skip)]
     poster: Option<String>,
     #[serde(skip)]
-    pub(super) backdrop: Option<String>,
+    pub backdrop: Option<String>,
     #[serde(skip)]
     logo: Option<String>,
     /// Files of the folder that only the page of the item shows, by role.
@@ -58,7 +58,7 @@ pub(super) struct Display {
     /// Who to name, with a link, beside a picture of `artwork`, by its role.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     artwork_sources: BTreeMap<String, extras::Credit>,
-    pub(super) details: Value,
+    pub details: Value,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     files: Vec<Value>,
     /// Playable alternatives for the first part of this movie or episode.
@@ -80,7 +80,7 @@ pub(super) struct Display {
 
 impl Display {
     /// The address of the picture of a role.
-    pub(super) fn picture(&self, role: &str) -> Option<&String> {
+    pub fn picture(&self, role: &str) -> Option<&String> {
         self.artwork.get(role)
     }
 
@@ -92,7 +92,7 @@ impl Display {
 
 /// The artwork of an item, for answers that list something else.
 #[derive(Default, Serialize, JsonSchema)]
-pub(super) struct Art {
+pub struct Art {
     #[serde(skip)]
     poster: Option<String>,
     #[serde(skip)]
@@ -105,7 +105,7 @@ pub(super) struct Art {
 
 impl Art {
     /// Take from a parent what this item lacks.
-    pub(super) fn fill(&mut self, parent: Art) {
+    pub fn fill(&mut self, parent: Art) {
         self.poster = self.poster.take().or(parent.poster);
         self.backdrop = self.backdrop.take().or(parent.backdrop);
         self.logo = self.logo.take().or(parent.logo);
@@ -116,7 +116,7 @@ impl Art {
 }
 
 impl Display {
-    pub(super) fn art(&self) -> Art {
+    pub fn art(&self) -> Art {
         Art {
             poster: self.poster.clone(),
             backdrop: self.backdrop.clone(),
@@ -137,7 +137,7 @@ struct BrowseVideoVersion {
 
 /// Keep playback on the actual owner so that ticket checks and multipart
 /// transitions cannot reach across libraries. Only the detail page needs this.
-pub(super) async fn video_versions(
+pub async fn video_versions(
     pool: &PgPool,
     user: Uuid,
     item: &mut Item,
@@ -223,7 +223,7 @@ impl Display {
         self.reader.is_some()
     }
 
-    pub(in crate::http::client) fn has_cover(&self) -> bool {
+    pub fn has_cover(&self) -> bool {
         self.poster.is_some()
             || self.artwork.contains_key("cover")
             || self.artwork.contains_key("poster")
@@ -396,7 +396,7 @@ pub fn choose(images: &Value, slot: &str) -> Option<String> {
 }
 
 // Fill display-only fields from the on-disk edition for a detail request.
-pub(super) fn apply(item: &mut Item, record: &Value, edits: &Value) {
+pub fn apply(item: &mut Item, record: &Value, edits: &Value) {
     let d = &mut item.display;
     let info = &record["detail"]["data"];
     d.overview = text(&edits["overview"])
@@ -1268,7 +1268,7 @@ pub(super) async fn decorate(
 /// Which items need everything that is known about their files. A list shows no
 /// more than the picture and length of a video, which have columns of their own.
 #[derive(Clone, Copy)]
-pub(super) enum Facts {
+pub enum Facts {
     All,
     /// One item and, when it is an album, its songs.
     Of(Option<Uuid>),
@@ -1378,7 +1378,7 @@ async fn card_facts(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid,
         .collect())
 }
 
-pub(super) async fn decorate_selection(
+pub async fn decorate_selection(
     pool: &PgPool,
     user: Uuid,
     items: &mut [Item],

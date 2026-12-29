@@ -218,7 +218,7 @@ pub async fn queue_page(
 }
 
 impl Page {
-    pub(super) async fn queue_results(
+    pub async fn queue_results(
         &mut self,
         pool: &PgPool,
         user: Uuid,

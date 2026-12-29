@@ -13,7 +13,7 @@ pub(super) fn sound_filters(sql: &mut QueryBuilder<Postgres>, f: &Browse) {
 }
 
 /// Copies of one title in several libraries count once, as the lists show them.
-pub(super) async fn catalog_totals(
+pub async fn catalog_totals(
     pool: &PgPool,
     libs: &[Uuid],
     copies: &copies::Copies,
@@ -325,7 +325,7 @@ pub(super) type LibraryRows = (
 );
 
 impl Page {
-    pub(super) async fn library_page(
+    pub async fn library_page(
         &mut self,
         pool: &PgPool,
         user: Uuid,

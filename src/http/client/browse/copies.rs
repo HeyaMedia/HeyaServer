@@ -4,7 +4,7 @@ use super::*;
 use std::collections::HashMap;
 
 #[derive(Clone, Default)]
-pub(super) struct Copies {
+pub struct Copies {
     aliases: HashMap<Uuid, Uuid>,
     groups: HashMap<Uuid, Vec<Uuid>>,
     libraries: Vec<Uuid>,
@@ -13,15 +13,11 @@ pub(super) struct Copies {
     age: crate::rights::Age,
     /// The albums that the account played, once a shelf has asked, and the
     /// libraries they were read for. It lives as long as the request.
-    pub(super) listened: std::sync::Arc<tokio::sync::OnceCell<(Vec<Uuid>, Vec<media::Heard>)>>,
+    pub listened: std::sync::Arc<tokio::sync::OnceCell<(Vec<Uuid>, Vec<media::Heard>)>>,
 }
 
 impl Copies {
-    pub(super) async fn load(
-        pool: &PgPool,
-        libs: &[Uuid],
-        request: &Browse,
-    ) -> Result<Self, ApiError> {
+    pub async fn load(pool: &PgPool, libs: &[Uuid], request: &Browse) -> Result<Self, ApiError> {
         if libs.is_empty()
             || matches!(request.view, View::Playlist | View::Saved | View::Lists)
             || matches!(request.group.as_deref(), Some("books" | "audiobooks"))
@@ -112,7 +108,7 @@ impl Copies {
 
     /// The age limit as a condition on `item`, for a list that is put
     /// together. It is empty without a limit.
-    pub(super) fn age_condition(&self, item: &str) -> String {
+    pub fn age_condition(&self, item: &str) -> String {
         self.age.condition(item)
     }
 
@@ -120,7 +116,7 @@ impl Copies {
         self.age.max_age.is_some()
     }
 
-    pub(super) fn age(&self) -> crate::rights::Age {
+    pub fn age(&self) -> crate::rights::Age {
         self.age
     }
 
@@ -171,14 +167,14 @@ impl Copies {
         self.aliases.get(&id).copied().unwrap_or(id)
     }
 
-    pub(super) fn members(&self, id: Uuid) -> Vec<Uuid> {
+    pub fn members(&self, id: Uuid) -> Vec<Uuid> {
         self.groups
             .get(&self.primary(id))
             .cloned()
             .unwrap_or_else(|| vec![id])
     }
 
-    pub(super) fn hidden(&self) -> &[Uuid] {
+    pub fn hidden(&self) -> &[Uuid] {
         &self.hidden
     }
 
@@ -192,7 +188,7 @@ impl Copies {
     /// The rule for every list and total: a title counts once, however many
     /// copies the account's libraries hold. Takes a whole list in order, copies
     /// included, and returns one page of it with the length of the list.
-    pub(super) fn page(&self, mut ids: Vec<Uuid>, offset: i64, limit: i64) -> (Vec<Uuid>, i64) {
+    pub fn page(&self, mut ids: Vec<Uuid>, offset: i64, limit: i64) -> (Vec<Uuid>, i64) {
         self.unique(&mut ids);
         let total = ids.len() as i64;
         let page = ids

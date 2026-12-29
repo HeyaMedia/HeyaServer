@@ -3,6 +3,7 @@
 // Playback can probe a newly published video on first play. Keep this rule
 // identical for cards, details and the next episode. Progress writes still
 // require a completed probe.
+#[macro_export]
 macro_rules! available_source {
     ($kind:literal) => {
         concat!(
@@ -45,7 +46,7 @@ pub use artwork::{
 pub use artwork::{PictureQuery, credit_portraits, portrait};
 pub(crate) use artwork::{in_use, item_pictures, sweep as sweep_artwork, warm as warm_artwork};
 pub(crate) use artwork::{judge_covers, rejudge_covers, sweep_uploads};
-mod display;
+pub mod display;
 pub use display::audio_label;
 pub use display::extras::{FURTHER, automatic, further};
 pub mod lyrics;
@@ -76,10 +77,7 @@ mod recording;
 pub mod share;
 use aide::{
     OperationInput,
-    axum::{
-        ApiRouter,
-        routing::{delete_with, get_with, post_with, put_with},
-    },
+    axum::{ApiRouter, routing::get_with},
     transform::TransformOperation,
 };
 use axum::{
@@ -106,7 +104,7 @@ pub fn unauthorized() -> ApiError {
 pub fn hidden() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not_found")
 }
-fn invalid() -> ApiError {
+pub fn invalid() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_input")
 }
 
@@ -486,10 +484,10 @@ pub async fn logout(
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 pub struct Library {
-    id: Uuid,
-    name: String,
-    kind: String,
-    roots: i64,
+    pub id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub roots: i64,
 }
 
 pub async fn libraries(
@@ -622,11 +620,11 @@ pub struct Item {
     trailer: Option<Option<Trailer>>,
     #[serde(flatten)]
     #[sqlx(skip)]
-    display: display::Display,
+    pub display: display::Display,
     /// Use album gain and keep track boundaries in this album sequence.
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    album_playback: bool,
+    pub album_playback: bool,
     /// What is new in a show on a recently added shelf.
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -693,16 +691,16 @@ pub struct Item {
     reading_state: Option<sqlx::types::Json<reading::ReadingState>>,
     pub id: Uuid,
     library_id: Uuid,
-    parent_id: Option<Uuid>,
-    kind: String,
-    title: String,
-    creator: Option<String>,
+    pub parent_id: Option<Uuid>,
+    pub kind: String,
+    pub title: String,
+    pub creator: Option<String>,
     /// Who performs a song, in the credited order, when that is not only the
     /// artist of its album.
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     performers: Vec<SongPerformer>,
-    year: Option<i32>,
+    pub year: Option<i32>,
     disc: Option<i32>,
     number: Option<i32>,
     children: i64,
@@ -714,13 +712,14 @@ pub struct Item {
     parent_title: Option<String>,
     series_title: Option<String>,
     /// Length of the first usable source or the known runtime.
-    duration_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
     /// Whether a media item has a non-retired, successfully inspected source.
-    playable: Option<bool>,
+    pub playable: Option<bool>,
 }
 
 use crate::rights::age_open;
 
+#[macro_export]
 macro_rules! visible {
     ($($filter:tt)+) => {concat!("SELECT i.id,i.library_id,i.parent_id,
     CASE WHEN i.kind='series' THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END AS kind,
@@ -773,10 +772,10 @@ macro_rules! visible {
       SELECT f.id,f.duration_ms FROM entity_files s JOIN library_files f ON f.id=s.file_id
       JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=i.library_id
       WHERE i.kind IN ('track','audiobook','movie','episode') AND s.entity_id=i.id
-        AND ",available_source!("i.kind"),"
+        AND ",$crate::available_source!("i.kind"),"
       ORDER BY s.part_number,(f.probed_at IS NOT NULL) DESC,f.id LIMIT 1
     ) source ON true
-    WHERE i.available ", crate::rights::age_open!("i", "$1"), $($filter)+)};
+    WHERE i.available ", $crate::rights::age_open!("i", "$1"), $($filter)+)};
 }
 
 /// The display records of songs, their albums and their artists, as
@@ -882,7 +881,7 @@ pub async fn play_item(pool: &PgPool, account: Uuid, item: Uuid) -> Result<Item,
 
 // Restrict navigation to the granted series. An explicit special stays
 // within its season so the regular series order never crosses season zero.
-async fn video_neighbors(pool: &PgPool, account: Uuid, item: &mut Item) -> sqlx::Result<()> {
+pub async fn video_neighbors(pool: &PgPool, account: Uuid, item: &mut Item) -> sqlx::Result<()> {
     if item.kind == "season" {
         (item.previous_id, item.next_id) = sqlx::query_as(
             "SELECT previous,following FROM (
