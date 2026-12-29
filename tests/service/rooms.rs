@@ -246,7 +246,7 @@ async fn house() -> House {
     }
 }
 
-fn text<'v>(value: &'v Value) -> &'v str {
+fn text(value: &Value) -> &str {
     value.as_str().unwrap()
 }
 
@@ -489,8 +489,13 @@ async fn a_film_waits_for_those_who_can_play_it() {
     assert!(!heard.iter().any(sees), "{heard:#?}");
     let seen = cleo.room().await;
     assert_eq!(seen["state"]["waiting"], Value::Null);
-    let me = seen["members"].as_array().unwrap().iter();
-    let me = me.filter(|m| m["you"] == true).next().unwrap().clone();
+    let me = seen["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["you"] == true)
+        .unwrap()
+        .clone();
     assert_eq!((&me["behind_ms"], &me["ready"]), (&json!(0), &json!(false)));
     let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM room_outputs WHERE account_id=$1")
         .bind(cleo_id)

@@ -869,10 +869,9 @@ mod tests {
         let release = |title: &str, songs: usize| ReleaseEdition {
             title: title.to_owned(),
             songs: (0..songs)
-                .map(|_| {
-                    let mut song = heya_metadata_client::api::EditionSong::default();
-                    song.duration_ms = Some(200_000);
-                    song
+                .map(|_| heya_metadata_client::api::EditionSong {
+                    duration_ms: Some(200_000),
+                    ..Default::default()
                 })
                 .collect(),
             ..Default::default()

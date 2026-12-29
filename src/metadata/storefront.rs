@@ -148,6 +148,7 @@ fn agreed(rows: Vec<(String, String, String)>) -> Claims {
     ids
 }
 
+/// A title without the notes in brackets.
 pub fn base(name: &str) -> String {
     let bare = plain(name.split(['(', '[']).next().unwrap_or_default());
     if bare.is_empty() { plain(name) } else { bare }

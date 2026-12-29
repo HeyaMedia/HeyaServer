@@ -829,7 +829,7 @@ async fn arrivals(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool) {
     let path = format!("{route}/episodes/{episode}/chapters");
     assert_eq!(bob.get(&path).await, json!({"items":[]}));
     sqlx::query("UPDATE podcast_episodes SET summary='0:00 Intro 1:05 News' WHERE id=$1::uuid")
-        .bind(&episode)
+        .bind(episode)
         .execute(db)
         .await
         .unwrap();

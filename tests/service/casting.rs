@@ -848,7 +848,13 @@ async fn sound(flac: &[u8]) -> (f64, (usize, f32)) {
         .collect();
     let end = pcm.len().saturating_sub(800);
     let loud = |part: &[f32]| (part.iter().map(|s| s * s).sum::<f32>() / 400.0).sqrt();
-    let parts = pcm[..end].chunks_exact(400).map(loud).enumerate().skip(2);
+    let parts = pcm[..end]
+        .as_chunks::<400>()
+        .0
+        .iter()
+        .map(|part| loud(part))
+        .enumerate()
+        .skip(2);
     let quietest = parts.min_by(|a, b| a.1.total_cmp(&b.1));
     (pcm.len() as f64 / 8000.0, quietest.unwrap_or_default())
 }

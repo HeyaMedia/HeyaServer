@@ -250,7 +250,7 @@ async fn nobody_hears_or_sees_where_pieces_join() {
         let runs = if last > 100 {
             vec![0..3, 150..153, last - 3..last]
         } else {
-            vec![0..last]
+            std::iter::once(0..last).collect()
         };
         for run in runs {
             let mut joined = Vec::new();

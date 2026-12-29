@@ -58,7 +58,7 @@ async fn a_speaker_plays_an_album_and_loses_nothing_in_a_pause() {
     assert!(!players.to_string().contains("A speaker"), "{players}");
     server.stop().await;
 
-    service.setting("HEYA_CLOCK", &there.clock.to_string());
+    service.setting("HEYA_CLOCK", there.clock.to_string());
     let server = service.start("serve").await;
     let api = Api::login(&service, &server, &owner).await;
     let near = report(&server.url(""));

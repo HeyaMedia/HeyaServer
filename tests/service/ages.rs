@@ -1397,7 +1397,7 @@ async fn an_age_limit_holds_for_provider_titles() {
         // Their posters, against a title that the page does not have.
         for base in [
             format!("/v1/people/{person}/known-for/movie"),
-            format!("/v1/collections/tmdb:collection:645/missing"),
+            "/v1/collections/tmdb:collection:645/missing".to_owned(),
         ] {
             let none = limited
                 .answer(Method::GET, &format!("{base}/999/poster"))

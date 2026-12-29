@@ -130,7 +130,7 @@ async fn no_route_names_an_explicit_song_to_a_child() {
         "results": [{"collectionName": "dirty show", "collectionExplicitness": "explicit",
                      "feedUrl": "https://feeds.example.com/show"}]
     });
-    service.setting("HEYA_TEST_PODCAST_DIRECTORY", &directory.to_string());
+    service.setting("HEYA_TEST_PODCAST_DIRECTORY", directory.to_string());
     service.cli(&["migrate"]).await;
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().to_str().unwrap();

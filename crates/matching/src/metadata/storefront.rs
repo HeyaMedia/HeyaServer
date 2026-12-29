@@ -231,7 +231,6 @@ enum Compare {
     Names,
 }
 
-/// A title without the notes in brackets.
 async fn editions_hold(
     client: &Client,
     record: &Record,
