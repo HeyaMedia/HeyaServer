@@ -247,7 +247,7 @@ impl Server {
                 let mut db = PgConnection::connect(&format!("{}/{TEMPLATE}", self.base))
                     .await
                     .expect("connect to the template");
-                let migrated = sqlx::migrate!("./migrations").run(&mut db).await;
+                let migrated = heya::migrations().run(&mut db).await;
                 db.close().await.expect("leave the template");
                 migrated.map_err(|error| error.to_string())?;
                 self.run(&[format!(

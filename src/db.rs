@@ -17,7 +17,7 @@ use uuid::Uuid;
 /// A newer server can have migrated the database already. Its tables are there
 /// in addition, so an older one goes on, and can start again, until its update.
 static MIGRATIONS: LazyLock<Migrator> = LazyLock::new(|| {
-    let mut known = sqlx::migrate!("./migrations");
+    let mut known = heya::migrations();
     known.set_ignore_missing(true);
     known
 });
