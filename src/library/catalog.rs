@@ -337,10 +337,10 @@ async fn apply_batch(
              JOIN entities p ON p.id=l.parent_id
          )
          SELECT l.file_id,l.id,l.kind,coalesce(ep.episode_number,s.season_number) AS number
-         FROM lineage l LEFT JOIN tv_episodes ep ON ep.id=l.id LEFT JOIN tv_seasons s ON s.id=l.id
+         FROM lineage l LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id=l.id LEFT JOIN entity_specs s ON s.kind='season' AND s.id=l.id
          UNION
          SELECT l.file_id,c.artist_id,'artist',NULL::integer FROM lineage l
-         JOIN music_credits c ON c.entity_id=l.id AND c.record IS NULL",
+         JOIN item_credits c ON c.credit_type='artist' AND c.entity_id=l.id AND c.record IS NULL",
     )
     .bind(library_id)
     .bind(&files)
@@ -372,10 +372,10 @@ async fn apply_batch(
     for (artist, claim) in claimed {
         let changed: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM entities WHERE id=$1) AND (SELECT lower(value)
-                 FROM entities_details WHERE entity_id=$1 AND key='musicbrainz' AND ordinal=0)
+                 FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz' AND ordinal=0)
                  IS DISTINCT FROM $2
-              AND NOT EXISTS (SELECT FROM entities_details
-                  WHERE entity_id=$1 AND key='musicbrainz_rejected' AND value=$2)",
+              AND NOT EXISTS (SELECT FROM entity_fields
+                  WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz_rejected' AND value=$2)",
         )
         .bind(artist)
         .bind(&claim)
@@ -384,8 +384,8 @@ async fn apply_batch(
         if changed {
             reclaimed.insert(artist);
             sqlx::query(
-                "DELETE FROM entities_details
-                 WHERE entity_id=$1 AND key='musicbrainz' AND ordinal=0",
+                "DELETE FROM entity_fields
+                 WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz' AND ordinal=0",
             )
             .bind(artist)
             .execute(&mut *conn)
@@ -453,7 +453,7 @@ async fn apply_batch(
             let scopes: Vec<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM entities WHERE id=ANY($1) AND available AND kind IN ('season','album')
                  UNION
-                 SELECT s.id FROM tv_series s WHERE s.id=ANY($1) AND (s.episode_order='thexem'
+                 SELECT s.id FROM entity_specs s WHERE s.kind='series' AND s.id=ANY($1) AND (s.episode_order='thexem'
                     OR EXISTS (SELECT FROM entities n LEFT JOIN entity_metadata m ON m.entity_id=n.id
                                WHERE n.parent_id=s.id AND n.available AND m.entity_id IS NULL))",
             )
@@ -640,7 +640,7 @@ pub async fn items_of(
          )
          SELECT id FROM lineage
          UNION
-         SELECT c.artist_id FROM lineage l JOIN music_credits c ON c.entity_id=l.id",
+         SELECT c.artist_id FROM lineage l JOIN item_credits c ON c.credit_type='artist' AND c.entity_id=l.id",
     )
     .bind(library_id)
     .bind(files)

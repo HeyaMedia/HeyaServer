@@ -323,14 +323,14 @@ async fn songs(conn: &mut PgConnection, album: Uuid) -> Result<Vec<Song>> {
                  FROM entity_files x JOIN file_details d ON d.file_id=x.file_id
                      AND d.key='probe_music_tag_musicbrainz_albumid'
                  WHERE x.entity_id=t.id) AS release,
-                (m.review_choice_key IS NOT NULL OR EXISTS (SELECT FROM entity_overrides o
-                    WHERE o.entity_id=t.id) OR EXISTS (SELECT FROM song_joins j
+                (m.review_choice_key IS NOT NULL OR EXISTS (SELECT FROM entity_fields o
+                    WHERE o.field_type='edit' AND o.entity_id=t.id) OR EXISTS (SELECT FROM song_joins j
                     WHERE j.undone_at IS NOT NULL AND t.id IN (j.gone_id,j.into_id))) AS by_hand,
                 coalesce((SELECT sum(p.play_count) FROM entity_progress p WHERE p.entity_id=t.id),0)
                     +(SELECT count(*) FROM list_items i JOIN lists l ON l.id=i.list_id
                       WHERE i.entity_id=t.id AND l.type<>'queue') AS uses
          FROM entities t
-         JOIN music_tracks n ON n.id=t.id
+         JOIN entity_specs n ON n.kind='track' AND n.id=t.id
          JOIN entity_metadata m ON m.entity_id=t.id AND m.match_state='ready'
              AND m.provider_entity_key IS NOT NULL
          JOIN LATERAL (SELECT f.path FROM entity_files x JOIN library_files f ON f.id=x.file_id
@@ -417,8 +417,8 @@ async fn join_album(
 const MOVES: &[&str] = &[
     "UPDATE entity_files f SET entity_id=$1 WHERE f.entity_id=$2 AND NOT EXISTS (
          SELECT FROM entity_files k WHERE k.entity_id=$1 AND k.file_id=f.file_id)",
-    "UPDATE entities_details d SET entity_id=$1 WHERE d.entity_id=$2 AND NOT EXISTS (
-         SELECT FROM entities_details k WHERE k.entity_id=$1 AND k.key=d.key)",
+    "UPDATE entity_fields d SET entity_id=$1 WHERE d.field_type='detail' AND d.entity_id=$2 AND NOT EXISTS (
+         SELECT FROM entity_fields k WHERE k.field_type='detail' AND k.entity_id=$1 AND k.key=d.key)",
     "UPDATE entity_progress k SET play_count=k.play_count+g.play_count,
          last_played_at=greatest(k.last_played_at,g.last_played_at),
          finished=k.finished OR g.finished,updated_at=now()
@@ -501,7 +501,7 @@ async fn apply(
     // The credits of a song that goes, go with it.
     affected.extend(
         sqlx::query_scalar::<_, Uuid>(
-            "SELECT DISTINCT artist_id FROM music_credits WHERE entity_id=ANY($1)",
+            "SELECT DISTINCT artist_id FROM item_credits WHERE credit_type='artist' AND entity_id=ANY($1)",
         )
         .bind(&songs)
         .fetch_all(&mut *tx)
@@ -514,9 +514,9 @@ async fn apply(
                 "INSERT INTO song_joins(gone_id,gone_key,library_id,into_id,album_id,kept)
                  VALUES($1,$2,$3,$4,$5,jsonb_build_object(
                      'entity',(SELECT to_jsonb(e) FROM entities e WHERE id=$1),
-                     'track',(SELECT to_jsonb(t) FROM music_tracks t WHERE id=$1),
+                     'track',(SELECT to_jsonb(t) FROM entity_specs t WHERE t.kind='track' AND id=$1),
                      'metadata',(SELECT to_jsonb(m) FROM entity_metadata m WHERE entity_id=$1),
-                     'details',(SELECT jsonb_agg(to_jsonb(d)) FROM entities_details d WHERE entity_id=$1),
+                     'details',(SELECT jsonb_agg(to_jsonb(d)) FROM entity_fields d WHERE d.field_type='detail' AND entity_id=$1),
                      'files',(SELECT jsonb_agg(to_jsonb(f)) FROM entity_files f WHERE entity_id=$1),
                      'progress',(SELECT jsonb_agg(to_jsonb(p)) FROM entity_progress p
                          WHERE entity_id IN ($1,$4)),

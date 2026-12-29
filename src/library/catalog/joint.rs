@@ -168,13 +168,13 @@ pub(super) async fn load(
             // the artist that keeps the name, never to one split off it.
             let named = artist_key(&row.2);
             let existing: Option<(String, String, bool)> = sqlx::query_as(
-                "SELECT e.entity_key,e.title,EXISTS (SELECT FROM entities_details d
-                         WHERE d.entity_id=e.id AND d.key='musicbrainz')
+                "SELECT e.entity_key,e.title,EXISTS (SELECT FROM entity_fields d
+                         WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key='musicbrainz')
                  FROM entities e
                  WHERE e.library_id=$1 AND e.kind='artist' AND (e.entity_key=$2
-                     OR lower(btrim(e.title))=$3 AND EXISTS (SELECT FROM entities_details d
-                         WHERE d.entity_id=e.id AND d.key='musicbrainz' AND lower(d.value)=$4))
-                 ORDER BY EXISTS (SELECT FROM entities_details d WHERE d.entity_id=e.id
+                     OR lower(btrim(e.title))=$3 AND EXISTS (SELECT FROM entity_fields d
+                         WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key='musicbrainz' AND lower(d.value)=$4))
+                 ORDER BY EXISTS (SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id
                          AND d.key='musicbrainz' AND lower(d.value)=$4) DESC,
                      e.available DESC,e.id LIMIT 1",
             )
@@ -229,10 +229,10 @@ pub(super) async fn record(
     parts: &[Credited],
 ) -> Result<()> {
     let entities: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT id,true FROM music_albums WHERE primary_artist_id=$1
+        "SELECT id,true FROM entity_specs WHERE kind='album' AND primary_artist_id=$1
          UNION ALL
-         SELECT c.entity_id,false FROM music_credits c
-         JOIN music_tracks t ON t.id=c.entity_id WHERE c.artist_id=$1",
+         SELECT c.entity_id,false FROM item_credits c
+         JOIN entity_specs t ON t.kind='track' AND t.id=c.entity_id WHERE c.credit_type='artist' AND c.artist_id=$1",
     )
     .bind(artist)
     .fetch_all(&mut *conn)
@@ -408,8 +408,8 @@ pub(super) async fn finish(
                 "INSERT INTO music_contributors
                      (entity_id,source,ordinal,role,label,name,join_phrase,instrument,artist_id,musicbrainz_key)
                  VALUES ($1,'local',$2,$3,$4,$5,$6,$7,
-                     (SELECT a.id FROM music_artists a WHERE a.id=$8 AND NOT EXISTS (
-                         SELECT FROM entities_details d WHERE d.entity_id=a.id
+                     (SELECT a.id FROM entity_specs a WHERE a.kind='artist' AND a.id=$8 AND NOT EXISTS (
+                         SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=a.id
                            AND d.key='musicbrainz' AND lower(d.value)<>$9::uuid::text)),$9)",
             )
             .bind(entity)
@@ -425,7 +425,7 @@ pub(super) async fn finish(
             .await?;
         }
     }
-    sqlx::query("DELETE FROM music_credits WHERE entity_id=ANY($1) AND artist_id=ANY($2)")
+    sqlx::query("DELETE FROM item_credits WHERE credit_type='artist' AND entity_id=ANY($1) AND artist_id=ANY($2)")
         .bind(changed)
         .bind(combined)
         .execute(&mut *conn)
@@ -434,10 +434,10 @@ pub(super) async fn finish(
     sqlx::query(
         "DELETE FROM entities e WHERE e.id=ANY($1) AND e.kind='artist'
            AND NOT EXISTS (SELECT FROM entities c WHERE c.parent_id=e.id)
-           AND NOT EXISTS (SELECT FROM music_credits c WHERE c.artist_id=e.id)
+           AND NOT EXISTS (SELECT FROM item_credits c WHERE c.credit_type='artist' AND c.artist_id=e.id)
            AND NOT EXISTS (SELECT FROM music_contributors c WHERE c.artist_id=e.id)
            AND NOT EXISTS (SELECT FROM list_items i WHERE i.entity_id=e.id)
-           AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=e.id)
+           AND NOT EXISTS (SELECT FROM entity_fields o WHERE o.field_type='edit' AND o.entity_id=e.id)
            AND NOT EXISTS (SELECT FROM entity_progress p WHERE p.entity_id=e.id)
            AND NOT EXISTS (SELECT FROM play_events p WHERE p.entity_id=e.id)",
     )

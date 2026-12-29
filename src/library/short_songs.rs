@@ -144,7 +144,7 @@ pub async fn candidates(
                 f.id AS file_id,f.library_path_id,f.path,f.duration_ms,r.value::bigint AS record_length_ms,
                 f.content_stamp AS stamp,c.value AS ending,
                 h.value IS NOT DISTINCT FROM f.content_stamp AS hidden
-         FROM entities_details r
+         FROM entity_fields r
          JOIN entities e ON e.id=r.entity_id AND e.kind='track' AND e.available
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
          JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
@@ -154,11 +154,11 @@ pub async fn candidates(
          JOIN entity_files x ON x.entity_id=e.id
          JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
              AND NOT f.rescan_needed
-         LEFT JOIN entities_details v ON v.entity_id=e.id AND v.key='record_version' AND v.ordinal=$2
-         LEFT JOIN entities_details o ON o.entity_id=e.id AND o.key='original_title' AND o.ordinal=$2
+         LEFT JOIN entity_fields v ON v.field_type='detail' AND v.entity_id=e.id AND v.key='record_version' AND v.ordinal=$2
+         LEFT JOIN entity_fields o ON o.field_type='detail' AND o.entity_id=e.id AND o.key='original_title' AND o.ordinal=$2
          LEFT JOIN file_details c ON c.file_id=f.id AND c.key=$5 AND c.ordinal=0
          LEFT JOIN file_details h ON h.file_id=f.id AND h.key=$6 AND h.ordinal=0
-         WHERE r.key='record_length_ms' AND r.ordinal=$2 AND ($1::uuid IS NULL OR e.library_id=$1)
+         WHERE r.field_type='detail' AND r.key='record_length_ms' AND r.ordinal=$2 AND ($1::uuid IS NULL OR e.library_id=$1)
            AND r.value::bigint-f.duration_ms>=$3
            AND (r.value::bigint-f.duration_ms)*100>=r.value::bigint*$4{narrow}
          ORDER BY artist,album,a.id,e.id,f.id"

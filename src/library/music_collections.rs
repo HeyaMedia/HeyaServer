@@ -1,5 +1,5 @@
 //! Keep the series of albums true, such as "Dream Dance Vol. 1" to 95. Triggers
-//! note an artist in `music_collections_due` when its albums change, and this
+//! note an artist in the collections queue when its albums change, and this
 //! task looks at the albums of all artists of that name.
 use std::{
     collections::{BTreeMap, HashMap},
@@ -58,8 +58,8 @@ async fn pass(pool: &PgPool) -> sqlx::Result<i64> {
         return Ok(0);
     }
     let (changes, artists): (i64, Vec<Uuid>) = sqlx::query_as(
-        "WITH due AS (DELETE FROM music_collections_due WHERE id IN (
-             SELECT id FROM music_collections_due ORDER BY id LIMIT $1) RETURNING artist_id)
+        "WITH due AS (DELETE FROM work WHERE queue='collections' AND id IN (
+             SELECT id FROM work WHERE queue='collections' ORDER BY id LIMIT $1) RETURNING artist_id)
          SELECT count(*),coalesce(array_agg(DISTINCT artist_id),'{}') FROM due",
     )
     .bind(BATCH)
@@ -99,7 +99,7 @@ async fn refresh(conn: &mut PgConnection, artists: &[Uuid]) -> sqlx::Result<bool
         "SELECT {NAME_KEY} FROM entities r WHERE r.id=ANY($1) AND r.kind='artist'
             AND octet_length(r.title)<=2000
          UNION SELECT c.artist_key FROM entities b JOIN music_collection_albums a ON a.album_id=b.id
-            JOIN music_collections c ON c.id=a.collection_id
+            JOIN collection_orders c ON c.category='series' AND c.id=a.collection_id
             WHERE b.parent_id=ANY($1) AND b.kind='album' AND c.artist_key IS NOT NULL"
     )))
     .bind(artists)
@@ -168,10 +168,10 @@ async fn refresh(conn: &mut PgConnection, artists: &[Uuid]) -> sqlx::Result<bool
     // A series that a source knows keeps its places. The names give only what
     // the source lacks.
     let known: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM music_collections
-         WHERE musicbrainz_id IS NOT NULL AND artist_key=ANY($1) AND id<>ALL($2)
+        "SELECT id FROM collection_orders
+         WHERE category='series' AND musicbrainz_id IS NOT NULL AND artist_key=ANY($1) AND id<>ALL($2)
          UNION SELECT c.id FROM entities b JOIN music_collection_albums a ON a.album_id=b.id
-            JOIN music_collections c ON c.id=a.collection_id
+            JOIN collection_orders c ON c.category='series' AND c.id=a.collection_id
             WHERE b.parent_id=ANY($3) AND b.kind='album' AND c.artist_key IS NULL",
     )
     .bind(&keys)
@@ -186,8 +186,8 @@ async fn refresh(conn: &mut PgConnection, artists: &[Uuid]) -> sqlx::Result<bool
     }
     // Their own rows stay for the ID.
     let gone = sqlx::query(
-        "DELETE FROM music_collection_places p USING music_collections c
-         WHERE c.id=p.collection_id AND c.artist_key=ANY($1) AND c.id<>ALL($2)
+        "DELETE FROM collection_slots p USING collection_orders c
+         WHERE p.category='series' AND c.category='series' AND c.id=p.collection_id AND c.artist_key=ANY($1) AND c.id<>ALL($2)
            AND c.musicbrainz_id IS NULL",
     )
     .bind(&keys)
@@ -207,10 +207,10 @@ async fn save(
     series: &names::Series,
 ) -> sqlx::Result<Uuid> {
     let (id, sourced): (Uuid, bool) = sqlx::query_as(
-        "INSERT INTO music_collections AS c (title,artist,artist_key,title_key) VALUES ($1,$2,$3,$4)
+        "INSERT INTO collection_orders AS c(category,title,artist,artist_key,title_key) VALUES ('series',$1,$2,$3,$4)
          ON CONFLICT (artist_key,title_key) DO UPDATE SET artist=excluded.artist,
              title=CASE WHEN c.musicbrainz_id IS NULL THEN excluded.title ELSE c.title END
-         RETURNING id,musicbrainz_id IS NOT NULL",
+         WHERE c.category='series' RETURNING id,musicbrainz_id IS NOT NULL",
     )
     .bind(&series.title)
     .bind(artist)
@@ -242,10 +242,10 @@ struct Row {
 /// The places of a series as they are kept, in order.
 async fn kept_places(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Vec<Place>> {
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT p.special,p.position,p.label,p.title,p.year,p.musicbrainz_id AS record,
+        "SELECT p.special,p.volume_number AS position,p.label,p.title,p.year,p.musicbrainz_id AS record,
                 ARRAY(SELECT a.album_id FROM music_collection_albums a
                       WHERE a.collection_id=p.collection_id AND a.place=p.place ORDER BY a.album_id) AS albums
-         FROM music_collection_places p WHERE p.collection_id=$1 ORDER BY p.place",
+         FROM collection_slots p WHERE p.category='series' AND p.collection_id=$1 ORDER BY p.place",
     )
     .bind(id)
     .fetch_all(conn)
@@ -270,15 +270,14 @@ async fn write(conn: &mut PgConnection, id: Uuid, places: &[Place]) -> sqlx::Res
     if kept_places(conn, id).await? == places {
         return Ok(false);
     }
-    sqlx::query("DELETE FROM music_collection_places WHERE collection_id=$1")
+    sqlx::query("DELETE FROM collection_slots WHERE category='series' AND collection_id=$1")
         .bind(id)
         .execute(&mut *conn)
         .await?;
     for (place, number) in places.iter().zip(1..) {
         sqlx::query(
-            "WITH p AS (INSERT INTO music_collection_places
-                 (collection_id,place,special,position,label,title,year,musicbrainz_id)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8))
+            "WITH p AS (INSERT INTO collection_slots(category,collection_id,place,special,volume_number,label,title,year,musicbrainz_id)
+                 VALUES ('series',$1,$2,$3,$4,$5,$6,$7,$8))
              INSERT INTO music_collection_albums(collection_id,place,album_id)
              SELECT $1,$2,id FROM entities WHERE id=ANY($9)",
         )

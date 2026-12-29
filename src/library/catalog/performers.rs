@@ -59,8 +59,8 @@ impl Artists {
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT e.id,e.entity_key,e.title,e.display_title,
                  CASE WHEN m.match_state='ready' THEN m.provider_entity_key END AS record,
-                 ARRAY(SELECT d.value FROM entities_details d
-                       WHERE d.entity_id=e.id AND d.key='musicbrainz') AS mbids
+                 ARRAY(SELECT d.value FROM entity_fields d
+                       WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key='musicbrainz') AS mbids
              FROM entities e LEFT JOIN entity_metadata m ON m.entity_id=e.id
              WHERE e.library_id=$1 AND e.kind='artist' ORDER BY e.available,e.id DESC",
         )
@@ -146,14 +146,14 @@ impl Artists {
         .bind(plan::sort_title(title))
         .fetch_one(&mut *conn)
         .await?;
-        sqlx::query("INSERT INTO music_artists(id) VALUES($1) ON CONFLICT DO NOTHING")
+        sqlx::query("INSERT INTO entity_specs(kind,id) VALUES('artist',$1) ON CONFLICT DO NOTHING")
             .bind(id)
             .execute(&mut *conn)
             .await?;
         if let Some(mbid) = performer.mbid {
             sqlx::query(
-                "INSERT INTO entities_details(entity_id,key,ordinal,value)
-                 VALUES($1,'musicbrainz',0,$2)",
+                "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+                 VALUES('detail',$1,'musicbrainz',0,$2)",
             )
             .bind(id)
             .bind(mbid.to_string())
@@ -209,7 +209,7 @@ pub async fn perform(
         }
     }
     let gone: Vec<Uuid> = sqlx::query_scalar(
-        "DELETE FROM music_credits WHERE entity_id=ANY($1) AND record IS NOT NULL
+        "DELETE FROM item_credits WHERE credit_type='artist' AND entity_id=ANY($1) AND record IS NOT NULL
          RETURNING artist_id",
     )
     .bind(&written)
@@ -226,8 +226,8 @@ pub async fn perform(
     let before = visible(conn, artists.library, &affected).await?;
     // A song can be gone since it was read.
     sqlx::query(
-        "INSERT INTO music_credits(entity_id,artist_id,role,record,position)
-         SELECT v.song,v.artist,'performer',v.record,v.position
+        "INSERT INTO item_credits(credit_type,entity_id,artist_id,role,record,position)
+         SELECT 'artist',v.song,v.artist,'performer',v.record,v.position
          FROM unnest($1::uuid[],$2::uuid[],$3::uuid[],$4::integer[]) v(song,artist,record,position)
          JOIN entities e ON e.id=v.song
          ORDER BY v.song,v.position ON CONFLICT DO NOTHING",

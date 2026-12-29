@@ -162,7 +162,7 @@ async fn run(real: bool) {
         .fetch_one(&db)
         .await
         .unwrap();
-    let (track,album,artist) = sqlx::query_as("SELECT t.id,a.id,a.primary_artist_id FROM entities t JOIN music_albums a ON a.id=t.parent_id WHERE t.title='Tone' AND t.kind='track'").fetch_one(&db).await.unwrap();
+    let (track,album,artist) = sqlx::query_as("SELECT t.id,a.id,a.primary_artist_id FROM entities t JOIN entity_specs a ON a.kind='album' AND a.id=t.parent_id WHERE t.title='Tone' AND t.kind='track'").fetch_one(&db).await.unwrap();
     let check = Check {
         service: &service,
         db: &db,

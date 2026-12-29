@@ -315,8 +315,8 @@ async fn store(pool: &PgPool, id: Uuid, key: &str, document: &Value) -> Result<(
         return Ok(());
     }
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT $1,v.key,$4,v.value FROM unnest($2::text[],$3::text[]) v(key,value)
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',$1,v.key,$4,v.value FROM unnest($2::text[],$3::text[]) v(key,value)
          ON CONFLICT DO NOTHING",
     )
     .bind(id)

@@ -230,7 +230,7 @@ pub(super) async fn join(
         "SELECT x.file_id,a.entity_key,a.title FROM entity_files x
          JOIN entities t ON t.id=x.entity_id AND t.kind='track'
          JOIN entities a ON a.id=t.parent_id AND a.kind='album'
-         JOIN entities_details d ON d.entity_id=a.id AND d.key='joined_folders' AND d.ordinal=0
+         JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=a.id AND d.key='joined_folders' AND d.ordinal=0
          WHERE x.file_id=ANY($1)",
     )
     .bind(&incoming)

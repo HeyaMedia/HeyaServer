@@ -173,10 +173,10 @@ async fn due(pool: &PgPool, file: Uuid) -> sqlx::Result<Option<Target>> {
          JOIN entity_files link ON link.file_id=f.id
          JOIN entities e ON e.id=link.entity_id AND e.kind IN ('movie','episode')
          LEFT JOIN entities season_item ON season_item.id=e.parent_id AND e.kind='episode'
-         LEFT JOIN tv_seasons season ON season.id=season_item.id
-         LEFT JOIN tv_episodes episode ON episode.id=e.id
+         LEFT JOIN entity_specs season ON season.kind='season' AND season.id=season_item.id
+         LEFT JOIN entity_specs episode ON episode.kind='episode' AND episode.id=e.id
          LEFT JOIN tvdb_episodes tvdb ON tvdb.id=e.id
-         LEFT JOIN tv_series series ON series.id=season_item.parent_id
+         LEFT JOIN entity_specs series ON series.kind='series' AND series.id=season_item.parent_id
          WHERE f.id=$1 AND f.class='primary' AND f.duration_ms>0
            -- Times for a whole movie do not fit one part of it.
            AND (e.kind='movie' AND NOT EXISTS (SELECT FROM entity_files part
@@ -207,8 +207,8 @@ async fn lookup(pool: &PgPool, file: Uuid, pace: Pace) -> sqlx::Result<Option<In
     };
     // The matched provider value has the highest ordinal.
     let ids: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT ON (key) key, value FROM entities_details
-         WHERE entity_id=$1 AND key IN ('tmdb','imdb','tvdb','anidb')
+        "SELECT DISTINCT ON (key) key, value FROM entity_fields
+         WHERE field_type='detail' AND entity_id=$1 AND key IN ('tmdb','imdb','tvdb','anidb')
          ORDER BY key, ordinal DESC",
     )
     .bind(target.work)

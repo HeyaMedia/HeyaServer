@@ -300,7 +300,7 @@ pub(in super::super) async fn genre_tracks(
 ) -> Result<Vec<Uuid>, ApiError> {
     Ok(sqlx::query_scalar(
         "WITH indexed AS MATERIALIZED (
-             SELECT entity_id FROM entities_details WHERE key = 'genre' AND value = heya_genre($2)
+             SELECT entity_id FROM entity_fields WHERE field_type='detail' AND key = 'genre' AND value = heya_genre($2)
                AND octet_length(value) <= 2500 ORDER BY uuid_hash_extended(entity_id,$4) LIMIT $3
          ), granted AS MATERIALIZED (
              SELECT e.id, e.kind FROM indexed d JOIN entities e ON e.id = d.entity_id AND e.available
@@ -352,7 +352,7 @@ pub(in super::super) async fn labels<T: std::borrow::Borrow<mixes::Track>>(
              SELECT t.id, k.kind, d.value FROM unnest($1::uuid[]) x(id)
              JOIN entities t ON t.id = x.id JOIN entities a ON a.id = t.parent_id
              CROSS JOIN kinds k CROSS JOIN LATERAL (
-                 SELECT value FROM entities_details d WHERE d.entity_id IN (t.id, a.id, a.parent_id)
+                 SELECT value FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id IN (t.id, a.id, a.parent_id)
                    AND d.key = k.kind AND octet_length(d.value) <= 200 LIMIT 48
              ) d
              UNION ALL

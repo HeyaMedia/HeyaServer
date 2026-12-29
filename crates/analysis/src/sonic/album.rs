@@ -109,7 +109,7 @@ macro_rules! stale {
             SELECT a.id, ",
             key!(),
             ", array_agg(m.file_id) FROM m
-            JOIN music_albums a ON a.id = m.album
+            JOIN entity_specs a ON a.kind='album' AND a.id = m.album
             LEFT JOIN sonic_analysis p ON p.file_id = m.file_id AND p.loudness_blocks IS NOT NULL
             GROUP BY a.id
             HAVING count(p.file_id) > 0
@@ -135,8 +135,8 @@ async fn store(pool: &PgPool, (album, key, files): Stale) -> Result<()> {
     let loudness = integrated(songs.iter().map(|song| song.0.as_slice()));
     let peak = songs.iter().filter_map(|song| song.1).reduce(f32::max);
     sqlx::query(
-        "UPDATE music_albums SET loudness_lufs = $2, true_peak_dbtp = $3, loudness_key = $4
-         WHERE id = $1",
+        "UPDATE entity_specs SET loudness_lufs = $2, true_peak_dbtp = $3, loudness_key = $4
+         WHERE kind='album' AND id = $1",
     )
     .bind(album)
     .bind(loudness.map(|value| value as f32))
@@ -207,7 +207,7 @@ pub async fn level_for_files(
         "SELECT DISTINCT ON (s.file_id) s.file_id, a.loudness_lufs, a.true_peak_dbtp
          FROM entity_files s
          JOIN entities x ON x.id = s.entity_id AND x.kind = 'track'
-         JOIN music_albums a ON a.id = x.parent_id
+         JOIN entity_specs a ON a.kind='album' AND a.id = x.parent_id
          WHERE s.file_id = ANY($1) AND a.loudness_key = (SELECT ",
         key!(),
         " FROM (",

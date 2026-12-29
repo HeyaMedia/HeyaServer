@@ -463,8 +463,8 @@ async fn remove_empty(conn: &mut PgConnection, titles: Vec<Uuid>) -> Result<(u64
                AND NOT EXISTS (SELECT FROM entity_files m WHERE m.entity_id=e.id)
                AND NOT EXISTS (SELECT FROM entity_progress p WHERE p.entity_id=e.id)
                AND NOT EXISTS (SELECT FROM list_items i WHERE i.entity_id=e.id)
-               AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=e.id)
-               AND NOT EXISTS (SELECT FROM music_credits m WHERE m.artist_id=e.id)
+               AND NOT EXISTS (SELECT FROM entity_fields o WHERE o.field_type='edit' AND o.entity_id=e.id)
+               AND NOT EXISTS (SELECT FROM item_credits m WHERE m.credit_type='artist' AND m.artist_id=e.id)
              RETURNING e.kind,e.parent_id",
         )
         .bind(&next)

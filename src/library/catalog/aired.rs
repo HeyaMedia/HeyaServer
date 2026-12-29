@@ -38,7 +38,7 @@ fn find(lists: &[SeasonList], entry: &Entry) -> Option<(i32, i32)> {
 
 async fn lists(conn: &mut PgConnection, library: Uuid, key: &str) -> Result<Vec<SeasonList>> {
     let document: Option<String> = sqlx::query_scalar(
-        "SELECT m.document_key FROM entities e JOIN tv_series s ON s.id=e.id
+        "SELECT m.document_key FROM entities e JOIN entity_specs s ON s.kind='series' AND s.id=e.id
          JOIN entity_metadata m ON m.entity_id=e.id
          WHERE e.library_id=$1 AND e.entity_key=$2 AND NOT s.anime AND s.episode_order IS NULL
            AND m.match_state='ready' AND m.season_order IS NULL AND m.document_key IS NOT NULL",
@@ -84,8 +84,8 @@ pub(super) async fn place(
         if slot.is_none() {
             slot = sqlx::query_as(
                 "SELECT s.season_number,t.episode_number FROM entity_files ef
-                 JOIN tv_episodes t ON t.id=ef.entity_id JOIN entities e ON e.id=t.id
-                 JOIN tv_seasons s ON s.id=e.parent_id
+                 JOIN entity_specs t ON t.kind='episode' AND t.id=ef.entity_id JOIN entities e ON e.id=t.id
+                 JOIN entity_specs s ON s.kind='season' AND s.id=e.parent_id
                  WHERE ef.file_id=$1 ORDER BY 1,2 LIMIT 1",
             )
             .bind(file)

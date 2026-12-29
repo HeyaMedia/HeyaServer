@@ -146,7 +146,7 @@ async fn a_new_name_with_the_same_number_keeps_marks_and_titles() {
         after("HDTV-720p", "WEBDL-1080p"),
         "the folder of a series"
     );
-    let series: i64 = sqlx::query_scalar("SELECT count(*) FROM tv_series")
+    let series: i64 = sqlx::query_scalar("SELECT count(*) FROM entity_specs WHERE kind='series'")
         .fetch_one(&db)
         .await
         .unwrap();
@@ -186,7 +186,7 @@ async fn an_episode_that_loses_one_of_two_copies_keeps_its_marks() {
         "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,play_count,preferred_file_id)
              SELECT a.id,t.id,CASE t.episode_number WHEN 1 THEN 0 ELSE 754000 END,'ms',
                     t.episode_number=1,1,f.id
-             FROM accounts a,tv_episodes t JOIN entity_files x ON x.entity_id=t.id
+             FROM accounts a,entity_specs t JOIN entity_files x ON t.kind='episode' AND x.entity_id=t.id
              JOIN library_files f ON f.id=x.file_id AND f.path LIKE '%HDTV-720p.mkv'",
     )
     .execute(&db)
@@ -197,7 +197,7 @@ async fn an_episode_that_loses_one_of_two_copies_keeps_its_marks() {
             "SELECT t.episode_number||' finished '||p.finished||' at '||p.position||', copies '
                ||(SELECT count(*) FROM entity_files x JOIN library_files f ON f.id=x.file_id
                   WHERE x.entity_id=t.id AND f.status<>'missing')||', shown '||e.available
-             FROM entity_progress p JOIN tv_episodes t ON t.id=p.entity_id
+             FROM entity_progress p JOIN entity_specs t ON t.kind='episode' AND t.id=p.entity_id
              JOIN entities e ON e.id=t.id ORDER BY 1",
         )
         .fetch_all(&db)

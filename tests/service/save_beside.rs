@@ -53,8 +53,8 @@ async fn way_back(pg: &Postgres, base: &Path, root: &Path) {
     assert_eq!(read(&db, own).await, imdb);
     let known = async || -> Vec<(String, String)> {
         sqlx::query_as(
-            "SELECT o.key,o.value FROM entity_overrides o JOIN entities e ON e.id=o.entity_id
-             WHERE e.year=2021 ORDER BY o.key",
+            "SELECT o.key,o.value FROM entity_fields o JOIN entities e ON e.id=o.entity_id
+             WHERE o.field_type='edit' AND e.year=2021 ORDER BY o.key",
         )
         .fetch_all(&db)
         .await
@@ -126,9 +126,9 @@ async fn details_beside_a_film_are_written_and_never_confirm_themselves() {
              SELECT id,'ready',gen_random_uuid() FROM entities WHERE kind='movie'
              ON CONFLICT (entity_id) DO UPDATE SET match_state='ready',
                  provider_entity_key=excluded.provider_entity_key;
-         INSERT INTO entities_details(entity_id,key,value)
-             SELECT id,'imdb','tt00000'||year FROM entities WHERE kind='movie'
-             UNION ALL SELECT id,'tagline','Loud' FROM entities WHERE kind='movie'",
+         INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value)
+             SELECT 'detail',0,id,'imdb','tt00000'||year FROM entities WHERE kind='movie'
+             UNION ALL SELECT 'detail',0,id,'tagline','Loud' FROM entities WHERE kind='movie'",
     )
     .execute(&db)
     .await
@@ -457,7 +457,7 @@ async fn pictures_and_sheets_go_along_with_a_moved_video() {
     image::RgbImage::from_pixel(20, 30, image::Rgb([200, 40, 40]))
         .save(uploads.join(format!("{hash}.webp")))
         .unwrap();
-    sqlx::query("INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,'artwork_poster',$2)")
+    sqlx::query("INSERT INTO entity_fields(field_type,entity_id,key,value) VALUES('edit',$1,'artwork_poster',$2)")
         .bind(film)
         .bind(format!("upload:{film}/{hash}"))
         .execute(&db)

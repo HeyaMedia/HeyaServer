@@ -229,7 +229,7 @@ async fn join(
              SELECT unnest($1) AS id
              UNION SELECT id FROM albums
              UNION SELECT id FROM entities WHERE parent_id IN (SELECT id FROM albums)
-             UNION SELECT entity_id FROM music_credits WHERE artist_id=ANY($1)
+             UNION SELECT entity_id FROM item_credits WHERE credit_type='artist' AND artist_id=ANY($1)
          )
          SELECT e.id FROM entities e JOIN affected USING (id) ORDER BY e.id FOR UPDATE OF e",
     )
@@ -261,15 +261,15 @@ async fn join(
              'kept',$3::uuid,
              'entities',(SELECT jsonb_agg(to_jsonb(e)) FROM entities e WHERE id=ANY($1)),
              'metadata',(SELECT jsonb_agg(to_jsonb(m)) FROM entity_metadata m WHERE entity_id=ANY($1)),
-             'details',(SELECT jsonb_agg(to_jsonb(d)) FROM entities_details d WHERE entity_id=ANY($1)),
-             'edits',(SELECT jsonb_agg(to_jsonb(o)) FROM entity_overrides o WHERE entity_id=ANY($1)),
-             'credits',(SELECT jsonb_agg(to_jsonb(c)) FROM music_credits c WHERE artist_id=ANY($2)),
-             'person_credits',(SELECT jsonb_agg(to_jsonb(c)) FROM music_person_credits c
-                 WHERE artist_id=ANY($2)),
+             'details',(SELECT jsonb_agg(to_jsonb(d)) FROM entity_fields d WHERE d.field_type='detail' AND entity_id=ANY($1)),
+             'edits',(SELECT jsonb_agg(to_jsonb(o)) FROM entity_fields o WHERE o.field_type='edit' AND entity_id=ANY($1)),
+             'credits',(SELECT jsonb_agg(to_jsonb(c)) FROM item_credits c WHERE c.credit_type='artist' AND artist_id=ANY($2)),
+             'person_credits',(SELECT jsonb_agg(to_jsonb(c)) FROM credit_entries c
+                 WHERE c.entry_type='person' AND artist_id=ANY($2)),
              'contributors',(SELECT jsonb_agg(to_jsonb(c)) FROM music_contributors c
                  WHERE artist_id=ANY($2)),
-             'role_people',(SELECT jsonb_agg(to_jsonb(c)) FROM music_role_people c
-                 WHERE artist_id=ANY($2)),
+             'role_people',(SELECT jsonb_agg(to_jsonb(c)) FROM credit_totals c
+                 WHERE c.entry_type='person' AND artist_id=ANY($2)),
              'albums',(SELECT jsonb_agg(jsonb_build_object('album',id,'artist',parent_id))
                  FROM entities WHERE parent_id=ANY($1)),
              'progress',(SELECT jsonb_agg(to_jsonb(p)) FROM entity_progress p WHERE entity_id=ANY($1)),
@@ -292,14 +292,14 @@ async fn join(
     for statement in [
         "UPDATE entities SET parent_id=$1,changed_at=clock_timestamp() WHERE parent_id=ANY($2)",
         "UPDATE entities SET changed_at=clock_timestamp() WHERE $1::uuid IS NOT NULL
-             AND id IN (SELECT entity_id FROM music_credits WHERE artist_id=ANY($2))",
-        "INSERT INTO music_credits(entity_id,artist_id,role,record,position)
-             SELECT entity_id,$1,role,record,position FROM music_credits WHERE artist_id=ANY($2)
+             AND id IN (SELECT entity_id FROM item_credits WHERE credit_type='artist' AND artist_id=ANY($2))",
+        "INSERT INTO item_credits(credit_type,entity_id,artist_id,role,record,position)
+             SELECT 'artist',entity_id,$1,role,record,position FROM item_credits WHERE credit_type='artist' AND artist_id=ANY($2)
              ON CONFLICT DO NOTHING",
-        "DELETE FROM music_credits WHERE $1::uuid IS NOT NULL AND artist_id=ANY($2)",
-        "UPDATE music_person_credits SET artist_id=$1 WHERE artist_id=ANY($2)",
+        "DELETE FROM item_credits WHERE credit_type='artist' AND $1::uuid IS NOT NULL AND artist_id=ANY($2)",
+        "UPDATE credit_entries SET artist_id=$1 WHERE entry_type='person' AND artist_id=ANY($2)",
         "UPDATE music_contributors SET artist_id=$1 WHERE artist_id=ANY($2)",
-        "UPDATE music_role_people SET artist_id=$1 WHERE artist_id=ANY($2)",
+        "UPDATE credit_totals SET artist_id=$1 WHERE entry_type='person' AND artist_id=ANY($2)",
     ] {
         sqlx::query(statement)
             .bind(keep)
@@ -311,10 +311,10 @@ async fn join(
     // Where both have it, the kept one wins.
     for &old in gone {
         for statement in [
-            "UPDATE entities_details d SET entity_id=$1 WHERE d.entity_id=$2 AND NOT EXISTS (
-                 SELECT FROM entities_details k WHERE k.entity_id=$1 AND k.key=d.key)",
-            "UPDATE entity_overrides o SET entity_id=$1 WHERE o.entity_id=$2 AND NOT EXISTS (
-                 SELECT FROM entity_overrides k WHERE k.entity_id=$1 AND k.key=o.key)",
+            "UPDATE entity_fields d SET entity_id=$1 WHERE d.field_type='detail' AND d.entity_id=$2 AND NOT EXISTS (
+                 SELECT FROM entity_fields k WHERE k.field_type='detail' AND k.entity_id=$1 AND k.key=d.key)",
+            "UPDATE entity_fields o SET entity_id=$1 WHERE o.field_type='edit' AND o.entity_id=$2 AND NOT EXISTS (
+                 SELECT FROM entity_fields k WHERE k.field_type='edit' AND k.entity_id=$1 AND k.key=o.key)",
             "UPDATE entity_progress p SET entity_id=$1 WHERE p.entity_id=$2 AND NOT EXISTS (
                  SELECT FROM entity_progress k WHERE k.entity_id=$1 AND k.account_id=p.account_id)",
             "UPDATE lists l SET current_item_id=k.id FROM list_items i JOIN list_items k

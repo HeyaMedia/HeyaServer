@@ -271,8 +271,8 @@ pub async fn command(
             let library = get(pool, &name).await?;
             let rows: Vec<Value> = sqlx::query_scalar(
                 "SELECT to_jsonb(e)-'entity_key' || jsonb_build_object('ids',coalesce((
-                     SELECT jsonb_object_agg(d.key,d.value) FROM entities_details d
-                     WHERE d.entity_id=e.id AND d.key IN ('tmdb','imdb','tvdb','tvmaze','anidb',
+                     SELECT jsonb_object_agg(d.key,d.value) FROM entity_fields d
+                     WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key IN ('tmdb','imdb','tvdb','tvmaze','anidb',
                          'anilist','mal','apple','deezer','musicbrainz','musicbrainz_release',
                          'isbn','asin','openlibrary','openlibrary_work','book_edition')
                  ),'{}')) FROM entities e

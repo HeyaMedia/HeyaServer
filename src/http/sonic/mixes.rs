@@ -205,9 +205,9 @@ macro_rules! tracks_with {
      JOIN library_access g ON g.library_id = i.library_id AND g.account_id = $1
      JOIN libraries l ON l.id = i.library_id AND l.kind = 'music' AND l.removed_at IS NULL
      -- The matched ID comes last and wins over the file's tag.
-     LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id = r.id
+     LEFT JOIN LATERAL (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id = r.id
          AND key = 'musicbrainz' ORDER BY ordinal DESC LIMIT 1) artist ON true
-     LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id = i.id
+     LEFT JOIN LATERAL (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id = i.id
          AND key = 'musicbrainz' ORDER BY ordinal DESC LIMIT 1) recording ON true
      CROSS JOIN LATERAL (SELECT
          CASE WHEN artist.value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
@@ -217,17 +217,17 @@ macro_rules! tracks_with {
      -- artist that it links to, is the same on every album.
      LEFT JOIN LATERAL (
          SELECT c.folded, c.artist_id, coalesce(c.mbid, (
-             SELECT d.value::uuid FROM entities_details d
-             WHERE d.entity_id = c.artist_id AND d.key = 'musicbrainz'
+             SELECT d.value::uuid FROM entity_fields d
+             WHERE d.field_type='detail' AND d.entity_id = c.artist_id AND d.key = 'musicbrainz'
                AND d.value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
              ORDER BY d.ordinal DESC LIMIT 1)) AS mbid
          FROM (
-             SELECT 1 AS source, n, folded, artist_id, mbid FROM music_person_credits
-             WHERE entity_id = i.id AND role = 'performer'
+             SELECT 1 AS source, n, folded, artist_id, mbid FROM credit_entries
+             WHERE entry_type='person' AND entity_id = i.id AND role = 'performer'
              UNION ALL
              SELECT 2, m.position, lower(btrim(e.title)), m.artist_id, NULL
-             FROM music_credits m JOIN entities e ON e.id = m.artist_id
-             WHERE m.entity_id = i.id AND m.role = 'performer'
+             FROM item_credits m JOIN entities e ON e.id = m.artist_id
+             WHERE m.credit_type='artist' AND m.entity_id = i.id AND m.role = 'performer'
          ) c WHERE c.folded NOT IN ('various artists', 'various', '[unknown]')
          ORDER BY c.source, c.n, c.folded LIMIT 1
      ) first ON true
@@ -568,7 +568,7 @@ async fn albums_with_covers<'a>(
          CROSS JOIN LATERAL (SELECT id, path, library_path_id FROM library_files
              WHERE id = x.file_id OFFSET 0) f
          CROSS JOIN LATERAL (SELECT regexp_replace(f.path, '[^/]*$', '') AS dir) p
-         WHERE EXISTS (SELECT FROM entities_details d WHERE d.entity_id = x.album
+         WHERE EXISTS (SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id = x.album
                        AND d.key IN ('artwork_cover', 'artwork_poster', 'artwork_portrait') AND d.value <> '')
             OR EXISTS (SELECT FROM file_stream_facts d WHERE d.file_id = f.id
                        AND d.attached_pic = 'true')
@@ -665,8 +665,8 @@ pub(super) async fn pictured(
                             AS portrait,
                         coalesce(bool_or(d.key='artwork_backdrop'),false) AS backdrop,
                         count(*) AS stored
-                 FROM entities_details d
-                 WHERE d.entity_id=r.id AND d.value<>'' AND d.key IN
+                 FROM entity_fields d
+                 WHERE d.field_type='detail' AND d.entity_id=r.id AND d.value<>'' AND d.key IN
                      ('artwork_portrait','artwork_poster','artwork_cover','artwork_backdrop')
              ) picture
              WHERE picture.stored>0",
@@ -1201,7 +1201,7 @@ pub(super) async fn blocked_recordings(
            JOIN entity_files s ON s.entity_id = t.id
            JOIN library_files f ON f.id = s.file_id
            JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = t.library_id
-           LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id = t.id
+           LEFT JOIN LATERAL (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id = t.id
          AND key = 'musicbrainz' ORDER BY ordinal DESC LIMIT 1) recording ON true
            LEFT JOIN sonic_analysis p ON p.file_id = f.id"
     )).bind(user).bind(excluded).bind(recent).fetch_all(conn).await?;

@@ -34,10 +34,10 @@ async fn disregarded(
 ) -> sqlx::Result<HashSet<(String, Uuid)>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT lower(btrim(e.title)),r.value FROM entities e
-         JOIN entities_details r ON r.entity_id=e.id AND r.key='musicbrainz_rejected'
+         JOIN entity_fields r ON r.field_type='detail' AND r.entity_id=e.id AND r.key='musicbrainz_rejected'
          WHERE e.library_id=$1 AND e.kind='artist' AND lower(btrim(e.title))=ANY($2)
            AND NOT EXISTS (SELECT FROM entities o
-               JOIN entities_details h ON h.entity_id=o.id AND h.key='musicbrainz'
+               JOIN entity_fields h ON h.field_type='detail' AND h.entity_id=o.id AND h.key='musicbrainz'
                  AND lower(h.value)=r.value
                WHERE o.library_id=$1 AND o.kind='artist'
                  AND lower(btrim(o.title))=lower(btrim(e.title)))",
@@ -283,12 +283,12 @@ pub(super) async fn apart(
     // By its key, or by the album that already holds one of its files.
     let moved: Vec<(Option<String>, Option<Uuid>, String)> = sqlx::query_as(
         "SELECT e.entity_key,NULL::uuid,d.value FROM entities e
-         JOIN entities_details d ON d.entity_id=e.id AND d.key=$4
+         JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=e.id AND d.key=$4
          WHERE e.library_id=$1 AND e.kind='album' AND e.entity_key=ANY($2)
          UNION ALL
          SELECT NULL,x.file_id,d.value FROM entity_files x
          JOIN entities t ON t.id=x.entity_id AND t.kind='track' AND t.library_id=$1
-         JOIN entities_details d ON d.entity_id=t.parent_id AND d.key=$4
+         JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=t.parent_id AND d.key=$4
          WHERE x.file_id=ANY($3)",
     )
     .bind(library_id)
@@ -313,7 +313,7 @@ pub(super) async fn apart(
         // The artist that already has the ID, whatever its name.
         let known: Option<(String, String)> = sqlx::query_as(
             "SELECT e.entity_key,e.title FROM entities e
-             JOIN entities_details d ON d.entity_id=e.id AND d.key='musicbrainz'
+             JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=e.id AND d.key='musicbrainz'
                AND lower(d.value)=$2
              WHERE e.library_id=$1 AND e.kind='artist'
              ORDER BY e.available DESC,e.id LIMIT 1",
@@ -347,11 +347,11 @@ pub(super) async fn follow(
                  SELECT id,lower(btrim(title)) AS name FROM entities
                  WHERE library_id=$1 AND entity_key=$2 AND kind='artist'
              ), dropped AS (
-                 DELETE FROM music_credits c USING old
-                 WHERE c.entity_id=ANY($3) AND c.artist_id=old.id
+                 DELETE FROM item_credits c USING old
+                 WHERE c.credit_type='artist' AND c.entity_id=ANY($3) AND c.artist_id=old.id
              )
              UPDATE music_contributors c SET artist_id=a.primary_artist_id,musicbrainz_key=NULL
-             FROM old,entities t JOIN music_albums a ON a.id=t.parent_id
+             FROM old,entities t JOIN entity_specs a ON a.kind='album' AND a.id=t.parent_id
              WHERE t.id=ANY($3) AND c.entity_id=t.id AND a.primary_artist_id<>old.id
                AND (c.artist_id=old.id
                     OR c.source='local' AND c.role='performer' AND lower(btrim(c.name))=old.name)

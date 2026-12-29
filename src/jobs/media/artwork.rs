@@ -83,8 +83,8 @@ const KINDS_SQL: &str = "e.available
 // anti join instead of scanning the job table for each candidate.
 const FILTER_SQL: &str = "), todo AS MATERIALIZED (
     SELECT p.item_id,p.stamp FROM page p
-    WHERE (p.kind<>'episode' OR (SELECT true FROM entities_details d
-        WHERE d.entity_id=p.item_id AND d.key='artwork_still' LIMIT 1))
+    WHERE (p.kind<>'episode' OR (SELECT true FROM entity_fields d
+        WHERE d.field_type='detail' AND d.entity_id=p.item_id AND d.key='artwork_still' LIMIT 1))
       AND NOT EXISTS (SELECT FROM river_job j WHERE j.kind='artwork_warm'
         AND j.args @> jsonb_build_object('item_id',p.item_id,'stamp',p.stamp))
       AND NOT EXISTS (SELECT FROM river_job j WHERE j.kind='artwork_warm'

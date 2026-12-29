@@ -60,7 +60,7 @@ pub(super) async fn publish(
                  SELECT i.*,e.search_terms AS saved_search,e.sort_title AS saved_sort,
                         CASE WHEN i.kind='episode' AND e.entity_key=i.key AND EXISTS (
                             SELECT FROM entities original JOIN entities mapped ON mapped.parent_id=original.parent_id
-                            JOIN tv_series series ON series.id=original.parent_id
+                            JOIN entity_specs series ON series.kind='series' AND series.id=original.parent_id
                             WHERE original.id=i.parent_id AND mapped.id=e.parent_id AND series.episode_order='thexem'
                         ) THEN e.parent_id ELSE i.parent_id END AS display_parent,
                         e.display_title AS saved_display,e.year AS saved_year,
@@ -68,8 +68,8 @@ pub(super) async fn publish(
                         nullif(btrim(ot.value),'') AS title_override,oy.entity_id IS NOT NULL AS year_override
                  FROM incoming i LEFT JOIN entities e USING(id)
                  LEFT JOIN entity_metadata m ON m.entity_id=i.id
-                 LEFT JOIN entity_overrides ot ON ot.entity_id=i.id AND ot.key='title'
-                 LEFT JOIN entity_overrides oy ON oy.entity_id=i.id AND oy.key='year'
+                 LEFT JOIN entity_fields ot ON ot.field_type='edit' AND ot.entity_id=i.id AND ot.key='title'
+                 LEFT JOIN entity_fields oy ON oy.field_type='edit' AND oy.entity_id=i.id AND oy.key='year'
              )
              INSERT INTO entities AS e
                  (library_id,id,entity_key,kind,parent_id,title,display_title,sort_title,search_terms,year,available)
@@ -82,8 +82,8 @@ pub(super) async fn publish(
                                   THEN title_override||' '||saved_search
                              WHEN enriched THEN saved_search
                              ELSE concat_ws(' ',title_override,title,nullif(context,''),year::text,
-                                 (SELECT string_agg(n.name,' ' ORDER BY n.position) FROM entity_names n
-                                  WHERE n.entity_id=projected.id)) END),
+                                 (SELECT string_agg(n.name,' ' ORDER BY n.position) FROM entity_fields n
+                                  WHERE n.field_type='name' AND n.entity_id=projected.id)) END),
                     CASE WHEN enriched OR year_override THEN saved_year ELSE year END,false
              FROM projected
              ON CONFLICT(id) DO UPDATE SET entity_key=excluded.entity_key,parent_id=excluded.parent_id,
@@ -162,7 +162,7 @@ async fn save_extensions(
     }
     if !series.is_empty() {
         sqlx::query(
-            "INSERT INTO tv_series(id,anime) SELECT * FROM unnest($1::uuid[],$2::bool[])
+            "INSERT INTO entity_specs(kind,id,anime) SELECT 'series',* FROM unnest($1::uuid[],$2::bool[])
              ON CONFLICT(id) DO NOTHING",
         )
         .bind(series)
@@ -170,20 +170,20 @@ async fn save_extensions(
         .execute(&mut *conn)
         .await?;
         sqlx::query(
-            "INSERT INTO tv_seasons AS s (id,season_number)
-             SELECT * FROM unnest($1::uuid[],$2::integer[])
+            "INSERT INTO entity_specs AS s(kind,id,season_number)
+             SELECT 'season',* FROM unnest($1::uuid[],$2::integer[])
              ON CONFLICT(id) DO UPDATE SET season_number=excluded.season_number
-             WHERE s.season_number<>excluded.season_number",
+             WHERE s.kind='season' AND s.season_number<>excluded.season_number",
         )
         .bind(seasons)
         .bind(season_numbers)
         .execute(&mut *conn)
         .await?;
         sqlx::query(
-            "INSERT INTO tv_episodes AS e (id,episode_number,absolute_number)
-             SELECT * FROM unnest($1::uuid[],$2::integer[],$3::integer[])
+            "INSERT INTO entity_specs AS e(kind,id,episode_number,absolute_number)
+             SELECT 'episode',* FROM unnest($1::uuid[],$2::integer[],$3::integer[])
              ON CONFLICT(id) DO UPDATE SET absolute_number=excluded.absolute_number
-             WHERE e.absolute_number IS NULL AND excluded.absolute_number IS NOT NULL",
+             WHERE e.kind='episode' AND e.absolute_number IS NULL AND excluded.absolute_number IS NOT NULL",
         )
         .bind(episodes)
         .bind(episode_numbers)
@@ -193,26 +193,26 @@ async fn save_extensions(
     }
     if !artists.is_empty() {
         sqlx::query(
-            "INSERT INTO music_artists(id) SELECT unnest($1::uuid[]) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO entity_specs(kind,id) SELECT 'artist',unnest($1::uuid[]) ON CONFLICT(id) DO NOTHING",
         )
         .bind(artists)
         .execute(&mut *conn)
         .await?;
         sqlx::query(
-            "INSERT INTO music_albums AS a (id,primary_artist_id)
-             SELECT * FROM unnest($1::uuid[],$2::uuid[])
+            "INSERT INTO entity_specs AS a(kind,id,primary_artist_id)
+             SELECT 'album',* FROM unnest($1::uuid[],$2::uuid[])
              ON CONFLICT(id) DO UPDATE SET primary_artist_id=excluded.primary_artist_id
-             WHERE a.primary_artist_id<>excluded.primary_artist_id",
+             WHERE a.kind='album' AND a.primary_artist_id<>excluded.primary_artist_id",
         )
         .bind(albums)
         .bind(album_artists)
         .execute(&mut *conn)
         .await?;
         sqlx::query(
-            "INSERT INTO music_tracks AS t (id,disc_number,track_number)
-             SELECT * FROM unnest($1::uuid[],$2::integer[],$3::integer[])
+            "INSERT INTO entity_specs AS t(kind,id,disc_number,track_number)
+             SELECT 'track',* FROM unnest($1::uuid[],$2::integer[],$3::integer[])
              ON CONFLICT(id) DO UPDATE SET disc_number=excluded.disc_number,track_number=excluded.track_number
-             WHERE (t.disc_number,t.track_number) IS DISTINCT FROM (excluded.disc_number,excluded.track_number)",
+             WHERE t.kind='track' AND (t.disc_number,t.track_number) IS DISTINCT FROM (excluded.disc_number,excluded.track_number)",
         )
         .bind(tracks)
         .bind(discs)
@@ -240,12 +240,12 @@ async fn save_details(
     }
     if !items.is_empty() {
         sqlx::query(
-            "INSERT INTO entities_details AS d (entity_id,key,ordinal,value)
-             SELECT entity_id,key,0,value FROM unnest($1::uuid[],$2::text[],$3::text[]) AS v(entity_id,key,value)
+            "INSERT INTO entity_fields AS d(field_type,entity_id,key,ordinal,value)
+             SELECT 'detail',entity_id,key,0,value FROM unnest($1::uuid[],$2::text[],$3::text[]) AS v(entity_id,key,value)
              -- A tag that the album credits proved wrong stays out.
-             WHERE NOT EXISTS (SELECT FROM entities_details r WHERE r.entity_id=v.entity_id
+             WHERE NOT EXISTS (SELECT FROM entity_fields r WHERE r.field_type='detail' AND r.entity_id=v.entity_id
                  AND v.key='musicbrainz' AND r.key='musicbrainz_rejected' AND r.value=lower(v.value))
-             ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value
+             ON CONFLICT(entity_id,key,ordinal) WHERE field_type='detail' DO UPDATE SET value=excluded.value
              WHERE d.value<>excluded.value",
         )
         .bind(items)
@@ -307,7 +307,7 @@ async fn save_nfo(conn: &mut PgConnection, plan: &Plan, ids: &HashMap<String, Uu
         return Ok(());
     }
     sqlx::query(
-        "DELETE FROM entities_details d WHERE d.entity_id=ANY($1) AND d.ordinal>=$2 AND d.ordinal<$3
+        "DELETE FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=ANY($1) AND d.ordinal>=$2 AND d.ordinal<$3
            AND NOT EXISTS (SELECT FROM unnest($4::uuid[],$5::text[],$6::int[],$7::text[])
              v(entity_id,key,ordinal,value) WHERE v.entity_id=d.entity_id
              AND d.key IN (v.key,v.key||'_source')
@@ -323,11 +323,11 @@ async fn save_nfo(conn: &mut PgConnection, plan: &Plan, ids: &HashMap<String, Uu
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT * FROM unnest($1::uuid[],$2::text[],$3::int[],$4::text[]) v(entity_id,key,ordinal,value)
-         WHERE NOT EXISTS (SELECT FROM entities_details d WHERE d.entity_id=v.entity_id
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',* FROM unnest($1::uuid[],$2::text[],$3::int[],$4::text[]) v(entity_id,key,ordinal,value)
+         WHERE NOT EXISTS (SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=v.entity_id
                            AND d.key=v.key AND d.ordinal>=$5 AND d.ordinal<$6)
-         ON CONFLICT(entity_id,key,ordinal) DO NOTHING",
+         ON CONFLICT(entity_id,key,ordinal) WHERE field_type='detail' DO NOTHING",
     )
     .bind(items)
     .bind(keys)
@@ -370,12 +370,12 @@ async fn save_credits(
             "WITH missing AS MATERIALIZED (
                  SELECT v.*,uuidv7() AS person_id
                  FROM unnest($1::uuid[],$2::text[],$3::text[],$4::int[]) AS v(entity_id,name,role,ordinal)
-                 WHERE NOT EXISTS (SELECT 1 FROM credits c WHERE c.entity_id=v.entity_id AND c.role=v.role)
+                 WHERE NOT EXISTS (SELECT 1 FROM item_credits c WHERE c.credit_type='person' AND c.entity_id=v.entity_id AND c.role=v.role)
              ), persons AS (
                  INSERT INTO people(id,name) SELECT person_id,name FROM missing RETURNING id
              )
-             INSERT INTO credits(entity_id,person_id,role,ordinal)
-             SELECT m.entity_id,p.id,m.role,m.ordinal FROM missing m JOIN persons p ON p.id=m.person_id",
+             INSERT INTO item_credits(credit_type,entity_id,person_id,role,ordinal)
+             SELECT 'person',m.entity_id,p.id,m.role,m.ordinal FROM missing m JOIN persons p ON p.id=m.person_id",
         )
         .bind(titles)
         .bind(names)
@@ -386,13 +386,13 @@ async fn save_credits(
     }
     if !recordings.is_empty() {
         // The tags name them now, so what a record said goes.
-        sqlx::query("DELETE FROM music_credits WHERE entity_id=ANY($1) AND record IS NOT NULL")
+        sqlx::query("DELETE FROM item_credits WHERE credit_type='artist' AND entity_id=ANY($1) AND record IS NOT NULL")
             .bind(&recordings)
             .execute(&mut *conn)
             .await?;
         sqlx::query(
-            "INSERT INTO music_credits(entity_id,artist_id,role)
-             SELECT entity_id,artist_id,'performer' FROM unnest($1::uuid[],$2::uuid[]) AS v(entity_id,artist_id)
+            "INSERT INTO item_credits(credit_type,entity_id,artist_id,role)
+             SELECT 'artist',entity_id,artist_id,'performer' FROM unnest($1::uuid[],$2::uuid[]) AS v(entity_id,artist_id)
              ON CONFLICT DO NOTHING",
         )
         .bind(recordings)

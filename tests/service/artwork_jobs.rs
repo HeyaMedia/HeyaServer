@@ -60,8 +60,8 @@ async fn many_titles_take_few_jobs_and_each_only_once() {
          INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title,changed_at)
          SELECT l.id,'film-'||n,'movie','Film '||n,'film '||n,'Film '||n,now()-interval '2 hours'
          FROM libraries l,generate_series(10,49) n;
-         INSERT INTO entities_details(entity_id,key,value)
-         SELECT id,'artwork_poster','https://image.tmdb.org/t/p/w342/none.jpg' FROM entities
+         INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value)
+         SELECT 'detail',0,id,'artwork_poster','https://image.tmdb.org/t/p/w342/none.jpg' FROM entities
          WHERE title='Film 20'",
     )
     .execute(&db)

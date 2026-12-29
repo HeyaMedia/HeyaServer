@@ -150,7 +150,7 @@ async fn removing_missing_files_deletes_only_what_is_known_to_be_gone() {
     .execute(&db)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,'title','Epsilon')")
+    sqlx::query("INSERT INTO entity_fields(field_type,entity_id,key,value) VALUES('edit',$1,'title','Epsilon')")
         .bind(title(&db, "Epsilon").await)
         .execute(&db)
         .await

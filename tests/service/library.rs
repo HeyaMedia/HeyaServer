@@ -648,7 +648,7 @@ async fn artist_rescan(service: &Service, db: &PgPool, workspace: &Path) {
             .unwrap();
     let saved = sqlx::query("UPDATE entity_metadata SET match_state='ready',provider_entity_key=gen_random_uuid(),language='en-US',document_key='fixture-prior' WHERE entity_id=$1").bind(artist).execute(db).await.unwrap();
     assert_eq!(saved.rows_affected(), 1);
-    sqlx::query("INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,'title','Custom')")
+    sqlx::query("INSERT INTO entity_fields(field_type,entity_id,key,value) VALUES('edit',$1,'title','Custom')")
         .bind(artist)
         .execute(db)
         .await
@@ -668,7 +668,7 @@ async fn library_reset(
     let change: (String, bool, bool, String) = sqlx::query_as(
         "SELECT m.match_state,m.provider_entity_key IS NULL,m.document_key IS NULL,o.value
         FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
-        JOIN entity_overrides o ON o.entity_id=e.id AND o.key='title'
+        JOIN entity_fields o ON o.field_type='edit' AND o.entity_id=e.id AND o.key='title'
         WHERE e.id=$1 AND e.available",
     )
     .bind(artist)

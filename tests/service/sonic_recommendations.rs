@@ -88,12 +88,12 @@ async fn catalog(db: &PgPool) -> (Uuid, BTreeMap<&'static str, Track>) {
     ] {
         let artist = item(db, name, "artist", library, None).await;
         let album = item(db, &format!("{name}-album"), "album", library, Some(artist)).await;
-        sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+        sqlx::query("INSERT INTO entity_specs(kind,id) VALUES('artist',$1)")
             .bind(artist)
             .execute(db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO music_albums(id,primary_artist_id) VALUES($1,$2)")
+        sqlx::query("INSERT INTO entity_specs(kind,id,primary_artist_id) VALUES('album',$1,$2)")
             .bind(album)
             .bind(artist)
             .execute(db)
@@ -101,7 +101,7 @@ async fn catalog(db: &PgPool) -> (Uuid, BTreeMap<&'static str, Track>) {
             .unwrap();
         for (name, vector, stamp) in songs {
             let item = item(db, name, "track", library, Some(album)).await;
-            sqlx::query("INSERT INTO music_tracks(id) VALUES($1)")
+            sqlx::query("INSERT INTO entity_specs(kind,disc_number,id) VALUES('track',1,$1)")
                 .bind(item)
                 .execute(db)
                 .await
@@ -332,7 +332,7 @@ async fn mix_artists(
         (e.artist, "artwork_backdrop"),
         (secret.artist, "artwork_portrait"),
     ] {
-        sqlx::query("INSERT INTO entities_details(entity_id,key,value) VALUES($1,$2,'/a.jpg')")
+        sqlx::query("INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value) VALUES('detail',0,$1,$2,'/a.jpg')")
             .bind(artist)
             .bind(key)
             .execute(db)
@@ -341,8 +341,8 @@ async fn mix_artists(
     }
     // B is played most, but its portrait is a thumbnail.
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,value)
-         VALUES($1,'artwork_portrait','https://i.discogs.com/a/rs:fit/h:150/w:150/a.jpeg')",
+        "INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value)
+         VALUES('detail',0,$1,'artwork_portrait','https://i.discogs.com/a/rs:fit/h:150/w:150/a.jpeg')",
     )
     .bind(b.artist)
     .execute(db)
@@ -412,12 +412,12 @@ async fn progress(api: &Api<'_>, item: Uuid, position: u64, finished: bool) {
 async fn distractors(db: &PgPool, visible: Uuid, count: i64) {
     let artist = item(db, "scale-artist", "artist", visible, None).await;
     let album = item(db, "scale-album", "album", visible, Some(artist)).await;
-    sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+    sqlx::query("INSERT INTO entity_specs(kind,id) VALUES('artist',$1)")
         .bind(artist)
         .execute(db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO music_albums(id,primary_artist_id) VALUES($1,$2)")
+    sqlx::query("INSERT INTO entity_specs(kind,id,primary_artist_id) VALUES('album',$1,$2)")
         .bind(album)
         .bind(artist)
         .execute(db)
@@ -427,7 +427,7 @@ async fn distractors(db: &PgPool, visible: Uuid, count: i64) {
         SELECT md5('scale-'||n)::uuid,$1,'scale-'||n,'Scale '||n,'scale '||n,'Scale '||n,'scale '||n,'track',$2
         FROM generate_series(1,$3::bigint) n")
         .bind(visible).bind(album).bind(count).execute(db).await.unwrap();
-    sqlx::query("INSERT INTO music_tracks(id) SELECT id FROM entities WHERE parent_id=$1")
+    sqlx::query("INSERT INTO entity_specs(kind,disc_number,id) SELECT 'track',1,id FROM entities WHERE parent_id=$1")
         .bind(album)
         .execute(db)
         .await
@@ -492,14 +492,14 @@ async fn this_time(db: &PgPool, viewer: &Api<'_>, visible: Uuid, secret: Uuid) {
         )
         .await;
         sqlx::query(
-            "WITH artist AS (INSERT INTO music_artists(id) VALUES($1)),
-                  album AS (INSERT INTO music_albums(id,primary_artist_id) VALUES($2,$1)),
+            "WITH artist AS (INSERT INTO entity_specs(kind,id) VALUES('artist',$1)),
+                  album AS (INSERT INTO entity_specs(kind,id,primary_artist_id) VALUES('album',$2,$1)),
                   songs AS (
                       UPDATE entities SET parent_id=$2
                       WHERE entity_key ~ ('^scale-[1-9]' || $3::int || '$') RETURNING id
                   )
-             INSERT INTO entities_details(entity_id,key,ordinal,value)
-             SELECT id,'genre',0,'ambient' FROM songs",
+             INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+             SELECT 'detail',id,'genre',0,'ambient' FROM songs",
         )
         .bind(artist)
         .bind(album)
@@ -514,8 +514,8 @@ async fn this_time(db: &PgPool, viewer: &Api<'_>, visible: Uuid, secret: Uuid) {
              SELECT p.id,e.id,now()-$1*interval '1 day',now()-$1*interval '1 day',
                  120000,'track','heya',true
              FROM (SELECT id FROM accounts WHERE username='viewer') p,
-                  (SELECT d.entity_id AS id FROM entities_details d
-                   WHERE d.key='genre' AND d.value='ambient' ORDER BY 1 LIMIT 3) e",
+                  (SELECT d.entity_id AS id FROM entity_fields d
+                   WHERE d.field_type='detail' AND d.key='genre' AND d.value='ambient' ORDER BY 1 LIMIT 3) e",
         )
         .bind(days)
         .execute(db)
@@ -748,7 +748,7 @@ async fn collection(
 ) {
     let id = |name: &str| tracks[name].item;
     let series = Uuid::now_v7();
-    sqlx::query("INSERT INTO music_collections(id,title,artist_key,title_key) VALUES($1,'Series','','series')")
+    sqlx::query("INSERT INTO collection_orders(category,id,title,artist_key,title_key) VALUES('series',$1,'Series','','series')")
         .bind(series)
         .execute(db)
         .await
@@ -762,7 +762,7 @@ async fn collection(
     ] {
         let album = tracks[name].album;
         for sql in [
-            "INSERT INTO music_collection_places(collection_id,place,special) SELECT $1,$2,$3
+            "INSERT INTO collection_slots(category,collection_id,place,special) SELECT 'series',$1,$2,$3
              WHERE $4::uuid IS NOT NULL AND $5::integer IS NOT NULL ON CONFLICT DO NOTHING",
             "INSERT INTO music_collection_albums(collection_id,place,album_id) SELECT $1,$2,$4
              WHERE $3::boolean IS NOT NULL AND $5::integer IS NOT NULL",
@@ -892,8 +892,8 @@ async fn one_song_once(
         publish(db, file, phase, 0.07).await;
         if let Some(name) = performer {
             sqlx::query(
-                "INSERT INTO music_person_credits(entity_id,n,album_id,library_id,role,name,folded)
-                 VALUES($1,1,$2,$3,'performer',$4,$4)",
+                "INSERT INTO credit_entries(entry_type,entity_id,n,album_id,library_id,role,name,folded)
+                 VALUES('person',$1,1,$2,$3,'performer',$4,$4)",
             )
             .bind(song)
             .bind(album)
@@ -907,15 +907,15 @@ async fn one_song_once(
     }
     // A performer whom only the record of the song names.
     let singer = item(db, "Third", "artist", library, None).await;
-    sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+    sqlx::query("INSERT INTO entity_specs(kind,id) VALUES('artist',$1)")
         .bind(singer)
         .execute(db)
         .await
         .unwrap();
     let by_record = added[4].0;
     sqlx::query(
-        "INSERT INTO music_credits(entity_id,artist_id,role,record,position)
-         VALUES($1,$2,'performer',gen_random_uuid(),0)",
+        "INSERT INTO item_credits(credit_type,entity_id,artist_id,role,record,position)
+         VALUES('artist',$1,$2,'performer',gen_random_uuid(),0)",
     )
     .bind(by_record)
     .bind(singer)
@@ -924,8 +924,8 @@ async fn one_song_once(
     .unwrap();
     // An artist's album can hold the song of somebody without any ID.
     sqlx::query(
-        "INSERT INTO music_person_credits(entity_id,n,album_id,library_id,role,name,folded)
-         VALUES($1,1,$2,$3,'performer','Guest','guest')",
+        "INSERT INTO credit_entries(entry_type,entity_id,n,album_id,library_id,role,name,folded)
+         VALUES('person',$1,1,$2,$3,'performer','Guest','guest')",
     )
     .bind(tracks["old"].item)
     .bind(tracks["old"].album)
@@ -1001,9 +1001,9 @@ async fn unheard(
     let song = item(db, "unheard", "track", visible, Some(album)).await;
     // No other query reads these rows, so one statement can write them all.
     sqlx::query(
-        "WITH artist AS (INSERT INTO music_artists(id) VALUES($1)),
-              album AS (INSERT INTO music_albums(id,primary_artist_id) VALUES($2,$1)),
-              song AS (INSERT INTO music_tracks(id) VALUES($3)),
+        "WITH artist AS (INSERT INTO entity_specs(kind,id) VALUES('artist',$1)),
+              album AS (INSERT INTO entity_specs(kind,id,primary_artist_id) VALUES('album',$2,$1)),
+              song AS (INSERT INTO entity_specs(kind,disc_number,id) VALUES('track',1,$3)),
               file AS (
                   INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,
                       content_stamp,duration_ms,probed_at,inspection_pending,library_id)
@@ -1063,7 +1063,7 @@ async fn unheard(
 
     // With a genre, songs of that genre and what sounds like them.
     for name in [song, id("next")] {
-        sqlx::query("INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES($1,'genre',0,'trance')")
+        sqlx::query("INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value) VALUES('detail',$1,'genre',0,'trance')")
             .bind(name)
             .execute(db)
             .await

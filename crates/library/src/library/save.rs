@@ -524,7 +524,7 @@ async fn pictures(pool: &PgPool, side: &Side, path_id: Uuid, target: &Target) ->
     // The frame of a video with several episodes is that of the first.
     let id = target.about[0];
     let (kind, season): (String, Option<i32>) = sqlx::query_as(
-        "SELECT e.kind,s.season_number FROM entities e LEFT JOIN tv_seasons s ON s.id=e.id
+        "SELECT e.kind,s.season_number FROM entities e LEFT JOIN entity_specs s ON s.kind='season' AND s.id=e.id
          WHERE e.id=$1",
     )
     .bind(id)

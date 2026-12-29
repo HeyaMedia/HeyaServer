@@ -262,9 +262,9 @@ fn published(anime: bool, links: &[Link]) -> BTreeMap<i32, Option<Destination>> 
 pub async fn absolute_only(conn: &mut PgConnection, scope: Uuid) -> sqlx::Result<BTreeSet<Uuid>> {
     let files: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT e.id,f.path FROM entities s
-         JOIN tv_seasons n ON n.id=s.id AND n.season_number=1
-         JOIN tv_series tv ON tv.id=s.parent_id AND tv.anime
-         JOIN entities e ON e.parent_id=s.id JOIN tv_episodes t ON t.id=e.id
+         JOIN entity_specs n ON n.kind='season' AND n.id=s.id AND n.season_number=1
+         JOIN entity_specs tv ON tv.kind='series' AND tv.id=s.parent_id AND tv.anime
+         JOIN entities e ON e.parent_id=s.id JOIN entity_specs t ON t.kind='episode' AND t.id=e.id
          JOIN entity_files ef ON ef.entity_id=e.id
          JOIN library_files f ON f.id=ef.file_id AND f.class='primary' AND f.status<>'missing'
          WHERE (s.id=$1 OR s.parent_id=$1) AND t.absolute_number=t.episode_number",
@@ -318,7 +318,7 @@ pub async fn place_episodes(
         sqlx::query_as(
             "SELECT e.library_id,e.display_title,e.entity_key,s.anime,s.episode_order IS NOT NULL,
                 s.order_choice IS NOT NULL
-             FROM entities e JOIN tv_series s ON s.id=e.id WHERE e.id=$1",
+             FROM entities e JOIN entity_specs s ON s.kind='series' AND s.id=e.id WHERE e.id=$1",
         )
         .bind(series)
         .fetch_one(&mut *conn)
@@ -350,8 +350,8 @@ pub async fn place_episodes(
             (sm.season_order IS NOT NULL OR sm.review_choice_key IS NOT NULL OR sm.dismissed_fingerprint IS NOT NULL
              OR m.review_choice_key IS NOT NULL OR m.dismissed_fingerprint IS NOT NULL
              OR coalesce(m.match_state NOT IN ('ready','no_match'),false)) AS protected
-         FROM entities p JOIN tv_seasons s ON s.id=p.id JOIN entities e ON e.parent_id=p.id
-         JOIN tv_episodes t ON t.id=e.id LEFT JOIN entity_metadata sm ON sm.entity_id=p.id
+         FROM entities p JOIN entity_specs s ON s.kind='season' AND s.id=p.id JOIN entities e ON e.parent_id=p.id
+         JOIN entity_specs t ON t.kind='episode' AND t.id=e.id LEFT JOIN entity_metadata sm ON sm.entity_id=p.id
          LEFT JOIN entity_metadata m ON m.entity_id=e.id
          WHERE p.parent_id=$1 AND e.available ORDER BY e.id FOR UPDATE OF e",
     ).bind(series).bind(!shown.ids.is_empty()).fetch_all(&mut *conn).await?;
@@ -528,7 +528,7 @@ impl Show<'_> {
                         AND kind='season' AND parent_id=$3",
                 ).bind(library).bind(season_key(key, Some(season))).bind(series).bind(label)
                     .fetch_one(&mut *conn).await?;
-                    sqlx::query("INSERT INTO tv_seasons(id,season_number) VALUES ($1,$2) ON CONFLICT(id) DO NOTHING")
+                    sqlx::query("INSERT INTO entity_specs(kind,id,season_number) VALUES ('season',$1,$2) ON CONFLICT(id) DO NOTHING")
                     .bind(id).bind(season).execute(&mut *conn).await?;
                     if !available {
                         events.push((None, Some(event(id, series, "season"))));
@@ -554,12 +554,12 @@ impl Show<'_> {
                 ));
             }
         }
-        sqlx::query("UPDATE tv_series SET episode_order=$2 WHERE id=$1 AND episode_order IS DISTINCT FROM $2")
+        sqlx::query("UPDATE entity_specs SET episode_order=$2 WHERE kind='series' AND id=$1 AND episode_order IS DISTINCT FROM $2")
         .bind(series).bind(order).execute(&mut *conn).await?;
         sqlx::query(
-            "UPDATE tv_episodes t SET tvdb_season=x.season,tvdb_number=x.number
+            "UPDATE entity_specs t SET tvdb_season=x.season,tvdb_number=x.number
          FROM unnest($1::uuid[],$2::integer[],$3::integer[]) x(id,season,number)
-         WHERE t.id=x.id AND (t.tvdb_season,t.tvdb_number) IS DISTINCT FROM (x.season,x.number)",
+         WHERE t.kind='episode' AND t.id=x.id AND (t.tvdb_season,t.tvdb_number) IS DISTINCT FROM (x.season,x.number)",
         )
         .bind(&known.0)
         .bind(known.1)
@@ -576,8 +576,8 @@ impl Show<'_> {
             .execute(&mut *conn)
             .await?;
             sqlx::query(
-                "UPDATE tv_episodes t SET episode_number=x.number
-            FROM unnest($1::uuid[],$2::integer[]) x(id,number) WHERE t.id=x.id",
+                "UPDATE entity_specs t SET episode_number=x.number
+            FROM unnest($1::uuid[],$2::integer[]) x(id,number) WHERE t.kind='episode' AND t.id=x.id",
             )
             .bind(ids)
             .bind(numbers)

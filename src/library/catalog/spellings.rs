@@ -16,8 +16,8 @@ pub(super) type Spellings = HashMap<String, (String, String)>;
 /// The artists whose name is equal after the fold. An index holds the folded
 /// name, so this expression and that of the migration are one.
 const SAME_KEY: &str = "SELECT e.entity_key,e.title,m.provider_entity_key::text,
-             (SELECT lower(d.value) FROM entities_details d
-                 WHERE d.entity_id=e.id AND d.key='musicbrainz' AND d.ordinal=0),
+             (SELECT lower(d.value) FROM entity_fields d
+                 WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key='musicbrainz' AND d.ordinal=0),
              (SELECT count(*) FROM entities a JOIN entities t ON t.parent_id=a.id
                  WHERE a.parent_id=e.id AND t.available)
          FROM entities e LEFT JOIN entity_metadata m ON m.entity_id=e.id

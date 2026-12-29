@@ -12,7 +12,7 @@ macro_rules! eligible_episodes {
     ($fence:literal) => {
         concat!(
         " FROM entities episode
-          JOIN tv_episodes numbered ON numbered.id = episode.id
+          JOIN entity_specs numbered ON numbered.kind='episode' AND numbered.id = episode.id
           JOIN entities season ON season.id = episode.parent_id AND season.library_id = episode.library_id
           JOIN libraries library ON library.id = season.library_id
           JOIN entity_files link ON link.entity_id = episode.id AND link.library_id = library.id

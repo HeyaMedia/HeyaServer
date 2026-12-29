@@ -227,8 +227,8 @@ impl Task {
                  WHERE l.removed_at IS NULL AND e.available AND e.id>$1
                    AND ($2::uuid IS NULL OR e.library_id=$2) AND ($3::uuid IS NULL OR e.id=$3)
                    AND (e.kind IN ('movie','series','album','artist','book','audiobook','season')
-                     OR (e.kind='episode' AND ($2 IS NOT NULL OR EXISTS (SELECT FROM entities_details d
-                         WHERE d.entity_id=e.id AND d.key='artwork_still'))))
+                     OR (e.kind='episode' AND ($2 IS NOT NULL OR EXISTS (SELECT FROM entity_fields d
+                         WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key='artwork_still'))))
                  ORDER BY e.id LIMIT $4",
             ).bind(after).bind(library).bind(item).bind(limit).fetch_all(pool).await?);
         }

@@ -237,7 +237,7 @@ pub(super) async fn order(
     let heard: Vec<Heard> = sqlx::query_as(
         "SELECT DISTINCT ON (s.entity_id) s.entity_id AS id,p.styles[1] AS style,
              f.duration_ms::bigint AS duration_ms,
-             EXISTS(SELECT FROM entities t JOIN entities_details d ON d.entity_id IN (t.id,t.parent_id)
+             EXISTS(SELECT FROM entities t JOIN entity_fields d ON d.field_type='detail' AND d.entity_id IN (t.id,t.parent_id)
                  WHERE t.id=s.entity_id AND d.key='genre'
                    AND d.value ~* '(christmas|xmas|^holiday)') AS christmas,
              ARRAY(SELECT p.tag_scores[array_position(p.tags,name)]

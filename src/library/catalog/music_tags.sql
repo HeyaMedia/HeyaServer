@@ -2,8 +2,8 @@
 -- MBIDs from two different pressings cannot be paired accidentally.
 WITH scope AS MATERIALIZED (
     SELECT t.id, a.primary_artist_id
-    FROM music_tracks t JOIN entities e ON e.id=t.id
-    JOIN music_albums a ON a.id=e.parent_id WHERE t.id=ANY($1::uuid[])
+    FROM entity_specs t JOIN entities e ON e.id=t.id
+    JOIN entity_specs a ON a.kind='album' AND a.id=e.parent_id WHERE t.kind='track' AND t.id=ANY($1::uuid[])
 ), tags AS MATERIALIZED (
     SELECT s.id, substr(d.key,17) AS tag, d.ordinal, btrim(d.value) AS value
     FROM scope s CROSS JOIN LATERAL (
@@ -44,18 +44,18 @@ WITH scope AS MATERIALIZED (
            (row_number() OVER (PARTITION BY p.id ORDER BY p.priority,p.ordinal)-1)::integer AS ordinal,
            CASE WHEN p.performer AND p.members=1 THEN coalesce(
                (SELECT CASE WHEN count(*)=1 THEN min(c.artist_id::text)::uuid END
-                FROM music_credits c WHERE c.entity_id=p.id AND c.role='performer' AND c.record IS NULL),
-               CASE WHEN NOT EXISTS (SELECT FROM music_credits c WHERE c.entity_id=p.id AND c.role='performer' AND c.record IS NULL)
+                FROM item_credits c WHERE c.credit_type='artist' AND c.entity_id=p.id AND c.role='performer' AND c.record IS NULL),
+               CASE WHEN NOT EXISTS (SELECT FROM item_credits c WHERE c.credit_type='artist' AND c.entity_id=p.id AND c.role='performer' AND c.record IS NULL)
                     THEN s.primary_artist_id END) END AS artist_id
     FROM printed p JOIN scope s USING(id)
 ), save_names AS (
     INSERT INTO music_contributors(entity_id,source,ordinal,role,label,name,artist_id,musicbrainz_key)
     SELECT id,'local',ordinal,role,tag,name,
-           CASE WHEN NOT EXISTS (SELECT FROM entities_details d
-                WHERE d.entity_id=credits.artist_id AND d.key='musicbrainz'
+           CASE WHEN NOT EXISTS (SELECT FROM entity_fields d
+                WHERE d.field_type='detail' AND d.entity_id=credits.artist_id AND d.key='musicbrainz'
                   AND lower(d.value)<>credits.mbid::text
                   -- A tag that the albums proved wrong says nothing.
-                  AND NOT EXISTS (SELECT FROM entities_details r WHERE r.entity_id=d.entity_id
+                  AND NOT EXISTS (SELECT FROM entity_fields r WHERE r.field_type='detail' AND r.entity_id=d.entity_id
                       AND r.key='musicbrainz_rejected' AND r.value=credits.mbid::text))
                THEN artist_id END, mbid
     FROM credits

@@ -341,7 +341,7 @@ impl Fixture {
 
     async fn track(&self, number: i64) -> Uuid {
         sqlx::query_scalar(
-            "SELECT e.id FROM entities e JOIN music_tracks t ON t.id=e.id
+            "SELECT e.id FROM entities e JOIN entity_specs t ON t.kind='track' AND t.id=e.id
              WHERE t.track_number=$1::int AND e.available",
         )
         .bind(number as i32)
@@ -530,7 +530,7 @@ async fn fingerprint_evidence_decides_unmatched_tracks() {
         fixture.analyze(*number, length(*number)).await;
     }
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES($1,'musicbrainz',0,$2)",
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value) VALUES('detail',$1,'musicbrainz',0,$2)",
     )
     .bind(fixture.track(19).await)
     .bind(Uuid::new_v4().to_string())

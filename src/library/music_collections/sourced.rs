@@ -166,20 +166,21 @@ pub async fn save(pool: &PgPool, series: Sourced) -> sqlx::Result<bool> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('music_collections'))")
         .execute(&mut *tx)
         .await?;
-    let known: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM music_collections WHERE musicbrainz_id=$1")
-            .bind(series.id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let known: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM collection_orders WHERE category='series' AND musicbrainz_id=$1",
+    )
+    .bind(series.id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let id = match known {
         Some(id) => id,
         None => {
             // The one that shares most albums, and at least half of its own.
             let named: Option<Uuid> = sqlx::query_scalar(
-                "SELECT c.id FROM music_collections c
+                "SELECT c.id FROM collection_orders c
                  JOIN music_collection_albums a ON a.collection_id=c.id
-                 JOIN music_collection_places p ON p.collection_id=c.id AND p.place=a.place AND NOT p.special
-                 WHERE c.musicbrainz_id IS NULL AND c.id IN (
+                 JOIN collection_slots p ON p.category='series' AND p.collection_id=c.id AND p.place=a.place AND NOT p.special
+                 WHERE c.category='series' AND c.musicbrainz_id IS NULL AND c.id IN (
                      SELECT collection_id FROM music_collection_albums WHERE album_id=ANY($1))
                  GROUP BY c.id HAVING count(*) FILTER (WHERE a.album_id=ANY($1))*2>=count(*)
                  ORDER BY count(*) FILTER (WHERE a.album_id=ANY($1)) DESC,c.id LIMIT 1",
@@ -191,7 +192,7 @@ pub async fn save(pool: &PgPool, series: Sourced) -> sqlx::Result<bool> {
             if let Some(id) = named {
                 id
             } else if volumes.count() >= VOLUMES {
-                sqlx::query_scalar("INSERT INTO music_collections(title) VALUES ($1) RETURNING id")
+                sqlx::query_scalar("INSERT INTO collection_orders(category,title) VALUES ('series',$1) RETURNING id")
                     .bind(&series.title)
                     .fetch_one(&mut *tx)
                     .await?
@@ -216,13 +217,13 @@ pub async fn save(pool: &PgPool, series: Sourced) -> sqlx::Result<bool> {
     // One artist for all of them is the artist of the series. A name for
     // several artists is none.
     let headed = sqlx::query(
-        "UPDATE music_collections c SET title=$2,musicbrainz_id=$3,
+        "UPDATE collection_orders c SET title=$2,musicbrainz_id=$3,
                 artist=CASE WHEN c.artist_key IS NULL THEN n.artist ELSE c.artist END
          FROM (SELECT CASE WHEN count(DISTINCT r.display_title)=1 AND NOT bool_or(lower(r.display_title)=ANY($4))
                     THEN min(r.display_title) END AS artist
                FROM music_collection_albums a JOIN entities b ON b.id=a.album_id
                JOIN entities r ON r.id=b.parent_id WHERE a.collection_id=$1) n
-         WHERE c.id=$1 AND (c.title,c.musicbrainz_id,c.artist) IS DISTINCT FROM
+         WHERE c.category='series' AND c.id=$1 AND (c.title,c.musicbrainz_id,c.artist) IS DISTINCT FROM
              ($2,$3,CASE WHEN c.artist_key IS NULL THEN n.artist ELSE c.artist END)",
     )
     .bind(id)

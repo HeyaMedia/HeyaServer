@@ -261,7 +261,7 @@ async fn detect(
         "SELECT season.id, coalesce(series.title, season.title), number.season_number
          FROM entities season JOIN libraries library ON library.id = season.library_id
          LEFT JOIN entities series ON series.id = season.parent_id
-         LEFT JOIN tv_seasons number ON number.id = season.id
+         LEFT JOIN entity_specs number ON number.kind='season' AND number.id = season.id
          CROSS JOIN LATERAL (",
         segments::last_used!("season.id"),
         ") used

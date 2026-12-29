@@ -684,11 +684,11 @@ async fn load(
          LEFT JOIN nobody va ON va.id = r.id
          LEFT JOIN LATERAL (
              SELECT e.id, e.display_title AS name FROM (
-                 SELECT 1 AS source, n, artist_id FROM music_person_credits
-                 WHERE entity_id = i.id AND role = 'performer'
+                 SELECT 1 AS source, n, artist_id FROM credit_entries
+                 WHERE entry_type='person' AND entity_id = i.id AND role = 'performer'
                  UNION ALL
-                 SELECT 2, position, artist_id FROM music_credits
-                 WHERE entity_id = i.id AND role = 'performer'
+                 SELECT 2, position, artist_id FROM item_credits
+                 WHERE credit_type='artist' AND entity_id = i.id AND role = 'performer'
              ) c
              JOIN entities e ON e.id = c.artist_id AND e.kind = 'artist'
              WHERE va.id IS NOT NULL AND e.id NOT IN (SELECT id FROM nobody)
@@ -715,9 +715,9 @@ async fn load(
         .collect();
 
     let tagged: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT d.entity_id, d.value FROM entities_details d
+        "SELECT d.entity_id, d.value FROM entity_fields d
          JOIN entities e ON e.id = d.entity_id
-         WHERE d.key = 'genre' AND e.library_id = ANY($1)
+         WHERE d.field_type='detail' AND d.key = 'genre' AND e.library_id = ANY($1)
            AND e.kind IN ('track', 'album', 'artist')
          ORDER BY d.entity_id, d.ordinal",
     )

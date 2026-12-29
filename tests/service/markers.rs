@@ -154,14 +154,15 @@ async fn chapter_and_fingerprint_markers() {
         ])
         .await;
     service.cli(&["library", "scan", "shows"]).await;
-    let episodes: BTreeMap<u64, String> =
-        sqlx::query_as::<_, (i32, String)>("SELECT episode_number, id::text FROM tv_episodes")
-            .fetch_all(&db)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|(number, id)| (number as u64, id))
-            .collect();
+    let episodes: BTreeMap<u64, String> = sqlx::query_as::<_, (i32, String)>(
+        "SELECT episode_number, id::text FROM entity_specs WHERE kind='episode'",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|(number, id)| (number as u64, id))
+    .collect();
     assert_eq!(episodes.len(), 3);
     let credentials = service.create_account("owner", true).await;
     service.cli(&["user", "grant", "owner", "shows"]).await;
@@ -401,8 +402,8 @@ async fn a_library_run_asks_online_first() {
     let library = service.json(&["library", "add", "shows", "tv", root]).await;
     service.cli(&["library", "scan", "shows"]).await;
     for statement in [
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT id,'tmdb',0,'77' FROM entities WHERE kind='series' ON CONFLICT DO NOTHING",
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',id,'tmdb',0,'77' FROM entities WHERE kind='series' ON CONFLICT DO NOTHING",
         "INSERT INTO config(key,value) VALUES ('online_markers','true')",
     ] {
         sqlx::query(statement).execute(&db).await.unwrap();
@@ -509,8 +510,8 @@ async fn online_markers() {
     service.cli(&["user", "grant", "owner", "movies"]).await;
     service.cli(&["user", "grant", "owner", "shows"]).await;
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT id,'tmdb',0,CASE kind WHEN 'movie' THEN '42' ELSE '77' END
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',id,'tmdb',0,CASE kind WHEN 'movie' THEN '42' ELSE '77' END
          FROM entities WHERE kind IN ('movie','series')
          ON CONFLICT DO NOTHING",
     )
@@ -602,7 +603,7 @@ async fn online_markers() {
 
     // An episode start also looks up the episode that the response names.
     let episode: String = sqlx::query_scalar(
-        "SELECT e.id::text FROM entities e JOIN tv_episodes n ON n.id=e.id WHERE n.episode_number=1",
+        "SELECT e.id::text FROM entities e JOIN entity_specs n ON n.kind='episode' AND n.id=e.id WHERE n.episode_number=1",
     )
     .fetch_one(&db)
     .await

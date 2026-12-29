@@ -61,8 +61,8 @@ pub async fn season(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<Se
     sqlx::query_as(
         "SELECT s.id,n.season_number AS number,s.library_id,p.id AS series_id,
                 p.entity_key AS series_key,p.title AS series_title,p.year AS series_year
-         FROM entities s JOIN tv_seasons n ON n.id=s.id
-         JOIN entities p ON p.id=s.parent_id JOIN tv_series t ON t.id=p.id
+         FROM entities s JOIN entity_specs n ON n.kind='season' AND n.id=s.id
+         JOIN entities p ON p.id=s.parent_id JOIN entity_specs t ON t.kind='series' AND t.id=p.id
          JOIN libraries l ON l.id=s.library_id AND l.removed_at IS NULL
          WHERE s.id=$1",
     )
@@ -159,9 +159,9 @@ async fn layout(conn: &mut PgConnection, series: Uuid) -> sqlx::Result<Vec<Place
     sqlx::query_as(
         "SELECT e.id AS entity_id,s.entity_key AS season_key,e.entity_key,e.title,
                 n.season_number AS season,t.episode_number AS number,e.available,f.id AS file_id
-         FROM entities s JOIN tv_seasons n ON n.id=s.id
+         FROM entities s JOIN entity_specs n ON n.kind='season' AND n.id=s.id
          JOIN entities e ON e.parent_id=s.id AND e.kind='episode'
-         JOIN tv_episodes t ON t.id=e.id
+         JOIN entity_specs t ON t.kind='episode' AND t.id=e.id
          LEFT JOIN (entity_files ef JOIN library_files f ON f.id=ef.file_id
                     AND f.class='primary' AND f.status<>'missing') ON ef.entity_id=e.id
          WHERE s.parent_id=$1 AND s.kind='season'
@@ -384,7 +384,7 @@ type Edits = HashMap<Uuid, BTreeMap<String, String>>;
 
 async fn edits(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<Edits> {
     let rows: Vec<(Uuid, String, String)> =
-        sqlx::query_as("SELECT entity_id,key,value FROM entity_overrides WHERE entity_id=ANY($1)")
+        sqlx::query_as("SELECT entity_id,key,value FROM entity_fields WHERE field_type='edit' AND entity_id=ANY($1)")
             .bind(ids)
             .fetch_all(conn)
             .await?;
@@ -412,11 +412,11 @@ async fn write_edit(
     // is computed again when a file arrives.
     let sql = match value {
         Some(_) => {
-            "INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,'title',$2)
-             ON CONFLICT(entity_id,key) DO UPDATE SET value=excluded.value"
+            "INSERT INTO entity_fields(field_type,entity_id,key,value) VALUES('edit',$1,'title',$2)
+             ON CONFLICT(entity_id,key) WHERE field_type='edit' DO UPDATE SET value=excluded.value"
         }
         None => {
-            "DELETE FROM entity_overrides WHERE entity_id=$1 AND key='title' AND $2::text IS NULL"
+            "DELETE FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND key='title' AND $2::text IS NULL"
         }
     };
     sqlx::query(sql).bind(id).bind(value).execute(conn).await?;
@@ -859,8 +859,8 @@ async fn slots(
 ) -> sqlx::Result<HashMap<Uuid, (Uuid, Slot)>> {
     let rows: Vec<(Uuid, Uuid, i32, Vec<i32>)> = sqlx::query_as(
         "SELECT x.file_id,s.parent_id,n.season_number,array_agg(t.episode_number ORDER BY t.episode_number)
-         FROM entity_files x JOIN tv_episodes t ON t.id=x.entity_id JOIN entities e ON e.id=t.id
-         JOIN entities s ON s.id=e.parent_id JOIN tv_seasons n ON n.id=s.id
+         FROM entity_files x JOIN entity_specs t ON t.kind='episode' AND t.id=x.entity_id JOIN entities e ON e.id=t.id
+         JOIN entities s ON s.id=e.parent_id JOIN entity_specs n ON n.kind='season' AND n.id=s.id
          WHERE x.file_id=ANY($1) GROUP BY 1,2,3",
     )
     .bind(files)
@@ -890,7 +890,7 @@ async fn records(conn: &mut PgConnection, rows: &[Placement]) -> sqlx::Result<Ha
 /// saved document says so.
 async fn listed(conn: &mut PgConnection, series: Uuid) -> sqlx::Result<HashMap<(i32, i32), Uuid>> {
     let key: Option<String> = sqlx::query_scalar(
-        "SELECT m.document_key FROM entity_metadata m JOIN tv_series t ON t.id=m.entity_id
+        "SELECT m.document_key FROM entity_metadata m JOIN entity_specs t ON t.kind='series' AND t.id=m.entity_id
          WHERE t.id=$1 AND m.document_key IS NOT NULL AND m.season_order IS NULL
            AND t.episode_order IS NULL",
     )

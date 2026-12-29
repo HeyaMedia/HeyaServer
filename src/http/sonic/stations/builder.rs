@@ -561,13 +561,13 @@ async fn related_artists(conn: &mut PgConnection, artist: Uuid) -> Result<Vec<Uu
                  (SELECT entity_id FROM music_contributors
                   WHERE artist_id = $1 AND role IN ('performer','featured','remixer') LIMIT 128)
                  UNION ALL
-                 (SELECT entity_id FROM music_credits WHERE artist_id = $1 LIMIT 128)
+                 (SELECT entity_id FROM item_credits WHERE credit_type='artist' AND artist_id = $1 LIMIT 128)
              ) c
          ), related AS (
              SELECT c.artist_id AS id FROM mine JOIN music_contributors c ON c.entity_id = mine.id
              WHERE c.role IN ('performer','featured','remixer')
              UNION ALL
-             SELECT c.artist_id FROM mine JOIN music_credits c ON c.entity_id = mine.id
+             SELECT c.artist_id FROM mine JOIN item_credits c ON c.credit_type='artist' AND c.entity_id = mine.id
              UNION ALL
              SELECT a.parent_id FROM credited c
              JOIN entities t ON t.id = c.entity_id AND t.kind = 'track'
@@ -654,8 +654,8 @@ async fn exclude(
         // A matched artist is known by its MusicBrainz ID in every library.
         artists.extend(
             sqlx::query_scalar::<_, Uuid>(
-                "SELECT value::uuid FROM entities_details
-                 WHERE entity_id = ANY($1) AND key = 'musicbrainz'
+                "SELECT value::uuid FROM entity_fields
+                 WHERE field_type='detail' AND entity_id = ANY($1) AND key = 'musicbrainz'
                    AND value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
                    AND value <> '00000000-0000-0000-0000-000000000000'",
             )

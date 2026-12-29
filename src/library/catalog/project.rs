@@ -16,7 +16,7 @@ pub(super) async fn refresh(
     // that credit it. Callers need not know them.
     let above: Vec<Uuid> = sqlx::query_scalar(
         "SELECT unnest($1::uuid[])
-         UNION SELECT c.artist_id FROM music_credits c WHERE c.entity_id=ANY($1)
+         UNION SELECT c.artist_id FROM item_credits c WHERE c.credit_type='artist' AND c.entity_id=ANY($1)
          UNION SELECT parent_id FROM entities
              WHERE id=ANY($1) AND kind IN ('album','season') AND parent_id IS NOT NULL",
     )
@@ -33,8 +33,8 @@ pub async fn tidy_artists(conn: &mut PgConnection) -> Result<usize> {
         "WITH held AS (
              SELECT parent_id AS artist,lossless FROM entities WHERE kind='album' AND available
              UNION ALL
-             SELECT c.artist_id,t.lossless FROM music_credits c
-             JOIN entities t ON t.id=c.entity_id AND t.available
+             SELECT c.artist_id,t.lossless FROM item_credits c
+             JOIN entities t ON c.credit_type='artist' AND t.id=c.entity_id AND t.available
          ), marks AS (
              SELECT artist,bool_or(lossless) AS lossless FROM held GROUP BY artist
          )
@@ -51,7 +51,7 @@ pub async fn tidy_artists(conn: &mut PgConnection) -> Result<usize> {
     Ok(wrong.iter().map(|(_, artists)| artists.len()).sum())
 }
 
-/// Write what `heard` found for the entries of `scoped` to `item_audio_codecs`.
+/// Write what `heard` found for the entries of `scoped` to the codec facets.
 /// What stays the same is not written.
 macro_rules! write_codecs {
     ($found:literal) => {
@@ -59,10 +59,10 @@ macro_rules! write_codecs {
             "WITH ",
             $found,
             ", gone AS (
-                 DELETE FROM item_audio_codecs x USING scoped e WHERE x.entity_id=e.id
+                 DELETE FROM entity_facets x USING scoped e WHERE x.facet='codec' AND x.entity_id=e.id
                      AND NOT EXISTS (SELECT FROM heard h WHERE h.id=x.entity_id AND h.codec=x.codec)
              )
-             INSERT INTO item_audio_codecs(entity_id,codec) SELECT id,codec FROM heard
+             INSERT INTO entity_facets(facet,entity_id,codec) SELECT 'codec',id,codec FROM heard
              ON CONFLICT DO NOTHING"
         )
     };
@@ -89,12 +89,12 @@ const PARENT_CODECS: &str = write_codecs!(
      ), heard AS MATERIALIZED (
          SELECT p.id,x.codec FROM scoped p
          JOIN entities c ON c.parent_id=p.id AND c.available
-         JOIN item_audio_codecs x ON x.entity_id=c.id
+         JOIN entity_facets x ON x.facet='codec' AND x.entity_id=c.id
          UNION
          SELECT p.id,x.codec FROM scoped p
-         JOIN music_credits cr ON cr.artist_id=p.id
+         JOIN item_credits cr ON cr.credit_type='artist' AND cr.artist_id=p.id
          JOIN entities t ON t.id=cr.entity_id AND t.available
-         JOIN item_audio_codecs x ON x.entity_id=t.id
+         JOIN entity_facets x ON x.facet='codec' AND x.entity_id=t.id
          WHERE p.kind='artist'
      )"
 );
@@ -211,8 +211,8 @@ async fn refresh_parents(
              FROM scoped p JOIN grouped g USING(id)
              LEFT JOIN LATERAL (
                  SELECT count(*)>0 AS available,bool_or(t.lossless) AS lossless
-                 FROM music_credits cr JOIN entities t ON t.id=cr.entity_id AND t.available
-                 WHERE p.kind='artist' AND cr.artist_id=p.id
+                 FROM item_credits cr JOIN entities t ON t.id=cr.entity_id AND t.available
+                 WHERE cr.credit_type='artist' AND p.kind='artist' AND cr.artist_id=p.id
              ) performances ON true
          )
          UPDATE entities e SET available=p.available,duration_ms=p.duration_ms,

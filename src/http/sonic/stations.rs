@@ -244,7 +244,7 @@ async fn random_albums(
          ) SELECT ARRAY(SELECT track.id FROM (
                  SELECT t.id, t.sort_title FROM entities t WHERE t.parent_id = a.id AND t.kind = 'track'
                  ORDER BY t.id LIMIT $2 + 1
-             ) track LEFT JOIN music_tracks m ON m.id = track.id
+             ) track LEFT JOIN entity_specs m ON m.kind='track' AND m.id = track.id
              ORDER BY m.disc_number, m.track_number, track.sort_title, track.id)
          FROM shuffled a ORDER BY a.position",
     )

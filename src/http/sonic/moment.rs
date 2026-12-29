@@ -138,8 +138,8 @@ async fn habits(
                 count(DISTINCT day) FILTER (WHERE here) AS days,
                 coalesce(array_agg(DISTINCT entity_id) FILTER (WHERE here), '{}') AS songs
          FROM plays CROSS JOIN LATERAL (
-             SELECT value FROM entities_details d
-             WHERE d.entity_id = plays.entity_id AND d.key = 'genre'
+             SELECT value FROM entity_fields d
+             WHERE d.field_type='detail' AND d.entity_id = plays.entity_id AND d.key = 'genre'
                AND octet_length(value) <= 200
              ORDER BY ordinal LIMIT 3
          ) g GROUP BY g.value",

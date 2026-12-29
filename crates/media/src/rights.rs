@@ -441,17 +441,17 @@ impl Age {
              FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
              WHERE m.provider_entity_key=ANY($2) AND e.min_age>$1
              UNION ALL
-             SELECT e.kind='movie',d.key,d.value FROM entities_details d
+             SELECT e.kind='movie',d.key,d.value FROM entity_fields d
              JOIN entities e ON e.id=d.entity_id AND e.kind IN ('movie','series')
-             WHERE d.key='tmdb' AND d.value=ANY($3) AND octet_length(d.value)<=2500 AND e.min_age>$1
+             WHERE d.field_type='detail' AND d.key='tmdb' AND d.value=ANY($3) AND octet_length(d.value)<=2500 AND e.min_age>$1
              UNION ALL
-             SELECT e.kind='movie',d.key,d.value FROM entities_details d
+             SELECT e.kind='movie',d.key,d.value FROM entity_fields d
              JOIN entities e ON e.id=d.entity_id AND e.kind IN ('movie','series')
-             WHERE d.key='imdb' AND d.value=ANY($4) AND octet_length(d.value)<=2500 AND e.min_age>$1
+             WHERE d.field_type='detail' AND d.key='imdb' AND d.value=ANY($4) AND octet_length(d.value)<=2500 AND e.min_age>$1
              UNION ALL
-             SELECT e.kind='movie',d.key,d.value FROM entities_details d
+             SELECT e.kind='movie',d.key,d.value FROM entity_fields d
              JOIN entities e ON e.id=d.entity_id AND e.kind IN ('movie','series')
-             WHERE d.key IN ('tvdb','tvmaze','anidb','anilist','mal') AND d.value=ANY($5)
+             WHERE d.field_type='detail' AND d.key IN ('tvdb','tvmaze','anidb','anilist','mal') AND d.value=ANY($5)
                AND octet_length(d.value)<=2500 AND e.min_age>$1",
         )
         .bind(max)

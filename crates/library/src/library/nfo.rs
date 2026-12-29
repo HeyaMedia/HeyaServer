@@ -23,10 +23,10 @@ pub async fn load(pool: &PgPool, id: Uuid) -> Result<Option<Nfo>> {
          JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
          LEFT JOIN entities p ON p.id=e.parent_id
          LEFT JOIN entities g ON g.id=p.parent_id
-         LEFT JOIN tv_series s ON s.id=e.id
-         LEFT JOIN tv_seasons se ON se.id=e.id
-         LEFT JOIN tv_episodes ep ON ep.id=e.id
-         LEFT JOIN tv_seasons ps ON ps.id=e.parent_id
+         LEFT JOIN entity_specs s ON s.kind='series' AND s.id=e.id
+         LEFT JOIN entity_specs se ON se.kind='season' AND se.id=e.id
+         LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id=e.id
+         LEFT JOIN entity_specs ps ON ps.kind='season' AND ps.id=e.parent_id
          WHERE e.id=$1 AND e.available",
     )
     .bind(id)
@@ -38,10 +38,10 @@ pub async fn load(pool: &PgPool, id: Uuid) -> Result<Option<Nfo>> {
     // Values that a person set in Heya come first, as on the page.
     let details: Vec<(String, String)> = sqlx::query_as(
         "SELECT key,value FROM (
-             SELECT key,value,ordinal FROM entities_details WHERE entity_id=$1
+             SELECT key,value,ordinal FROM entity_fields WHERE field_type='detail' AND entity_id=$1
              -- An edited description has no row among the details.
-             UNION ALL SELECT key,value,-1 FROM entity_overrides
-             WHERE entity_id=$1 AND key='overview') d
+             UNION ALL SELECT key,value,-1 FROM entity_fields
+             WHERE field_type='edit' AND entity_id=$1 AND key='overview') d
          WHERE octet_length(value)<=16384 ORDER BY key,ordinal",
     )
     .bind(id)
@@ -51,8 +51,8 @@ pub async fn load(pool: &PgPool, id: Uuid) -> Result<Option<Nfo>> {
         return Ok(None);
     };
     let people: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT p.name,c.role,c.character,c.job FROM credits c JOIN people p ON p.id=c.person_id
-         WHERE c.entity_id=$1 AND (c.role='cast' OR c.job IN ('Director','Writer','Screenplay'))
+        "SELECT p.name,c.role,c.character,c.job FROM item_credits c JOIN people p ON p.id=c.person_id
+         WHERE c.credit_type='person' AND c.entity_id=$1 AND (c.role='cast' OR c.job IN ('Director','Writer','Screenplay'))
          ORDER BY c.ordinal,p.name,p.id",
     )
     .bind(id)
@@ -61,7 +61,7 @@ pub async fn load(pool: &PgPool, id: Uuid) -> Result<Option<Nfo>> {
     nfo.people(people);
     // Pictures are saved beside the file, and their choice with them.
     nfo.edited = sqlx::query_scalar(
-        "SELECT key FROM entity_overrides WHERE entity_id=$1 AND NOT starts_with(key,'artwork_')
+        "SELECT key FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND NOT starts_with(key,'artwork_')
          AND key~'^[a-z_]+$' ORDER BY key",
     )
     .bind(id)

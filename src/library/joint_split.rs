@@ -34,9 +34,9 @@ async fn of_artist(
 ) -> Result<Vec<(Uuid, Option<parse::Entry>)>> {
     let files: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
         "WITH songs AS (
-             SELECT t.id FROM music_albums a JOIN entities t ON t.parent_id=a.id
-             WHERE a.primary_artist_id=$1
-             UNION SELECT entity_id FROM music_credits WHERE artist_id=$1
+             SELECT t.id FROM entity_specs a JOIN entities t ON t.parent_id=a.id
+             WHERE a.kind='album' AND a.primary_artist_id=$1
+             UNION SELECT entity_id FROM item_credits WHERE credit_type='artist' AND artist_id=$1
          )
          SELECT DISTINCT f.id,f.library_path_id,f.path FROM songs s
          JOIN entity_files x ON x.entity_id=s.id

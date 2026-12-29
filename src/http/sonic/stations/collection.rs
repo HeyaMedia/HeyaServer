@@ -159,7 +159,7 @@ async fn series(
     Ok(sqlx::query_scalar(
         "SELECT t.id FROM unnest($1::uuid[]) WITH ORDINALITY v(album, place)
          JOIN entities t ON t.parent_id = v.album AND t.kind = 'track' AND t.available
-         LEFT JOIN music_tracks m ON m.id = t.id
+         LEFT JOIN entity_specs m ON m.kind='track' AND m.id = t.id
          WHERE EXISTS (
              SELECT FROM entity_files s JOIN library_files f ON f.id = s.file_id
              WHERE s.entity_id = t.id AND f.class = 'primary' AND f.status = 'ok'
