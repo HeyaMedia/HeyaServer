@@ -37,6 +37,15 @@ class Selection(unittest.TestCase):
         extra.pop()
         self.assertEqual(len(checks(extra)[0]), 30)
 
+    def test_changes_to_shared_crates_keep_file_moves_in_a_wide_selection(self):
+        path = 'src/http/client.rs'
+        extra = {f'other::case{i}' for i in range(31)}
+        for manifest in ('Cargo.toml', 'Cargo.lock'):
+            picked, _, _ = plan.local_checks({path, manifest}, self.names | extra, set(),
+                                              {path: list(extra)}, set(), {})
+            self.assertIn(self.trash, picked)
+            self.assertFalse(extra & picked)
+
     def test_fetch_only_installs_the_recorded_revision(self):
         fetch = runpy.run_path(str(Path(__file__).with_name('test-changed')))['fetch']
         sha = 'a' * 40

@@ -160,6 +160,10 @@ def modules(path):
 def select(paths, names, files):
     selected = set()
     for path in paths:
+        # The file and media crates are pinned together. Their code is outside
+        # the server recording, including the moves needed to restore a file.
+        if path in ("Cargo.toml", "Cargo.lock"):
+            selected.update(n for n in names if n.startswith("trash::"))
         if path in ("Cargo.toml", "Cargo.lock", "web-client.ref", "build.rs"):
             selected.update(n for n in names if n.startswith(("first_start::", "admin::")))
         if not path.startswith(("src/", "tests/", "migrations/", ".sqlx/")):
