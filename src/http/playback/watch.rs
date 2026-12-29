@@ -89,8 +89,8 @@ pub async fn load(pool: &PgPool, session: &Session, playback: Uuid) -> Result<Co
         "JOIN entities e ON e.id=p.entity_id
          LEFT JOIN entities season ON season.id=e.parent_id
          LEFT JOIN entities show ON show.id=season.parent_id
-         LEFT JOIN tv_seasons number ON number.id=season.id
-         LEFT JOIN tv_episodes episode ON episode.id=e.id"
+         LEFT JOIN entity_specs number ON number.kind='season' AND number.id=season.id
+         LEFT JOIN entity_specs episode ON episode.kind='episode' AND episode.id=e.id"
     )).bind(session.id).bind(&session.digest).bind(playback).fetch_optional(pool).await?;
     found.ok_or_else(hidden)
 }

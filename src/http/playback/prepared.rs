@@ -152,7 +152,7 @@ pub async fn preview_names() -> Result<HashSet<String>> {
 /// None while the name of a file is still to be worked out.
 pub async fn unused(pool: &PgPool) -> Result<Vec<PathBuf>> {
     let files = spawn_blocking(|| entries(&crate::storage::dir("video"))).await??;
-    let waits: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM preview_names_due)")
+    let waits: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM work WHERE queue='previews')")
         .fetch_one(pool)
         .await?;
     if waits {
@@ -210,11 +210,10 @@ fn evict(dir: &Path, target: u64, keep: &HashSet<String>) -> Result<Removed> {
 
 /// Cache names that belong to files with an open playback session.
 async fn in_use(pool: &PgPool) -> Result<HashSet<String>> {
-    let sessions: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT DISTINCT file_id,file_stamp FROM playback_sessions WHERE expires_at>now()",
-    )
-    .fetch_all(pool)
-    .await?;
+    let sessions: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT DISTINCT file_id,file_stamp FROM playbacks WHERE expires_at>now()")
+            .fetch_all(pool)
+            .await?;
     Ok(names(pool, &sessions).await?.into_values().collect())
 }
 
@@ -365,8 +364,8 @@ pub async fn name_due(pool: &PgPool, wait: bool) -> Result<bool> {
         return Ok(false);
     }
     let due: Vec<(Uuid, i32, String)> = sqlx::query_as(
-        "SELECT d.file_id,d.changes,f.content_stamp FROM preview_names_due d
-         JOIN library_files f ON f.id=d.file_id LIMIT $1",
+        "SELECT d.file_id,d.changes,f.content_stamp FROM work d
+         JOIN library_files f ON f.id=d.file_id WHERE d.queue='previews' ORDER BY d.id LIMIT $1",
     )
     .bind(TOGETHER as i64)
     .fetch_all(&mut *tx)
@@ -391,10 +390,10 @@ pub async fn name_due(pool: &PgPool, wait: bool) -> Result<bool> {
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "DELETE FROM preview_names_due WHERE file_id IN (
-             SELECT d.file_id FROM preview_names_due d
+        "DELETE FROM work WHERE queue='previews' AND file_id IN (
+             SELECT d.file_id FROM work d
              JOIN unnest($1::uuid[],$2::int[]) done(id,changes)
-               ON d.file_id=done.id AND d.changes=done.changes
+               ON d.file_id=done.id AND d.changes=done.changes WHERE d.queue='previews'
              FOR UPDATE OF d SKIP LOCKED)",
     )
     .bind(&ids)
@@ -408,8 +407,8 @@ pub async fn name_due(pool: &PgPool, wait: bool) -> Result<bool> {
 /// Name anew what was named under another format.
 pub async fn mark_old_names(pool: &PgPool) -> Result<()> {
     sqlx::query(
-        "INSERT INTO preview_names_due(file_id)
-         SELECT file_id FROM preview_names WHERE format<>$1 ON CONFLICT DO NOTHING",
+        "INSERT INTO work(queue,changes,file_id)
+         SELECT 'previews',0,file_id FROM preview_names WHERE format<>$1 ON CONFLICT DO NOTHING",
     )
     .bind(names_format())
     .execute(pool)
@@ -455,7 +454,7 @@ pub(super) fn data_fault(error: &anyhow::Error) -> bool {
     SAID.iter().any(|sign| said.contains(sign))
 }
 
-/// The name of an output in `video_made`.
+/// The name of an output in the video step.
 pub fn kind_of(preview: bool) -> &'static str {
     if preview { "trickplay" } else { "keyframes" }
 }
@@ -469,10 +468,10 @@ pub async fn note(
     outcome: &str,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO video_made(file_id,kind,stamp,outcome)
-         SELECT id,$2,$3,$4 FROM library_files WHERE id=$1
-         ON CONFLICT (file_id,kind) DO UPDATE
-         SET stamp=excluded.stamp,outcome=excluded.outcome,at=now()",
+        "INSERT INTO steps(family,done_at,file_id,step,stamp,outcome)
+         SELECT 'video',now(),id,$2,$3,$4 FROM library_files WHERE id=$1
+         ON CONFLICT (file_id,step) WHERE family='video' DO UPDATE
+         SET stamp=excluded.stamp,outcome=excluded.outcome,done_at=now()",
     )
     .bind(file)
     .bind(kind_of(preview))
@@ -727,7 +726,7 @@ pub async fn prepare(pool: &PgPool, id: Uuid, stamp: &str, preview: bool) -> Res
             // Somebody who plays a video gets its pictures. Work ahead must
             // not push out what it has just made.
             let played: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT FROM playback_sessions WHERE file_id=$1)")
+                sqlx::query_scalar("SELECT EXISTS(SELECT FROM playbacks WHERE file_id=$1)")
                     .bind(id)
                     .fetch_one(pool)
                     .await?;

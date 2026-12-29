@@ -132,7 +132,7 @@ pub(super) async fn choose(
              FROM entities i JOIN entities season ON season.id=i.parent_id
              JOIN entities other ON other.parent_id=season.parent_id
              JOIN entities e ON e.parent_id=other.id AND e.id<>i.id
-             JOIN entity_progress p ON p.account_id=$1 AND p.entity_id=e.id
+             JOIN account_items p ON p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=e.id
              JOIN entity_files taken ON taken.entity_id=e.id AND taken.file_id=p.preferred_file_id
              WHERE i.id=$2 AND i.kind='episode' AND (SELECT count(*) FROM entity_files several
                  WHERE several.entity_id=e.id AND several.part_number=taken.part_number)>1
@@ -152,7 +152,7 @@ pub(super) async fn choose(
          JOIN library_access a ON a.library_id=i.library_id
          JOIN library_files f ON f.id=link.file_id
          JOIN library_paths path ON path.id=f.library_path_id AND path.library_id=i.library_id
-         LEFT JOIN entity_progress p ON p.account_id=a.account_id AND p.entity_id=i.id
+         LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.account_id=a.account_id AND p.entity_id=i.id
          LEFT JOIN entity_files chosen ON chosen.entity_id=i.id AND chosen.file_id=p.preferred_file_id
          WHERE a.account_id=$1 AND i.id=$2 AND i.available AND f.class='primary'",
         crate::rights::age_open!("i", "$1"),

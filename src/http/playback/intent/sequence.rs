@@ -33,13 +33,13 @@ async fn ordered(pool: &PgPool, user: Uuid, item: Uuid, order: Context) -> Resul
     let (following, preceding) = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(concat!(
         "WITH held AS (
             SELECT i.position,i.first_episode,i.last_episode,e.id,e.kind
-            FROM list_order_items i
+            FROM collection_slots i
             JOIN entity_metadata m ON m.provider_entity_key=i.record AND m.match_state='ready'
             JOIN entities e ON e.id=m.entity_id AND e.available
               AND e.kind=CASE i.kind WHEN 'show' THEN 'series' ELSE i.kind END
             JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
             JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
-            WHERE i.order_id=$2",
+            WHERE i.category='viewing' AND i.view_order_id=$2",
         crate::rights::age_open!("e", "$1"),
         "
          ), members AS (
@@ -47,9 +47,9 @@ async fn ordered(pool: &PgPool, user: Uuid, item: Uuid, order: Context) -> Resul
             UNION ALL
             SELECT h.position,n.season_number,t.episode_number,v.id FROM held h
             JOIN entities c ON c.id=h.id AND h.kind='season' OR c.parent_id=h.id AND h.kind='series'
-            JOIN tv_seasons n ON n.id=c.id AND (h.kind='season' OR n.season_number<>0)
+            JOIN entity_specs n ON n.kind='season' AND n.id=c.id AND (h.kind='season' OR n.season_number<>0)
             JOIN entities v ON v.parent_id=c.id AND v.kind='episode' AND v.available
-            JOIN tv_episodes t ON t.id=v.id
+            JOIN entity_specs t ON t.kind='episode' AND t.id=v.id
               AND t.episode_number>=coalesce(h.first_episode,t.episode_number)
               AND t.episode_number<=coalesce(h.last_episode,t.episode_number)
          ), playable AS (
@@ -99,7 +99,7 @@ pub(super) async fn select(
         "SELECT i.kind,s.id,r.id,ts.season_number FROM entities i JOIN library_access a ON a.library_id=i.library_id
          JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
          LEFT JOIN entities s ON s.id=i.parent_id AND s.kind='season' AND s.available AND s.library_id=i.library_id
-         LEFT JOIN tv_seasons ts ON ts.id=s.id
+         LEFT JOIN entity_specs ts ON ts.kind='season' AND ts.id=s.id
          LEFT JOIN entities r ON r.id=s.parent_id AND r.kind='series' AND r.available AND r.library_id=i.library_id
          WHERE i.available AND i.id=$1 AND a.account_id=$2",
         crate::rights::age_open!("i", "$2")

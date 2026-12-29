@@ -136,9 +136,10 @@ async fn choose(
     match choice.file_id {
         Some(Some(file)) => {
             sqlx::query(
-                "INSERT INTO entity_progress(account_id,entity_id,position_unit,preferred_file_id)
+                "INSERT INTO account_items(account_id,entity_id,position_unit,preferred_file_id)
                  VALUES($1,$2,'ms',$3) ON CONFLICT(account_id,entity_id)
-                 DO UPDATE SET preferred_file_id=excluded.preferred_file_id,updated_at=now()",
+                 DO UPDATE SET preferred_file_id=excluded.preferred_file_id,updated_at=now(),
+                    position_unit=coalesce(account_items.position_unit,excluded.position_unit)",
             )
             .bind(session.user)
             .bind(id)
@@ -148,8 +149,8 @@ async fn choose(
         }
         Some(None) => {
             sqlx::query(
-                "UPDATE entity_progress SET preferred_file_id=NULL
-                 WHERE account_id=$1 AND entity_id=$2",
+                "UPDATE account_items SET preferred_file_id=NULL
+                 WHERE position_unit IS NOT NULL AND account_id=$1 AND entity_id=$2",
             )
             .bind(session.user)
             .bind(id)
@@ -192,7 +193,7 @@ async fn answer(
                 coalesce(CASE WHEN p.position>=",
         resume_floor!("e.duration_ms"),
         " THEN p.position END,0) FROM entities e
-         LEFT JOIN entity_progress p ON p.account_id=$1 AND p.entity_id=e.id
+         LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=e.id
              AND p.position_unit='ms' AND NOT p.finished
          WHERE e.id=$2 AND e.kind IN ('movie','episode')"
     ))

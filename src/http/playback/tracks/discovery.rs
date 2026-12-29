@@ -168,8 +168,8 @@ async fn video(pool: &PgPool, session: &Session, scope: Scope) -> Result<Video> 
     let video = sqlx::query_as(source_access!(
         "SELECT f.id AS file_id,f.library_path_id,f.path,f.content_stamp AS stamp,f.container,
             i.id AS item_id,i.kind,tvdb.season,tvdb.number AS episode,
-            (SELECT value FROM entities_details WHERE entity_id=owner.id AND key='tmdb' ORDER BY ordinal LIMIT 1) AS tmdb,
-            (SELECT value FROM entities_details WHERE entity_id=owner.id AND key='imdb' ORDER BY ordinal LIMIT 1) AS imdb,
+            (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=owner.id AND key='tmdb' ORDER BY ordinal LIMIT 1) AS tmdb,
+            (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=owner.id AND key='imdb' ORDER BY ordinal LIMIT 1) AS imdb,
             (SELECT value FROM config WHERE account_id=a.id AND key='subtitles') AS preference",
         "AND i.id=$4 AND i.kind IN ('movie','episode')",
         "JOIN entity_files link ON link.file_id=f.id

@@ -403,7 +403,7 @@ pub async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<V
             CASE WHEN item.entity_kind='track' THEN
                 (SELECT e.last_position_ms FROM play_events e WHERE e.account_id=p.account_id
                    AND e.entity_id=item.entity_id AND e.playback_id=p.id)
-            ELSE (SELECT h.position FROM entity_progress h WHERE h.account_id=p.account_id
+            ELSE (SELECT h.position FROM account_items h WHERE h.position_unit IS NOT NULL AND h.account_id=p.account_id
                AND h.entity_id=item.entity_id AND h.position_unit='ms') END AS position_ms",
         "AND p.container IS NOT NULL AND p.id=ANY($3) AND ($1::uuid[] IS NULL OR l.id=ANY($1))
            AND ($2::uuid IS NULL OR age_allows_file($2,f.id))

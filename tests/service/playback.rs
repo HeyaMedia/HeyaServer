@@ -808,7 +808,7 @@ async fn engine_controls_for_cache_conversions_and_previews() {
     assert!(filled["files"].as_u64().unwrap() >= 2);
     // A file with an open playback session keeps its cache entries.
     sqlx::query(
-        "INSERT INTO playback_sessions(account_id,account_session_id,file_id,ticket_hash,file_stamp,mode)
+        "INSERT INTO playbacks(account_id,account_session_id,file_id,ticket_hash,file_stamp,mode)
          SELECT s.account_id,s.id,f.id,sha256(f.id::text::bytea),f.content_stamp,'direct'
          FROM library_files f, (SELECT id,account_id FROM account_sessions LIMIT 1) s
          WHERE f.class='primary' AND f.path LIKE 'First%'",
@@ -919,7 +919,7 @@ async fn playback_hls_delivery_and_seeking() {
     after.decode(stream, "0", "1", false).await;
     next.stop().await;
     player.stop(&session(&fallback)).await;
-    let plans: i64 = sqlx::query_scalar("SELECT count(*) FROM playback_plans")
+    let plans: i64 = sqlx::query_scalar("SELECT count(*) FROM playbacks WHERE state IS NOT NULL")
         .fetch_one(&db)
         .await
         .unwrap();

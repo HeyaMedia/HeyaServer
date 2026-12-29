@@ -220,7 +220,7 @@ impl Sequence {
              FROM entities root JOIN libraries l ON l.id=root.library_id AND l.removed_at IS NULL
              JOIN library_access a ON a.library_id=root.library_id
              JOIN entities i ON i.parent_id=root.id AND i.library_id=root.library_id
-             JOIN music_tracks t ON t.id=i.id
+             JOIN entity_specs t ON t.kind='track' AND t.id=i.id
              WHERE root.id=ANY($1) AND a.account_id=$2 AND root.kind='album' AND root.available
                AND i.id NOT IN (SELECT unnest($3::uuid[])) AND i.available AND i.kind='track' AND EXISTS (
                  SELECT FROM entity_files link JOIN library_files f ON f.id=link.file_id

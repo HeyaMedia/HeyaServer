@@ -146,11 +146,12 @@ async fn video_intents_and_automatic_transitions() {
         .fetch_one(&db)
         .await
         .unwrap();
-    let episodes: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM tv_episodes ORDER BY episode_number")
-            .fetch_all(&db)
-            .await
-            .unwrap();
+    let episodes: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM entity_specs WHERE kind='episode' ORDER BY episode_number",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
     assert_eq!(episodes.len(), 5);
     let account = service.account("viewer", "movies").await;
     service.cli(&["user", "grant", "viewer", "tv"]).await;
@@ -198,7 +199,7 @@ async fn video_intents_and_automatic_transitions() {
     invalid_ticket(&guest, &open).await;
     let id = |started: &Value| text(&started["playback"]["id"]).parse::<Uuid>().unwrap();
     let kept: Vec<Uuid> =
-        sqlx::query_scalar("SELECT playback_id FROM playback_plans WHERE playback_id=ANY($1)")
+        sqlx::query_scalar("SELECT id FROM playbacks WHERE state IS NOT NULL AND id=ANY($1)")
             .bind([id(&open), id(&second)])
             .fetch_all(&db)
             .await
@@ -243,8 +244,7 @@ async fn movie_transitions(
     assert_eq!(first["duration_ms"], 240_000);
     assert_eq!(first["up_next"]["action"], "next_part");
     assert_eq!(first["up_next"]["show_at_ms"], 120_000);
-    let tickets =
-        || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM playback_sessions").fetch_one(db);
+    let tickets = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM playbacks").fetch_one(db);
     assert_eq!(tickets().await.unwrap(), 1);
     let link = text(&first["playback"]["url"]);
     let mut decode = Command::new("ffmpeg");
@@ -324,12 +324,11 @@ async fn movie_transitions(
         .await;
     assert_eq!(changed["reused"], true);
     assert!(changed["replacement"].is_null());
-    let observed: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM playback_sessions WHERE last_observed_at IS NOT NULL",
-    )
-    .fetch_one(db)
-    .await
-    .unwrap();
+    let observed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM playbacks WHERE last_observed_at IS NOT NULL")
+            .fetch_one(db)
+            .await
+            .unwrap();
     assert_eq!(observed, 1);
     let renewed = renew(viewer, second, 5100, 201).await;
     assert_eq!(renewed["part_position_ms"], 5100);
@@ -348,7 +347,7 @@ async fn movie_transitions(
         0
     );
     assert_eq!(next(viewer, &renewed, true, 409).await["code"], "no_next");
-    sqlx::query("UPDATE playback_sessions SET created_at=now()-interval '4 hours', expires_at=now()-interval '1 second' WHERE file_id=$1")
+    sqlx::query("UPDATE playbacks SET created_at=now()-interval '4 hours', expires_at=now()-interval '1 second' WHERE file_id=$1")
         .bind(Uuid::parse_str(text(&renewed["file_id"])).unwrap())
         .execute(db)
         .await
@@ -380,19 +379,19 @@ async fn long_show(db: &PgPool, series: Uuid) {
         "INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
            SELECT md5('long')::uuid,library_id,'long','Season 2','season 2','Season 2','season',id
            FROM entities WHERE id='{series}';
-         INSERT INTO tv_seasons(id,season_number) VALUES(md5('long')::uuid,2);
+         INSERT INTO entity_specs(kind,id,season_number) VALUES('season',md5('long')::uuid,2);
          INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
            SELECT md5('long'||n)::uuid,s.library_id,'long'||n,'Part '||n,'part '||n,'Part '||n,'episode',s.id
            FROM entities s,generate_series(1,800) n WHERE s.id=md5('long')::uuid;
-         INSERT INTO tv_episodes(id,episode_number)
-           SELECT md5('long'||n)::uuid,n FROM generate_series(1,800) n;
+         INSERT INTO entity_specs(kind,id,episode_number)
+           SELECT 'episode',md5('long'||n)::uuid,n FROM generate_series(1,800) n;
          INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,status,library_id)
            SELECT e.id,p.id,e.entity_key||'.mp4','primary',123,now(),e.entity_key,'ok',e.library_id
            FROM entities e JOIN library_paths p ON p.library_id=e.library_id
            WHERE e.parent_id=md5('long')::uuid;
          INSERT INTO entity_files(entity_id,file_id,part_number,library_id)
            SELECT id,id,1,library_id FROM entities WHERE parent_id=md5('long')::uuid;
-         ANALYZE entities; ANALYZE tv_episodes; ANALYZE entity_files; ANALYZE library_files;"
+         ANALYZE entities; ANALYZE entity_specs; ANALYZE entity_files; ANALYZE library_files;"
     )))
     .execute(db)
     .await

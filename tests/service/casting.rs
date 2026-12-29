@@ -552,14 +552,14 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
     })
     .await;
     let current: Uuid = sqlx::query_scalar(
-        "SELECT i.entity_id FROM lists l JOIN list_items i ON i.id=l.current_item_id
-         WHERE l.type='queue'",
+        "SELECT i.entity_id FROM lists l JOIN list_items i ON i.origin='saved' AND i.id=l.current_item_id
+         WHERE l.origin='saved' AND l.type='queue'",
     )
     .fetch_one(&db)
     .await
     .unwrap();
     assert_eq!(current, songs[1]);
-    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM playback_sessions")
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM playbacks")
         .fetch_one(&db)
         .await
         .unwrap();
@@ -940,7 +940,7 @@ async fn songs_reach_a_chromecast_as_one_stream() {
             .await
             .unwrap();
     assert_eq!((plays, whole), (3, 3));
-    let open = "SELECT count(*) FROM playback_sessions";
+    let open = "SELECT count(*) FROM playbacks";
     let left: i64 = sqlx::query_scalar(open).fetch_one(&db).await.unwrap();
     assert_eq!(left, 0);
 

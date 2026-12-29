@@ -85,7 +85,7 @@ async fn who_is_on_screen_is_asked_for_by_a_start_and_kept_with_the_file() {
     other.request(Method::GET, &route, None, 404).await;
 
     // A drawn film and a library that does not want it are left alone.
-    sqlx::query("INSERT INTO entities_details(entity_id,key,value) VALUES($1,'genre','Animation')")
+    sqlx::query("INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value) VALUES('detail',0,$1,'genre','Animation')")
         .bind(film)
         .execute(&db)
         .await
@@ -93,7 +93,7 @@ async fn who_is_on_screen_is_asked_for_by_a_start_and_kept_with_the_file() {
     play(&api, film).await;
     started(&db).await;
     assert_eq!(queued(&db).await, 0);
-    sqlx::query("DELETE FROM entities_details WHERE entity_id=$1 AND value='Animation'")
+    sqlx::query("DELETE FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND value='Animation'")
         .bind(film)
         .execute(&db)
         .await
@@ -138,14 +138,14 @@ async fn who_is_on_screen_is_asked_for_by_a_start_and_kept_with_the_file() {
         "WITH someone AS (
              INSERT INTO people(name) VALUES('Ada Actor'),('Ben Player') RETURNING id,name
          ), parts AS (
-             INSERT INTO credits(entity_id,person_id,role,character,ordinal)
-             SELECT $1,id,'cast',CASE name WHEN 'Ada Actor' THEN 'Captain' ELSE 'Cook' END,
+             INSERT INTO item_credits(credit_type,entity_id,person_id,role,character,ordinal)
+             SELECT 'person',$1,id,'cast',CASE name WHEN 'Ada Actor' THEN 'Captain' ELSE 'Cook' END,
                  CASE name WHEN 'Ada Actor' THEN 0 ELSE 1 END FROM someone
          ), looked AS (
              INSERT INTO on_screen_files(file_id,stamp,state)
              SELECT id,content_stamp,'ready' FROM library_files WHERE id=$2 RETURNING file_id
-         ) INSERT INTO on_screen_times(file_id,person_id,from_ms,to_ms,x,face_group)
-         SELECT file_id,someone.id,t.a,t.b,t.x,0 FROM looked,someone,
+         ) INSERT INTO face_intervals(interval_type,file_id,person_id,from_ms,to_ms,x,face_group)
+         SELECT 'display',file_id,someone.id,t.a,t.b,t.x,0 FROM looked,someone,
              (VALUES ('Ada Actor',0,4000,250),('Ada Actor',8000,10000,300),
                      ('Ben Player',2000,4000,700)) t(name,a,b,x)
          WHERE t.name=someone.name",
@@ -233,7 +233,7 @@ async fn a_wrong_name_is_corrected_for_the_whole_show_and_the_next_episode_is_lo
     service.cli(&["library", "add", "shows", "tv", root]).await;
     service.cli(&["library", "scan", "shows"]).await;
     let episodes: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT e.id,x.file_id FROM tv_episodes t JOIN entities e ON e.id=t.id
+        "SELECT e.id,x.file_id FROM entity_specs t JOIN entities e ON t.kind='episode' AND e.id=t.id
          JOIN entity_files x ON x.entity_id=e.id ORDER BY t.episode_number",
     )
     .fetch_all(&db)
@@ -246,8 +246,8 @@ async fn a_wrong_name_is_corrected_for_the_whole_show_and_the_next_episode_is_lo
     for name in ["Ada Actor", "Ben Player"] {
         let person: Uuid = sqlx::query_scalar(
             "WITH p AS (INSERT INTO people(name) VALUES($1) RETURNING id)
-             INSERT INTO credits(entity_id,person_id,role,ordinal)
-             SELECT e.id,p.id,'cast',0 FROM p,entities e WHERE e.kind='series'
+             INSERT INTO item_credits(credit_type,entity_id,person_id,role,ordinal)
+             SELECT 'person',e.id,p.id,'cast',0 FROM p,entities e WHERE e.kind='series'
              RETURNING person_id",
         )
         .bind(name)
@@ -280,7 +280,7 @@ async fn a_wrong_name_is_corrected_for_the_whole_show_and_the_next_episode_is_lo
             .await
             .unwrap();
             sqlx::query(
-                "INSERT INTO on_screen_faces VALUES($1,$2,0,4000,250),($1,$2,6000,9000,300)",
+                "INSERT INTO face_intervals(interval_type,file_id,observed_group,from_ms,to_ms,x) VALUES('observation',$1,$2,0,4000,250),('observation',$1,$2,6000,9000,300)",
             )
             .bind(file)
             .bind(number)
@@ -289,8 +289,8 @@ async fn a_wrong_name_is_corrected_for_the_whole_show_and_the_next_episode_is_lo
             .unwrap();
         }
         sqlx::query(
-            "INSERT INTO on_screen_times(file_id,person_id,from_ms,to_ms,x,face_group)
-             VALUES($1,$2,0,4000,250,0)",
+            "INSERT INTO face_intervals(interval_type,file_id,person_id,from_ms,to_ms,x,face_group)
+             VALUES('display',$1,$2,0,4000,250,0)",
         )
         .bind(file)
         .bind(ada)
@@ -337,10 +337,11 @@ async fn a_wrong_name_is_corrected_for_the_whole_show_and_the_next_episode_is_lo
         .await;
     let found = api.get(&format!("/v1/items/{second}/on-screen")).await;
     assert_eq!(found["people"], json!([]));
-    let words: Vec<Option<Uuid>> = sqlx::query_scalar("SELECT person_id FROM named_faces")
-        .fetch_all(&db)
-        .await
-        .unwrap();
+    let words: Vec<Option<Uuid>> =
+        sqlx::query_scalar("SELECT person_id FROM face_examples WHERE example_type='manual'")
+            .fetch_all(&db)
+            .await
+            .unwrap();
     assert_eq!(words, [None]);
 
     // The first is known, so its start asks for the second.
@@ -390,8 +391,8 @@ async fn a_real_clip_shows_its_cast() {
     for (place, (name, photo)) in (0_i32..).zip(cast) {
         sqlx::query(
             "WITH p AS (INSERT INTO people(name,photo) VALUES($1,$2) RETURNING id)
-             INSERT INTO credits(entity_id,person_id,role,ordinal)
-             SELECT e.id,p.id,'cast',$3 FROM p,entities e WHERE e.kind='series'",
+             INSERT INTO item_credits(credit_type,entity_id,person_id,role,ordinal)
+             SELECT 'person',e.id,p.id,'cast',$3 FROM p,entities e WHERE e.kind='series'",
         )
         .bind(name)
         .bind(photo)
@@ -434,10 +435,11 @@ async fn a_real_clip_shows_its_cast() {
             );
         }
         assert!(!found["people"].as_array().unwrap().is_empty());
-        let known: i64 = sqlx::query_scalar("SELECT count(*) FROM known_faces")
-            .fetch_one(&db)
-            .await
-            .unwrap();
+        let known: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM face_examples WHERE example_type='automatic'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
         println!("{known} learned faces");
     }
     worker.stop().await;

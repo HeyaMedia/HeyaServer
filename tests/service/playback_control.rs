@@ -236,7 +236,7 @@ async fn ended_playbacks(owner: &Api<'_>, tv: &Api<'_>, db: &PgPool, files: [&st
     seen().await;
     tv.request(Method::DELETE, &format!("/v1/playback/{own}"), None, 204)
         .await;
-    sqlx::query("DELETE FROM playback_sessions WHERE id=$1::uuid")
+    sqlx::query("DELETE FROM playbacks WHERE id=$1::uuid")
         .bind(&withdrawn)
         .execute(db)
         .await
@@ -250,7 +250,7 @@ async fn ended_playbacks(owner: &Api<'_>, tv: &Api<'_>, db: &PgPool, files: [&st
     let closed = play(tv, files[0]).await;
     seen().await;
     let access: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
-        "DELETE FROM library_access g USING playback_sessions p
+        "DELETE FROM library_access g USING playbacks p
          WHERE p.id=$1::uuid AND g.account_id=p.account_id RETURNING g.account_id,g.library_id",
     )
     .bind(&closed)
@@ -276,7 +276,7 @@ async fn ended_playbacks(owner: &Api<'_>, tv: &Api<'_>, db: &PgPool, files: [&st
     let short = play(tv, files[1]).await;
     seen().await;
     sqlx::query(
-        "UPDATE playback_sessions SET paused=true,heard_at=clock_timestamp(),
+        "UPDATE playbacks SET paused=true,heard_at=clock_timestamp(),
              paused_at=now()-CASE WHEN id=$1::uuid THEN interval '6 minutes' ELSE interval '4 minutes' END
          WHERE id IN ($1::uuid,$2::uuid)",
     )
@@ -304,7 +304,7 @@ async fn ended_playbacks(owner: &Api<'_>, tv: &Api<'_>, db: &PgPool, files: [&st
     seen().await;
     sqlx::query(
         "UPDATE account_sessions SET revoked_at=now()
-         WHERE id=(SELECT account_session_id FROM playback_sessions WHERE id=$1::uuid)",
+         WHERE id=(SELECT account_session_id FROM playbacks WHERE id=$1::uuid)",
     )
     .bind(&last)
     .execute(db)

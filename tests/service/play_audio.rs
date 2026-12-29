@@ -232,7 +232,7 @@ async fn audio_sequences_and_private_play_counts() {
         .await
         .unwrap();
     let tracks: Vec<String> = sqlx::query_scalar(
-        "SELECT e.id::text FROM entities e JOIN music_tracks t ON t.id=e.id ORDER BY t.track_number,e.title",
+        "SELECT e.id::text FROM entities e JOIN entity_specs t ON t.kind='track' AND t.id=e.id ORDER BY t.track_number,e.title",
     )
     .fetch_all(&db)
     .await
@@ -368,7 +368,7 @@ async fn music(
     let mut restricted = native();
     restricted["max_sample_rate"] = json!(10);
     play(api, one, "start", json!({"profile":restricted}), 422).await;
-    assert_eq!(count(db, "SELECT count(*) FROM playback_sessions").await, 0);
+    assert_eq!(count(db, "SELECT count(*) FROM playbacks").await, 0);
     let first = start(api, parent, json!({})).await;
     assert_eq!(first["item"]["id"], one);
     assert_eq!(first["item"]["album_playback"], true);
@@ -395,8 +395,15 @@ async fn music(
     assert_eq!(preload["index"], 1);
     assert_eq!(preload["previous_id"], one);
     assert_eq!(preload["next_id"], three);
-    assert_eq!(count(db, "SELECT count(*) FROM playback_sessions").await, 2);
-    assert_eq!(count(db, "SELECT count(*) FROM entity_progress").await, 0);
+    assert_eq!(count(db, "SELECT count(*) FROM playbacks").await, 2);
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM account_items WHERE position_unit IS NOT NULL"
+        )
+        .await,
+        0
+    );
     for deck in [&first, &preload] {
         assert_eq!(
             other
@@ -427,7 +434,7 @@ async fn music(
     // A player that says nothing for 30 seconds is gone, whatever its ticket
     // allows. It is there again with its next word.
     let silence = async || {
-        sqlx::query("UPDATE playback_sessions SET heard_at=heard_at-interval '31 seconds'")
+        sqlx::query("UPDATE playbacks SET heard_at=heard_at-interval '31 seconds'")
             .execute(db)
             .await
             .unwrap();
@@ -632,7 +639,7 @@ async fn queue(clients: &Clients<'_>, db: &PgPool, [one, two, three]: [&str; 3])
         selected["context"],
         json!({"kind":"queue","id":null,"purpose":null,"revision":revision})
     );
-    let tickets = count(db, "SELECT count(*) FROM playback_sessions").await;
+    let tickets = count(db, "SELECT count(*) FROM playbacks").await;
     let expected = [
         "context",
         "index",
@@ -653,10 +660,7 @@ async fn queue(clients: &Clients<'_>, db: &PgPool, [one, two, three]: [&str; 3])
         three
     );
     order(api, two, json!({"member":one}), 404).await;
-    assert_eq!(
-        count(db, "SELECT count(*) FROM playback_sessions").await,
-        tickets
-    );
+    assert_eq!(count(db, "SELECT count(*) FROM playbacks").await, tickets);
     assert_ne!(selected["item"]["album_playback"], true);
     assert_eq!(selected["loudness"]["gain_db"], -4.5);
     assert_eq!(
@@ -687,7 +691,14 @@ async fn queue(clients: &Clients<'_>, db: &PgPool, [one, two, three]: [&str; 3])
         start(api, one, json!({"context":"queue"})).await["loudness"]["gain_db"].as_f64(),
         Some(-2.0)
     );
-    assert_eq!(count(db, "SELECT count(*) FROM entity_progress").await, 1);
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM account_items WHERE position_unit IS NOT NULL"
+        )
+        .await,
+        1
+    );
 }
 
 async fn spoken(clients: &Clients<'_>, db: &PgPool, long: &str, parts: &str) {
@@ -750,7 +761,14 @@ async fn spoken(clients: &Clients<'_>, db: &PgPool, long: &str, parts: &str) {
         404,
     )
     .await;
-    assert_eq!(count(db, "SELECT count(*) FROM entity_progress").await, 2);
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM account_items WHERE position_unit IS NOT NULL"
+        )
+        .await,
+        2
+    );
 }
 
 struct Reports<'a> {
@@ -778,7 +796,7 @@ impl Reports<'_> {
 }
 
 pub(super) async fn age(db: &PgPool, playback: &Value) {
-    sqlx::query("UPDATE playback_sessions SET created_at=now()-interval '10 seconds' WHERE id=$1")
+    sqlx::query("UPDATE playbacks SET created_at=now()-interval '10 seconds' WHERE id=$1")
         .bind(id(&playback["id"]))
         .execute(db)
         .await
@@ -913,9 +931,9 @@ async fn queue_op(api: &Api<'_>, op: &str, mut fields: Value, code: u16) -> Valu
 /// The chosen file of each queued track, as stored.
 async fn chosen(db: &PgPool) -> BTreeMap<Uuid, Uuid> {
     sqlx::query_as(
-        "SELECT i.entity_id,i.bookmark_file_id FROM list_items i JOIN lists l ON l.id=i.list_id
+        "SELECT i.entity_id,i.bookmark_file_id FROM list_items i JOIN lists l ON l.origin='saved' AND l.id=i.list_id
          JOIN entities e ON e.id=i.entity_id AND e.kind='track'
-         WHERE l.type='queue' AND i.bookmark_file_id IS NOT NULL AND NOT i.queue_removed",
+         WHERE i.origin='saved' AND l.type='queue' AND i.bookmark_file_id IS NOT NULL AND NOT i.queue_removed",
     )
     .fetch_all(db)
     .await

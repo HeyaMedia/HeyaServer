@@ -67,12 +67,14 @@ pub(super) async fn write(
     video: Option<&intent::StateData>,
     issued: &live::Issued,
 ) -> sqlx::Result<()> {
-    sqlx::query("INSERT INTO playback_plans(playback_id,state,boundaries) VALUES($1,$2,$3)")
-        .bind(id)
-        .bind(Json(State::of(plan, video, issued)))
-        .bind(boundaries)
-        .execute(conn)
-        .await?;
+    sqlx::query(
+        "UPDATE playbacks SET state=$2,boundaries=$3 WHERE id=$1 AND state IS NULL RETURNING id",
+    )
+    .bind(id)
+    .bind(Json(State::of(plan, video, issued)))
+    .bind(boundaries)
+    .fetch_one(conn)
+    .await?;
     Ok(())
 }
 
@@ -84,7 +86,7 @@ pub(super) async fn revise(
     video: &intent::StateData,
     issued: &live::Issued,
 ) -> sqlx::Result<()> {
-    sqlx::query("UPDATE playback_plans SET state=$2 WHERE playback_id=$1")
+    sqlx::query("UPDATE playbacks SET state=$2 WHERE id=$1 AND state IS NOT NULL")
         .bind(id)
         .bind(Json(State::of(plan, Some(video), issued)))
         .execute(conn)
@@ -95,8 +97,8 @@ pub(super) async fn revise(
 /// A deleted subtitle leaves the plans that show it.
 pub(super) async fn drop_subtitle(conn: &mut PgConnection, subtitle: Uuid) -> sqlx::Result<()> {
     sqlx::query(
-        "UPDATE playback_plans SET state=jsonb_set(state,'{subtitle}','null')
-         WHERE state#>>'{subtitle,id}'=$1::text",
+        "UPDATE playbacks SET state=jsonb_set(state,'{subtitle}','null')
+         WHERE state IS NOT NULL AND state#>>'{subtitle,id}'=$1::text",
     )
     .bind(subtitle)
     .execute(conn)
@@ -107,7 +109,7 @@ pub(super) async fn drop_subtitle(conn: &mut PgConnection, subtitle: Uuid) -> sq
 /// The smaller copy of a song that this playback reads.
 pub(super) async fn copy(pool: &PgPool, id: Uuid, folder: &FsPath) -> sqlx::Result<()> {
     let name = folder.file_name().and_then(|name| name.to_str());
-    sqlx::query("UPDATE playback_plans SET song_copy=$2 WHERE playback_id=$1")
+    sqlx::query("UPDATE playbacks SET song_copy=$2 WHERE id=$1 AND state IS NOT NULL")
         .bind(id)
         .bind(name)
         .execute(pool)
@@ -127,16 +129,23 @@ struct Row {
 
 /// Take this playback back into memory, or all of them.
 async fn restore(pool: &PgPool, id: Option<Uuid>) -> sqlx::Result<usize> {
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT p.id,p.account_session_id,p.expires_at,s.state,s.boundaries,s.song_copy
-         FROM playback_plans s JOIN playback_sessions p ON p.id=s.playback_id
-         WHERE p.expires_at>now()
-           AND s.playback_id=ANY(CASE WHEN $1::uuid IS NULL
-               THEN ARRAY(SELECT playback_id FROM playback_plans) ELSE ARRAY[$1::uuid] END)",
-    )
-    .bind(id)
-    .fetch_all(pool)
-    .await?;
+    // Keep a single restart on the primary key even with a generic plan.
+    let rows: Vec<Row> = if let Some(id) = id {
+        sqlx::query_as(
+            "SELECT id,account_session_id,expires_at,state,boundaries,song_copy
+             FROM playbacks WHERE id=$1 AND state IS NOT NULL AND expires_at>now()",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT id,account_session_id,expires_at,state,boundaries,song_copy
+             FROM playbacks WHERE state IS NOT NULL AND expires_at>now()",
+        )
+        .fetch_all(pool)
+        .await?
+    };
     let mut restored = 0;
     for row in rows {
         let mut state: State = match serde_json::from_value(row.state) {

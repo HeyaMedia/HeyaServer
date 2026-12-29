@@ -39,7 +39,7 @@ impl Switch {
         .await?;
         if !on {
             sqlx::query(
-                "DELETE FROM playback_sessions p USING account_sessions s
+                "DELETE FROM playbacks p USING account_sessions s
                  WHERE s.id=p.account_session_id AND s.app=$1",
             )
             .bind(self.app)

@@ -165,8 +165,8 @@ async fn subtitles_from_opensubtitles() {
     let viewer = service.account("viewer", "films").await;
     let stranger = service.create_account("stranger", false).await;
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT id,'tmdb',0,'77' FROM entities WHERE kind='movie'
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',id,'tmdb',0,'77' FROM entities WHERE kind='movie'
          ON CONFLICT DO NOTHING",
     )
     .execute(&db)
@@ -195,7 +195,7 @@ async fn subtitles_from_opensubtitles() {
     let get_it = |matches: &Value, at: usize| json!({"action": "acquire", "choice": matches["candidates"][at]["choice"]});
     let used = async || {
         sqlx::query_scalar::<_, i64>(
-            "SELECT coalesce(sum(downloads),0)::bigint FROM subtitle_downloads",
+            "SELECT coalesce(sum(downloads),0)::bigint FROM usage_buckets WHERE unit='downloads'",
         )
         .fetch_one(&db)
         .await

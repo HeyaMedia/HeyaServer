@@ -653,7 +653,7 @@ impl Prepared {
                 .bind(old).bind(session.id).bind(&session.digest).bind(expected.observed)
                 .bind(expected.runtime.subtitle_stamp())
                 .fetch_optional(&mut *tx).await?.ok_or_else(playback_changed)?;
-            sqlx::query("DELETE FROM playback_sessions WHERE id=$1")
+            sqlx::query("DELETE FROM playbacks WHERE id=$1")
                 .bind(old)
                 .execute(&mut *tx)
                 .await?;
@@ -666,7 +666,7 @@ impl Prepared {
         };
         let external = plan.external_subtitle.as_ref();
         let (expires, ttl): (crate::Timestamp, i32) = sqlx::query_as(source_access!(
-            "INSERT INTO playback_sessions (id,account_id,account_session_id,file_id,ticket_hash,file_stamp,expires_at,
+            "INSERT INTO playbacks (id,account_id,account_session_id,file_id,ticket_hash,file_stamp,expires_at,
                 mode,container,video_codec,audio_codec,subtitle_codec,quality,video_stream_id,audio_stream_id,
                 subtitle_stream_id,entity_id,part_start_ms,part_duration_ms,next_entity_id,heard_at,outside)
              SELECT $5,s.account_id,s.id,f.id,$6,f.content_stamp,least(s.expires_at,now()+interval '4 hours'),
@@ -893,7 +893,7 @@ pub async fn touch(pool: &PgPool, id: Uuid, digest: &[u8]) -> sqlx::Result<bool>
         crate::db::begin_unsynced(pool).await?
     };
     let expires: Option<crate::Timestamp> = sqlx::query_scalar(concat!(
-        "UPDATE playback_sessions own SET last_read_at=clock_timestamp(),
+        "UPDATE playbacks own SET last_read_at=clock_timestamp(),
             expires_at=CASE WHEN $4 THEN greatest(own.expires_at,
                 (SELECT least(signed.expires_at,now()+interval '4 hours')
                  FROM account_sessions signed WHERE signed.id=own.account_session_id))
@@ -970,7 +970,7 @@ pub async fn end(
         player = player_on_title(&mut tx, id).await?;
     }
     sqlx::query(
-        "DELETE FROM playback_sessions p WHERE p.id=$1 AND p.container IS NOT NULL
+        "DELETE FROM playbacks p WHERE p.id=$1 AND p.container IS NOT NULL
          AND ($2::bytea IS NULL OR EXISTS (SELECT FROM account_sessions s
              WHERE s.id=p.account_session_id AND s.token_hash=$2 AND s.revoked_at IS NULL
                AND s.expires_at>clock_timestamp())) RETURNING p.file_id",
@@ -998,7 +998,7 @@ async fn player_on_title(
     id: Uuid,
 ) -> sqlx::Result<Option<(Uuid, Uuid)>> {
     let Some((account, session)) = sqlx::query_as::<_, (Uuid, Uuid)>(
-        "SELECT account_id,account_session_id FROM playback_sessions WHERE id=$1 FOR UPDATE",
+        "SELECT account_id,account_session_id FROM playbacks WHERE id=$1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *conn)
@@ -1015,7 +1015,7 @@ async fn player_on_title(
              THEN EXISTS (SELECT FROM entity_files l WHERE l.file_id=p.file_id AND l.entity_id=$2)
              ELSE p.entity_id=$2 OR ",
         crate::http::client::same_recording!("p.entity_id", "$2"),
-        " END FROM playback_sessions p WHERE p.id=$1"
+        " END FROM playbacks p WHERE p.id=$1"
     ))
     .bind(id)
     .bind(item)

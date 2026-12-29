@@ -208,9 +208,9 @@ pub(super) async fn count(pool: &PgPool, account: Uuid) -> sqlx::Result<Option<c
     let most = daily(pool).await?;
     let mut tx = pool.begin().await?;
     let day: Option<chrono::NaiveDate> = sqlx::query_scalar(
-        "INSERT INTO subtitle_downloads AS d(account_id,day,downloads)
-         SELECT $1,(now() AT TIME ZONE 'utc')::date,1 WHERE $2>0
-         ON CONFLICT(account_id,day) DO UPDATE SET downloads=d.downloads+1
+        "INSERT INTO usage_buckets AS d(unit,account_id,day,downloads)
+         SELECT 'downloads',$1,(now() AT TIME ZONE 'utc')::date,1 WHERE $2>0
+         ON CONFLICT(account_id,day) WHERE unit='downloads' DO UPDATE SET downloads=d.downloads+1
          WHERE d.downloads<$2 RETURNING day",
     )
     .bind(account)
@@ -218,11 +218,13 @@ pub(super) async fn count(pool: &PgPool, account: Uuid) -> sqlx::Result<Option<c
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(day) = day {
-        sqlx::query("DELETE FROM subtitle_downloads WHERE account_id=$1 AND day<$2")
-            .bind(account)
-            .bind(day)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "DELETE FROM usage_buckets WHERE unit='downloads' AND account_id=$1 AND day<$2",
+        )
+        .bind(account)
+        .bind(day)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(day)
@@ -234,7 +236,7 @@ pub(super) async fn give_back(
     day: chrono::NaiveDate,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        "UPDATE subtitle_downloads SET downloads=greatest(0,downloads-1) WHERE account_id=$1 AND day=$2",
+        "UPDATE usage_buckets SET downloads=greatest(0,downloads-1) WHERE unit='downloads' AND account_id=$1 AND day=$2",
     )
     .bind(account)
     .bind(day)

@@ -76,7 +76,7 @@ pub(in crate::http::playback) async fn file(
          JOIN library_access g ON g.library_id=l.id
          JOIN entity_files link ON link.entity_id=i.id
          JOIN library_files f ON f.id=link.file_id AND f.class='primary'
-         LEFT JOIN entity_progress p ON p.account_id=g.account_id AND p.entity_id=i.id
+         LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.account_id=g.account_id AND p.entity_id=i.id
          WHERE g.account_id=$1 AND i.id=$2 AND i.kind IN ('movie','episode') AND i.available
            AND ($3::uuid IS NULL OR f.id=$3)",
         crate::rights::age_open!("i", "$1"),

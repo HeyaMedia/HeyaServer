@@ -191,12 +191,12 @@ async fn read(
             titles!(),
             ", roles AS (
                  SELECT DISTINCT ON (c.person_id) c.person_id,c.character,t.far,c.ordinal
-                 FROM titles t JOIN credits c ON c.entity_id=t.id AND c.role='cast'
+                 FROM titles t JOIN item_credits c ON c.credit_type='person' AND c.entity_id=t.id AND c.role='cast'
                  ORDER BY c.person_id,t.far,c.ordinal
              )
              SELECT s.person_id,p.name,r.character,p.photo,s.from_ms,s.to_ms,s.x
              FROM on_screen_files o JOIN library_files f ON f.id=o.file_id AND f.content_stamp=o.stamp
-             JOIN on_screen_times s ON s.file_id=o.file_id
+             JOIN face_intervals s ON s.interval_type='display' AND s.file_id=o.file_id
              JOIN roles r ON r.person_id=s.person_id JOIN people p ON p.id=s.person_id
              WHERE o.file_id=$1 ORDER BY r.far,r.ordinal,s.person_id,s.from_ms"
         ))
@@ -251,7 +251,7 @@ async fn correct(
     if let Some(person) = input.is {
         let cast: bool = sqlx::query_scalar(concat!(
             titles!(),
-            "SELECT EXISTS (SELECT FROM titles t JOIN credits c ON c.entity_id=t.id
+            "SELECT EXISTS (SELECT FROM titles t JOIN item_credits c ON c.credit_type='person' AND c.entity_id=t.id
                  WHERE c.role='cast' AND c.person_id=$2)"
         ))
         .bind(file)
@@ -266,7 +266,7 @@ async fn correct(
         }
     }
     let face: Option<Vec<f32>> = sqlx::query_scalar(
-        "SELECT g.face FROM on_screen_files o JOIN on_screen_times s ON s.file_id=o.file_id
+        "SELECT g.face FROM on_screen_files o JOIN face_intervals s ON s.interval_type='display' AND s.file_id=o.file_id
          JOIN on_screen_groups g ON g.file_id=s.file_id AND g.face_group=s.face_group
          WHERE o.file_id=$1 AND o.state='ready' AND s.person_id=$2 AND s.from_ms<=$3 AND s.to_ms>$3",
     )
@@ -296,7 +296,7 @@ async fn say(
     // A second word about the same face takes the place of the first.
     let before: Vec<(Uuid, Vec<f32>)> = sqlx::query_as(concat!(
         titles!(),
-        "SELECT n.id,n.face FROM titles t JOIN named_faces n ON n.entity_id=t.id
+        "SELECT n.id,n.face FROM titles t JOIN face_examples n ON n.example_type='manual' AND n.entity_id=t.id
          WHERE n.model=$2"
     ))
     .bind(file)
@@ -311,14 +311,14 @@ async fn say(
         .filter(|(_, face)| like(face))
         .map(|(id, _)| *id)
         .collect();
-    sqlx::query("DELETE FROM named_faces WHERE id=ANY($1)")
+    sqlx::query("DELETE FROM face_examples WHERE example_type='manual' AND id=ANY($1)")
         .bind(old)
         .execute(&mut *conn)
         .await?;
     sqlx::query(concat!(
         titles!(),
-        "INSERT INTO named_faces(entity_id,person_id,model,face)
-         SELECT e.id,$2,$3,$4 FROM titles t JOIN entities e ON e.id=t.id
+        "INSERT INTO face_examples(example_type,named_at,entity_id,person_id,model,face)
+         SELECT 'manual',now(),e.id,$2,$3,$4 FROM titles t JOIN entities e ON e.id=t.id
          WHERE e.kind IN ('movie','series') ORDER BY t.far DESC LIMIT 1"
     ))
     .bind(file)
@@ -330,7 +330,7 @@ async fn say(
     // What the wrong name taught must not teach on.
     let taught: Vec<(Uuid, Vec<f32>)> = sqlx::query_as(concat!(
         titles!(),
-        "SELECT k.id,k.face FROM titles t JOIN known_faces k ON k.series_id=t.id
+        "SELECT k.id,k.face FROM titles t JOIN face_examples k ON k.example_type='automatic' AND k.series_id=t.id
          WHERE k.person_id IS DISTINCT FROM $2"
     ))
     .bind(file)
@@ -342,7 +342,7 @@ async fn say(
         .filter(|(_, face)| like(face))
         .map(|(id, _)| *id)
         .collect();
-    sqlx::query("DELETE FROM known_faces WHERE id=ANY($1)")
+    sqlx::query("DELETE FROM face_examples WHERE example_type='automatic' AND id=ANY($1)")
         .bind(wrong)
         .execute(&mut *conn)
         .await?;
@@ -375,10 +375,10 @@ async fn say(
     .await?;
     // The word goes before a name that Heya gave somebody else at that moment.
     sqlx::query(
-        "DELETE FROM on_screen_times s USING unnest($1::uuid[],$2::integer[]) g(file_id,face_group)
-         WHERE s.file_id=g.file_id AND (s.face_group=g.face_group
-             OR s.person_id=$3 AND EXISTS (SELECT FROM on_screen_faces f
-                 WHERE f.file_id=g.file_id AND f.face_group=g.face_group AND f.from_ms=s.from_ms))",
+        "DELETE FROM face_intervals s USING unnest($1::uuid[],$2::integer[]) g(file_id,face_group)
+         WHERE s.interval_type='display' AND s.file_id=g.file_id AND (s.face_group=g.face_group
+             OR s.person_id=$3 AND EXISTS (SELECT FROM face_intervals f
+                 WHERE f.interval_type='observation' AND f.file_id=g.file_id AND f.observed_group=g.face_group AND f.from_ms=s.from_ms))",
     )
     .bind(&files)
     .bind(&numbers)
@@ -386,10 +386,10 @@ async fn say(
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "INSERT INTO on_screen_times(file_id,person_id,from_ms,to_ms,x,face_group)
-         SELECT f.file_id,$3,f.from_ms,f.to_ms,f.x,f.face_group
+        "INSERT INTO face_intervals(interval_type,file_id,person_id,from_ms,to_ms,x,face_group)
+         SELECT 'display',f.file_id,$3,f.from_ms,f.to_ms,f.x,f.observed_group
          FROM unnest($1::uuid[],$2::integer[]) g(file_id,face_group)
-         JOIN on_screen_faces f USING (file_id,face_group)
+         JOIN face_intervals f ON f.interval_type='observation' AND f.file_id=g.file_id AND f.observed_group=g.face_group
          WHERE $3::uuid IS NOT NULL ON CONFLICT DO NOTHING",
     )
     .bind(&files)
@@ -445,11 +445,11 @@ pub(crate) async fn wanted(pool: &PgPool, file: Uuid, stamp: &str) -> sqlx::Resu
                AND",
         switched_on!(),
         "AND NOT EXISTS (SELECT FROM on_screen_files o WHERE o.file_id=f.id AND o.stamp=$2
-                   AND (o.state='ready' AND NOT EXISTS (SELECT FROM on_screen_times s
-                            WHERE s.file_id=o.file_id AND s.face_group IS NULL)
+                   AND (o.state='ready' AND NOT EXISTS (SELECT FROM face_intervals s
+                            WHERE s.interval_type='display' AND s.file_id=o.file_id AND s.face_group IS NULL)
                         OR o.state='failed' AND o.at>now()-interval '3 days')))
          AND EXISTS (SELECT FROM titles)
-         AND NOT EXISTS (SELECT FROM titles t JOIN entities_details d ON d.entity_id=t.id
+         AND NOT EXISTS (SELECT FROM titles t JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=t.id
              WHERE d.key='genre' AND lower(d.value) IN ('animation','anime'))"
     ))
     .bind(file)
@@ -469,16 +469,16 @@ pub(crate) async fn following(
              SELECT s.parent_id AS show,n.season_number AS season,t.episode_number AS number,
                  f.size_bytes
              FROM entity_files x JOIN library_files f ON f.id=x.file_id
-             JOIN entities e ON e.id=x.entity_id JOIN tv_episodes t ON t.id=e.id
-             JOIN entities s ON s.id=e.parent_id JOIN tv_seasons n ON n.id=s.id
-             WHERE x.file_id=$1 AND n.season_number>0 AND EXISTS (SELECT FROM playback_sessions p
+             JOIN entities e ON e.id=x.entity_id JOIN entity_specs t ON t.kind='episode' AND t.id=e.id
+             JOIN entities s ON s.id=e.parent_id JOIN entity_specs n ON n.kind='season' AND n.id=s.id
+             WHERE x.file_id=$1 AND n.season_number>0 AND EXISTS (SELECT FROM playbacks p
                  WHERE p.file_id=$1 AND p.expires_at>now())
              ORDER BY season DESC,number DESC LIMIT 1
          ) SELECT f.library_id,f.id,f.content_stamp
          FROM here h JOIN entities s ON s.parent_id=h.show AND s.kind='season'
-         JOIN tv_seasons n ON n.id=s.id
+         JOIN entity_specs n ON n.kind='season' AND n.id=s.id
          JOIN entities e ON e.parent_id=s.id AND e.kind='episode' AND e.available
-         JOIN tv_episodes t ON t.id=e.id JOIN entity_files x ON x.entity_id=e.id
+         JOIN entity_specs t ON t.kind='episode' AND t.id=e.id JOIN entity_files x ON x.entity_id=e.id
          JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
          WHERE (n.season_number,t.episode_number)>(h.season,h.number) AND f.id<>$1
          ORDER BY n.season_number,t.episode_number,abs(f.size_bytes-h.size_bytes),f.id LIMIT 1",
@@ -537,7 +537,7 @@ async fn run(pool: &PgPool, id: Uuid, stamp: &str) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     let cast: Vec<(Uuid, String)> = sqlx::query_as(concat!(
         titles!(),
-        "SELECT p.id,p.photo FROM titles t JOIN credits c ON c.entity_id=t.id AND c.role='cast'
+        "SELECT p.id,p.photo FROM titles t JOIN item_credits c ON c.credit_type='person' AND c.entity_id=t.id AND c.role='cast'
          JOIN people p ON p.id=c.person_id WHERE p.photo IS NOT NULL
          GROUP BY p.id ORDER BY min(t.far),min(c.ordinal),p.id LIMIT $2"
     ))
@@ -736,7 +736,7 @@ async fn roughly(
 async fn words(pool: &PgPool, file: Uuid) -> sqlx::Result<Vec<Said>> {
     let rows: Vec<(Option<Uuid>, Vec<f32>)> = sqlx::query_as(concat!(
         titles!(),
-        "SELECT n.person_id,n.face FROM titles t JOIN named_faces n ON n.entity_id=t.id
+        "SELECT n.person_id,n.face FROM titles t JOIN face_examples n ON n.example_type='manual' AND n.entity_id=t.id
          WHERE n.model=$2 ORDER BY n.id"
     ))
     .bind(file)
@@ -791,8 +791,8 @@ async fn photos(
 /// Where somebody watches the file now.
 async fn position(pool: &PgPool, file: Uuid) -> sqlx::Result<i64> {
     let position: Option<i64> = sqlx::query_scalar(
-        "SELECT p.position+coalesce(s.part_start_ms,0) FROM playback_sessions s
-         JOIN entity_progress p ON p.account_id=s.account_id AND p.entity_id=s.entity_id
+        "SELECT p.position+coalesce(s.part_start_ms,0) FROM playbacks s
+         JOIN account_items p ON p.position_unit IS NOT NULL AND p.account_id=s.account_id AND p.entity_id=s.entity_id
          WHERE s.file_id=$1 AND s.expires_at>now() AND p.position_unit='ms'
          ORDER BY s.last_observed_at DESC NULLS LAST,s.created_at DESC LIMIT 1",
     )
@@ -950,7 +950,7 @@ async fn keep(
     .execute(&mut *tx)
     .await?;
     ensure!(current.rows_affected() == 1, "source changed");
-    sqlx::query("DELETE FROM on_screen_times WHERE file_id=$1 AND from_ms>=$2 AND from_ms<$3")
+    sqlx::query("DELETE FROM face_intervals WHERE interval_type='display' AND file_id=$1 AND from_ms>=$2 AND from_ms<$3")
         .bind(file)
         .bind(from)
         .bind(to)
@@ -980,10 +980,10 @@ async fn keep(
              SELECT * FROM unnest($2::uuid[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[])
                  s(person,from_ms,to_ms,x,face_group)
          ), faces AS (
-             INSERT INTO on_screen_faces(file_id,face_group,from_ms,to_ms,x)
-             SELECT $1,face_group,from_ms,to_ms,x FROM s WHERE $7 ON CONFLICT DO NOTHING
-         ) INSERT INTO on_screen_times(file_id,person_id,from_ms,to_ms,x,face_group)
-         SELECT $1,s.person,s.from_ms,s.to_ms,s.x,CASE WHEN $7 THEN s.face_group END
+             INSERT INTO face_intervals(interval_type,file_id,observed_group,from_ms,to_ms,x)
+             SELECT 'observation',$1,face_group,from_ms,to_ms,x FROM s WHERE $7 ON CONFLICT DO NOTHING
+         ) INSERT INTO face_intervals(interval_type,file_id,person_id,from_ms,to_ms,x,face_group)
+         SELECT 'display',$1,s.person,s.from_ms,s.to_ms,s.x,CASE WHEN $7 THEN s.face_group END
          FROM s JOIN people p ON p.id=s.person ON CONFLICT DO NOTHING",
     )
     .bind(file)
@@ -1004,7 +1004,7 @@ async fn keep(
 /// as one whose title was taken away meanwhile.
 async fn tell(conn: &mut PgConnection, file: Uuid) -> sqlx::Result<()> {
     let watching: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT DISTINCT account_id,entity_id FROM playback_sessions
+        "SELECT DISTINCT account_id,entity_id FROM playbacks
          WHERE file_id=$1 AND expires_at>now() AND entity_id IS NOT NULL",
     )
     .bind(file)
@@ -1020,7 +1020,7 @@ async fn tell(conn: &mut PgConnection, file: Uuid) -> sqlx::Result<()> {
 /// What other episodes taught about the cast.
 async fn recall(pool: &PgPool, series: Uuid, people: &mut [Person]) -> sqlx::Result<()> {
     let rows: Vec<(Uuid, Vec<f32>)> = sqlx::query_as(
-        "SELECT person_id,face FROM known_faces WHERE series_id=$1 AND model=$2 ORDER BY id",
+        "SELECT person_id,face FROM face_examples WHERE example_type='automatic' AND series_id=$1 AND model=$2 ORDER BY id",
     )
     .bind(series)
     .bind(faces::VERSION)
@@ -1051,8 +1051,8 @@ async fn teach(
             continue;
         }
         sqlx::query(
-            "INSERT INTO known_faces(series_id,person_id,model,face)
-             SELECT e.id,p.id,$3,$4 FROM entities e,people p WHERE e.id=$1 AND p.id=$2",
+            "INSERT INTO face_examples(example_type,series_id,person_id,model,face)
+             SELECT 'automatic',e.id,p.id,$3,$4 FROM entities e,people p WHERE e.id=$1 AND p.id=$2",
         )
         .bind(series)
         .bind(people[*person].id)
@@ -1115,7 +1115,7 @@ mod tests {
              INSERT INTO library_files(id,library_id,library_path_id,path,size_bytes,modified_at,class,
                  content_stamp,status)
                VALUES (md5('f')::uuid,md5('l')::uuid,md5('p')::uuid,'a',1,now(),'primary','s','ok');
-             INSERT INTO playback_sessions(account_id,account_session_id,file_id,ticket_hash,file_stamp,mode)
+             INSERT INTO playbacks(account_id,account_session_id,file_id,ticket_hash,file_stamp,mode)
                VALUES (md5('me')::uuid,md5('s')::uuid,md5('f')::uuid,sha256('t'),'s','direct');",
         )
         .execute(&pool)

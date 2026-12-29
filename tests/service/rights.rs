@@ -117,7 +117,7 @@ async fn streaming_limits_are_enforced() {
     // A stricter limit ends what runs; the original is then over it.
     let low = limits(Some(128), Some(1));
     owner.request(Method::PATCH, &user, Some(&low), 204).await;
-    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM playback_sessions")
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM playbacks")
         .fetch_one(&db)
         .await
         .unwrap();
@@ -504,7 +504,7 @@ async fn limits_from_outside_leave_home_alone() {
     };
     let (home, away) = ("192.168.1.5", "8.8.8.8");
     let open = async || -> Vec<bool> {
-        sqlx::query_scalar("SELECT outside FROM playback_sessions ORDER BY outside")
+        sqlx::query_scalar("SELECT outside FROM playbacks ORDER BY outside")
             .fetch_all(&db)
             .await
             .unwrap()

@@ -30,7 +30,7 @@ macro_rules! active_ticket {
     ($select:literal, $filter:literal $(, $joins:literal)?) => {
         concat!(
             $select,
-            " FROM playback_sessions p
+            " FROM playbacks p
             JOIN account_sessions s ON s.id=p.account_session_id AND s.account_id=p.account_id
             JOIN accounts a ON a.id=s.account_id
             JOIN library_files f ON f.id=p.file_id
@@ -126,7 +126,7 @@ pub async fn standing_ticket(
     id: Uuid,
     sends: Sends,
 ) -> Result<Vec<u8>, ApiError> {
-    const FIND: &str = "SELECT p.ticket_hash FROM playback_sessions p
+    const FIND: &str = "SELECT p.ticket_hash FROM playbacks p
          JOIN library_files f ON f.id=p.file_id AND f.content_stamp=p.file_stamp
          WHERE p.account_session_id=$1 AND p.account_id=$2 AND p.file_id=$3 AND p.mode='direct'
            AND p.container IS NULL AND p.expires_at>clock_timestamp()+interval '1 minute'
@@ -183,7 +183,7 @@ async fn issue(
         return Err(ApiError::new(StatusCode::CONFLICT, "playback_changed"));
     }
     let expires_in_seconds: i32 = sqlx::query_scalar(
-        "INSERT INTO playback_sessions (id,account_id,account_session_id,file_id,ticket_hash,file_stamp,expires_at,mode,outside)
+        "INSERT INTO playbacks (id,account_id,account_session_id,file_id,ticket_hash,file_stamp,expires_at,mode,outside)
          SELECT $1,s.account_id,s.id,f.id,$2,f.content_stamp,least(s.expires_at,now()+interval '4 hours'),'direct',$6
          FROM library_files f JOIN library_paths root ON root.id=f.library_path_id
          JOIN libraries l ON l.id=root.library_id
@@ -227,7 +227,7 @@ pub async fn release(
     Query(release): Query<Release>,
 ) -> Result<StatusCode, ApiError> {
     sqlx::query(
-        "DELETE FROM playback_sessions WHERE ticket_hash=$1 AND file_id=$2
+        "DELETE FROM playbacks WHERE ticket_hash=$1 AND file_id=$2
            AND account_session_id=$3 AND mode='direct' AND container IS NULL",
     )
     .bind(account::digest(&release.ticket))
@@ -564,7 +564,7 @@ pub async fn send(
                         return Err(std::io::Error::other("playback ended"));
                     }
                     let update = sqlx::query(concat!(
-                        "UPDATE playback_sessions SET last_read_at=clock_timestamp() WHERE id IN (",
+                        "UPDATE playbacks SET last_read_at=clock_timestamp() WHERE id IN (",
                         active_ticket!("SELECT p.id", "AND p.id=$1 AND p.ticket_hash=$2 AND p.file_stamp=$3 AND p.mode='direct' AND subtitle.stamp IS NOT DISTINCT FROM $4"),
                         ")"
                     ))

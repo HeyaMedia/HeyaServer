@@ -10,7 +10,7 @@ pub(crate) use heya_server_media::{http::playing, runs};
 /// Which playbacks run or are paused.
 pub async fn running(pool: &PgPool) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(concat!(
-        "SELECT p.id FROM playback_sessions p JOIN account_sessions s ON s.id=p.account_session_id
+        "SELECT p.id FROM playbacks p JOIN account_sessions s ON s.id=p.account_session_id
          WHERE p.expires_at>clock_timestamp() AND ",
         runs!()
     ))
@@ -35,9 +35,9 @@ async fn note(pool: &PgPool, query: sqlx::query::Query<'_, Postgres, sqlx::postg
 /// again while it plays.
 pub async fn heard(pool: &PgPool, session: Uuid, title: Uuid, paused: bool) {
     let query = sqlx::query(concat!(
-        "UPDATE playback_sessions SET heard_at=clock_timestamp(),paused=$3,
+        "UPDATE playbacks SET heard_at=clock_timestamp(),paused=$3,
              paused_at=CASE WHEN $3 THEN coalesce(paused_at,clock_timestamp()) END WHERE id=(
-             SELECT p.id FROM playback_sessions p
+             SELECT p.id FROM playbacks p
              WHERE p.account_session_id=$1 AND p.expires_at>clock_timestamp()
                AND (p.entity_id=$2 OR p.entity_id IS NULL AND EXISTS (SELECT FROM entity_files l
                         WHERE l.file_id=p.file_id AND l.entity_id=$2) OR ",
@@ -55,8 +55,8 @@ pub async fn heard(pool: &PgPool, session: Uuid, title: Uuid, paused: bool) {
 /// The player is still there, with what it had open.
 pub async fn still_there(pool: &PgPool, session: Uuid) {
     let query = sqlx::query(
-        "UPDATE playback_sessions SET heard_at=clock_timestamp() WHERE id=(
-             SELECT id FROM playback_sessions WHERE account_session_id=$1 AND heard_at IS NOT NULL
+        "UPDATE playbacks SET heard_at=clock_timestamp() WHERE id=(
+             SELECT id FROM playbacks WHERE account_session_id=$1 AND heard_at IS NOT NULL
                AND expires_at>clock_timestamp() ORDER BY heard_at DESC LIMIT 1)",
     )
     .bind(session);
@@ -66,7 +66,7 @@ pub async fn still_there(pool: &PgPool, session: Uuid) {
 /// The player of this sign-in stopped the title, or whatever it had open.
 pub async fn silent(pool: &PgPool, session: Uuid, title: Option<Uuid>) {
     let query = sqlx::query(
-        "UPDATE playback_sessions p SET heard_at=NULL,paused=false,paused_at=NULL
+        "UPDATE playbacks p SET heard_at=NULL,paused=false,paused_at=NULL
          WHERE account_session_id=$1 AND heard_at IS NOT NULL
            AND ($2::uuid IS NULL OR entity_id=$2 OR entity_id IS NULL AND EXISTS (
                SELECT FROM entity_files l WHERE l.file_id=p.file_id AND l.entity_id=$2))",
@@ -82,7 +82,7 @@ const TOLD_BY: std::time::Duration = std::time::Duration::from_secs(8);
 /// End the videos that have been paused for longer than an administrator allows.
 pub async fn end_long_pauses(pool: &PgPool) -> anyhow::Result<()> {
     let due: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT p.id FROM playback_sessions p CROSS JOIN stream_limits l
+        "SELECT p.id FROM playbacks p CROSS JOIN stream_limits l
          WHERE p.paused AND p.paused_at<=clock_timestamp()-l.pause_minutes*interval '1 minute'
            AND p.expires_at>clock_timestamp()
            AND EXISTS (SELECT FROM entities e WHERE e.kind IN ('movie','episode')
@@ -97,7 +97,7 @@ pub async fn end_long_pauses(pool: &PgPool) -> anyhow::Result<()> {
         let player = player_on_title(&mut tx, id).await?;
         // It can have gone on meanwhile.
         let ended = sqlx::query(
-            "DELETE FROM playback_sessions p USING stream_limits l WHERE p.id=$1 AND p.paused
+            "DELETE FROM playbacks p USING stream_limits l WHERE p.id=$1 AND p.paused
                AND p.paused_at<=clock_timestamp()-l.pause_minutes*interval '1 minute'",
         )
         .bind(id)

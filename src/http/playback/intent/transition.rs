@@ -97,7 +97,7 @@ pub(super) async fn active(pool: &PgPool, session: &Session, id: Uuid) -> Result
     let Some((observed, file_id, entity, subtitle_stamp)) = row else {
         let reason: Option<(bool, bool)> = sqlx::query_as(
             "SELECT p.expires_at<=clock_timestamp(),p.file_stamp<>f.content_stamp
-             FROM playback_sessions p JOIN account_sessions s ON s.id=p.account_session_id AND s.account_id=p.account_id
+             FROM playbacks p JOIN account_sessions s ON s.id=p.account_session_id AND s.account_id=p.account_id
              JOIN accounts a ON a.id=s.account_id JOIN library_files f ON f.id=p.file_id
              JOIN library_paths root ON root.id=f.library_path_id JOIN libraries l ON l.id=root.library_id
              JOIN library_access g ON g.account_id=a.id AND g.library_id=l.id
@@ -483,7 +483,7 @@ async fn switch_tracks(
         )
         .bind(file).bind(plan.audio.map(|index| index as i32)).bind(plan.subtitle.map(|index| index as i32))
         .fetch_optional(&mut *tx).await?.ok_or_else(playback_changed)?;
-        sqlx::query("UPDATE playback_sessions SET audio_stream_id=$2,subtitle_stream_id=$3,subtitle_codec=$4,audio_codec=$5 WHERE id=$1")
+        sqlx::query("UPDATE playbacks SET audio_stream_id=$2,subtitle_stream_id=$3,subtitle_codec=$4,audio_codec=$5 WHERE id=$1")
             .bind(id).bind(selected.0).bind(selected.1).bind(selected.2).bind(&plan.audio_codec)
             .execute(&mut *tx).await?;
         saved::revise(&mut tx, id, &plan, &pending.state, &snapshot.runtime.issued).await?;

@@ -82,7 +82,7 @@ pub(in crate::http::playback) async fn offered(
     playback: Uuid,
 ) -> sqlx::Result<bool> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM playback_sessions p WHERE p.id=$1
+        "SELECT EXISTS (SELECT FROM playbacks p WHERE p.id=$1
          AND lower(p.subtitle_codec) IN ('ass','ssa')
          AND NOT EXISTS (SELECT FROM file_streams s
              WHERE s.id=p.subtitle_stream_id AND s.source='download'))",

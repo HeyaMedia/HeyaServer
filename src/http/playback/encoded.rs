@@ -353,7 +353,7 @@ async fn read(
         return Ok(response);
     }
     let mut tx = crate::db::begin_unsynced(pool).await?;
-    sqlx::query("UPDATE playback_sessions SET last_read_at=clock_timestamp() WHERE id=$1")
+    sqlx::query("UPDATE playbacks SET last_read_at=clock_timestamp() WHERE id=$1")
         .bind(playback)
         .execute(&mut *tx)
         .await?;

@@ -84,7 +84,7 @@ async fn a_choice_follows_the_show_by_every_way_in() {
     service.cli(&["library", "add", "tv", "tv", root]).await;
     service.cli(&["library", "scan", "tv"]).await;
     let episodes: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT e.id FROM tv_episodes e JOIN entities i ON i.id=e.id
+        "SELECT e.id FROM entity_specs e JOIN entities i ON e.kind='episode' AND i.id=e.id
          JOIN entities season ON season.id=i.parent_id
          JOIN entities show ON show.id=season.parent_id
          ORDER BY show.display_title,e.episode_number",
@@ -246,7 +246,7 @@ async fn a_choice_follows_the_show_by_every_way_in() {
     let account = Uuid::parse_str(signed["User"]["Id"].as_str().unwrap()).unwrap();
     for (item, position, finished) in [(first, 0_i64, true), (next, 600_000, false)] {
         sqlx::query(
-            "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,
+            "INSERT INTO account_items(account_id,entity_id,position,position_unit,finished,
                  play_count,last_played_at,updated_at)
              VALUES($1,$2,$3,'ms',$4,1,now(),now())
              ON CONFLICT(account_id,entity_id) DO UPDATE SET position=excluded.position,

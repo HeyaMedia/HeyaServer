@@ -341,7 +341,7 @@ async fn delete(
     // A stream that shows it keeps playing. Without this, the row would take
     // its playback sessions with it.
     sqlx::query(
-        "UPDATE playback_sessions SET subtitle_stream_id=NULL,subtitle_codec=NULL
+        "UPDATE playbacks SET subtitle_stream_id=NULL,subtitle_codec=NULL
          WHERE subtitle_stream_id=$1",
     )
     .bind(subtitle)
