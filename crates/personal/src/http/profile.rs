@@ -150,21 +150,30 @@ pub fn routes() -> ApiRouter<PgPool> {
         )
         .api_route(
             "/v1/profile/{section}/ops",
-            post_with(ops::apply, |op| {
-                op.security_requirement("session")
-                    .id("applyProfileOperation")
-                    .tag("Profile")
-                    .summary("Apply one guarded edit to a profile section")
-                    .response::<200, Json<ops::Applied>>()
-                    .response::<400, Json<TimedProblem>>()
-                    .response::<401, Json<TimedProblem>>()
-                    .response::<404, Json<TimedProblem>>()
-                    .response::<409, Json<ops::ConflictBody>>()
-                    .response::<410, Json<ops::Expired>>()
-                    .response::<413, Json<TimedProblem>>()
-                    .response::<500, Json<TimedProblem>>()
-                    .response::<503, Json<TimedProblem>>()
-            }),
+            post_with(
+                |session, pool, section, input| {
+                    ops::apply(session, pool, section, input, |db, user, cursor| {
+                        Box::pin(heya_browse::http::client::browse::queue::queue_page(
+                            db, user, cursor,
+                        ))
+                    })
+                },
+                |op| {
+                    op.security_requirement("session")
+                        .id("applyProfileOperation")
+                        .tag("Profile")
+                        .summary("Apply one guarded edit to a profile section")
+                        .response::<200, Json<ops::Applied>>()
+                        .response::<400, Json<TimedProblem>>()
+                        .response::<401, Json<TimedProblem>>()
+                        .response::<404, Json<TimedProblem>>()
+                        .response::<409, Json<ops::ConflictBody>>()
+                        .response::<410, Json<ops::Expired>>()
+                        .response::<413, Json<TimedProblem>>()
+                        .response::<500, Json<TimedProblem>>()
+                        .response::<503, Json<TimedProblem>>()
+                },
+            ),
         )
         .api_route(
             "/v1/profile/{section}",

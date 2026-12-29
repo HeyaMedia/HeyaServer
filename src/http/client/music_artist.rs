@@ -309,7 +309,7 @@ pub async fn links(pool: &PgPool, artists: &[Uuid]) -> Result<Value, ApiError> {
 }
 
 /// The songs of the popular chart that the library has, the best first.
-pub(super) async fn popular(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<Uuid>, ApiError> {
+pub async fn popular(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<Uuid>, ApiError> {
     let (artists, tracks) = owned(pool, user, id).await?;
     let chart = chart(&links(pool, &artists).await?, &tracks);
     Ok(chart.into_iter().filter_map(|song| song.track_id).collect())

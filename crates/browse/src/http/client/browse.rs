@@ -14,12 +14,16 @@ use std::collections::{BTreeMap, HashSet};
 
 mod dashboard_page;
 mod home_page;
+mod listing;
 mod media_page;
 mod plays;
+pub mod queue;
 pub mod search;
 mod sections;
+mod smart_view;
 mod start;
 mod stats;
+mod walk;
 
 /// The HTTP views fill the same page that the queue and search queries use.
 #[derive(Default)]

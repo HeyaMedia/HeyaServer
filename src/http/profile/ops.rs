@@ -390,15 +390,26 @@ fn target_changed() -> Fault {
     Fault::Conflict("target_changed")
 }
 
+/// The HTTP layer supplies the same page reader as the browse route.
+pub type QueuePage = for<'a> fn(
+    &'a PgPool,
+    Uuid,
+    &'a crate::http::client::SongPage,
+) -> futures_util::future::BoxFuture<
+    'a,
+    Result<(Vec<Uuid>, Option<crate::http::client::SongPage>), ApiError>,
+>;
+
 pub async fn apply(
     session: Result<Session, ApiError>,
     State(pool): State<PgPool>,
     section: Result<Path<SectionPath>, PathRejection>,
     input: Result<Json<Input>, JsonRejection>,
+    read_page: QueuePage,
 ) -> Response {
     let response = match (session, section) {
         (Ok(session), Ok(Path(SectionPath { section }))) => {
-            apply_operation(&pool, session.user, section, input).await
+            apply_operation(&pool, session.user, section, input, Some(read_page)).await
         }
         (Err(error), _) => Err(error),
         _ => Err(invalid()),
@@ -435,7 +446,7 @@ pub async fn create_playlist(
             tags: None,
         },
     };
-    apply_operation(pool, user, Section::Playlists, Ok(Json(input))).await
+    apply_operation(pool, user, Section::Playlists, Ok(Json(input)), None).await
 }
 
 /// What another API changes in a playlist, all at once or not at all.
@@ -461,7 +472,7 @@ async fn perform(
         expected_revision: None,
         action,
     };
-    record(pool, user, section, &input, None)
+    record(pool, user, section, &input, None, None)
         .await
         .map_err(|fault| match fault {
             Fault::Api(error) => error,
@@ -600,6 +611,7 @@ async fn apply_operation(
     user: Uuid,
     section: Section,
     input: Result<Json<Input>, JsonRejection>,
+    read_page: Option<QueuePage>,
 ) -> Result<Response, ApiError> {
     let Json(input) = input.map_err(|error| {
         if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -630,7 +642,7 @@ async fn apply_operation(
     {
         return Err(invalid());
     }
-    let outcome = match record(pool, user, section, &input, expected).await {
+    let outcome = match record(pool, user, section, &input, expected, read_page).await {
         Ok(outcome) => Ok(outcome),
         Err(Fault::Conflict(reason)) => Err(reason),
         Err(Fault::Expired(expired)) => {
@@ -706,11 +718,12 @@ async fn record(
     section: Section,
     input: &Input,
     expected: Option<i64>,
+    read_page: Option<QueuePage>,
 ) -> Result<Outcome, Fault> {
     // Resolve the browse page before taking the write lock. The guarded write
     // verifies that the stored cursor and selected item still match.
     let page_result = if matches!(input.action, Action::ContinueQueue { .. }) {
-        Some(load_song_page(pool, user).await)
+        Some(load_song_page(pool, user, read_page.ok_or_else(invalid)?).await)
     } else {
         None
     };
@@ -1637,7 +1650,11 @@ struct SongBatch {
     next: Option<crate::http::client::SongPage>,
 }
 
-async fn load_song_page(pool: &PgPool, user: Uuid) -> Result<SongBatch, Fault> {
+async fn load_song_page(
+    pool: &PgPool,
+    user: Uuid,
+    read_page: QueuePage,
+) -> Result<SongBatch, Fault> {
     let mut tx = snapshot(pool).await?;
     let (_, queue) = super::queue::load(&mut tx, user)
         .await?
@@ -1648,8 +1665,7 @@ async fn load_song_page(pool: &PgPool, user: Uuid) -> Result<SongBatch, Fault> {
     if remaining == 0 {
         return Err(target_changed());
     }
-    let (ids, next) =
-        crate::http::client::queue_page(pool, user, &cursor.bounded(remaining as u32)).await?;
+    let (ids, next) = read_page(pool, user, &cursor.bounded(remaining as u32)).await?;
     Ok(SongBatch { cursor, ids, next })
 }
 

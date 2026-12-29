@@ -8,7 +8,7 @@ pub struct Page {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reading: Option<media::ReadingDetail>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) saved: Option<saved::Saved>,
+    pub saved: Option<saved::Saved>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) lists: Option<Vec<saved::ListCard>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,13 +52,13 @@ pub struct Page {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) letters: Option<Vec<Letter>>,
+    pub letters: Option<Vec<Letter>>,
     /// The titles came first: ask for `total`, `letters` and `options` with
     /// `part=totals`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub totals_pending: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) options: Option<LibraryOptions>,
+    pub options: Option<LibraryOptions>,
     /// Home's pinned lists, in order.
     #[serde(skip)]
     pub pinned: Vec<home::PinnedRow>,

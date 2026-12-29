@@ -2138,6 +2138,7 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "heya-browse",
  "heya-engine",
  "reqwest",
  "schemars",

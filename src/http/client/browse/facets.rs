@@ -10,7 +10,7 @@ pub enum CreditRole {
 }
 
 impl CreditRole {
-    pub(super) fn id(self) -> &'static str {
+    pub fn id(self) -> &'static str {
         match self {
             Self::Director => "director",
             Self::Actor => "actor",
@@ -54,7 +54,7 @@ pub(super) const CREDIT_ROLE: &str = "CASE
     WHEN c.role='crew' AND lower(c.job) IN ('director','co-director','creator') THEN 'director'
     WHEN c.role='crew' AND (lower(c.department)='writing' OR lower(c.job) IN ('writer','screenplay','story','teleplay')) THEN 'writer'
     WHEN c.role='crew' AND lower(c.job) LIKE '%producer%' THEN 'producer' END";
-pub(super) const CONTENT_RATING: &str = crate::metadata::RATING;
+pub const CONTENT_RATING: &str = crate::metadata::RATING;
 // Each covers a whole library: one set per check, not one lookup per title.
 pub(super) const HAS_YEAR: &str = "b.year IS NOT NULL";
 pub(super) const HAS_CONTENT_RATING: &str = crate::metadata::RATED;
@@ -383,7 +383,7 @@ pub async fn facet_page(
 }
 
 /// The catalog kinds behind the kinds of a browse request.
-pub(super) fn entity_kinds(kinds: &[&str]) -> Vec<String> {
+pub fn entity_kinds(kinds: &[&str]) -> Vec<String> {
     kinds
         .iter()
         .map(|kind| match *kind {
@@ -431,7 +431,7 @@ pub(super) fn kept_genres(
 }
 
 pub(super) const UNWATCHED: &str = "h.state IS NULL AND b.kind IN ('movie','series','season','episode','book','audiobook','track')";
-pub(super) const QUICK_FILTERS: &[(&str, &str)] = &[
+pub const QUICK_FILTERS: &[(&str, &str)] = &[
     ("unwatched", UNWATCHED),
     ("in_progress", "h.state='in_progress'"),
     ("watched", "h.state='watched'"),
@@ -447,7 +447,7 @@ pub(super) const QUICK_FILTERS: &[(&str, &str)] = &[
     ),
     ("duplicates", "b.several_files"),
 ];
-pub(super) const SORT_FIELDS: &[(&str, &str)] = &[
+pub const SORT_FIELDS: &[(&str, &str)] = &[
     ("title", "b.sort_title"),
     ("year", YEAR),
     ("release", "b.release_date"),
@@ -463,7 +463,7 @@ pub(super) const SORT_FIELDS: &[(&str, &str)] = &[
     ("bitrate", BITRATE),
 ];
 #[derive(Deserialize, Serialize, JsonSchema)]
-pub(super) struct Letter {
+pub struct Letter {
     pub(super) letter: String,
     pub(super) offset: i64,
 }
@@ -481,7 +481,7 @@ pub(super) struct LibraryType {
 }
 
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
-pub(super) struct LibraryOptions {
+pub struct LibraryOptions {
     pub(super) filters: Vec<FilterCount>,
     pub(super) fields: Vec<String>,
     pub(super) sorts: Vec<String>,
@@ -521,7 +521,7 @@ fn songs_played(
     sql.push(")");
 }
 
-pub(super) async fn library_options(
+pub async fn library_options(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
@@ -818,7 +818,7 @@ pub(super) fn stream_sort_option(
         .push(alias);
 }
 
-pub(super) fn library_filters(
+pub fn library_filters(
     sql: &mut QueryBuilder<Postgres>,
     f: &Browse,
     quick: Option<&str>,

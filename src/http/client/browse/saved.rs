@@ -1,10 +1,10 @@
 //! List membership comes from the owner's profile. Only visible catalog roots reach a page.
 use super::*;
 
-pub(super) const ROOTS: &[&str] = &["movie", "tv", "anime", "artist", "book", "audiobook"];
+pub const ROOTS: &[&str] = &["movie", "tv", "anime", "artist", "book", "audiobook"];
 
 /// The group of a saved member. A season or an episode belongs with its series.
-pub(super) const KIND: &str = "CASE
+pub const KIND: &str = "CASE
     WHEN b.kind IN ('series','season','episode') THEN
         CASE WHEN EXISTS (SELECT FROM tv_series s WHERE s.anime AND s.id=CASE b.kind
             WHEN 'series' THEN b.id WHEN 'season' THEN b.parent_id
@@ -20,7 +20,7 @@ macro_rules! cover_id {
          ELSE b.id END"
     };
 }
-pub(super) const COVER: &str = cover_id!();
+pub const COVER: &str = cover_id!();
 const GROUPS: &[(&str, &str, &str)] = &[
     ("movies", "Movies", "movie"),
     ("series", "TV", "tv"),
@@ -39,7 +39,7 @@ const SORTS: &[(&str, &str)] = &[
 ];
 
 #[derive(Deserialize)]
-pub(super) struct GroupCount {
+pub struct GroupCount {
     kind: String,
     total: i64,
     cover: Uuid,
@@ -48,7 +48,7 @@ pub(super) struct GroupCount {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct Saved {
+pub struct Saved {
     title: String,
     group: String,
     sort: String,
@@ -86,16 +86,12 @@ pub(super) struct ListCard {
 }
 
 #[derive(sqlx::FromRow)]
-pub(super) struct Named {
+pub struct Named {
     id: Uuid,
     name: String,
 }
 
-pub(super) async fn named_list(
-    pool: &PgPool,
-    user: Uuid,
-    f: &Browse,
-) -> Result<Option<Named>, ApiError> {
+pub async fn named_list(pool: &PgPool, user: Uuid, f: &Browse) -> Result<Option<Named>, ApiError> {
     let Some(list) = &f.list else { return Ok(None) };
     let id = crate::http::profile::named_id(list, "list").ok_or_else(invalid)?;
     let row = sqlx::query_as(
@@ -110,7 +106,7 @@ pub(super) async fn named_list(
     Ok(Some(row))
 }
 
-pub(super) fn members(sql: &mut QueryBuilder<Postgres>, user: Uuid, named: Option<&Named>) {
+pub fn members(sql: &mut QueryBuilder<Postgres>, user: Uuid, named: Option<&Named>) {
     sql.push(
         "saved_members AS (SELECT m.entity_id AS id,min(m.position) AS position
               FROM lists l JOIN list_items m ON m.list_id=l.id WHERE l.account_id=",
@@ -140,7 +136,7 @@ fn destination(f: &Browse, group: &str, sort: &str) -> Value {
     query
 }
 
-pub(super) fn layout(
+pub fn layout(
     page: &Page,
     f: &Browse,
     named: Option<Named>,

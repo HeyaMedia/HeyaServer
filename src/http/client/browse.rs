@@ -1,7 +1,7 @@
 //! Server-owned shelves. Only hydrate the selected IDs and their ancestors.
 //! The client can navigate the entire library without downloading the index.
 
-mod by_plays;
+pub mod by_plays;
 pub mod copies;
 pub use copies::{left_out, left_out_titles};
 pub mod dashboard;
@@ -15,23 +15,22 @@ pub(in crate::http::client) use media::fold_plays;
 pub mod page;
 pub mod playlist_files;
 pub(super) use playlist_files::smart_songs;
-mod queue;
+pub mod queue;
 pub mod recommend;
 mod refreshing;
 pub mod request;
-mod saved;
+pub mod saved;
 pub mod search;
 pub mod shelves;
 pub mod smart;
 mod sound;
 pub mod titles;
-mod walk;
 use super::*;
 use crate::http::bulk;
 use facets::*;
 use listing::*;
 use page::*;
-pub use queue::{SongPage, album_copies, queue_page};
+pub use queue::{SongPage, album_copies};
 pub use request::listed_songs;
 use request::*;
 use shelves::*;
@@ -86,6 +85,7 @@ pub async fn songs_by_rules(
 
 /// Join the title `b` of each row of `$of` by its ID. With the scope in the
 /// same step, the planner read the whole library for each of the rows.
+#[macro_export]
 macro_rules! title_of {
     ($of:literal) => {
         concat!(
@@ -95,7 +95,7 @@ macro_rules! title_of {
         )
     };
 }
-use title_of;
+use crate::title_of;
 
 macro_rules! available_sources {
     () => {

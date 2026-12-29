@@ -5,6 +5,7 @@
 //! only the first matches in order.
 
 use super::*;
+use ::server::http::client::browse::filters;
 use std::collections::HashMap;
 
 /// Songs looked at in each library. When they do not fill the page, matches are

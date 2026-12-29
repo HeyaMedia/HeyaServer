@@ -163,7 +163,7 @@ impl Copies {
         Ok(copies)
     }
 
-    pub(super) fn primary(&self, id: Uuid) -> Uuid {
+    pub fn primary(&self, id: Uuid) -> Uuid {
         self.aliases.get(&id).copied().unwrap_or(id)
     }
 

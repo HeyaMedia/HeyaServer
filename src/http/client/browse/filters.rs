@@ -199,7 +199,7 @@ pub struct LibraryFilters {
 }
 
 impl LibraryFilters {
-    pub(super) fn parse(raw: &str) -> Result<Self, ApiError> {
+    pub fn parse(raw: &str) -> Result<Self, ApiError> {
         if raw.len() > MAX_LENGTH {
             return Err(invalid());
         }
@@ -259,7 +259,7 @@ impl LibraryFilters {
 
     /// Whether music of this kind has every field that is set. A field that does
     /// not count is refused, so that no filter is ignored in silence.
-    pub(super) fn fits_music(&self, kind: &str) -> bool {
+    pub fn fits_music(&self, kind: &str) -> bool {
         let mut rest = Self {
             genre: Vec::new(),
             audio_codec: Vec::new(),
@@ -276,7 +276,7 @@ impl LibraryFilters {
         rest == Self::default()
     }
 
-    pub(super) fn asks_played(&self) -> bool {
+    pub fn asks_played(&self) -> bool {
         self.played.is_some()
     }
 
@@ -285,7 +285,7 @@ impl LibraryFilters {
     /// names its titles as a list, which the index follows. The others are asked
     /// of each title, because PostgreSQL compares a title with a second list one
     /// by one, and that took seconds for a genre or a codec with many songs.
-    pub(super) fn apply_music(
+    pub fn apply_music(
         &self,
         sql: &mut QueryBuilder<Postgres>,
         user: Uuid,
@@ -372,12 +372,7 @@ impl LibraryFilters {
     /// The conditions of `apply_music` asked of one song `b` after the other, for
     /// a walk that ends early. `OFFSET 0` keeps PostgreSQL from reading all
     /// songs of a format first.
-    pub(super) fn apply_to_each_song(
-        &self,
-        sql: &mut QueryBuilder<Postgres>,
-        user: Uuid,
-        libs: &[Uuid],
-    ) {
+    pub fn apply_to_each_song(&self, sql: &mut QueryBuilder<Postgres>, user: Uuid, libs: &[Uuid]) {
         if !self.audio_codec.is_empty() {
             sql.push(
                 " AND EXISTS(SELECT FROM item_audio_codecs v WHERE v.entity_id=b.id AND v.codec=ANY(",
@@ -417,7 +412,7 @@ impl LibraryFilters {
 
     /// Adds ` OR` conditions that are true when fewer than `limit` items have the
     /// genre or the format. Gives whether there was one to add.
-    pub(super) fn push_few(&self, sql: &mut QueryBuilder<Postgres>, limit: i64) -> bool {
+    pub fn push_few(&self, sql: &mut QueryBuilder<Postgres>, limit: i64) -> bool {
         if !self.audio_codec.is_empty() {
             sql.push(" OR (SELECT count(*) FROM (SELECT FROM item_audio_codecs WHERE codec=ANY(")
                 .push_bind(self.audio_codec.clone())
@@ -470,16 +465,16 @@ impl LibraryFilters {
         }
     }
 
-    pub(super) fn needs_history(&self) -> bool {
+    pub fn needs_history(&self) -> bool {
         !self.watched.is_empty()
     }
 
-    pub(super) fn needs_certification(&self) -> bool {
+    pub fn needs_certification(&self) -> bool {
         !self.content_rating.is_empty()
     }
 
     /// Whether any field reads the streams of a title's files.
-    pub(super) fn needs_streams(&self) -> bool {
+    pub fn needs_streams(&self) -> bool {
         [
             &self.resolution,
             &self.hdr,
@@ -506,7 +501,7 @@ impl LibraryFilters {
 
     /// The titles whose streams satisfy every stream field. Each field can be
     /// met by a different file, such as another version or episode.
-    pub(super) fn stream_matches(
+    pub fn stream_matches(
         &self,
         sql: &mut QueryBuilder<Postgres>,
         libs: &[Uuid],
@@ -620,12 +615,12 @@ impl LibraryFilters {
     }
 
     /// The conditions on a title row `b`, after `stream_matches`.
-    pub(super) fn apply(&self, sql: &mut QueryBuilder<Postgres>) {
+    pub fn apply(&self, sql: &mut QueryBuilder<Postgres>) {
         self.apply_with(sql, "stream_matches");
     }
 
     /// `apply` for films and shows, after `live` with the same `stale`.
-    pub(super) fn apply_kept(&self, sql: &mut QueryBuilder<Postgres>, stale: &[Uuid]) {
+    pub fn apply_kept(&self, sql: &mut QueryBuilder<Postgres>, stale: &[Uuid]) {
         for (field, values) in [
             ("resolution", self.resolution.clone()),
             ("hdr", self.hdr.clone()),
@@ -751,7 +746,7 @@ impl LibraryFilters {
 
 /// Let several processes count a long list. PostgreSQL expects them to cost more
 /// than they do, and reads some hundred thousand songs alone.
-pub(super) async fn together(tx: &mut sqlx::Transaction<'_, Postgres>) -> sqlx::Result<()> {
+pub async fn together(tx: &mut sqlx::Transaction<'_, Postgres>) -> sqlx::Result<()> {
     for setting in [
         "SET LOCAL parallel_setup_cost = 10",
         "SET LOCAL parallel_tuple_cost = 0.001",
@@ -763,7 +758,7 @@ pub(super) async fn together(tx: &mut sqlx::Transaction<'_, Postgres>) -> sqlx::
 
 /// Stream filters and their counts join every stream in scope. Compiling such a
 /// query costs more than running it, and the default sort memory spills to disk.
-pub(super) async fn transaction(pool: &PgPool) -> sqlx::Result<sqlx::Transaction<'_, Postgres>> {
+pub async fn transaction(pool: &PgPool) -> sqlx::Result<sqlx::Transaction<'_, Postgres>> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
     sqlx::query("SET LOCAL work_mem = '64MB'")
@@ -792,7 +787,7 @@ pub(super) fn scoped_files(sql: &mut QueryBuilder<Postgres>) {
 }
 
 /// Whether `title_streams` knows all titles of these kinds.
-pub(super) fn kept(kinds: &[&str]) -> bool {
+pub fn kept(kinds: &[&str]) -> bool {
     kinds
         .iter()
         .all(|kind| matches!(*kind, "movie" | "tv" | "anime"))
@@ -800,7 +795,7 @@ pub(super) fn kept(kinds: &[&str]) -> bool {
 
 /// The CTE `live`: the streams of the titles that `title_streams` may be wrong
 /// about. Without such titles it is not needed.
-pub(super) fn live(
+pub fn live(
     sql: &mut QueryBuilder<Postgres>,
     libs: &[Uuid],
     kinds: &[&str],

@@ -28,7 +28,7 @@ pub enum Direction {
 }
 
 impl Direction {
-    pub(super) fn comparison(self) -> &'static str {
+    pub fn comparison(self) -> &'static str {
         match self {
             Self::Asc => ">",
             Self::Desc => "<",

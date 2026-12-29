@@ -8,7 +8,7 @@ use super::*;
 /// The titles from `offset`, one more than `limit`, most played first, and
 /// after them those without plays, newest first. `None` for a page that begins
 /// among the latter: the whole list knows where that is.
-pub(super) async fn page(
+pub async fn page(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],

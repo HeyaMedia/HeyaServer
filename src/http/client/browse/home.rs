@@ -227,7 +227,7 @@ pub async fn newest_artists(
 }
 
 /// Whether a library list holds titles that are as new as their contents.
-pub(super) fn by_arrival(kinds: &[&str]) -> bool {
+pub fn by_arrival(kinds: &[&str]) -> bool {
     kinds
         .iter()
         .any(|kind| matches!(*kind, "tv" | "anime" | "artist"))
@@ -236,7 +236,7 @@ pub(super) fn by_arrival(kinds: &[&str]) -> bool {
 /// The library list's Added key for the root `b`, in the order of the Home
 /// rows: a show by its newest episode, an artist by their newest album. An
 /// artist without an album of their own comes last in either direction.
-pub(super) fn arrival_key(sql: &mut QueryBuilder<Postgres>, order: Direction, hidden: &[Uuid]) {
+pub fn arrival_key(sql: &mut QueryBuilder<Postgres>, order: Direction, hidden: &[Uuid]) {
     sql.push(
         "CASE b.kind WHEN 'series' THEN coalesce((SELECT max(c.newest_at) FROM entities s
             JOIN season_counts c ON c.season_id=s.id
@@ -255,7 +255,7 @@ pub(super) fn arrival_key(sql: &mut QueryBuilder<Postgres>, order: Direction, hi
 /// The artists from `offset`, one more than `limit`, in the order of
 /// `arrival_key` from the newest, read from the albums at once and not for each
 /// artist. `None` when the artists with albums end before that.
-pub(super) async fn arrived_artists(
+pub async fn arrived_artists(
     pool: &PgPool,
     libs: &[Uuid],
     copies: &copies::Copies,
