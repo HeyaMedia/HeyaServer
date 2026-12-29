@@ -6,7 +6,8 @@ If your change would break the shared build, follow [Worktrees and cleaning up](
 
 ## Code
 
-- Follow the existing structure. Keep a rule in the module that owns it, and reuse its functions.
+- Put new handlers and jobs in their [area crate](docs/develop.md#source-layout). Follow the dependencies in the table.
+- Keep shared rules in the smallest crate that owns their data. Reuse its functions.
 - Leave zero compiler and Clippy warnings.
 - Format with `make fmt`.
 - Read every media file through `crates/media/src/library/volume.rs`. It handles local folders and network shares alike.

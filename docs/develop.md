@@ -12,6 +12,7 @@ Build, run, test and release a checkout of this repository. No other Heya reposi
 - [Tests](#tests)
 - [Git hooks](#git-hooks)
 - [Test data](#test-data)
+- [Shared crates](#shared-crates)
 - [Vendored code](#vendored-code)
 - [Release](#release)
 
@@ -61,29 +62,33 @@ The repository holds no browser client. To serve one, set `HEYA_WEB_DIR` to a bu
 
 ## Source layout
 
-The server has three roles: HTTP, worker and scheduler. One process can hold all of them. They share PostgreSQL and the data directory.
+One process can serve HTTP requests, run workers and schedule jobs. These roles share PostgreSQL and the data directory.
 
-| Path | Contents |
-| --- | --- |
-| `src/main.rs`, `src/areas.rs` | Connect the HTTP areas to the server |
-| `src/engine.rs`, `src/cli.rs` | Start, shutdown and the command line |
-| `crates/base/src/db.rs` | The connection pools and the migrations |
-| `crates/base/src/keys.rs` | Every setting, with its type and scope |
-| `crates/media/src/account.rs`, `crates/media/src/rights.rs` | Accounts, sessions and what an account may do |
-| `src/http/` | Shared handlers, middleware and the order of the routes |
-| `crates/admin/`, `crates/browse/`, `crates/play/`, `crates/personal/` | Routes for administration, browsing, playback and personal settings |
-| `crates/compat/`, `crates/assistant/` | Jellyfin, Subsonic, the assistant and MCP |
-| `src/library/` | Folders, scans, file names, tags, books, skip markers, trash and files saved beside the media |
-| `crates/media/src/smb/` | The saved settings and credentials of SMB shares |
-| `src/metadata/` | Matching, and copies of records from the metadata service |
-| `crates/media/src/accelerator.rs` | The choice of an FFmpeg path for video conversion |
-| `crates/analysis/src/sonic/` | Music analysis and its models |
-| `src/jobs.rs`, `src/jobs/` | Workers, queues, their limits and prepared media |
-| `src/scheduler/` | Recurring work, clean-up and daily time windows |
-| `crates/imports/src/scrobble/`, `crates/imports/src/services/` | ListenBrainz, Last.fm, Plex and playlist files |
-| `crates/base/src/outbound.rs` | The HTTP clients for other machines. `HEYA_OFFLINE` applies here. |
-| `migrations/` | The database schema. See [Database](database.md). |
-| `tests/service/` | Tests that start the server against a real database |
+Put code that changes often near the top, where few crates depend on it. Keep shared code small and lower down. Cargo rebuilds a changed crate and its users.
+
+The table lists the directories under `crates/` and their direct dependencies in this workspace. The last row is the server binary.
+
+| Crate | Owns | Can use |
+| --- | --- | --- |
+| `base` | Database pools, migrations, settings, logging and outbound clients | None |
+| `names` | File names, titles and credits from supplied text | None |
+| `media` | Accounts, permissions, sessions, file access, probes and hardware | base |
+| `analysis` | Faces, music analysis and video search models | base, media |
+| `imports` | Listening history and imports from other services | base, media |
+| `engine` | Shared handlers, storage, queues, schedules and the server lifecycle | base, names, media, analysis, imports |
+| `library` | Scans, file watchers, books, skip markers and deferred work | engine, media |
+| `matching` | Metadata matching and updates from the metadata service | engine, media |
+| `browse` | Library pages, search, collections and assistant tools | engine, base |
+| `admin` | Server administration and metadata review | engine |
+| `play` | Playback, players, rooms and casting | engine |
+| `personal` | Profiles, listening, mixes and connected accounts | engine, browse |
+| `assistant` | Assistant routes and the Model Context Protocol (MCP) | engine, browse |
+| `compat` | Jellyfin and Subsonic routes | engine |
+| `heya` | Command dispatch in `src/main.rs` and route and worker registration in `src/areas.rs` | All except names |
+
+The engine starts at `src/engine.rs`. Its modules live under `src/`. If two areas need the same rule, put it in the lowest crate that owns its data.
+
+`migrations/` holds the [database schema](database.md). Service tests in `tests/service/` start the binary against a disposable database.
 
 The API contract comes from the Rust types. `heya openapi` prints it without a database. A running server answers `/openapi.json`.
 
@@ -109,7 +114,7 @@ The other commands never migrate. They refuse a database that lacks a migration.
 | Unit tests for one area | `cargo test --locked -p heya-compat --lib` |
 | One service test | `cargo test --locked -p heya --test service -- --ignored --exact rooms::NAME` |
 | Service tests of one area | `cargo test --locked -p heya --test service -- --ignored rooms::` |
-| Clippy | `cargo clippy --locked -p heya --bin heya --test service` |
+| Clippy | `cargo clippy --locked --workspace --all-targets -- -D warnings` |
 
 Service tests start the compiled server. They share one disposable PostgreSQL container per test program. Docker must run.
 `HEYA_TEST_POSTGRES` selects another PostgreSQL image. The default is `postgres:19-alpine`.
