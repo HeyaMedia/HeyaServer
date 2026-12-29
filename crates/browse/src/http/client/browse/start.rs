@@ -82,7 +82,7 @@ fn section(library_kind: &str) -> &'static str {
     }
 }
 
-/// Whether a row of `entities` or `genre_counts` is what a library of this kind
+/// Whether a row of `entities` or the genre rows of `library_deltas` is what a library of this kind
 /// is browsed by.
 macro_rules! browsed {
     ($kind:literal) => {
@@ -112,7 +112,7 @@ async fn genres(pool: &PgPool, libs: &[Uuid], age: crate::rights::Age) -> sqlx::
     if age.max_age.is_none() {
         sql.push(concat!(
             "g.genre,sum(g.items)::bigint AS items
-             FROM genre_counts g JOIN libraries l ON l.id=g.library_id
+             FROM library_deltas g JOIN libraries l ON g.measure='genre' AND l.id=g.library_id
              WHERE ",
             browsed!("g.kind"),
             " AND g.library_id=ANY("
@@ -123,7 +123,7 @@ async fn genres(pool: &PgPool, libs: &[Uuid], age: crate::rights::Age) -> sqlx::
         sql.push(concat!(
             "d.value AS genre,count(*) AS items
              FROM libraries l JOIN entities b ON b.library_id=l.id AND b.available
-             JOIN entities_details d ON d.entity_id=b.id AND d.key='genre'
+             JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=b.id AND d.key='genre'
                  AND octet_length(d.value)<=2500
              WHERE ",
             browsed!("b.kind"),
@@ -157,8 +157,8 @@ async fn faces(
 ) -> sqlx::Result<Vec<Vec<Uuid>>> {
     let mut sql = QueryBuilder::new(
         "SELECT ARRAY(SELECT x.id FROM (
-             SELECT b.id FROM entities_details d
-             JOIN entities b ON b.id=d.entity_id AND b.available
+             SELECT b.id FROM entity_fields d
+             JOIN entities b ON d.field_type='detail' AND b.id=d.entity_id AND b.available
              JOIN libraries l ON l.id=b.library_id AND l.kind=t.library_kind
              WHERE d.key='genre' AND octet_length(d.value)<=2500 AND d.value=t.genre
                AND ",
@@ -215,8 +215,8 @@ async fn rated(
         "SELECT coalesce(season.parent_id,p.title) AS id FROM (
              -- One row for a season, not one for each episode.
              SELECT DISTINCT p.season_id,CASE WHEN p.season_id IS NULL THEN p.entity_id END AS title
-             FROM entity_progress p
-             WHERE NOT p.of_song AND (p.finished OR p.position>0) AND ",
+             FROM account_items p
+             WHERE p.position_unit IS NOT NULL AND NOT p.of_song AND (p.finished OR p.position>0) AND ",
     )
     .push_bind(unbegun)
     .push(" AND p.account_id=")
@@ -291,7 +291,7 @@ async fn person(
     let mut sql = QueryBuilder::new(
         "WITH seen AS MATERIALIZED (
              SELECT DISTINCT c.person_id,c.entity_id FROM entities b
-             JOIN credits c ON c.entity_id=b.id AND c.role='cast'
+             JOIN item_credits c ON c.credit_type='person' AND c.entity_id=b.id AND c.role='cast'
              WHERE b.kind='movie' AND b.available AND b.library_id=ANY(",
     );
     sql.push_bind(libs)

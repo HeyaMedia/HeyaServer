@@ -177,7 +177,7 @@ pub(super) async fn sounds(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<
         ")::int,p.musical_key,p.tags,p.tag_scores
          FROM entity_files s JOIN library_files f ON f.id=s.file_id AND f.status='ok'
          LEFT JOIN file_tempo t ON t.file_id=s.file_id
-         LEFT JOIN song_beats b ON b.file_id=s.file_id
+         LEFT JOIN file_mix b ON b.has_beats AND b.file_id=s.file_id
          LEFT JOIN sonic_analysis p ON p.file_id=s.file_id
          WHERE s.entity_id=ANY($1)
          ORDER BY s.entity_id,p.tags IS NULL,t.bpm IS NULL,s.file_id"

@@ -217,7 +217,7 @@ pub async fn kept(pool: &PgPool, id: Uuid) -> sqlx::Result<Uuid> {
 async fn visible(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Row, ApiError> {
     sqlx::query_as(concat!(
         "SELECT p.name,p.photo,p.external_keys,p.details FROM people p WHERE p.id=$2 AND EXISTS(
-            SELECT FROM credits c JOIN entities e ON e.id=c.entity_id AND e.available
+            SELECT FROM item_credits c JOIN entities e ON c.credit_type='person' AND e.id=c.entity_id AND e.available
             JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
             JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
             WHERE c.person_id=p.id",
@@ -236,7 +236,7 @@ async fn visible(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Row, ApiError> {
 pub async fn language(pool: &PgPool, user: Uuid, id: Uuid) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(concat!(
         "SELECT coalesce(nullif(m.language,'und'),'en-US') AS language
-         FROM credits c JOIN entities e ON e.id=c.entity_id AND e.available
+         FROM item_credits c JOIN entities e ON c.credit_type='person' AND e.id=c.entity_id AND e.available
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
          JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
          LEFT JOIN entity_metadata m ON m.entity_id=e.id
@@ -729,8 +729,8 @@ async fn owned(pool: &PgPool, user: Uuid, titles: &[Title]) -> sqlx::Result<Vec<
             WHERE e.kind IN ('movie','series') AND e.available",
         crate::rights::age_open!("e", "$1"),
         ")
-         SELECT g.id,g.kind,d.value,NULL::uuid FROM entities_details d
-         JOIN granted g ON g.id=d.entity_id WHERE d.key='tmdb' AND d.value=ANY($2)
+         SELECT g.id,g.kind,d.value,NULL::uuid FROM entity_fields d
+         JOIN granted g ON d.field_type='detail' AND g.id=d.entity_id WHERE d.key='tmdb' AND d.value=ANY($2)
          UNION ALL
          SELECT g.id,g.kind,NULL,m.provider_entity_key FROM entity_metadata m
          JOIN granted g ON g.id=m.entity_id WHERE m.provider_entity_key=ANY($3)

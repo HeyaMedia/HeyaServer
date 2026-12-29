@@ -40,7 +40,7 @@ pub(super) async fn whole_totals(
     Ok(sql.build_query_as().fetch_one(pool).await?)
 }
 
-/// The same from `letter_counts`, less the copies that the list leaves out.
+/// The same from the letter rows of `library_deltas`, less the copies that the list leaves out.
 async fn kept_totals(
     pool: &PgPool,
     libs: &[Uuid],
@@ -52,7 +52,7 @@ async fn kept_totals(
     // the titles behind them.
     let mut sql = QueryBuilder::new(
         "WITH firsts AS (SELECT first,sum(items) AS n,first AS key FROM (
-            SELECT first,items FROM letter_counts WHERE library_id=ANY(",
+            SELECT first,items FROM library_deltas WHERE measure='letter' AND library_id=ANY(",
     );
     sql.push_bind(libs)
         .push(") AND kind=ANY(")
@@ -437,7 +437,7 @@ impl Screen {
         }
         if sequence {
             sql.push(
-                " LEFT JOIN music_tracks tr ON tr.id=b.id
+                " LEFT JOIN entity_specs tr ON tr.kind='track' AND tr.id=b.id
                 LEFT JOIN entities album ON album.id=b.parent_id AND album.available",
             );
         }

@@ -195,7 +195,7 @@ impl Screen {
     ) -> Result<(), ApiError> {
         let counts: Vec<(String, i64)> = sqlx::query_as(concat!(
             "SELECT 'saved_'||CASE WHEN b.kind IN ('series','season','episode') THEN 'tv' ELSE b.kind END,count(DISTINCT b.id)
-             FROM lists l JOIN list_items m ON m.list_id=l.id JOIN entities b ON b.id=m.entity_id
+             FROM lists l JOIN list_items m ON l.origin='saved' AND m.origin='saved' AND m.list_id=l.id JOIN entities b ON b.id=m.entity_id
              WHERE l.account_id=$1 AND l.type='saved' AND b.available AND b.library_id=ANY($2)",
             age_open!("b", "$1"),
             "GROUP BY 1"
@@ -221,7 +221,7 @@ impl Screen {
         .await?;
         self.shelves.extend(rows);
         let recent: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT b.id FROM entity_progress p JOIN entities b ON b.id=p.entity_id
+            "SELECT b.id FROM account_items p JOIN entities b ON p.position_unit IS NOT NULL AND b.id=p.entity_id
              WHERE p.account_id=$1 AND b.available AND b.library_id=ANY($2) AND b.kind='track'
                -- Songs count in time, which lets `entity_progress_listened` answer.
                AND p.position_unit='ms' AND p.last_played_at IS NOT NULL

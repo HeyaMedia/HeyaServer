@@ -164,11 +164,11 @@ impl Screen {
             "WITH eps AS MATERIALIZED (
                 SELECT s.series,s.season,e.id,t.episode_number,s.season_number,e.added_at,e.available
                 FROM (SELECT s.parent_id AS series,s.id AS season,n.season_number
-                      FROM entities s JOIN tv_seasons n ON n.id=s.id
+                      FROM entities s JOIN entity_specs n ON n.kind='season' AND n.id=s.id
                       WHERE s.parent_id=ANY($1) AND s.kind='season' AND s.library_id=ANY($2)
                       OFFSET 0) s
                 JOIN entities e ON e.parent_id=s.season AND e.kind='episode'
-                JOIN tv_episodes t ON t.id=e.id
+                JOIN entity_specs t ON t.kind='episode' AND t.id=e.id
              ), placed AS (
                 -- Every episode knows the newest one of its show. Joined to it, each
                 -- episode was compared with every show.
@@ -196,8 +196,8 @@ impl Screen {
                 SELECT c.*,n.season_number,t.episode_number,e.display_title AS title,
                        CASE WHEN whole THEN 'series' WHEN new_season THEN 'season'
                             WHEN episodes>1 THEN 'episodes' ELSE 'episode' END AS kind
-                FROM counted c JOIN entities e ON e.id=c.id JOIN tv_episodes t ON t.id=c.id
-                JOIN tv_seasons n ON n.id=c.season
+                FROM counted c JOIN entities e ON e.id=c.id JOIN entity_specs t ON t.kind='episode' AND t.id=c.id
+                JOIN entity_specs n ON n.kind='season' AND n.id=c.season
              )
              SELECT series,kind,added_at,episodes,
                     CASE WHEN kind<>'series' THEN season END AS season_id,
@@ -245,7 +245,7 @@ impl Screen {
                 let id = crate::http::profile::named_id(key, "list").ok_or_else(invalid)?;
                 let list: PinnedList = sqlx::query_as(
                     "SELECT id,coalesce(name,'List') AS name,rules FROM lists
-                     WHERE id=$1 AND account_id=$2 AND type='list'",
+                     WHERE origin='saved' AND id=$1 AND account_id=$2 AND type='list'",
                 )
                 .bind(id)
                 .bind(user)
@@ -281,7 +281,7 @@ impl Screen {
                     "SELECT count(*) FROM entities b WHERE b.available AND b.library_id=ANY($1)
                      AND b.kind=CASE WHEN $2 IN ('tv','anime') THEN 'series' ELSE $2 END
                      AND (b.kind<>'series' OR ($2='anime')=EXISTS(
-                         SELECT FROM tv_series s WHERE s.id=b.id AND s.anime))
+                         SELECT FROM entity_specs s WHERE s.kind='series' AND s.id=b.id AND s.anime))
                      AND b.id NOT IN (SELECT unnest($3::uuid[]))",
                 )
                 .bind(libs)

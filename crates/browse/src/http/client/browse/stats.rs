@@ -301,7 +301,7 @@ const SOUNDS: &str = concat!(
     crate::sonic::beats::tempo!("b", "w", "a"),
     " AS tempo_bpm,a.styles,a.style_scores,a.tags,a.tag_scores FROM entity_files link
             JOIN sonic_analysis a ON a.file_id=link.file_id
-            LEFT JOIN song_beats b ON b.file_id=a.file_id
+            LEFT JOIN file_mix b ON b.has_beats AND b.file_id=a.file_id
             LEFT JOIN file_tempo w ON w.file_id=a.file_id WHERE link.entity_id=p.entity_id
             ORDER BY a.file_id LIMIT 1) s
         WHERE p.kind='track'
@@ -318,7 +318,7 @@ const SOUNDS: &str = concat!(
         UNION ALL
         SELECT 'genre',d.value,sum(p.played_ms)::float8
         FROM one p LEFT JOIN entities season ON season.id=p.parent_id AND p.kind='episode'
-        JOIN entities_details d ON d.entity_id=coalesce(season.parent_id,p.entity_id) AND d.key='genre'
+        JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=coalesce(season.parent_id,p.entity_id) AND d.key='genre'
         WHERE p.kind IN ('movie','episode') GROUP BY 2
      )
      SELECT kind,name,value FROM (

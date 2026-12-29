@@ -214,7 +214,7 @@ impl Screen {
         .fetch_one(pool)
         .await?;
         let radio_seed = sqlx::query_scalar(
-            "SELECT t.id FROM entity_progress p JOIN entities t ON t.id=p.entity_id
+            "SELECT t.id FROM account_items p JOIN entities t ON p.position_unit IS NOT NULL AND t.id=p.entity_id
              WHERE p.account_id=$1 AND t.available AND t.kind='track' AND t.library_id=ANY($2)
                AND p.play_count>0 AND p.position_unit='ms' AND p.last_played_at IS NOT NULL
                AND EXISTS(SELECT FROM entity_files s JOIN library_files file ON file.id=s.file_id

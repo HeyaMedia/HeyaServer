@@ -276,7 +276,7 @@ async fn titled(pool: &PgPool, account: Uuid, f: &Filter, kind: &str) -> sqlx::R
                 -- A series is asked for as `tv` or `anime`. No join, so that
                 -- the rows keep the order of the index.
                 AND $3<>'series' AND (i.kind<>'series' OR $3=CASE WHEN
-                    (SELECT tv.anime FROM tv_series tv WHERE tv.id=i.id)
+                    (SELECT tv.anime FROM entity_specs tv WHERE tv.kind='series' AND tv.id=i.id)
                     THEN 'anime' ELSE 'tv' END) ",
         age_open!("i", "$1"),
         " ORDER BY i.sort_title,i.id LIMIT $4+$5
@@ -390,7 +390,7 @@ pub async fn detail(
         .and_then(Value::as_object_mut)
         .and_then(|edition| edition.remove("display_links"));
     let edits = sqlx::query_as::<_, (String, String)>(
-        "SELECT key,value FROM entity_overrides WHERE entity_id=$1 ORDER BY key",
+        "SELECT key,value FROM entity_fields WHERE field_type='edit' AND entity_id=$1 ORDER BY key",
     )
     .bind(id)
     .fetch_all(&pool)

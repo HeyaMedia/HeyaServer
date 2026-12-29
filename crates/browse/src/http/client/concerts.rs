@@ -188,7 +188,7 @@ async fn own_songs(pool: &PgPool, artist: Uuid, age: Age) -> sqlx::Result<OwnSon
     let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT t.id,t.title,(true{}) FROM entities a JOIN entities t ON t.parent_id=a.id
              AND t.kind='track' AND t.available
-         LEFT JOIN music_albums m ON m.entity_id=a.id
+         LEFT JOIN entity_specs m ON m.kind='album' AND m.entity_id=a.id
          WHERE a.parent_id=$1 AND a.kind='album' AND a.available
          ORDER BY m.release_type IS DISTINCT FROM 'album',a.release_date NULLS LAST,a.year,t.id",
         age.condition("t")

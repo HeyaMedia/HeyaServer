@@ -241,7 +241,7 @@ macro_rules! page {
              LEFT JOIN LATERAL (
                 SELECT season.id AS season_id,ts.season_number AS season,
                     series.id AS series_id,series.display_title AS series_title
-                FROM entities season LEFT JOIN tv_seasons ts ON ts.id=season.id
+                FROM entities season LEFT JOIN entity_specs ts ON ts.kind='season' AND ts.id=season.id
                 LEFT JOIN entities series ON series.id=season.parent_id AND series.available
                 WHERE season.id=e.parent_id AND e.kind='episode' AND season.available OFFSET 0
              ) tv ON true
@@ -255,14 +255,14 @@ macro_rules! page {
                 LEFT JOIN LATERAL (
                     SELECT (array_agg(a.id ORDER BY c.position,a.sort_title,a.id))[1] AS id,
                         string_agg(a.display_title,', ' ORDER BY c.position,a.sort_title,a.id) AS names
-                    FROM music_credits c JOIN entities a ON a.id=c.artist_id AND a.available
+                    FROM item_credits c JOIN entities a ON c.credit_type='artist' AND a.id=c.artist_id AND a.available
                     WHERE c.entity_id=e.entity_id AND c.role='performer'
                     HAVING NOT bool_or(a.id=album.parent_id)
                 ) own ON true
                 WHERE album.id=e.parent_id AND e.kind='track' AND album.available OFFSET 0
              ) music ON true
-             LEFT JOIN tv_episodes te ON te.id=e.entity_id
-             LEFT JOIN music_tracks tr ON tr.id=e.entity_id
+             LEFT JOIN entity_specs te ON te.kind='episode' AND te.id=e.entity_id
+             LEFT JOIN entity_specs tr ON tr.kind='track' AND tr.id=e.entity_id
              ORDER BY e.started_at DESC,e.id DESC"
         )
     };
@@ -284,7 +284,7 @@ macro_rules! matched {
                 UNION SELECT c.id FROM named n JOIN entities c ON c.parent_id=n.id WHERE n.kind='album'
                 UNION SELECT g.id FROM named n JOIN entities c ON c.parent_id=n.id
                     JOIN entities g ON g.parent_id=c.id WHERE n.kind IN ('series','artist')
-                UNION SELECT c.entity_id FROM named n JOIN music_credits c ON c.artist_id=n.id
+                UNION SELECT c.entity_id FROM named n JOIN item_credits c ON c.credit_type='artist' AND c.artist_id=n.id
              )"
         )
     };
@@ -608,7 +608,7 @@ async fn forget(
     let mut tx = pool.begin().await?;
     // Playback locks progress before its play, so this takes the same order.
     sqlx::query(concat!(
-        "SELECT FROM entity_progress WHERE account_id=$1 AND entity_id IN
+        "SELECT FROM account_items WHERE position_unit IS NOT NULL AND account_id=$1 AND entity_id IN
             (SELECT entity_id FROM play_events WHERE ",
         chosen!(),
         ") ORDER BY entity_id FOR NO KEY UPDATE"
@@ -685,7 +685,7 @@ async fn uncount(tx: &mut PgConnection, user: Uuid, removed: &[Removed]) -> sqlx
             JOIN entities i ON i.id=r.entity_id
             LEFT JOIN remaining m ON m.entity_id=r.entity_id
          )
-         UPDATE entity_progress p SET
+         UPDATE account_items p SET
             play_count=greatest(p.play_count-d.counted,0),
             previous_play_count=CASE WHEN p.previous_play_count IS NOT NULL
                 THEN greatest(p.previous_play_count-d.counted,0) END,
@@ -693,7 +693,7 @@ async fn uncount(tx: &mut PgConnection, user: Uuid, removed: &[Removed]) -> sqlx
         moved!("last_played_at"),
         ",previous_last_played_at=",
         moved!("previous_last_played_at"),
-        " FROM d WHERE p.account_id=$1 AND p.entity_id=d.entity_id"
+        " FROM d WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=d.entity_id"
     ))
     .bind(user)
     .bind(removed.iter().map(|row| row.entity_id).collect::<Vec<_>>())

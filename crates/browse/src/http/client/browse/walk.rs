@@ -174,8 +174,8 @@ impl Walk<'_> {
             return Ok(false);
         }
         sql.push(
-            ") AND (SELECT coalesce(sum(items),0) FROM library_counts
-                WHERE kind='track' AND library_id=ANY(",
+            ") AND (SELECT coalesce(sum(items),0) FROM library_deltas
+                WHERE measure='titles' AND kind='track' AND library_id=ANY(",
         )
         .push_bind(self.libs)
         .push("))>")

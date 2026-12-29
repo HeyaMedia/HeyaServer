@@ -355,7 +355,7 @@ async fn browse(
             "SELECT c.entity_id,c.role,jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
                 'person',p.id,'name',p.name,'photo',p.photo,'character',c.character,'job',c.job,
                 'department',c.department)) ORDER BY c.ordinal,p.name,p.id)
-             FROM credits c JOIN people p ON p.id=c.person_id
+             FROM item_credits c JOIN people p ON c.credit_type='person' AND p.id=c.person_id
              WHERE c.entity_id=ANY($1) AND p.id=$2 GROUP BY c.entity_id,c.role",
         )
         .bind(ids)

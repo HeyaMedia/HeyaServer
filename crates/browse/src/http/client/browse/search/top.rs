@@ -154,7 +154,7 @@ pub(super) async fn rank(
     }
     let named = sqlx::query_as::<_, Named>(
         "SELECT b.id,heya_search_fold(coalesce(b.display_title,b.title)) AS name,
-                (SELECT d.value::bigint FROM entities_details d WHERE d.entity_id=b.id
+                (SELECT d.value::bigint FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=b.id
                     AND d.key='rating_votes' AND d.ordinal=0 AND d.value~'^[0-9]{1,15}$') AS votes,
                 b.rating::int AS rating,b.kind='artist' AS artist,
                 CASE b.kind

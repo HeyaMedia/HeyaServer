@@ -415,8 +415,8 @@ async fn people(
                 (array_agg(p.artist_id ORDER BY p.tracks DESC,p.artist_id)
                     FILTER (WHERE p.artist_id IS NOT NULL))[1] AS artist_id,
                 sum(p.tracks)::bigint AS tracks,sum(p.albums)::bigint AS albums
-            FROM music_role_people p
-            JOIN library_access g ON g.library_id=p.library_id AND g.account_id=$1
+            FROM credit_totals p
+            JOIN library_access g ON p.entry_type='person' AND g.library_id=p.library_id AND g.account_id=$1
             JOIN libraries l ON l.id=p.library_id AND l.removed_at IS NULL
             WHERE p.role=$2 AND ($3='' OR p.spellings ILIKE $3 ESCAPE '!')
             GROUP BY p.key),
@@ -479,8 +479,8 @@ async fn credits(
 ) -> Result<Json<MusicCredits>, ApiError> {
     let (roles, works) = tokio::try_join!(role_people(&pool, session.user), async {
         sqlx::query_scalar(
-            "SELECT count(DISTINCT w.key) FROM music_work_titles w
-             JOIN library_access g ON g.library_id=w.library_id AND g.account_id=$1
+            "SELECT count(DISTINCT w.key) FROM credit_totals w
+             JOIN library_access g ON w.entry_type='work' AND g.library_id=w.library_id AND g.account_id=$1
              JOIN libraries l ON l.id=w.library_id AND l.removed_at IS NULL",
         )
         .bind(session.user)
@@ -494,12 +494,11 @@ async fn credits(
 /// The number of people in each role.
 async fn role_people(pool: &PgPool, account: Uuid) -> Result<Vec<MusicRolePeople>, ApiError> {
     let rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT role,count(*) FROM (
-            SELECT p.role,p.key FROM music_role_people p
-            JOIN library_access g ON g.library_id=p.library_id AND g.account_id=$1
-            JOIN libraries l ON l.id=p.library_id AND l.removed_at IS NULL
-            GROUP BY p.role,p.key) person
-         GROUP BY role",
+        "SELECT p.role,count(DISTINCT p.key) FROM credit_totals p
+         WHERE p.entry_type='person' AND p.library_id=ANY(ARRAY(
+             SELECT g.library_id FROM library_access g JOIN libraries l
+             ON l.id=g.library_id AND l.removed_at IS NULL WHERE g.account_id=$1))
+         GROUP BY p.role",
     )
     .bind(account)
     .fetch_all(pool)
@@ -558,7 +557,7 @@ async fn person(
             ARRAY(SELECT t.id FROM (SELECT DISTINCT track_id,album_id FROM chosen
                     WHERE track_id IS NOT NULL) c
                 JOIN entities t ON t.id=c.track_id JOIN entities b ON b.id=c.album_id
-                LEFT JOIN music_tracks n ON n.id=t.id
+                LEFT JOIN entity_specs n ON n.kind='track' AND n.id=t.id
                 ORDER BY b.release_date DESC NULLS LAST,b.year DESC NULLS LAST,b.sort_title,b.id,
                     n.disc_number,n.track_number,t.sort_title,t.id
                 LIMIT $5 OFFSET $6) AS track_ids"
@@ -632,16 +631,16 @@ async fn works(
                 (array_agg(w.fingerprint ORDER BY w.recordings DESC,w.fingerprint))[1] AS main,
                 (array_agg(w.library_id ORDER BY w.recordings DESC,w.fingerprint))[1] AS place,
                 sum(w.recordings)::bigint AS recordings,max(w.movements)::bigint AS movements
-            FROM music_work_titles w
-            JOIN library_access g ON g.library_id=w.library_id AND g.account_id=$1
+            FROM credit_totals w
+            JOIN library_access g ON w.entry_type='work' AND g.library_id=w.library_id AND g.account_id=$1
             JOIN libraries l ON l.id=w.library_id AND l.removed_at IS NULL
             WHERE ($2='' OR w.spellings ILIKE $2 ESCAPE '!')
                 AND ($3::text IS NULL OR $3=ANY(w.composer_keys))
             GROUP BY w.key),
         page AS (SELECT * FROM found ORDER BY lower(title),key LIMIT $4 OFFSET $5)
         SELECT count.total,page.key,page.title,page.mbid,
-            (SELECT w.composers FROM music_work_titles w
-                WHERE w.library_id=page.place AND w.fingerprint=page.main)
+            (SELECT w.composers FROM credit_totals w
+                WHERE w.entry_type='work' AND w.library_id=page.place AND w.fingerprint=page.main)
                 AS composers,
             page.recordings,page.movements
         FROM (SELECT count(*) AS total FROM found) count LEFT JOIN page ON true
@@ -755,7 +754,7 @@ async fn work(
             entry.album_id,entry.track_id,entry.movement,entry.number
         FROM entry
         JOIN entities t ON t.id=entry.track_id JOIN entities b ON b.id=entry.album_id
-        LEFT JOIN music_tracks n ON n.id=t.id
+        LEFT JOIN entity_specs n ON n.kind='track' AND n.id=t.id
         ORDER BY b.release_date DESC NULLS LAST,b.year DESC NULLS LAST,b.sort_title,b.id,
             entry.number,n.disc_number,n.track_number,t.sort_title,t.id"
     ))

@@ -3,7 +3,7 @@ SELECT membership.id,
        sum(p.play_count) AS plays,
        max(p.last_played_at) AS last_played_at
 FROM viewer v
-JOIN entity_progress p ON p.account_id=v.account_id
+JOIN account_items p ON p.position_unit IS NOT NULL AND p.account_id=v.account_id
 JOIN entities track ON track.id=p.entity_id AND track.kind='track' AND track.available
 JOIN library_access grant_row ON grant_row.library_id=track.library_id AND grant_row.account_id=v.account_id
 JOIN libraries lib ON lib.id=track.library_id AND lib.removed_at IS NULL

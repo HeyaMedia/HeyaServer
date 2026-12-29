@@ -76,8 +76,8 @@ pub(super) async fn orders(
     // A collection exists for those who can see one of its titles.
     let found: Option<(Uuid, String)> = sqlx::query_as(concat!(
         "SELECT c.id,coalesce(c.name,'') FROM lists c
-         WHERE c.type='collection' AND coalesce(c.collection_key,c.id::text)=$2 AND EXISTS(
-            SELECT FROM list_items i JOIN entities e ON e.id=i.entity_id AND e.available
+         WHERE c.origin='saved' AND c.type='collection' AND coalesce(c.collection_key,c.id::text)=$2 AND EXISTS(
+            SELECT FROM list_items i JOIN entities e ON i.origin='saved' AND e.id=i.entity_id AND e.available
             JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
             JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
             WHERE i.list_id=c.id",
@@ -92,7 +92,7 @@ pub(super) async fn orders(
         return Err(hidden());
     };
     let heads: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
-        "SELECT id,name,description FROM list_orders WHERE list_id=$1 ORDER BY position",
+        "SELECT id,name,description FROM collection_orders WHERE category='viewing' AND list_id=$1 ORDER BY position",
     )
     .bind(list)
     .fetch_all(&pool)
@@ -100,9 +100,9 @@ pub(super) async fn orders(
     // The same title can be in two libraries: the one that was started counts.
     let mut entries: Vec<Entry> = sqlx::query_as(concat!(
         "WITH held AS (
-            SELECT i.order_id,i.position,e.id,
+            SELECT i.view_order_id AS order_id,i.position,e.id,
                    CASE e.kind WHEN 'season' THEN e.parent_id ELSE e.id END AS title_id,p.*
-            FROM list_orders o JOIN list_order_items i ON i.order_id=o.id AND o.list_id=$2
+            FROM collection_orders o JOIN collection_slots i ON o.category='viewing' AND i.category='viewing' AND i.view_order_id=o.id AND o.list_id=$2
             JOIN entity_metadata m ON m.provider_entity_key=i.record AND m.match_state='ready'
             JOIN entities e ON e.id=m.entity_id AND e.available
               AND e.kind=CASE i.kind WHEN 'show' THEN 'series' ELSE i.kind END
@@ -117,15 +117,15 @@ pub(super) async fn orders(
                     SELECT e.id,0 AS season,0 AS episode,coalesce(s.finished,false) AS finished,
                            e.duration_ms
                     FROM (SELECT) one
-                    LEFT JOIN entity_progress s ON s.account_id=$1 AND s.entity_id=e.id
+                    LEFT JOIN account_items s ON s.position_unit IS NOT NULL AND s.account_id=$1 AND s.entity_id=e.id
                     WHERE e.kind='movie'
                     UNION ALL
                     SELECT v.id,n.season_number,t.episode_number,coalesce(s.finished,false),
                            v.duration_ms
-                    FROM entities c JOIN tv_seasons n ON n.id=c.id
+                    FROM entities c JOIN entity_specs n ON n.kind='season' AND n.id=c.id
                     JOIN entities v ON v.parent_id=c.id AND v.kind='episode' AND v.available
-                    JOIN tv_episodes t ON t.id=v.id
-                    LEFT JOIN entity_progress s ON s.account_id=$1 AND s.entity_id=v.id
+                    JOIN entity_specs t ON t.kind='episode' AND t.id=v.id
+                    LEFT JOIN account_items s ON s.position_unit IS NOT NULL AND s.account_id=$1 AND s.entity_id=v.id
                     WHERE (e.kind='season' AND c.id=e.id
                            OR e.kind='series' AND c.parent_id=e.id AND n.season_number<>0)
                       AND t.episode_number>=coalesce(i.first_episode,t.episode_number)
@@ -138,16 +138,16 @@ pub(super) async fn orders(
             SELECT DISTINCT ON (order_id,position) * FROM held
             WHERE parts>0 ORDER BY order_id,position,watched DESC,parts DESC,id
          )
-         SELECT i.order_id,i.record,i.kind,i.title,s.part[1] AS show_title,
+         SELECT i.view_order_id AS order_id,i.record,i.kind,i.title,s.part[1] AS show_title,
                 s.part[2]::integer AS season_number,i.year,i.first_episode,i.last_episode,
                 b.id AS item_id,b.title_id,b.play_id,
-                CASE WHEN i.kind='season' THEN (SELECT d.value FROM entities_details d
-                    WHERE d.entity_id=b.id AND d.key='artwork_poster'
+                CASE WHEN i.kind='season' THEN (SELECT d.value FROM entity_fields d
+                    WHERE d.field_type='detail' AND d.entity_id=b.id AND d.key='artwork_poster'
                     ORDER BY d.ordinal DESC LIMIT 1) END AS poster,
                 coalesce(b.parts,0) AS parts,coalesce(b.watched,0) AS watched,
                 b.duration_ms
-         FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
-         LEFT JOIN best b ON b.order_id=i.order_id AND b.position=i.position
+         FROM collection_orders o JOIN collection_slots i ON o.category='viewing' AND i.category='viewing' AND i.view_order_id=o.id
+         LEFT JOIN best b ON b.order_id=i.view_order_id AND b.position=i.position
          LEFT JOIN LATERAL regexp_match(i.title,'^(.+): Season ([0-9]{1,6})$') s(part)
              ON i.kind='season'
          WHERE o.list_id=$2

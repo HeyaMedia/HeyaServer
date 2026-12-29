@@ -150,7 +150,7 @@ async fn list(
             coalesce(lower(substring(f.path from '[.]([^/.]+)$')),'') AS extension,
             f.size_bytes,f.duration_ms",
         "LEFT JOIN entities a ON a.id=t.parent_id AND a.kind='album'
-         LEFT JOIN music_tracks n ON n.id=t.id
+         LEFT JOIN entity_specs n ON n.kind='track' AND n.id=t.id
          ORDER BY f.id,t.id<>$2,t.id"
     ))
     .bind(session.user)

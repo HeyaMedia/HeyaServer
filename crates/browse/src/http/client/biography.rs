@@ -51,8 +51,8 @@ pub async fn read(
     let wanted = named(&query.language).ok_or_else(super::invalid)?;
     let (artist, lookups) = known(&pool, session.user, id).await?;
     let own: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM entity_overrides WHERE entity_id=$1 AND key IN ('overview','summary'))
-             OR EXISTS(SELECT FROM entities_details WHERE entity_id=$1 AND key='overview')",
+        "SELECT EXISTS(SELECT FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND key IN ('overview','summary'))
+             OR EXISTS(SELECT FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND key='overview')",
     )
     .bind(id)
     .fetch_one(&pool)

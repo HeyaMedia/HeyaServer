@@ -235,7 +235,7 @@ async fn visible(pool: &PgPool, user: Uuid, key: &str) -> Result<Vec<Seed>, ApiE
         "SELECT m.provider_entity_key AS entity,m.language,EXISTS(
             SELECT FROM libraries_config s WHERE s.library_id=l.id AND s.library_path_id IS NULL
               AND s.key='metadata_lookups' AND s.value='true') AS lookups
-         FROM lists c JOIN list_items i ON i.list_id=c.id
+         FROM lists c JOIN list_items i ON c.origin='saved' AND i.origin='saved' AND i.list_id=c.id
          JOIN entities e ON e.id=i.entity_id AND e.kind='movie' AND e.available
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
          JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
@@ -513,19 +513,19 @@ async fn held_films(
             WHERE e.kind='movie' AND e.available",
         crate::rights::age_open!("e", "$1"),
         "), found AS (
-            SELECT i.entity_id AS id FROM lists c JOIN list_items i ON i.list_id=c.id
+            SELECT i.entity_id AS id FROM lists c JOIN list_items i ON c.origin='saved' AND i.origin='saved' AND i.list_id=c.id
             WHERE c.type='collection' AND coalesce(c.collection_key,c.id::text)=$2
-            UNION SELECT entity_id FROM entities_details WHERE key='tmdb' AND value=ANY($3)
+            UNION SELECT entity_id FROM entity_fields WHERE field_type='detail' AND key='tmdb' AND value=ANY($3)
             UNION SELECT entity_id FROM entity_metadata WHERE provider_entity_key=ANY($4)
          )
          SELECT e.id,e.display_title AS title,e.release_date AS date,e.year,
                 m.provider_entity_key AS record,
-                ARRAY(SELECT d.value FROM entities_details d
-                      WHERE d.entity_id=e.id AND d.key='tmdb') AS numbers,
+                ARRAY(SELECT d.value FROM entity_fields d
+                      WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key='tmdb') AS numbers,
                 coalesce(p.finished,false) AS finished
          FROM found f JOIN granted g ON g.id=f.id JOIN entities e ON e.id=g.id
          LEFT JOIN entity_metadata m ON m.entity_id=e.id
-         LEFT JOIN entity_progress p ON p.account_id=$1 AND p.entity_id=e.id
+         LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=e.id
          ORDER BY e.id",
     ))
     .bind(user)

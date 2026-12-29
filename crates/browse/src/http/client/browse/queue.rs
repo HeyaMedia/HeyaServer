@@ -95,7 +95,7 @@ impl Screen {
                             hashtextextended(b.id::text,coalesce($3,0)) AS place
                         FROM entities b WHERE b.available AND b.kind='track' AND b.library_id=ANY($1)
                           AND b.id NOT IN (SELECT unnest($4::uuid[])) AND b.id NOT IN (SELECT unnest($6::uuid[])) AND b.id<>ALL(ARRAY(
-                            SELECT m.entity_id FROM lists l JOIN list_items m ON m.list_id=l.id
+                            SELECT m.entity_id FROM lists l JOIN list_items m ON l.origin='saved' AND m.origin='saved' AND m.list_id=l.id
                             WHERE l.type='disliked' AND l.account_id=$7 AND m.entity_id IS NOT NULL))
                         ORDER BY chance,place,b.id LIMIT $8)
                      SELECT page.id,n FROM (SELECT count(*) AS n FROM drawn) total LEFT JOIN LATERAL (
@@ -149,7 +149,7 @@ impl Screen {
             let (_, words) = search_words(pool, &f.q).await?;
             let members = |sql: &mut QueryBuilder<Postgres>| {
                 sql.push(
-                    " FROM lists l JOIN list_items m ON m.list_id=l.id
+                    " FROM lists l JOIN list_items m ON l.origin='saved' AND m.origin='saved' AND m.list_id=l.id
                      JOIN entities b ON b.id=m.entity_id WHERE ",
                 );
                 if let Some(id) = list_id {

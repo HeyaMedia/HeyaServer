@@ -473,8 +473,8 @@ impl Query<'_> {
         // Ranks past 5 do not fit by name. Those of close spellings start at 100.
         sql.push(if famous {
             ",ARRAY(SELECT h.id FROM hits h JOIN entities e ON e.id=h.id WHERE h.rank<=5
-                ORDER BY h.rank<>0,(SELECT d.value::bigint FROM entities_details d
-                    WHERE d.entity_id=h.id AND d.key='rating_votes' AND d.ordinal=0
+                ORDER BY h.rank<>0,(SELECT d.value::bigint FROM entity_fields d
+                    WHERE d.field_type='detail' AND d.entity_id=h.id AND d.key='rating_votes' AND d.ordinal=0
                         AND d.value~'^[0-9]{1,15}$') DESC NULLS LAST,e.rating DESC NULLS LAST,h.id
                 LIMIT 20)"
         } else {
@@ -505,7 +505,7 @@ impl Query<'_> {
         // Find the lists by name first, so only their members are read.
         let mut sql = QueryBuilder::new(
             "WITH named AS MATERIALIZED (SELECT l.id,l.name,l.collection_key FROM lists l
-                WHERE l.type='collection' AND l.name IS NOT NULL AND ",
+                WHERE l.origin='saved' AND l.type='collection' AND l.name IS NOT NULL AND ",
         );
         self.terms.name_matches(&mut sql, "l.name");
         sql.push(not_covered!());
@@ -522,7 +522,7 @@ impl Query<'_> {
             detail_filter(&mut sql, "genre", genre);
         }
         sql.push(
-            ") AS matched FROM entities b JOIN list_items m ON m.entity_id=b.id
+            ") AS matched FROM entities b JOIN list_items m ON m.origin='saved' AND m.entity_id=b.id
                   JOIN named l ON l.id=m.list_id",
         );
         scope(&mut sql, self.libraries, group.kinds, &self.request.copies);
@@ -530,7 +530,7 @@ impl Query<'_> {
         // close, so a limited account counts the films it sees.
         sql.push("), hits AS (
               SELECT collection_id,collection_key,family,name,
-                     coalesce((SELECT nullif(count(*),0) FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
+                     coalesce((SELECT nullif(count(*),0) FROM collection_orders o JOIN collection_slots i ON o.category='viewing' AND i.category='viewing' AND i.view_order_id=o.id
                          WHERE o.list_id=collection_id AND o.position=0 AND ")
             .push(if self.request.copies.age_limited() {
                 "false"
@@ -611,16 +611,16 @@ impl Query<'_> {
                        count(DISTINCT b.id) AS titles,max(b.added_at) AS recent,
                        min(b.year) AS first_year,max(b.year) AS last_year,
                        max(b.rating) AS best
-                FROM named p CROSS JOIN LATERAL (SELECT c.entity_id FROM credits c
-                    WHERE c.person_id=p.id AND c.role IN ('cast','crew') OFFSET 0) c
+                FROM named p CROSS JOIN LATERAL (SELECT c.entity_id FROM item_credits c
+                    WHERE c.credit_type='person' AND c.person_id=p.id AND c.role IN ('cast','crew') OFFSET 0) c
                 JOIN seen b ON b.id=c.entity_id",
         );
         sql.push(
             " GROUP BY p.id,p.name,p.photo,p.rank)
              SELECT count(*),coalesce((SELECT jsonb_agg(row) FROM (
                 SELECT found.*,(SELECT coalesce(b.display_title,b.title)
-                    FROM credits c JOIN entities b ON b.id=c.entity_id
-                    LEFT JOIN entities_details v ON v.entity_id=b.id AND v.key='rating_votes'",
+                    FROM item_credits c JOIN entities b ON c.credit_type='person' AND b.id=c.entity_id
+                    LEFT JOIN entity_fields v ON v.field_type='detail' AND v.entity_id=b.id AND v.key='rating_votes'",
         );
         // The title that a person is best known for, of those that the
         // account can see. Read for the people of the page only.
@@ -662,7 +662,7 @@ impl Query<'_> {
     async fn playlists(&self, pool: &PgPool, user: Uuid) -> sqlx::Result<(i64, Vec<PlaylistHit>)> {
         let mut sql = QueryBuilder::new(
             "WITH matches AS (SELECT l.id,coalesce(l.name,'Playlist') AS name,l.updated_at,l.rules IS NOT NULL AS smart FROM lists l
-                WHERE l.type='playlist' AND l.id IN (SELECT id FROM lists WHERE account_id=",
+                WHERE l.origin='saved' AND l.type='playlist' AND l.id IN (SELECT id FROM lists WHERE origin='saved' AND account_id=",
         );
         sql.push_bind(user)
             .push(" UNION ALL SELECT list_id FROM list_members WHERE account_id=")
@@ -674,7 +674,7 @@ impl Query<'_> {
         sql.push("))");
         if self.request.library_id.is_some() {
             sql.push(
-                " AND (l.rules IS NOT NULL OR EXISTS(SELECT FROM list_items m JOIN entities b ON b.id=m.entity_id
+                " AND (l.rules IS NOT NULL OR EXISTS(SELECT FROM list_items m JOIN entities b ON m.origin='saved' AND b.id=m.entity_id
                 WHERE m.list_id=l.id AND b.available AND b.kind='track' AND b.library_id=ANY(",
             )
             .push_bind(self.libraries)
@@ -697,7 +697,7 @@ impl Query<'_> {
                         ORDER BY c.exact DESC,c.modified DESC,lower(c.name),c.id)
                 FROM cards c CROSS JOIN LATERAL (
                     SELECT count(*) AS count,(array_agg(b.id ORDER BY i.position,i.id))[1] AS cover_item_id
-                    FROM list_items i JOIN entities b ON b.id=i.entity_id
+                    FROM list_items i JOIN entities b ON i.origin='saved' AND b.id=i.entity_id
                     WHERE i.list_id=c.id AND b.available AND b.kind='track' AND b.library_id=ANY(")
             .push_bind(self.libraries)
             .push(")) m),'[]'::jsonb) FROM matches");

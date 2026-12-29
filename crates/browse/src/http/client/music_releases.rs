@@ -49,7 +49,7 @@ const OWN: &str = concat!(
     "WITH marked AS MATERIALIZED (
          SELECT l.type,CASE e.kind WHEN 'artist' THEN e.id WHEN 'album' THEN e.parent_id
                        ELSE b.parent_id END AS id
-         FROM lists l JOIN list_items i ON i.list_id=l.id JOIN entities e ON e.id=i.entity_id
+         FROM lists l JOIN list_items i ON l.origin='saved' AND i.origin='saved' AND i.list_id=l.id JOIN entities e ON e.id=i.entity_id
          LEFT JOIN entities b ON e.kind='track' AND b.id=e.parent_id
          WHERE l.account_id=$1 AND e.kind IN ('artist','album','track')
            AND (l.type IN ('loved','liked') OR l.type='disliked' AND e.kind='artist')
