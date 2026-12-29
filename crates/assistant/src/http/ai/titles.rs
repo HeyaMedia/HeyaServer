@@ -12,8 +12,9 @@ use super::{Settings, Shaped, Task, Trouble, account, ask_shaped, refused};
 use crate::http::{
     ApiError,
     admin::errors,
-    client::{Session, protected, video_matches},
+    client::{Session, protected},
 };
+use heya_browse::http::client::browse::search::video_matches;
 
 /// The most characters of a description.
 const LONGEST: usize = 1_000;

@@ -18,8 +18,9 @@ use super::{Shaped, Task, account, ask_shaped, refused};
 use crate::http::{
     ApiError,
     admin::errors,
-    client::{Session, VideoMatches, protected, show_places, video_matches},
+    client::{Session, protected, show_places},
 };
+use heya_browse::http::client::browse::search::{VideoMatches, video_matches};
 
 /// The most characters of a mood.
 const LONGEST: usize = 300;

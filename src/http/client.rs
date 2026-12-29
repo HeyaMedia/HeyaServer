@@ -790,9 +790,7 @@ pub use artwork::{
     address_source, cover_address, poster_address, slot_address, still_address, still_text_address,
 };
 pub use browse::{SmartRules, SongPage, album_copies, queue_page};
-pub use browse::{
-    VideoMatches, left_out, listed_songs, page_of, songs_by_rules, stats_of, video_matches,
-};
+pub use browse::{left_out, listed_songs, page_of, songs_by_rules, stats_of};
 pub use compat::{
     Picture, PictureFormat, artwork_of, next_episodes, picture, portrait_picture, show_places,
 };

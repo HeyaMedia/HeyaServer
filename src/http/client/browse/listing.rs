@@ -93,7 +93,7 @@ pub(super) const BITRATE: &str = concat!(
     ")"
 );
 
-pub(super) fn detail_filter(sql: &mut QueryBuilder<Postgres>, key: &'static str, value: &str) {
+pub fn detail_filter(sql: &mut QueryBuilder<Postgres>, key: &'static str, value: &str) {
     sql.push(" AND EXISTS(SELECT FROM entities_details d WHERE d.entity_id=b.id AND d.key=");
     if key == "genre" {
         sql.push("'genre' AND octet_length(d.value)<=2500");
@@ -856,7 +856,7 @@ impl Page {
 }
 
 // Search and shuffle accept the same optional genre and artist or album scope.
-pub(super) fn restrict(sql: &mut QueryBuilder<Postgres>, request: &Browse) {
+pub fn restrict(sql: &mut QueryBuilder<Postgres>, request: &Browse) {
     if let Some(genre) = &request.genre {
         if matches!(request.view, View::Shuffle) && request.group.as_deref() == Some("songs") {
             song_genre_filter(sql, std::slice::from_ref(genre));
@@ -874,7 +874,7 @@ pub(super) fn restrict(sql: &mut QueryBuilder<Postgres>, request: &Browse) {
 }
 
 // Compare NULLS LAST in either direction, then defer equal keys to the caller's tie-breaker.
-pub(super) fn seek_after(
+pub fn seek_after(
     sql: &mut QueryBuilder<Postgres>,
     order: Direction,
     tie: impl FnOnce(&mut QueryBuilder<Postgres>),
@@ -888,7 +888,7 @@ pub(super) fn seek_after(
     sql.push(")))");
 }
 
-pub(super) fn fold_sql(sql: &mut QueryBuilder<Postgres>, expression: &str) {
+pub fn fold_sql(sql: &mut QueryBuilder<Postgres>, expression: &str) {
     sql.push("heya_search_fold(").push(expression).push(")");
 }
 

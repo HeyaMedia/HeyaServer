@@ -79,14 +79,14 @@ pub async fn watched(
 }
 
 #[derive(Deserialize, Serialize, JsonSchema, sqlx::FromRow)]
-pub(super) struct PersonHit {
-    pub(super) id: String,
-    pub(super) name: String,
-    pub(super) photo: Option<String>,
-    pub(super) titles: i64,
+pub struct PersonHit {
+    pub id: String,
+    pub name: String,
+    pub photo: Option<String>,
+    pub titles: i64,
     /// The film or show of the libraries that the person is best known for, of
     /// those that the account may see.
-    pub(super) known: Option<String>,
+    pub known: Option<String>,
 }
 
 impl Page {

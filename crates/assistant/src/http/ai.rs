@@ -1,4 +1,6 @@
 use ::server::http::ai::*;
+mod titles;
+mod tonight;
 use sqlx::PgPool;
 
 pub fn routes() -> aide::axum::ApiRouter<PgPool> {

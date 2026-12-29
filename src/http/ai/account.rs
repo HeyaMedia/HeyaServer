@@ -59,8 +59,8 @@ struct View {
 }
 
 /// The codes of [`may_ask`] and of the question after it, by their status.
-pub(super) const REFUSED: &[&str] = &["not_allowed", "off_for_account"];
-pub(super) const TROUBLES: &[&str] = &[
+pub const REFUSED: &[&str] = &["not_allowed", "off_for_account"];
+pub const TROUBLES: &[&str] = &[
     "off",
     "no_key",
     "limit_reached",
@@ -75,7 +75,7 @@ pub(super) const TROUBLES: &[&str] = &[
 ];
 
 /// The settings to ask with, when the account may ask for this now.
-pub(super) async fn may_ask(
+pub async fn may_ask(
     pool: &PgPool,
     session: &Session,
     task: Task,

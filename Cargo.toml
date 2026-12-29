@@ -129,6 +129,7 @@ ort = { version = "=2.0.0-rc.15", features = ["webgpu"] }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(heya_ort, values("cuda", "openvino"))'] }
 
 [dev-dependencies]
+heya-browse = { path = "crates/browse", features = ["testing"] }
 server = { package = "heya-engine", path = "crates/engine", features = ["testing"] }
 heya-server-media = { path = "crates/media", features = ["testing"] }
 heya-airplay = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7", features = ["testing"] }

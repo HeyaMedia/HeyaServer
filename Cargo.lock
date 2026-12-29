@@ -1842,6 +1842,7 @@ dependencies = [
  "aide",
  "axum",
  "base64 0.22.1",
+ "heya-browse",
  "heya-engine",
  "schemars",
  "serde",
@@ -1888,9 +1889,12 @@ name = "heya-browse"
 version = "0.1.0"
 dependencies = [
  "aide",
+ "anyhow",
  "axum",
  "chrono",
+ "futures-util",
  "hex",
+ "heya-base",
  "heya-engine",
  "heya-metadata-client",
  "schemars",

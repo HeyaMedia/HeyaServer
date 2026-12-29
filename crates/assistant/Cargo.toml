@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+heya-browse = { path = "../browse" }
 aide = { version = "=0.16.0-alpha.4", features = ["axum", "axum-json", "axum-query", "axum-ws"] }
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"

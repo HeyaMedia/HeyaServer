@@ -130,7 +130,7 @@ pub(super) const BROWSE_KIND: &str = "CASE WHEN b.kind='series' THEN CASE WHEN E
     SELECT FROM tv_series s WHERE s.id=b.id AND s.anime) THEN 'anime' ELSE 'tv' END
     ELSE b.kind END";
 
-pub(super) fn scope(
+pub fn scope(
     sql: &mut QueryBuilder<Postgres>,
     libs: &[Uuid],
     kinds: &[&str],

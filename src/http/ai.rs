@@ -11,8 +11,6 @@ mod provider;
 pub mod recap;
 mod script;
 mod sound;
-pub mod titles;
-pub mod tonight;
 mod voices;
 mod watch;
 mod weather;
@@ -426,7 +424,7 @@ impl Trouble {
 }
 
 /// The answer of a request that needs the model.
-fn refused(trouble: Trouble) -> ApiError {
+pub fn refused(trouble: Trouble) -> ApiError {
     let status = match trouble {
         Trouble::NotAllowed | Trouble::OffForAccount => StatusCode::FORBIDDEN,
         _ => StatusCode::CONFLICT,

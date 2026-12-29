@@ -88,16 +88,6 @@ fn score(fit: Fit, known: Known) -> i32 {
     fit as i32 * 1000 + fame.min(899) as i32 + amount.min(99) as i32
 }
 
-#[derive(Serialize, JsonSchema, Clone)]
-pub(super) struct TopHit {
-    /// The group of the result, as in the sections.
-    pub(super) group: &'static str,
-    /// The item, the person, the collection or the playlist. An item is also in
-    /// the shelf `top`.
-    pub(super) id: String,
-    pub(super) score: i32,
-}
-
 /// The best hit of each group of one search.
 #[derive(Default)]
 pub(super) struct Ranking {

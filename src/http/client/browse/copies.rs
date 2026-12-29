@@ -112,7 +112,7 @@ impl Copies {
         self.age.condition(item)
     }
 
-    pub(super) fn age_limited(&self) -> bool {
+    pub fn age_limited(&self) -> bool {
         self.age.max_age.is_some()
     }
 
@@ -180,7 +180,7 @@ impl Copies {
 
     /// Each copy that is not shown, and the title that is shown in its place.
     /// A count in SQL joins these so that it counts shown titles.
-    pub(super) fn pairs(&self) -> (Vec<Uuid>, Vec<Uuid>) {
+    pub fn pairs(&self) -> (Vec<Uuid>, Vec<Uuid>) {
         let shown = self.hidden.iter().map(|id| self.primary(*id)).collect();
         (self.hidden.clone(), shown)
     }
@@ -199,7 +199,7 @@ impl Copies {
         (page, total)
     }
 
-    pub(super) fn unique(&self, ids: &mut Vec<Uuid>) {
+    pub fn unique(&self, ids: &mut Vec<Uuid>) {
         if self.aliases.is_empty() {
             return;
         }
@@ -253,7 +253,7 @@ impl Copies {
 
     // Match filters and alternate titles on every copy, then page the winning
     // IDs. Unfiltered library pages can simply skip the losing IDs by index.
-    pub(super) fn group_matches(
+    pub fn group_matches(
         &self,
         sql: &mut QueryBuilder<Postgres>,
         search: bool,

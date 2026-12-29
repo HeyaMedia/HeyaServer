@@ -20,8 +20,7 @@ pub mod recommend;
 mod refreshing;
 pub mod request;
 mod saved;
-mod search;
-pub use search::{VideoMatches, video_matches};
+pub mod search;
 pub mod shelves;
 pub mod smart;
 mod sound;
@@ -41,7 +40,7 @@ use sqlx::{Postgres, QueryBuilder, types::Json as SqlJson};
 use std::collections::{BTreeMap, HashSet};
 use titles::*;
 
-const YEAR: &str = "b.year";
+pub const YEAR: &str = "b.year";
 
 /// The years of these decades, each named by its first year. An index has the
 /// years, and not a decade reckoned from them.
@@ -51,9 +50,10 @@ fn decade_years(decades: &[i32]) -> Vec<i32> {
         .flat_map(|decade| *decade..decade.saturating_add(10))
         .collect()
 }
-const COLLECTION_KEY: &str = "coalesce(l.collection_key,l.id::text)";
+pub const COLLECTION_KEY: &str = "coalesce(l.collection_key,l.id::text)";
 /// Leave out a collection `l` whose titles are all in one with viewing orders,
 /// so that Star Wars is there once.
+#[macro_export]
 macro_rules! not_covered {
     () => {
         " AND l.id<>ALL(ARRAY(SELECT c.id FROM lists c WHERE c.type='collection'
@@ -64,7 +64,7 @@ macro_rules! not_covered {
                 AND NOT EXISTS(SELECT FROM list_items g WHERE g.list_id=f.id AND g.entity_id=i.entity_id)))))"
     };
 }
-use not_covered;
+use crate::not_covered;
 const DETAIL_LIMIT: u32 = 200;
 /// Rows in a Home or dashboard section page that names no limit.
 const SECTION_PAGE: u32 = 24;

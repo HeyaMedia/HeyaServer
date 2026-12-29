@@ -173,50 +173,8 @@ pub async fn video_matches(
     })
 }
 
-/// Only used when there are no catalog recommendations. Never send the
-/// seed to the text encoder or require a model download on a detail read.
-pub(in crate::http::client::browse) async fn similar(
-    pool: &PgPool,
-    libs: &[Uuid],
-    request: &Browse,
-    id: Uuid,
-    kind: &str,
-) -> Vec<Uuid> {
-    let mut sql = QueryBuilder::new(
-        "SELECT b.id FROM video_embeddings seed JOIN video_embeddings v ON v.model=seed.model
-         JOIN entities b ON b.id=v.entity_id",
-    );
-    scope(
-        &mut sql,
-        libs,
-        if kind == "movie" {
-            &["movie"]
-        } else {
-            &["tv", "anime"]
-        },
-        &request.copies,
-    );
-    sql.push(" AND seed.entity_id=")
-        .push_bind(id)
-        .push(" AND seed.model=")
-        .push_bind(crate::sonic::video_search::VERSION)
-        .push(" AND b.id<>ALL(")
-        .push_bind(request.copies.members(id))
-        .push("::uuid[])")
-        .push(" AND b.id<>ALL(")
-        .push_bind(request.copies.hidden().to_vec())
-        .push("::uuid[])")
-        .push(" ORDER BY v.embedding::vector(384) <=> seed.embedding::vector(384), b.id LIMIT 16");
-    tokio::time::timeout(
-        std::time::Duration::from_millis(300),
-        sql.build_query_scalar().fetch_all(pool),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_default()
-}
-
+#[cfg(test)]
+use ::server::http::client::browse::search::similar;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,15 +339,18 @@ mod tests {
         assert!(matches(None, "Forbidden", None).await?.is_empty());
         assert!(matches(Some(friend), "Garden", None).await?.is_empty());
         assert!(matches(None, "Garden", Some("series")).await?.is_empty());
-        let story = "a courier gets lost during a storm";
-        if let Some(v) = crate::sonic::video_search::fixture_vector(story).await? {
-            sqlx::query("UPDATE video_embeddings SET embedding=$1 WHERE entity_id=ANY($2)")
-                .bind(v)
-                .bind([semantic, hidden])
-                .execute(&pool)
-                .await?;
-            assert_eq!(matches(None, story, None).await?.first(), Some(&semantic));
-            assert!(matches(Some(friend), story, None).await?.is_empty());
+        #[cfg(feature = "testing")]
+        {
+            let story = "a courier gets lost during a storm";
+            if let Some(v) = crate::sonic::video_search::fixture_vector(story).await? {
+                sqlx::query("UPDATE video_embeddings SET embedding=$1 WHERE entity_id=ANY($2)")
+                    .bind(v)
+                    .bind([semantic, hidden])
+                    .execute(&pool)
+                    .await?;
+                assert_eq!(matches(None, story, None).await?.first(), Some(&semantic));
+                assert!(matches(Some(friend), story, None).await?.is_empty());
+            }
         }
         Ok(())
     }

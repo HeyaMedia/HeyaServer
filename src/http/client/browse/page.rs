@@ -12,7 +12,7 @@ pub struct Page {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) lists: Option<Vec<saved::ListCard>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) search: Option<search::Search>,
+    pub search: Option<search::Search>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) detail: Option<detail::VideoDetail>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -22,7 +22,7 @@ pub struct Page {
     /// A page of a dashboard's Collections section, with their covers in `results`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collections: Option<Vec<dashboard::DashboardCollection>>,
-    pub(super) people: Vec<PersonHit>,
+    pub people: Vec<PersonHit>,
     pub revision: Option<Revision>,
     /// Display records, including ancestors of the selected items.
     pub items: Vec<Item>,

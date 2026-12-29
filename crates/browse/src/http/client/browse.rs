@@ -16,6 +16,7 @@ mod dashboard_page;
 mod home_page;
 mod media_page;
 mod plays;
+pub mod search;
 mod sections;
 mod start;
 mod stats;
