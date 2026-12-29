@@ -5,6 +5,12 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.46 (2026-12-29)
+
+- The browser client has the new settings pages and the artist page with details on demand.
+- A lookup that finishes at once is no longer read twice from the metadata service.
+- The database, storage and network code is a crate of its own, so that it builds and tests without the rest of the server.
+
 ## 0.1.45 (2026-12-29)
 
 ### Added
