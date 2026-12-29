@@ -948,6 +948,13 @@ pub(super) async fn stream_facets(
         .push(" OFFSET ")
         .push_bind(i64::from(f.offset));
     let mut tx = transaction(pool).await?;
+    if language {
+        // The shared facet table makes PostgreSQL expect very few languages.
+        // Hash the spellings once instead of searching every alias for each stream.
+        sqlx::query("SET LOCAL enable_nestloop = off")
+            .execute(&mut *tx)
+            .await?;
+    }
     let mut values: Vec<FacetValue> = sql.build_query_as().fetch_all(&mut *tx).await?;
     tx.commit().await?;
     let next_offset = (values.len() > limit as usize).then_some(f.offset + limit);
