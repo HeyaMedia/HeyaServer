@@ -6,12 +6,37 @@ import os
 import runpy
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
 import test_selection as plan
+
+
+class SongKeys(unittest.TestCase):
+    def test_new_references_to_songs_are_named_by_table_and_column(self):
+        tree = Path(__file__).resolve().parents[1]
+        check = tree / "scripts/check-song-keys"
+        subprocess.run([check, tree, "scripts/tables/schema.sql"], check=True)
+        with tempfile.TemporaryDirectory() as folder:
+            migration = Path(folder) / "next.sql"
+            migration.write_text("""
+                CREATE TABLE heya_next.list_items (
+                    entity_id uuid REFERENCES entity_specs(track_ref),
+                    alternate uuid REFERENCES heya_next.entity_specs(track_ref)
+                );
+                ALTER TABLE "heya_next"."notes" ADD FOREIGN KEY (item, kind)
+                    REFERENCES "heya_next"."entity_specs" (id, kind);
+                ALTER TABLE notes ADD COLUMN old_id uuid REFERENCES public.music_tracks(id);
+            """)
+            result = subprocess.run([check, tree, migration], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("list_items.alternate", result.stderr)
+            self.assertIn("notes.item,kind", result.stderr)
+            self.assertIn("notes.old_id", result.stderr)
+            self.assertNotIn("list_items.entity_id", result.stderr)
 
 
 class Selection(unittest.TestCase):

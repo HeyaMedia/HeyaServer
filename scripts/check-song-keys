@@ -13,13 +13,23 @@ import sys
 tree = pathlib.Path(sys.argv[1])
 goes = (tree / "tests/service/song_join.rs").read_text()
 moves = (tree / "src/library/catalog/song_join.rs").read_text()
-target = r"REFERENCES\s+(?:public\.)?(?:entities|music_tracks)\b"
+goes = goes.split("const GOES:", 1)[1].split("];", 1)[0]
+moves = moves.split("const MOVES:", 1)[1].split("];", 1)[0]
+moved = set()
+for table, assignments in re.findall(
+        r'"UPDATE\s+(\w+)\s+(?:\w+\s+)?SET\s+([^"]+?)(?:\s+WHERE\b|\s+FROM\b|")', moves, re.I):
+    for column in re.findall(r"\b(\w+)\s*=\s*\$1\b", assignments):
+        moved.add((table, column))
+
+schema = r"(?:(?:public|heya_next)\s*\.\s*)?"
+target = r"REFERENCES\s+" + schema + r"(?:entities|entity_specs|music_tracks)\b"
 missing = []
 for name in sys.argv[2:]:
     text = re.sub(r"--[^\n]*", "", (tree / name).read_text())
+    text = re.sub(r'"([a-z_0-9]+)"', r"\1", text)
     for statement in text.split(";"):
         table = re.search(
-            r"\b(?:CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|ALTER\s+TABLE(?:\s+IF\s+EXISTS)?(?:\s+ONLY)?)\s+([a-z_0-9]+)",
+            r"\b(?:CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|ALTER\s+TABLE(?:\s+IF\s+EXISTS)?(?:\s+ONLY)?)\s+" + schema + r"([a-z_0-9]+)",
             statement, re.I)
         if not table:
             continue
@@ -30,7 +40,8 @@ for name in sys.argv[2:]:
             r"(?:[(,]|ADD\s+COLUMN(?:\s+IF\s+NOT\s+EXISTS)?|ADD)\s*([a-z_0-9]+)\s+(?:uuid|bigint)\b[^,;]*?" + target,
             statement, re.I)
         missing += [f"{table}.{key}" for key in keys
-                    if f'"{table}.{key}"' not in goes and f"UPDATE {table} " not in moves]
+                    if f'"{table}.{key}"' not in goes and
+                    not any((table, column) in moved for column in key.split(","))]
 if missing:
     sys.exit("Keys to a song or an entity that no list names: " + ", ".join(missing)
              + "\nAdd them to GOES in tests/service/song_join.rs, or move them in "
