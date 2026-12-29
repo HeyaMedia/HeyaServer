@@ -123,7 +123,14 @@ async fn sweep(api: &Api<'_>, paths: &[String], closed: &[Uuid]) -> (Vec<String>
 async fn no_route_names_an_explicit_song_to_a_child() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
-    let service = Service::new(url);
+    let mut service = Service::new(url);
+    // The sweep includes the public podcast chart and the lookup of its feeds.
+    let directory = json!({
+        "feed": {"entry": [{"id": {"attributes": {"im:id": "12"}}}]},
+        "results": [{"collectionName": "dirty show", "collectionExplicitness": "explicit",
+                     "feedUrl": "https://feeds.example.com/show"}]
+    });
+    service.setting("HEYA_TEST_PODCAST_DIRECTORY", &directory.to_string());
     service.cli(&["migrate"]).await;
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().to_str().unwrap();
@@ -147,6 +154,8 @@ async fn no_route_names_an_explicit_song_to_a_child() {
     let id = |name: &str| Uuid::from_bytes(md5(name));
     let closed: Vec<Uuid> = all.iter().map(|name| id(name)).collect();
     let open = [id("band"), id("mixed"), id("cleansong")];
+    let chart = grown.get("/v1/podcasts/directory").await;
+    assert_eq!(chart[0]["title"], "dirty show");
     // What the child did before it had a limit.
     let song = id("filth one");
     let account = young.get("/v1/sessions/current").await["id"].clone();

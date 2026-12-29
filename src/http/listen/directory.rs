@@ -40,6 +40,14 @@ fn invalid() -> ApiError {
 
 /// Reads a directory address, or the answer it gave within the last 15 minutes.
 async fn read(url: Url) -> Result<Arc<Value>> {
+    #[cfg(debug_assertions)]
+    if crate::outbound::testing()
+        && let Ok(fixture) = std::env::var("HEYA_TEST_PODCAST_DIRECTORY")
+    {
+        return serde_json::from_str(&fixture)
+            .map(Arc::new)
+            .map_err(|_| unavailable());
+    }
     let key = url.to_string();
     if let Some((_, value)) = ANSWERS
         .lock()
