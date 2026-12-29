@@ -123,7 +123,7 @@ async fn start() -> Result<()> {
         Command::Setup => operations::setup(&pool).await?,
         Command::Session { action } => operations::sessions(&pool, action).await?,
         Command::User { action } => account::command(&pool, action).await?,
-        Command::Library { action } => library::command(&pool, action).await?,
+        Command::Library { action } => (http::areas().library_command)(&pool, action).await?,
         Command::Queues {
             action: cli::Queues::List,
         } => cli::json(&http::queue_states(&pool).await?)?,

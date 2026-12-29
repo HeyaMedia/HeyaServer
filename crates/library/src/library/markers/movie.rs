@@ -97,7 +97,7 @@ pub(super) async fn library(pool: &PgPool, library: Uuid, run: &Run) -> Result<O
             Ok((Some(_), _)) => run.detected(pool, 1).await?,
             Ok((None, _)) => {}
             Err(error) => {
-                tracing::warn!(file_id=%movie.file.id, error=%format!("{error:#}"), "could not read movie picture");
+                tracing::warn!(target: "heya::library::markers::movie", file_id=%movie.file.id, error=%format!("{error:#}"), "could not read movie picture");
                 failed = true;
             }
         }

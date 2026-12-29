@@ -152,7 +152,7 @@ pub(super) async fn signature(pool: &PgPool, episode: &Episode) -> Result<(Signa
         // Storage that went away is no damage.
         input.reached()?;
         if let Err(error) = read {
-            tracing::debug!(file_id=%episode.id, %error, "read damaged episode audio as far as it decodes");
+            tracing::debug!(target: "heya::library::markers::audio", file_id=%episode.id, %error, "read damaged episode audio as far as it decodes");
             read = window(&input, *start, *len, true).await;
             input.reached()?;
         }

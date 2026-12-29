@@ -102,11 +102,7 @@ impl Folders {
 
 /// Decide about what the last scan did not find. The caller holds the scan lock
 /// of the library on this connection.
-pub(super) async fn settle(
-    pool: &PgPool,
-    conn: &mut PgConnection,
-    library: Uuid,
-) -> Result<Settled> {
+pub async fn settle(pool: &PgPool, conn: &mut PgConnection, library: Uuid) -> Result<Settled> {
     let mut settled = Settled::default();
     let waiting: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM scan_missing m JOIN library_files f ON f.id=m.file_id
@@ -981,7 +977,7 @@ mod tests {
             Ok(())
         }
 
-        async fn settle(&self) -> Result<Settled> {
+        pub async fn settle(&self) -> Result<Settled> {
             let mut conn = self.pool.acquire().await?;
             settle(&self.pool, &mut conn, self.library).await
         }

@@ -188,7 +188,7 @@ impl Metadata {
                 return json(&items::cached(&pool, &item).await?);
             }
             Action::Reindex { library } => {
-                return crate::library::reindex(&local().await?, &library).await;
+                return (crate::http::areas().library_reindex)(&local().await?, &library).await;
             }
             Action::Refresh { library } => {
                 let pool = local().await?;

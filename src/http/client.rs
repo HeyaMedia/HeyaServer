@@ -36,15 +36,16 @@ pub fn resume_floor_ms(duration: Option<i64>) -> i64 {
 
 pub mod artwork;
 pub use artwork::person_portrait;
+pub(crate) use artwork::rejudge_covers;
 #[cfg(unix)]
-pub(crate) use artwork::shown as shown_pictures;
+pub use artwork::shown as shown_pictures;
 pub use artwork::{
     BesideFile, PreviewQuery, beside, cover_url, preview_url, prune_uploads, remote_poster,
     remote_poster_query, remote_poster_source, save_upload, upload_preview,
 };
 pub use artwork::{PictureQuery, credit_portraits, portrait};
 pub(crate) use artwork::{in_use, item_pictures, sweep as sweep_artwork, warm as warm_artwork};
-pub(crate) use artwork::{judge_covers, rejudge_covers, sweep_uploads};
+pub use artwork::{judge_covers, sweep_uploads};
 pub mod display;
 pub use display::audio_label;
 pub use display::extras::{FURTHER, automatic, further};

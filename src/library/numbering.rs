@@ -710,7 +710,7 @@ async fn carry(
 /// where `heya.media` has that record at the new number too. Files of the same
 /// series that wait for their inspection come along: one at a time, a file
 /// would meet the episode of the file whose place it takes.
-pub(super) async fn follow(
+pub async fn follow(
     conn: &mut PgConnection,
     library: Uuid,
     kind: super::Kind,

@@ -130,7 +130,7 @@ pub async fn prune_uploads(pool: &PgPool, item: Uuid) -> anyhow::Result<()> {
 }
 
 /// Delete the upload folders of items and playlists that no longer exist.
-pub(crate) async fn sweep_uploads(pool: &PgPool) -> anyhow::Result<usize> {
+pub async fn sweep_uploads(pool: &PgPool) -> anyhow::Result<usize> {
     let Ok(mut folders) = tokio::fs::read_dir(crate::storage::dir("uploads").join("artwork")).await
     else {
         return Ok(0);

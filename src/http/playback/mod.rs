@@ -58,7 +58,7 @@ type Result<T> = std::result::Result<T, ApiError>;
 pub(crate) use tracks::styled::name as styled_name;
 
 /// Remove downloaded subtitle files that the database no longer names.
-pub(crate) async fn sweep_subtitles(pool: &PgPool) -> anyhow::Result<u64> {
+pub async fn sweep_subtitles(pool: &PgPool) -> anyhow::Result<u64> {
     tracks::downloads::sweep(pool).await
 }
 fn preference<'a>(key: &str, value: &'a str) -> Option<&'a str> {

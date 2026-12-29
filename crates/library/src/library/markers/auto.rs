@@ -21,7 +21,7 @@ pub async fn maintain(pool: &PgPool) -> Result<()> {
     loop {
         timer.tick().await;
         if let Err(error) = fill(pool, &client).await {
-            tracing::warn!(%error, "could not queue marker detection");
+            tracing::warn!(target: "heya::library::markers::auto", %error, "could not queue marker detection");
         }
     }
 }

@@ -6,6 +6,10 @@ pub fn areas() -> server::http::Areas {
         subsonic_asker: heya_compat::http::subsonic::asker,
         devices: heya_compat::http::devices,
         admin: heya_admin::http::admin::routes,
+        library_workers: heya_library::register,
+        library_maintenance: |pool| Box::pin(heya_library::maintain(pool)),
+        library_command: |pool, command| Box::pin(heya_library::command(pool, command)),
+        library_reindex: |pool, name| Box::pin(heya_library::reindex(pool, name)),
         sort_reviews: |pool, stop| {
             Box::pin(heya_admin::http::admin::metadata::sort_reviews(pool, stop))
         },

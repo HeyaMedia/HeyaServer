@@ -38,7 +38,7 @@ pub(super) async fn reconnect<T, F: Future<Output = Result<T>>>(
             return Err(error);
         };
         if retry == 0 || retry.is_multiple_of(15) {
-            tracing::warn!(
+            tracing::warn!(target: "heya::library::bootstrap",
                 seconds,
                 retry,
                 "library storage temporarily unavailable, retrying inventory"

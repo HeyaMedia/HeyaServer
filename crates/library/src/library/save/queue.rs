@@ -7,7 +7,7 @@ use riverqueue::{
     Client, InsertOpts, Job, JobArgs, WorkContext, WorkOutcome, Worker, WorkerTimeout,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{Action, Side, Step, Wanted, plan, sides};
@@ -40,20 +40,6 @@ pub struct Save {
 
 pub struct Saver(pub PgPool);
 
-/// Look at the title of this item at once. For edits, which should not wait
-/// until the next day.
-pub async fn look_again(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<()> {
-    sqlx::query(
-        "DELETE FROM saved_titles WHERE entity_id IN (
-             SELECT coalesce(p.parent_id,e.parent_id,e.id) FROM entities e
-             LEFT JOIN entities p ON p.id=e.parent_id WHERE e.id=$1)",
-    )
-    .bind(id)
-    .execute(conn)
-    .await?;
-    Ok(())
-}
-
 /// The settings of a library. Both are off unless turned on.
 async fn wanted(pool: &PgPool, library: Uuid) -> sqlx::Result<Wanted> {
     let (pictures, nfo) = sqlx::query_as(
@@ -70,20 +56,6 @@ async fn wanted(pool: &PgPool, library: Uuid) -> sqlx::Result<Wanted> {
         nfo,
         write: true,
     })
-}
-
-/// Look at the titles of this video at once, as its pictures are ready now.
-pub async fn look_again_at_file(pool: &PgPool, file: Uuid) -> sqlx::Result<()> {
-    sqlx::query(
-        "DELETE FROM saved_titles WHERE entity_id IN (
-             SELECT coalesce(p.parent_id,e.parent_id,e.id) FROM entity_files x
-             JOIN entities e ON e.id=x.entity_id
-             LEFT JOIN entities p ON p.id=e.parent_id WHERE x.file_id=$1)",
-    )
-    .bind(file)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Queue the titles that are due: never looked at, or, with `all`, also those
@@ -186,12 +158,12 @@ pub async fn maintain(pool: &PgPool) -> Result<()> {
         timer.tick().await;
         // What changed takes a longer look over the libraries.
         if let Err(error) = fill(pool, &client, minute.is_multiple_of(60)).await {
-            tracing::warn!(%error, "could not queue files to save beside the media");
+            tracing::warn!(target: "heya::library::save::queue", %error, "could not queue files to save beside the media");
         }
         if minute.is_multiple_of(10)
             && let Err(error) = crate::library::trash::settle(pool).await
         {
-            tracing::warn!(%error, "could not finish a removal that was cut off");
+            tracing::warn!(target: "heya::library::save::queue", %error, "could not finish a removal that was cut off");
         }
         minute += 1;
     }
@@ -288,7 +260,9 @@ async fn move_sheets(
                 tx.commit().await?;
             }
             Ok(false) => {}
-            Err(error) => tracing::info!(%error, "seek-bar pictures stay at the old place"),
+            Err(error) => {
+                tracing::info!(target: "heya::library::save::queue", %error, "seek-bar pictures stay at the old place")
+            }
         }
     }
     Ok(())
@@ -388,7 +362,9 @@ async fn follow(
                     .execute(pool)
                     .await?;
             }
-            Err(error) => tracing::info!(%error, "a saved file stays at the old place"),
+            Err(error) => {
+                tracing::info!(target: "heya::library::save::queue", %error, "a saved file stays at the old place")
+            }
         }
     }
     Ok(gone)
@@ -498,7 +474,7 @@ impl Worker<Save> for Saver {
                 Ok(WorkOutcome::Snooze(Duration::from_secs(300)))
             }
             Err(error) => {
-                tracing::warn!(item_id=%job.args.item_id, "could not save beside the media: {}",
+                tracing::warn!(target: "heya::library::save::queue", item_id=%job.args.item_id, "could not save beside the media: {}",
                     crate::jobs::media::cause(&error));
                 Err(error)
             }

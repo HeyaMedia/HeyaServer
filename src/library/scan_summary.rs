@@ -8,16 +8,16 @@ use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, JsonSchema)]
 pub struct ScanCounts {
-    pub(super) files: i64,
-    pub(super) awaiting: i64,
+    pub files: i64,
+    pub awaiting: i64,
     /// Top folders that could not be settled and stayed as they were.
-    pub(super) folders_left: i64,
+    pub folders_left: i64,
     /// Files that were not found and were not marked missing.
-    pub(super) missing_held: i64,
+    pub missing_held: i64,
     /// Folders and files that could not be read.
-    pub(super) unread: i64,
+    pub unread: i64,
     /// Folders with media on the storage and none in the library.
-    pub(super) absent_folders: i64,
+    pub absent_folders: i64,
 }
 
 const FILES: &str = "files observed";

@@ -1,0 +1,42 @@
+[package]
+name = "heya-library"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+heya-files.workspace = true
+heya-media.workspace = true
+heya-server-media.workspace = true
+heya-watch.workspace = true
+imagesize.workspace = true
+lopdf.workspace = true
+percent-encoding.workspace = true
+riverqueue.workspace = true
+roxmltree.workspace = true
+rusty-chromaprint.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+server.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+zip.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+heya-base.workspace = true
+server = { workspace = true, features = ["testing"] }

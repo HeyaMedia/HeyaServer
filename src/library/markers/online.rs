@@ -72,7 +72,7 @@ pub async fn start_enabled(conn: &mut sqlx::PgConnection) -> sqlx::Result<()> {
 
 /// Look one file up for a library run. A time says that a service has to be
 /// asked later, because its allowance is used up.
-pub(super) async fn look(pool: &PgPool, file: Uuid) -> sqlx::Result<Option<Instant>> {
+pub async fn look(pool: &PgPool, file: Uuid) -> sqlx::Result<Option<Instant>> {
     let mut later = lookup(pool, file, Pace::Run).await?;
     for _ in 0..3 {
         let Some(until) = later.filter(|&until| until <= Instant::now() + PAUSE) else {
@@ -86,10 +86,7 @@ pub(super) async fn look(pool: &PgPool, file: Uuid) -> sqlx::Result<Option<Insta
 
 /// The intros and credits that files have without any work here. The flag says
 /// that a service gave the times. Otherwise a chapter does.
-pub(super) async fn known(
-    pool: &PgPool,
-    files: &[Uuid],
-) -> sqlx::Result<HashMap<(Uuid, String), bool>> {
+pub async fn known(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<(Uuid, String), bool>> {
     let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
         "SELECT s.file_id,
                 CASE WHEN s.kind<>'chapter' THEN s.kind

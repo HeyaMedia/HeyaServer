@@ -1,12 +1,14 @@
 pub mod admin;
 pub mod ai;
 pub mod apps;
-pub(crate) use admin::{latest_scans, queue_states};
+pub use admin::latest_scans;
+pub(crate) use admin::queue_states;
 pub(crate) use admin::{measure_folders, remember_rule};
 pub(crate) use client::kana_spelled;
 #[cfg(unix)]
-pub(crate) use client::shown_pictures;
-pub(crate) use client::{judge_covers, list_credits, rejudge_covers};
+pub use client::shown_pictures;
+pub use client::{judge_covers, sweep_uploads};
+pub(crate) use client::{list_credits, rejudge_covers};
 pub(crate) use playback::playing;
 pub mod acme;
 pub mod below_18;
@@ -100,13 +102,14 @@ use uuid::Uuid;
 use crate::stats::{self, Stats};
 pub use client::{artwork_address, choose_artwork, slot_address};
 use client::{cover_address, still_text_address};
-pub(crate) use client::{in_use, item_pictures, sweep_artwork, sweep_uploads, warm_artwork};
+pub(crate) use client::{in_use, item_pictures, sweep_artwork, warm_artwork};
 pub use error::{ApiError, Problem};
 pub use events::tell_administrators;
 pub(crate) use events::{CatalogEntity, notify_catalog_batch, notify_catalog_reset};
 pub use heya_server_media::http::note_change;
 pub use playback::prepared;
-pub(crate) use playback::{on_screen, styled_name, sweep_subtitles};
+pub use playback::sweep_subtitles;
+pub(crate) use playback::{on_screen, styled_name};
 pub use web::Web;
 
 pub fn documented() -> (Router<PgPool>, OpenApi) {
@@ -414,6 +417,7 @@ async fn access_log(request: Request, next: Next) -> Response {
     response
 }
 
+type LibraryJob<'a> = futures_util::future::BoxFuture<'a, anyhow::Result<()>>;
 type Routes = fn() -> ApiRouter<PgPool>;
 type ReviewWorker = fn(
     PgPool,
@@ -430,6 +434,10 @@ pub struct Areas {
     pub subsonic_asker: fn(&str) -> (Option<String>, Option<Vec<u8>>),
     pub devices: Routes,
     pub admin: Routes,
+    pub library_workers: fn(&mut riverqueue::Workers, &PgPool) -> anyhow::Result<()>,
+    pub library_maintenance: fn(PgPool) -> LibraryJob<'static>,
+    pub library_command: fn(&PgPool, crate::library::Command) -> LibraryJob<'_>,
+    pub library_reindex: for<'a> fn(&'a PgPool, &'a str) -> LibraryJob<'a>,
     pub sort_reviews: ReviewWorker,
     pub accept_sure: ReviewWorker,
     pub profile: Routes,

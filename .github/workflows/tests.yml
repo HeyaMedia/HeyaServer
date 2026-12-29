@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  LIBRARY_TARGETS: -p heya-admin -p heya-analysis -p heya-assistant -p heya-base -p heya-browse -p heya-compat -p heya-engine -p heya-imports -p heya-personal -p heya-play -p heya-server-media -p heya-server-names
+  LIBRARY_TARGETS: -p heya-admin -p heya-analysis -p heya-assistant -p heya-base -p heya-browse -p heya-compat -p heya-engine -p heya-imports -p heya-personal -p heya-play -p heya-server-media -p heya-server-names -p heya-library
   HEYA_TEST_POSTGRES: ${{ inputs.postgres || 'postgres:19-alpine' }}
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0

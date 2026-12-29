@@ -1696,6 +1696,7 @@ dependencies = [
  "heya-files",
  "heya-imports",
  "heya-keys",
+ "heya-library",
  "heya-media",
  "heya-metadata-client",
  "heya-personal",
@@ -2093,6 +2094,42 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "heya-library"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "futures-util",
+ "hex",
+ "heya-base",
+ "heya-engine",
+ "heya-files",
+ "heya-media",
+ "heya-server-media",
+ "heya-watch",
+ "imagesize",
+ "libc",
+ "lopdf",
+ "percent-encoding",
+ "riverqueue",
+ "roxmltree",
+ "rusty-chromaprint",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "walkdir",
+ "zip",
 ]
 
 [[package]]

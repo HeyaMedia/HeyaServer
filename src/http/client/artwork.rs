@@ -23,7 +23,7 @@ pub use pictures::{
     poster_address, slot_address, still_address, still_text_address,
 };
 pub use pictures::{item_pictures, person_portrait};
-pub(crate) use upload::sweep_uploads;
+pub use upload::sweep_uploads;
 pub use upload::{prune_uploads, save_upload};
 
 /// The address of an uploaded playlist cover. It changes with the picture.
@@ -53,7 +53,8 @@ pub async fn upload_preview(
 
 pub(crate) use library::sweep;
 
-pub(crate) use covers::{rejudge as rejudge_covers, run as judge_covers};
+pub(crate) use covers::rejudge as rejudge_covers;
+pub use covers::run as judge_covers;
 use std::{io::Cursor, sync::LazyLock};
 
 use aide::axum::{ApiRouter, routing::get_with};
@@ -453,25 +454,25 @@ async fn image_for(
 
 /// A picture of a title that Heya shows, for the folder of its media.
 #[cfg(unix)]
-pub(crate) struct Shown {
+pub struct Shown {
     /// poster, backdrop, logo or still.
-    pub(crate) slot: &'static str,
-    pub(crate) source: String,
+    pub slot: &'static str,
+    pub source: String,
     /// Somebody else's picture of this kind is there already.
-    pub(crate) beside: bool,
+    pub beside: bool,
     /// The original, when it is stored here.
-    pub(crate) data: Option<Vec<u8>>,
+    pub data: Option<Vec<u8>>,
 }
 
 #[cfg(unix)]
 impl Shown {
-    pub(crate) fn extension(&self) -> &'static str {
+    pub fn extension(&self) -> &'static str {
         self.data.as_deref().map_or("jpg", library::extension)
     }
 }
 
 #[cfg(unix)]
-pub(crate) async fn shown(pool: &PgPool, id: Uuid) -> sqlx::Result<Vec<Shown>> {
+pub async fn shown(pool: &PgPool, id: Uuid) -> sqlx::Result<Vec<Shown>> {
     let Some(item) = sources::Item::any(pool, id).await? else {
         return Ok(Vec::new());
     };

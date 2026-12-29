@@ -2,7 +2,7 @@ pub use heya_media::sidecar::{Hints, Ids, parse, read};
 
 /// Whether a file with this content is as Heya wrote it, and if so, the hash
 /// of the file of another program that Heya added to.
-pub(super) async fn written(
+pub async fn written(
     db: impl sqlx::PgExecutor<'_>,
     path_id: uuid::Uuid,
     path: &str,

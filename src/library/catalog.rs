@@ -14,7 +14,7 @@ mod project;
 mod song_join;
 mod spellings;
 mod store;
-pub(super) use store::date_titles;
+pub use store::date_titles;
 
 pub use aired::{UNMATCHED, retry as retry_aired};
 pub use artist_join::run as join_artist_entries;
@@ -78,7 +78,7 @@ async fn metadata_enabled(conn: &mut PgConnection, library_id: Uuid) -> Result<b
 /// Apply changed inspections within the caller's inventory transaction. `None`
 /// clears that file's links. Missing files keep their links so they can return
 /// with their original progress and edition preferences.
-pub(super) async fn apply_entries(
+pub async fn apply_entries(
     conn: &mut PgConnection,
     library_id: Uuid,
     entries: &[(Uuid, Option<Entry>)],
@@ -622,7 +622,7 @@ async fn identities(
 /// The items that these files play, the items above them and the artists that
 /// they credit: what can change when the files are retired. Ask before the links
 /// of the files change.
-pub(super) async fn items_of(
+pub async fn items_of(
     conn: &mut PgConnection,
     library_id: Uuid,
     files: &[Uuid],
@@ -651,7 +651,7 @@ pub(super) async fn items_of(
 /// Refresh what these items show after an inventory marks their files missing
 /// or changes their class without applying a new parsed entry. No other item of
 /// the library is read or changed.
-pub(super) async fn reconcile_availability(
+pub async fn reconcile_availability(
     conn: &mut PgConnection,
     library_id: Uuid,
     items: &[Uuid],

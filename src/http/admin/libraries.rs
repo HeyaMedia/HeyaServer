@@ -1122,7 +1122,7 @@ async fn last_scan(pool: &PgPool, library: Uuid) -> sqlx::Result<Option<Attempt>
 }
 
 /// The latest scan of each library that has one, for `library scan-status`.
-pub(crate) async fn latest_scans(pool: &PgPool) -> sqlx::Result<impl Serialize + use<>> {
+pub async fn latest_scans(pool: &PgPool) -> sqlx::Result<impl Serialize + use<>> {
     let libraries: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM libraries WHERE removed_at IS NULL ORDER BY name")
             .fetch_all(pool)
