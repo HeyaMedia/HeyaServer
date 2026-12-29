@@ -218,7 +218,7 @@ pub async fn items(
               ELSE i.parent_id IS NULL OR $4<>'' OR $5::text IS NOT NULL OR $6 OR $9 OR $10::text IS NOT NULL END)
         AND ($4='' OR i.search_terms ILIKE $4 ESCAPE '!' OR i.display_title ILIKE $4 ESCAPE '!')
         AND ($5 IS NULL OR CASE WHEN i.kind='series'
-            THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END=$5)
+            THEN CASE WHEN spec.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END=$5)
         AND ($10::text IS NULL OR i.id IN (
             WITH fact_input(account,kind,id,role) AS (VALUES ($1::uuid,$10::text,$11::uuid,$12::text)) ",
         include_str!("../../../../src/http/client/music_fact_items.sql"),
@@ -230,8 +230,10 @@ pub async fn items(
             ")))
         ORDER BY CASE WHEN $6 THEN p.updated_at END DESC NULLS LAST,
             CASE WHEN $3 IS NOT NULL AND i.kind='album' THEN i.year END DESC NULLS LAST,
-            CASE WHEN $3 IS NOT NULL THEN tr.disc_number END,
-            CASE WHEN $3 IS NOT NULL THEN coalesce(tr.track_number,ep.episode_number,se.season_number) END,
+            CASE WHEN $3 IS NOT NULL AND spec.kind='track' THEN spec.disc_number END,
+            CASE WHEN $3 IS NOT NULL THEN CASE spec.kind
+                WHEN 'track' THEN spec.track_number WHEN 'episode' THEN spec.episode_number
+                WHEN 'season' THEN spec.season_number END END,
             i.sort_title,i.id LIMIT $7 OFFSET $8");
     let flat = f.flat.unwrap_or(false);
     let pattern = if q.is_empty() {

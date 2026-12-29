@@ -701,12 +701,13 @@ use crate::rights::age_open;
 #[macro_export]
 macro_rules! visible {
     ($($filter:tt)+) => {concat!("SELECT i.id,i.library_id,i.parent_id,
-    CASE WHEN i.kind='series' THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END AS kind,
+    CASE WHEN i.kind='series' THEN CASE WHEN spec.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END AS kind,
     i.display_title AS title,
     CASE WHEN i.kind='album' THEN parent.display_title WHEN i.kind='track' THEN artist.display_title END AS creator,
     i.year,
-    tr.disc_number AS disc,
-    coalesce(tr.track_number,ep.episode_number,se.season_number) AS number,
+    CASE WHEN spec.kind='track' THEN spec.disc_number END AS disc,
+    CASE spec.kind WHEN 'track' THEN spec.track_number WHEN 'episode' THEN spec.episode_number
+         WHEN 'season' THEN spec.season_number END AS number,
     CASE WHEN i.kind IN ('artist','album','series','season') THEN
         (SELECT count(*) FROM entities child WHERE child.parent_id=i.id AND child.available) ELSE 0 END children,
     p.position*(i.kind<>'track')::int AS position,
@@ -740,11 +741,9 @@ macro_rules! visible {
         AND series.library_id=i.library_id AND series.available
     LEFT JOIN entities artist ON artist.id=parent.parent_id AND i.kind='track'
         AND artist.library_id=i.library_id AND artist.available
-    LEFT JOIN entity_specs tv ON tv.kind='series' AND tv.id=i.id
-    LEFT JOIN entity_specs se ON se.kind='season' AND se.id=i.id
+    LEFT JOIN entity_specs spec ON spec.id=i.id AND spec.kind=i.kind
+        AND spec.kind IN ('series','season','episode','track')
     LEFT JOIN entity_specs ps ON ps.kind='season' AND i.kind='episode' AND ps.id=parent.id
-    LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id=i.id
-    LEFT JOIN entity_specs tr ON tr.kind='track' AND tr.id=i.id
     LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.entity_id=i.id AND p.account_id=$1
     LEFT JOIN entity_metadata m ON m.entity_id=i.id
     LEFT JOIN LATERAL (
