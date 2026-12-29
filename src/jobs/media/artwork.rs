@@ -267,7 +267,7 @@ async fn work(pool: &PgPool, titles: Vec<Target>) -> Result<Done> {
         rest: Vec::new(),
     };
     let mut titles = titles.into_iter();
-    while let Some(title) = titles.next() {
+    for title in titles.by_ref() {
         // Somebody waits for the server, or the job takes long.
         if began.elapsed() > TURN || http::in_use(pool).await? {
             done.rest.push(title);
@@ -347,7 +347,7 @@ impl Worker<WarmImages> for super::Runner {
             client.insert(one).opts(later(AGAIN)).tx(&mut tx).await?;
         }
         tx.commit().await?;
-        ctx.record_output(&serde_json::json!({"prepared":done.prepared}))?;
+        ctx.record_output(serde_json::json!({"prepared":done.prepared}))?;
         Ok(WorkOutcome::Complete)
     }
 }

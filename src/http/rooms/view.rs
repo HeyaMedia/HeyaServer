@@ -248,7 +248,8 @@ fn cuts(rows: &[FileRow]) -> Vec<Cut> {
             found.extend(own.into_iter().filter_map(whole));
             continue;
         }
-        let mut editions: Vec<(Option<String>, Vec<(i32, Cut)>)> = Vec::new();
+        type Edition = (Option<String>, Vec<(i32, Cut)>);
+        let mut editions: Vec<Edition> = Vec::new();
         for row in own {
             let Some(cut) = whole(row) else { continue };
             let part = row.part.unwrap_or(1);

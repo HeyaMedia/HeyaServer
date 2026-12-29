@@ -658,7 +658,7 @@ pub fn name(pictures: &[&[Seen]], people: &[Person], words: &[Said]) -> Named {
     let (of, groups) = groups(pictures);
     /// How sure a name is. Someone's word is beyond any likeness.
     const WORD: f32 = 2.;
-    let groups: Vec<(Face, Option<(Uuid, f32)>, bool)> = groups
+    let groups: Vec<_> = groups
         .iter()
         .map(|group| {
             let face = group.face();

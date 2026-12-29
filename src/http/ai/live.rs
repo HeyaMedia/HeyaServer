@@ -220,7 +220,9 @@ impl Session {
                     .and_then(|delta| STANDARD.decode(delta).ok())
                     .ok_or(Trouble::Failed)?;
                 let samples = bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|two| i16::from_le_bytes([two[0], two[1]]));
                 let before = self.performed.samples.len();
                 self.performed.samples.extend(samples);

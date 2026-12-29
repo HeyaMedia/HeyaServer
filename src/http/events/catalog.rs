@@ -17,9 +17,10 @@ use crate::library::progress;
 pub(super) const DELTA_LIMIT: usize = 64;
 pub use heya_server_media::catalog::*;
 
+type AskersByFile = HashMap<Uuid, Vec<(Uuid, Uuid)>>;
 /// Who asked for which file. Only this server process knows it; a client that
 /// gets no event after a restart asks again.
-static ASKED: LazyLock<Mutex<HashMap<Uuid, Vec<(Uuid, Uuid)>>>> = LazyLock::new(Default::default);
+static ASKED: LazyLock<Mutex<AskersByFile>> = LazyLock::new(Default::default);
 
 pub fn ask(account: Uuid, file: Uuid, item: Uuid) {
     let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);

@@ -57,6 +57,10 @@ mod order_tests {
 
     /// A list far longer than a rule may ask for, so that the planner would
     /// rather join than check song by song.
+    #[expect(
+        clippy::field_reassign_with_default,
+        reason = "The engine keeps other fields of Page private."
+    )]
     #[tokio::test]
     #[ignore = "requires Docker and disposable PostgreSQL"]
     async fn a_long_list_keeps_its_order() -> anyhow::Result<()> {

@@ -118,6 +118,21 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Cue>> {
     Ok(cues)
 }
 
+pub fn parse_time(value: &str) -> Option<u64> {
+    let (time, ms) = value.split_once('.')?;
+    if ms.len() != 3 {
+        return None;
+    }
+    let mut fields = time.rsplit(':');
+    let seconds = fields.next()?.parse::<u64>().ok()?;
+    let minutes = fields.next()?.parse::<u64>().ok()?;
+    let hours = fields.next().unwrap_or("0").parse::<u64>().ok()?;
+    if hours > 9999 || minutes >= 60 || seconds >= 60 || fields.next().is_some() {
+        return None;
+    }
+    Some(((hours * 60 + minutes) * 60 + seconds) * 1000 + ms.parse::<u64>().ok()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,19 +147,4 @@ mod tests {
         assert_eq!((rows[1].start_ms, rows[1].end_ms), (2000, 3250));
         assert_eq!(rows[1].text, "A & B\n<i> 2 < 3");
     }
-}
-
-pub fn parse_time(value: &str) -> Option<u64> {
-    let (time, ms) = value.split_once('.')?;
-    if ms.len() != 3 {
-        return None;
-    }
-    let mut fields = time.rsplit(':');
-    let seconds = fields.next()?.parse::<u64>().ok()?;
-    let minutes = fields.next()?.parse::<u64>().ok()?;
-    let hours = fields.next().unwrap_or("0").parse::<u64>().ok()?;
-    if hours > 9999 || minutes >= 60 || seconds >= 60 || fields.next().is_some() {
-        return None;
-    }
-    Some(((hours * 60 + minutes) * 60 + seconds) * 1000 + ms.parse::<u64>().ok()?)
 }

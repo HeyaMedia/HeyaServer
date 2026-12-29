@@ -154,17 +154,18 @@ pub(super) async fn load(
         Some("page_library_playlist") => header.queue_page_library_id.is_none(),
         _ => false,
     };
-    if let Some(view) = header.queue_page_view {
-        if !scope_lost && (view != "playlist" || list.is_some()) {
-            queue.song_page = serde_json::from_value::<SongPage>(json!({
-                "view": view, "group": "songs", "library_id": header.queue_page_library_id,
-                "id": header.queue_page_entity_id, "list": list, "sort": header.queue_page_sort,
-                "order": header.queue_page_order, "limit": header.queue_page_limit,
-                "offset": header.queue_page_offset,
-            }))
-            .ok()
-            .filter(SongPage::valid);
-        }
+    if let Some(view) = header.queue_page_view
+        && !scope_lost
+        && (view != "playlist" || list.is_some())
+    {
+        queue.song_page = serde_json::from_value::<SongPage>(json!({
+            "view": view, "group": "songs", "library_id": header.queue_page_library_id,
+            "id": header.queue_page_entity_id, "list": list, "sort": header.queue_page_sort,
+            "order": header.queue_page_order, "limit": header.queue_page_limit,
+            "offset": header.queue_page_offset,
+        }))
+        .ok()
+        .filter(SongPage::valid);
     }
     Ok(Some((header.id, queue)))
 }

@@ -617,7 +617,7 @@ impl Media {
                 }
             }
             let whole = self.bytes.len() / PACKET * PACKET;
-            for packet in self.bytes[..whole].chunks_exact(PACKET) {
+            for packet in self.bytes[..whole].as_chunks::<PACKET>().0 {
                 let samples = packet.as_chunks::<2>().0;
                 let samples = samples.iter().map(|&sample| i16::from_le_bytes(sample));
                 self.ready.push_back(samples.collect());

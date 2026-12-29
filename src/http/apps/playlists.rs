@@ -52,7 +52,7 @@ pub async fn songs_of(
     list: &Playlist,
 ) -> Result<Vec<Uuid>, ApiError> {
     if list.smart {
-        return Ok(session.smart_songs(pool, list.id).await?);
+        return session.smart_songs(pool, list.id).await;
     }
     let ids = sqlx::query_scalar(
         "SELECT i.entity_id FROM list_items i JOIN entities e ON e.id=i.entity_id

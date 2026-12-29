@@ -646,7 +646,7 @@ async fn top(
         let choice = Assignment {
             title: item.title,
             year: item.year,
-            album: (item_kind == "album").then(|| String::new()),
+            album: (item_kind == "album").then(String::new),
             album_artist: item.artist,
             provider: item.provider.or(target.provider_id),
             anchor: assigned::Anchor {

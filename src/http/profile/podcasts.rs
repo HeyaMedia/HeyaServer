@@ -60,6 +60,10 @@ pub(super) async fn audio_mark(
     offset: i64,
     note: Option<&str>,
 ) -> Result<bool, ApiError> {
+    #[expect(
+        clippy::type_complexity,
+        reason = "Both bookmark columns can be null even when the episode has a row."
+    )]
     let old: Option<(Option<Vec<i64>>, Option<Vec<String>>)> = sqlx::query_as(
         "SELECT bookmark_offsets_ms,bookmark_notes FROM podcast_state
          WHERE account_id=$1 AND feed_url=$2 AND episode_key=$3 FOR UPDATE",

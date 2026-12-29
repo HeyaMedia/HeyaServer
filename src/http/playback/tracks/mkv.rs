@@ -666,7 +666,7 @@ mod tests {
         };
         let read = |points: &[Vec<u8>]| places(&points.concat(), 3, &(100..60_000));
         let good = read(&[point(1, 0, 50), point(2, 0, 9000), point(3, 20_000, 10)]).unwrap();
-        assert_eq!(groups(&good), [0..3]);
+        assert_eq!(groups(&good), std::slice::from_ref(&(0..3)));
         // The second starts after the third, in a cluster that comes before it.
         assert!(read(&[point(1, 0, 50), point(2, 0, 30_000), point(3, 20_000, 10)]).is_none());
         assert!(read(&[point(1, 0, 50), point(2, 0, 50)]).is_none());

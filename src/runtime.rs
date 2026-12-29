@@ -245,6 +245,34 @@ fn watch_with(stop: CancellationToken, report: impl Fn(Duration, &str) + Send + 
     }
 }
 
+/// Run a background pass that must not take the server down. After a panic it
+/// is logged and starts again a minute later, with nothing kept in memory.
+pub async fn guarded<T, F: Future<Output = T>>(name: &'static str, pass: impl Fn() -> F) -> T {
+    use futures_util::FutureExt;
+    loop {
+        let run = std::panic::AssertUnwindSafe(Named {
+            name,
+            pass: Box::pin(pass()),
+        });
+        match run.catch_unwind().await {
+            Ok(done) => return done,
+            Err(panic) => {
+                let reason = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown");
+                tracing::error!(
+                    pass = name,
+                    reason,
+                    "a background pass crashed and starts again"
+                );
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,33 +304,5 @@ mod tests {
         assert!(held >= Duration::from_millis(1700), "{held:?}");
         assert_eq!(passes, "a slow pass");
         assert!(heard.try_recv().is_err());
-    }
-}
-
-/// Run a background pass that must not take the server down. After a panic it
-/// is logged and starts again a minute later, with nothing kept in memory.
-pub async fn guarded<T, F: Future<Output = T>>(name: &'static str, pass: impl Fn() -> F) -> T {
-    use futures_util::FutureExt;
-    loop {
-        let run = std::panic::AssertUnwindSafe(Named {
-            name,
-            pass: Box::pin(pass()),
-        });
-        match run.catch_unwind().await {
-            Ok(done) => return done,
-            Err(panic) => {
-                let reason = panic
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| panic.downcast_ref::<&str>().copied())
-                    .unwrap_or("unknown");
-                tracing::error!(
-                    pass = name,
-                    reason,
-                    "a background pass crashed and starts again"
-                );
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
 }

@@ -432,6 +432,10 @@ enum Media {
 
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "The tool schema uses watched for both the filter and one of its values."
+)]
 enum Watched {
     Unwatched,
     InProgress,

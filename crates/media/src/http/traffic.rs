@@ -167,6 +167,13 @@ impl Waiting {
         Self
     }
 }
+
+impl Default for Waiting {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for Waiting {
     fn drop(&mut self) {
         WAITING.fetch_sub(1, Relaxed);
@@ -185,6 +192,13 @@ impl Page {
         Self
     }
 }
+
+impl Default for Page {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for Page {
     fn drop(&mut self) {
         *ANSWERED_PAGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());

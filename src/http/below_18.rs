@@ -69,7 +69,7 @@ async fn choose(pool: &PgPool, looked: &OnceCell<()>, request: Request) -> (bool
         return (false, request);
     }
     let below = asker
-        .is_below_18(pool, looked)
+        .check_under_18(pool, looked)
         .await
         .unwrap_or_else(|error| {
             // Closed, not open: the copy without explicit songs answers, and
@@ -88,7 +88,7 @@ struct Asker {
 }
 
 impl Asker {
-    async fn is_below_18(self, pool: &PgPool, looked: &OnceCell<()>) -> sqlx::Result<bool> {
+    async fn check_under_18(self, pool: &PgPool, looked: &OnceCell<()>) -> sqlx::Result<bool> {
         looked
             .get_or_try_init(|| async {
                 let any = "SELECT EXISTS(SELECT FROM accounts WHERE max_age<18)";

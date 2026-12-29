@@ -230,10 +230,10 @@ static BUILDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The shortest time between two requests of one account for a new set.
 const REFRESH_WAIT: Duration = Duration::from_secs(60);
 
+type RefreshByAccount = HashMap<Uuid, (bool, Option<Instant>)>;
 /// Accounts that asked for a new set: whether it is being made, and when the
 /// last one was.
-static REFRESHED: LazyLock<Mutex<HashMap<Uuid, (bool, Option<Instant>)>>> =
-    LazyLock::new(Default::default);
+static REFRESHED: LazyLock<Mutex<RefreshByAccount>> = LazyLock::new(Default::default);
 
 struct Refreshing(Uuid, bool);
 
@@ -765,6 +765,10 @@ async fn load(
         })
         .collect();
 
+    #[expect(
+        clippy::type_complexity,
+        reason = "The tuple follows the four columns of this query."
+    )]
     let analyzed: Vec<(Uuid, Vec<String>, Vec<f32>, Option<String>)> = sqlx::query_as(
         "SELECT s.entity_id, p.tags, p.tag_scores, p.styles[1]
          FROM sonic_analysis p JOIN entity_files s ON s.file_id = p.file_id

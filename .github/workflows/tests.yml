@@ -44,7 +44,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --locked -p heya $LIBRARY_TARGETS --all-targets
+      - run: cargo clippy --locked -p heya $LIBRARY_TARGETS --all-targets -- -D warnings
 
   build:
     name: Compile

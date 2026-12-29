@@ -492,13 +492,13 @@ fn video_target(series: &Series, show: Option<&Title>, name: &str) -> Option<Vec
             Vec::new()
         }
     };
-    let found = whole.as_ref().map(&find).unwrap_or_default();
+    let found = whole.as_ref().map(find).unwrap_or_default();
     let groups: Vec<Vec<&Named>> = if !found.is_empty() {
         vec![found]
     } else {
         let split: Vec<_> = parts
             .iter()
-            .map(|part| part.as_ref().map(&find).unwrap_or_default())
+            .map(|part| part.as_ref().map(find).unwrap_or_default())
             .collect();
         if split.iter().any(|group| !group.is_empty()) {
             split

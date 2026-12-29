@@ -173,6 +173,7 @@ async fn editions(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
+    #[expect(clippy::type_complexity, reason = "This query is the only reader of these five columns together.")]
     let found: Vec<(Uuid, Option<String>, i32, i32, Option<i32>)> = sqlx::query_as(
         "SELECT album_id,record_title,fitting,songs,record_songs FROM album_editions WHERE album_id=ANY($1)",
     )

@@ -653,7 +653,7 @@ mod tests {
     #[test]
     fn a_picture_tag_is_the_revision_of_its_address() {
         assert_eq!(
-            revision("/v1/items/1/artwork/poster?w=320&v=0123456789ab").as_deref(),
+            revision("/v1/items/1/artwork/poster?w=320&v=0123456789ab"),
             Some("0123456789ab")
         );
         assert_eq!(revision("/v1/items/1/artwork/poster?w=320"), None);

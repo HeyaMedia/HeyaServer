@@ -227,10 +227,11 @@ async fn sample(pool: &PgPool, library: Uuid, kind: &str, art: &str) -> sqlx::Re
         .collect())
 }
 
+type ShareSpace = BTreeMap<String, (Instant, Option<(u64, u64)>)>;
 /// What is known of each share: when it was asked, and its total and free bytes.
-static SHARES: Mutex<BTreeMap<String, (Instant, Option<(u64, u64)>)>> = Mutex::new(BTreeMap::new());
+static SHARES: Mutex<ShareSpace> = Mutex::new(BTreeMap::new());
 
-fn shares() -> std::sync::MutexGuard<'static, BTreeMap<String, (Instant, Option<(u64, u64)>)>> {
+fn shares() -> std::sync::MutexGuard<'static, ShareSpace> {
     SHARES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

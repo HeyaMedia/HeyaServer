@@ -148,7 +148,7 @@ pub(super) async fn fill(
                 Ok(rows.remove(&recording).unwrap_or_default())
             })
             .await
-            .map_or_else(|_| Some(Default::default()), |answer| answer),
+            .unwrap_or_else(|_| Some(Default::default())),
         None => Some(Default::default()),
     };
     let pending = answer.is_none();

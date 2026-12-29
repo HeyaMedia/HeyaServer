@@ -138,7 +138,7 @@ fn encode(tokenizer: &Tokenizer, session: &mut Session, text: &str) -> Result<Ve
 // normalizing the attention-masked mean.
 fn pool_tokens(hidden: &[f32]) -> Result<Vec<f32>> {
     let mut vector = vec![0_f32; WIDTH];
-    for token in hidden.chunks_exact(WIDTH) {
+    for token in hidden.as_chunks::<WIDTH>().0 {
         for (sum, value) in vector.iter_mut().zip(token) {
             *sum += value;
         }

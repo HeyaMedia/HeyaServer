@@ -217,6 +217,10 @@ async fn hints(conn: &mut PgConnection, files: &[Pending]) -> Result<parse::Side
     sidecars(conn, &primary_ids).await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each file borrows the scan inputs, cache and report for different lifetimes."
+)]
 async fn process_file<'a>(
     conn: &mut PgConnection,
     volume: &Volume,

@@ -130,6 +130,16 @@ where
     }
 }
 
+impl<T, K> Default for Lazy<T, K>
+where
+    T: Default + Send + Sync + 'static,
+    K: Clone + Eq + Hash + Send + 'static,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The metadata ID of a library artist the account can read, and whether its
 /// library allows lookups. No ID without a metadata match.
 pub async fn known(pool: &PgPool, user: Uuid, id: Uuid) -> Result<(Option<Uuid>, bool), ApiError> {

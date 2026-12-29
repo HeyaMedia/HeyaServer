@@ -18,6 +18,10 @@ const STALE: Duration = Duration::from_secs(35);
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "The room protocol calls this reason ended."
+)]
 pub enum Ended {
     Ended,
     Removed,

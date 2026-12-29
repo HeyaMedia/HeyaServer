@@ -210,7 +210,12 @@ fn abrupt(samples: &[i16]) -> bool {
         (sum / samples.len().max(1) as f64).sqrt()
     }
     let decibels = |level: f64| 20.0 * (level.max(1.0) / 32_768.0).log10();
-    let mut blocks: Vec<f64> = samples.chunks_exact(RATE / 10).map(rms).collect();
+    let mut blocks: Vec<f64> = samples
+        .as_chunks::<{ RATE / 10 }>()
+        .0
+        .iter()
+        .map(|block| rms(block))
+        .collect();
     blocks.sort_by(f64::total_cmp);
     let Some(&loud) = blocks.get(blocks.len() * 9 / 10) else {
         return false;

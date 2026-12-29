@@ -865,26 +865,6 @@ pub async fn poster(
     remote_poster(tmdb_id, &source, query, &headers).await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_photo_of_tvmaze_names_its_source() {
-        let url = |source, id| credit(source, id).map(|c| c.url);
-        let photo = "https://static.tvmaze.com/uploads/images/original_untouched/1/2.jpg";
-        let person = "https://www.tvmaze.com/people/12";
-        assert_eq!(url(photo, Some("12")).as_deref(), Some(person));
-        for id in [None, Some(""), Some("1/../x")] {
-            assert_eq!(url(photo, id).as_deref(), Some("https://www.tvmaze.com/"));
-        }
-        assert_eq!(
-            url("https://image.tmdb.org/t/p/w342/a.jpg", Some("12")),
-            None
-        );
-    }
-}
-
 pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
@@ -958,4 +938,24 @@ pub fn routes() -> ApiRouter<PgPool> {
                     .response::<404, Json<Problem>>()
             }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_photo_of_tvmaze_names_its_source() {
+        let url = |source, id| credit(source, id).map(|c| c.url);
+        let photo = "https://static.tvmaze.com/uploads/images/original_untouched/1/2.jpg";
+        let person = "https://www.tvmaze.com/people/12";
+        assert_eq!(url(photo, Some("12")).as_deref(), Some(person));
+        for id in [None, Some(""), Some("1/../x")] {
+            assert_eq!(url(photo, id).as_deref(), Some("https://www.tvmaze.com/"));
+        }
+        assert_eq!(
+            url("https://image.tmdb.org/t/p/w342/a.jpg", Some("12")),
+            None
+        );
+    }
 }

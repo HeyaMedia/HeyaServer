@@ -108,13 +108,12 @@ fn sent(body: &[u8]) -> Answer<BTreeMap<String, String>> {
                     kept.insert(key, value.to_string());
                 }
             }
-            ("PrimaryImageHeight" | "PrimaryImageWidth", Value::Number(size)) => {
+            ("PrimaryImageHeight" | "PrimaryImageWidth", Value::Number(size))
                 if size
                     .as_i64()
-                    .is_some_and(|size| (0..10_000).contains(&size))
-                {
-                    kept.insert(key, size.to_string());
-                }
+                    .is_some_and(|size| (0..10_000).contains(&size)) =>
+            {
+                kept.insert(key, size.to_string());
             }
             _ => {}
         }

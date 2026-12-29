@@ -459,9 +459,9 @@ struct LibraryWork {
     catalog_items: i64,
 }
 
+type WorkByLibrary = HashMap<Uuid, (Instant, Duration, LibraryWork)>;
 // Every admin connection samples activity, so share the counts for a few seconds.
-static WORK: LazyLock<Mutex<HashMap<Uuid, (Instant, Duration, LibraryWork)>>> =
-    LazyLock::new(Default::default);
+static WORK: LazyLock<Mutex<WorkByLibrary>> = LazyLock::new(Default::default);
 const WORK_TTL: Duration = Duration::from_secs(5);
 
 async fn library_work(conn: &mut PgConnection, library: Uuid) -> sqlx::Result<LibraryWork> {

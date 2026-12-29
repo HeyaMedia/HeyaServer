@@ -534,17 +534,17 @@ async fn audio_mark(
     entity: Uuid,
     mark: AudioBookmark,
 ) -> Result<bool, ApiError> {
-    if let Some(item) = mark.item.single() {
-        if let Some(episode) = super::super::listen::episode_ref(conn, user, item).await? {
-            return super::podcasts::audio_mark(
-                conn,
-                user,
-                &episode,
-                mark.at as i64,
-                Some(&mark.title),
-            )
-            .await;
-        }
+    if let Some(item) = mark.item.single()
+        && let Some(episode) = super::super::listen::episode_ref(conn, user, item).await?
+    {
+        return super::podcasts::audio_mark(
+            conn,
+            user,
+            &episode,
+            mark.at as i64,
+            Some(&mark.title),
+        )
+        .await;
     }
     let chapter = super::media::chapter_for(conn, entity, mark.item.single()).await?;
     let list = ensure(conn, user, "bookmarks").await?;
@@ -616,10 +616,10 @@ pub(super) async fn remove(
         (key, None)
     };
     let reference = Reference::parse(key)?;
-    if let (Some(offset), Some(id)) = (offset, reference.single()) {
-        if let Some(episode) = super::super::listen::episode_ref(conn, user, id).await? {
-            return super::podcasts::audio_mark(conn, user, &episode, offset, None).await;
-        }
+    if let (Some(offset), Some(id)) = (offset, reference.single())
+        && let Some(episode) = super::super::listen::episode_ref(conn, user, id).await?
+    {
+        return super::podcasts::audio_mark(conn, user, &episode, offset, None).await;
     }
     let role = match section {
         Section::BookBookmarks => Role::Book,

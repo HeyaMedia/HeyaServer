@@ -880,7 +880,7 @@ mod tests {
             date: Some("2022-09-21".into()),
             ..Default::default()
         };
-        assert_eq!(same_title(&wanted, &[hit.clone()]), hit.id);
+        assert_eq!(same_title(&wanted, std::slice::from_ref(&hit)), hit.id);
         assert_eq!(same_title(&wanted, &[hit.clone(), hit.clone()]), None);
         let other = Hit {
             date: Some("2021".into()),

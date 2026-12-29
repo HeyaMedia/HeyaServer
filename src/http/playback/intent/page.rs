@@ -171,12 +171,12 @@ async fn choose(
 /// The stored streams of a file.
 async fn probe(pool: &PgPool, file: Uuid) -> Result<serde_json::Value> {
     let mut conn = pool.acquire().await?;
-    Ok(crate::library::inventory::facts::load(&mut conn, &[file])
+    crate::library::inventory::facts::load(&mut conn, &[file])
         .await
         .map_err(ApiError::unavailable)?
         .remove(&file)
         .map(|facts| facts.probe)
-        .ok_or_else(hidden)?)
+        .ok_or_else(hidden)
 }
 
 async fn answer(

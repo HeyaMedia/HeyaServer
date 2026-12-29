@@ -129,10 +129,9 @@ impl Codes {
         if self.open.len() >= MOST {
             // Evict the oldest unapproved code so strangers cannot deny Quick
             // Connect to legitimate televisions.
-            if let Some(oldest) = self.open.iter().position(|open| open.allowed.is_none()) {
+            {
+                let oldest = self.open.iter().position(|open| open.allowed.is_none())?;
                 self.open.remove(oldest);
-            } else {
-                return None;
             }
         }
         let code = loop {

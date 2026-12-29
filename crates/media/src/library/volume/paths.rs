@@ -480,34 +480,6 @@ pub async fn shared(conn: &mut PgConnection) -> Result<HashMap<Uuid, Vec<String>
         .collect())
 }
 
-#[cfg(test)]
-mod folder_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn folders_overlap_in_themselves_and_below() {
-        let share = |path| Place::share("Nas", 445, "Storage", path);
-        assert!(share("Music").overlaps(&share("music/Live")));
-        assert!(share("").overlaps(&share("TV")));
-        assert!(!share("TV/Anime").overlaps(&share("TV/Foreign")));
-        assert!(!share("Music").overlaps(&share("Musicals")));
-        assert!(!share("TV").overlaps(&Place::share("nas", 445, "other", "TV")));
-
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("music/live")).unwrap();
-        std::fs::create_dir_all(root.path().join("other")).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(root.path().join("music"), root.path().join("link")).unwrap();
-        let local = async |name: &str| Place::local(root.path().join(name).to_str().unwrap()).await;
-        let music = local("music").await;
-        assert!(music.overlaps(&local("music/live").await));
-        #[cfg(unix)]
-        assert!(music.overlaps(&local("link/live").await));
-        assert!(!music.overlaps(&local("other").await));
-        assert!(!music.overlaps(&share("music")));
-    }
-}
-
 impl Prepared {
     pub async fn check_new(&self) -> Result<(), smb::Error> {
         let Self::Smb {
@@ -778,4 +750,32 @@ async fn save(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn folders_overlap_in_themselves_and_below() {
+        let share = |path| Place::share("Nas", 445, "Storage", path);
+        assert!(share("Music").overlaps(&share("music/Live")));
+        assert!(share("").overlaps(&share("TV")));
+        assert!(!share("TV/Anime").overlaps(&share("TV/Foreign")));
+        assert!(!share("Music").overlaps(&share("Musicals")));
+        assert!(!share("TV").overlaps(&Place::share("nas", 445, "other", "TV")));
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("music/live")).unwrap();
+        std::fs::create_dir_all(root.path().join("other")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.path().join("music"), root.path().join("link")).unwrap();
+        let local = async |name: &str| Place::local(root.path().join(name).to_str().unwrap()).await;
+        let music = local("music").await;
+        assert!(music.overlaps(&local("music/live").await));
+        #[cfg(unix)]
+        assert!(music.overlaps(&local("link/live").await));
+        assert!(!music.overlaps(&local("other").await));
+        assert!(!music.overlaps(&share("music")));
+    }
 }

@@ -234,11 +234,11 @@ async fn own(
     let value = Key::lookup(Scope::Entity, "lyrics")
         .and_then(|key| key.parse(&raw))
         .map_err(|_| invalid())?;
-    return value
+    value
         .public_text()
         .and_then(parse)
         .map(|lines| Some(("catalog", lines)))
-        .ok_or_else(invalid);
+        .ok_or_else(invalid)
 }
 
 /// Whether the song has lyrics of its own, by what the last scan saw.

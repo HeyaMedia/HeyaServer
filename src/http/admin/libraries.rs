@@ -411,10 +411,10 @@ async fn prepare(input: paths::Input) -> Result<paths::Prepared> {
         }
     }
     let path = input.prepare().await.map_err(|_| invalid())?;
-    if let paths::Prepared::Local { path } = &path {
-        if !inside(std::path::Path::new(path)) {
-            return Err(forbidden());
-        }
+    if let paths::Prepared::Local { path } = &path
+        && !inside(std::path::Path::new(path))
+    {
+        return Err(forbidden());
     }
     Ok(path)
 }
