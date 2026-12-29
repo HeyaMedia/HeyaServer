@@ -320,7 +320,7 @@ async fn songs(conn: &mut PgConnection, album: Uuid) -> Result<Vec<Song>> {
                 t.duration_ms::bigint AS ms,t.title,f.path,
                 (SELECT CASE WHEN count(DISTINCT lower(d.value))=1
                             THEN tag_mbid(min(d.value)) END
-                 FROM entity_files x JOIN library_files_details d ON d.file_id=x.file_id
+                 FROM entity_files x JOIN file_details d ON d.file_id=x.file_id
                      AND d.key='probe_music_tag_musicbrainz_albumid'
                  WHERE x.entity_id=t.id) AS release,
                 (m.review_choice_key IS NOT NULL OR EXISTS (SELECT FROM entity_overrides o

@@ -358,7 +358,7 @@ pub(in super::super) async fn labels<T: std::borrow::Borrow<mixes::Track>>(
              UNION ALL
              -- One tag often lists several names.
              SELECT x.id, k.kind, v.value FROM unnest($1::uuid[], $2::uuid[]) x(id, file_id)
-             CROSS JOIN kinds k JOIN library_files_details d ON d.file_id = x.file_id
+             CROSS JOIN kinds k JOIN file_details d ON d.file_id = x.file_id
                AND d.key = 'probe_music_tag_' || k.kind
              CROSS JOIN LATERAL regexp_split_to_table(d.value, '[,;]') v(value)
              UNION ALL

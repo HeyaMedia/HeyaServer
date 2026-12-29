@@ -88,11 +88,11 @@ async fn groups(
     // `0` follows `/`, so the range holds what lies below the folder.
     let songs: Vec<Song> = sqlx::query_as(
         "SELECT f.id,f.library_path_id AS root,f.path,
-                (SELECT btrim(d.value) FROM library_files_details d WHERE d.file_id=f.id
+                (SELECT btrim(d.value) FROM file_details d WHERE d.file_id=f.id
                  AND d.key='probe_music_tag_artist' ORDER BY d.ordinal LIMIT 1) AS credit,
-                (SELECT nullif(btrim(d.value),'') FROM library_files_details d WHERE d.file_id=f.id
+                (SELECT nullif(btrim(d.value),'') FROM file_details d WHERE d.file_id=f.id
                  AND d.key='probe_music_tag_albumartist' ORDER BY d.ordinal LIMIT 1) AS owner,
-                (SELECT btrim(d.value) FROM library_files_details d WHERE d.file_id=f.id
+                (SELECT btrim(d.value) FROM file_details d WHERE d.file_id=f.id
                  AND d.key='probe_music_tag_album' ORDER BY d.ordinal LIMIT 1) AS album,
                 h.id AS held,h.artist AS held_by
          FROM unnest($2::uuid[],$3::text[]) AS w(root,dir)
@@ -315,9 +315,9 @@ pub async fn mend(pool: &PgPool, apply: bool) -> Result<()> {
         let paths: Vec<(Uuid, String)> = sqlx::query_as(
             "SELECT f.library_path_id,f.path FROM library_files f
              WHERE f.library_id=$1 AND f.class='primary' AND f.status='ok'
-               AND EXISTS (SELECT FROM library_files_details d
+               AND EXISTS (SELECT FROM file_details d
                    WHERE d.file_id=f.id AND d.key='probe_music_tag_artist')
-               AND NOT EXISTS (SELECT FROM library_files_details d WHERE d.file_id=f.id
+               AND NOT EXISTS (SELECT FROM file_details d WHERE d.file_id=f.id
                    AND d.key='probe_music_tag_albumartist' AND btrim(d.value)<>'')",
         )
         .bind(library)

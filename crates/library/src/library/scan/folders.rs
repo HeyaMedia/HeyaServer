@@ -837,7 +837,7 @@ mod tests {
                 "WITH file AS (INSERT INTO library_files
                      (id,library_id,library_path_id,path,size_bytes,modified_at,probed_at,class,content_stamp)
                      VALUES(uuidv7(),$1,$2,$3,$4,to_timestamp($5::bigint/1e9),now(),'primary',$6) RETURNING id)
-                 INSERT INTO library_files_details(file_id,key,value) SELECT id,'object_key',$7 FROM file",
+                 INSERT INTO file_details(file_id,key,value) SELECT id,'object_key',$7 FROM file",
             )
             .bind(library.id)
             .bind(path_id)

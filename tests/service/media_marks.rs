@@ -20,11 +20,11 @@ async fn the_index_of_media_marks_holds_every_dolby_vision_tag() {
     let (url, db) = pg.database("backend").await;
     Service::new(url).cli(&["migrate"]).await;
     let index: String =
-        sqlx::query_scalar("SELECT pg_get_indexdef('library_files_details_media_marks'::regclass)")
+        sqlx::query_scalar("SELECT pg_get_indexdef('stream_media_marks'::regclass)")
             .fetch_one(&db)
             .await
             .unwrap();
     let named = quoted(heya_media::dolby_vision_tags!(), "(", ')');
-    let held = quoted(&index, "(value = ANY (ARRAY[", ']');
+    let held = quoted(&index, "(codec_tag_string = ANY (ARRAY[", ']');
     assert_eq!(held, named, "{index}");
 }

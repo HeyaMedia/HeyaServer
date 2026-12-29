@@ -55,7 +55,7 @@ pub(super) async fn undo(pool: &PgPool, mut list: impl Read, apply: bool) -> Res
         })
         .collect::<Result<_>>()?;
     let seasons: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT (value::jsonb->'moved'->>'season')::uuid FROM library_files_details
+        "SELECT DISTINCT (value::jsonb->'moved'->>'season')::uuid FROM file_details
          WHERE file_id=ANY($1) AND key='assigned' AND ordinal=0 AND value::jsonb ? 'moved'",
     )
     .bind(&files)

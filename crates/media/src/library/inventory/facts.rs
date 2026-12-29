@@ -170,11 +170,9 @@ pub async fn associations(conn: &mut PgConnection, file_ids: &[Uuid]) -> Result<
                 a.class='sidecar' AND a.status='ok' AND a.probed_at IS NOT NULL AND NOT a.rescan_needed hint_ready,
                 s.language,coalesce(s.is_forced,false) forced
          FROM library_files m
-         JOIN library_files_details p ON p.file_id=m.id AND p.key='companion_path'
-         JOIN library_files_details stamp ON stamp.file_id=m.id AND stamp.key='companion_stamp'
-           AND stamp.ordinal=p.ordinal
-         JOIN library_files a ON a.library_path_id=m.library_path_id AND a.path=p.value
-           AND a.content_stamp=stamp.value AND a.status<>'missing' AND a.class IN ('sidecar','artwork')
+         JOIN file_companions p ON p.file_id=m.id
+         JOIN library_files a ON a.library_path_id=m.library_path_id AND a.path=p.path
+           AND a.content_stamp=p.stamp AND a.status<>'missing' AND a.class IN ('sidecar','artwork')
          LEFT JOIN file_streams s ON s.file_id=m.id AND s.source='sidecar' AND s.external_path=a.path
          WHERE m.id=ANY($1) AND m.status<>'missing'
          ORDER BY m.id,p.ordinal,s.stream_index",

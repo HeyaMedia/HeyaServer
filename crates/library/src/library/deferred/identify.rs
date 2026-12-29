@@ -35,10 +35,10 @@ async fn unlinked(conn: &mut PgConnection, root: Uuid, limit: i64) -> Result<Vec
              ORDER BY f.id LIMIT 256
          ), ready AS MATERIALIZED (
              SELECT t.id FROM todo t WHERE NOT EXISTS (
-                 SELECT FROM library_files_details p JOIN library_files s
-                   ON s.library_path_id=$1 AND s.path=p.value AND s.class='sidecar'
+                 SELECT FROM file_companions p JOIN library_files s
+                   ON s.library_path_id=$1 AND s.path=p.path AND s.class='sidecar'
                   AND s.status<>'missing' AND NOT s.rescan_needed AND s.inspection_pending
-                 WHERE p.file_id=t.id AND p.key='companion_path'
+                 WHERE p.file_id=t.id
              ) ORDER BY t.id LIMIT $2
          ) SELECT f.id,f.path,f.content_stamp stamp,f.xmin::text version,f.size_bytes,f.class,
                   false probed,f.verification_needed verify,f.retry_count attempts

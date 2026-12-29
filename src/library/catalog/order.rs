@@ -343,9 +343,9 @@ pub async fn place_episodes(
             CASE WHEN $2 THEN ARRAY(SELECT DISTINCT d.value FROM entity_files ef
                 JOIN library_files n ON n.primary_file_id=ef.file_id AND n.class='sidecar'
                     AND n.status<>'missing'
-                JOIN library_files_details k ON k.file_id=n.id AND k.key='nfo_kind'
+                JOIN file_details k ON k.file_id=n.id AND k.key='nfo_kind'
                     AND k.ordinal=0 AND k.value='episodedetails'
-                JOIN library_files_details d ON d.file_id=n.id AND d.key='nfo_tvdb' AND d.ordinal=0
+                JOIN file_details d ON d.file_id=n.id AND d.key='nfo_tvdb' AND d.ordinal=0
                 WHERE ef.entity_id=e.id) ELSE '{}' END AS stated,
             (sm.season_order IS NOT NULL OR sm.review_choice_key IS NOT NULL OR sm.dismissed_fingerprint IS NOT NULL
              OR m.review_choice_key IS NOT NULL OR m.dismissed_fingerprint IS NOT NULL

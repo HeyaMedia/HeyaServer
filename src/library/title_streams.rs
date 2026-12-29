@@ -1,5 +1,5 @@
-//! Keep `title_streams` true: what the files of each film and show have in
-//! picture, sound and languages. Triggers note an item in `title_streams_due`
+//! Keep stream facets true: what the files of each film and show have in
+//! picture, sound and languages. Triggers note an item in the streams queue
 //! when its files change, and this task looks at the films and shows of those.
 //! The rules for reading a stream are here too, for the filters that ask files.
 use anyhow::Result;
@@ -20,14 +20,14 @@ pub const RESOLUTION: &str = "CASE WHEN s.width>=3840 OR s.height>=2160 THEN '21
     WHEN s.width>=1200 OR s.height>=700 THEN '720p'
     WHEN s.width IS NOT NULL OR s.height IS NOT NULL THEN 'sd' END";
 pub const DOLBY_VISION_STREAM: &str = concat!(
-    "EXISTS(SELECT FROM library_files_details dv
+    "EXISTS(SELECT FROM file_stream_facts dv
     WHERE dv.file_id=s.file_id AND dv.ordinal=s.stream_index
-      AND (dv.key='probe_stream_dv_profile'
-        OR (dv.key='probe_stream_codec_tag_string' AND dv.value IN ",
+      AND (dv.dv_profile IS NOT NULL
+        OR dv.codec_tag_string IN ",
     crate::library::probe::dolby_vision_tags!(),
-    ")))"
+    "))"
 );
-/// As `item_audio_codecs` names them.
+/// The codec name used by the filter.
 pub const AUDIO_CODEC: &str = "heya_audio_codec(s.codec)";
 /// The DTS extensions are probe profiles of the `dts` codec.
 pub const DTS_PROFILES: &[(&str, &str)] = &[("dts_hd", "DTS-HD%"), ("dts_x", "%DTS:X%")];
@@ -35,16 +35,16 @@ pub const DTS_PROFILES: &[(&str, &str)] = &[("dts_hd", "DTS-HD%"), ("dts_x", "%D
 pub fn not_picture() -> String {
     format!(
         "(s.codec IS NULL OR s.codec NOT IN {PICTURES}
-          OR NOT EXISTS(SELECT FROM library_files_details pic WHERE pic.file_id=s.file_id
-                AND pic.key='probe_stream_attached_pic' AND pic.ordinal=s.stream_index
-                AND pic.value='true'))"
+          OR NOT EXISTS(SELECT FROM file_stream_facts pic WHERE pic.file_id=s.file_id
+                AND pic.ordinal=s.stream_index
+                AND pic.attached_pic='true'))"
     )
 }
 
 pub fn dts_profile(pattern: &str) -> String {
     format!(
-        "EXISTS(SELECT FROM library_files_details p WHERE p.file_id=s.file_id
-            AND p.key='probe_stream_profile' AND p.ordinal=s.stream_index AND p.value LIKE '{pattern}')"
+        "EXISTS(SELECT FROM file_stream_facts p WHERE p.file_id=s.file_id
+            AND p.ordinal=s.stream_index AND p.profile LIKE '{pattern}')"
     )
 }
 
@@ -67,7 +67,7 @@ pub const FILES: &str = "title_files AS MATERIALIZED (
             ) sources JOIN library_files f ON f.id=sources.file_id AND f.status='ok'
         )";
 
-/// `title_files` and, as the CTE `live`, what `title_streams` should hold for
+/// `title_files` and, as the CTE `live`, what stream facets should hold for
 /// the titles in `scoped`: `title`, `field` and `value`.
 pub fn live() -> String {
     let picture = not_picture();
@@ -122,10 +122,10 @@ const TITLES: &str = "SELECT DISTINCT x.id FROM due d JOIN entities e ON e.id=d.
      CROSS JOIN LATERAL (VALUES (e.id,e.kind),(p.id,p.kind),(g.id,g.kind)) x(id,kind)
      WHERE x.kind IN ('movie','series')";
 
-/// The titles that `title_streams` may be wrong about. Mostly there are none.
+/// The titles that stream facets may be wrong about. Mostly there are none.
 pub async fn stale(pool: &PgPool) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "WITH due AS MATERIALIZED (SELECT DISTINCT entity_id FROM title_streams_due) {TITLES}"
+        "WITH due AS MATERIALIZED (SELECT DISTINCT changed_id AS entity_id FROM work WHERE queue='streams') {TITLES}"
     )))
     .fetch_all(pool)
     .await
@@ -163,8 +163,8 @@ pub async fn pass(pool: &PgPool) -> sqlx::Result<i64> {
         return Ok(0);
     }
     let (changes, titles): (i64, Vec<Uuid>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "WITH due AS (DELETE FROM title_streams_due WHERE id IN (
-             SELECT id FROM title_streams_due ORDER BY id LIMIT $1) RETURNING entity_id)
+        "WITH due AS (DELETE FROM work WHERE queue='streams' AND id IN (
+             SELECT id FROM work WHERE queue='streams' ORDER BY id LIMIT $1) RETURNING changed_id AS entity_id)
          SELECT (SELECT count(*) FROM due),ARRAY({TITLES})"
     )))
     .bind(BATCH)
@@ -185,9 +185,9 @@ async fn refresh(conn: &mut PgConnection, titles: &[Uuid]) -> sqlx::Result<()> {
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "WITH scoped AS MATERIALIZED (SELECT id,kind FROM entities
              WHERE id=ANY($1) AND available AND kind IN ('movie','series')), {},
-         gone AS (DELETE FROM title_streams k WHERE k.title_id=ANY($1) AND NOT EXISTS (
-             SELECT FROM live l WHERE (l.title,l.field,l.value)=(k.title_id,k.field,k.value)))
-         INSERT INTO title_streams(title_id,field,value) SELECT title,field,value FROM live
+         gone AS (DELETE FROM entity_facets k WHERE k.facet='stream' AND k.entity_id=ANY($1) AND NOT EXISTS (
+             SELECT FROM live l WHERE (l.title,l.field,l.value)=(k.entity_id,k.field,k.value)))
+         INSERT INTO entity_facets(facet,entity_id,field,value) SELECT 'stream',title,field,value FROM live
          ON CONFLICT DO NOTHING",
         live()
     )))
@@ -201,13 +201,13 @@ async fn refresh(conn: &mut PgConnection, titles: &[Uuid]) -> sqlx::Result<()> {
 mod tests {
     use super::*;
 
-    /// The rows of `title_streams`, and what the files say, as text.
+    /// The rows of stream facets, and what the files say, as text.
     async fn both(pool: &PgPool) -> sqlx::Result<(String, String)> {
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH scoped AS MATERIALIZED (SELECT id,kind FROM entities
                  WHERE available AND kind IN ('movie','series')), {}
              SELECT coalesce((SELECT string_agg(concat_ws(':',e.title,field,value),' ' ORDER BY e.title,field,value COLLATE \"C\")
-                     FROM title_streams k JOIN entities e ON e.id=k.title_id),''),
+                     FROM entity_facets k JOIN entities e ON k.facet='stream' AND e.id=k.entity_id),''),
                     coalesce((SELECT string_agg(concat_ws(':',e.title,field,value),' ' ORDER BY e.title,field,value COLLATE \"C\")
                      FROM live JOIN entities e ON e.id=live.title),'')",
             live()
@@ -240,9 +240,9 @@ mod tests {
                (md5('fe1')::uuid,'video','h264',0,1280,720,NULL),(md5('fe1')::uuid,'audio','pcm_s16le',1,NULL,NULL,'dan'),
                (md5('fe2')::uuid,'video','h264',0,1920,1080,NULL),(md5('fe2')::uuid,'subtitle','subrip',1,NULL,NULL,'ger'),
                (md5('fe3')::uuid,'video','mjpeg',0,600,600,NULL);
-             INSERT INTO library_files_details(file_id,key,ordinal,value) VALUES
-               (md5('ffilm')::uuid,'probe_stream_profile',1,'DTS-HD MA'),
-               (md5('fe3')::uuid,'probe_stream_attached_pic',0,'true')",
+             INSERT INTO file_stream_facts(file_id,ordinal,profile,attached_pic) VALUES
+               (md5('ffilm')::uuid,1,'DTS-HD MA',NULL),
+               (md5('fe3')::uuid,0,NULL,'true')",
         )
         .execute(&pool)
         .await?;

@@ -11,7 +11,7 @@ WITH scope AS MATERIALIZED (
         WHERE x.entity_id=s.id AND f.status='ok' AND f.class='primary'
           AND NOT f.inspection_pending AND NOT f.rescan_needed
         ORDER BY f.size_bytes DESC, f.id LIMIT 1
-    ) file JOIN library_files_details d ON d.file_id=file.id
+    ) file JOIN file_details d ON d.file_id=file.id
     WHERE starts_with(d.key,'probe_music_tag_') AND btrim(d.value)<>''
 ), counts AS MATERIALIZED (
     SELECT id, count(*) FILTER (WHERE tag='artists') AS artists,

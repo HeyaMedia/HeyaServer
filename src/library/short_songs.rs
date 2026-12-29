@@ -156,8 +156,8 @@ pub async fn candidates(
              AND NOT f.rescan_needed
          LEFT JOIN entities_details v ON v.entity_id=e.id AND v.key='record_version' AND v.ordinal=$2
          LEFT JOIN entities_details o ON o.entity_id=e.id AND o.key='original_title' AND o.ordinal=$2
-         LEFT JOIN library_files_details c ON c.file_id=f.id AND c.key=$5 AND c.ordinal=0
-         LEFT JOIN library_files_details h ON h.file_id=f.id AND h.key=$6 AND h.ordinal=0
+         LEFT JOIN file_details c ON c.file_id=f.id AND c.key=$5 AND c.ordinal=0
+         LEFT JOIN file_details h ON h.file_id=f.id AND h.key=$6 AND h.ordinal=0
          WHERE r.key='record_length_ms' AND r.ordinal=$2 AND ($1::uuid IS NULL OR e.library_id=$1)
            AND r.value::bigint-f.duration_ms>=$3
            AND (r.value::bigint-f.duration_ms)*100>=r.value::bigint*$4{narrow}

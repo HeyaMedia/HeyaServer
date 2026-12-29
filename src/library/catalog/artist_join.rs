@@ -135,7 +135,7 @@ async fn join_all(
                  WHERE a.parent_id=matched.id)
              OR EXISTS (SELECT FROM entities a JOIN entities t ON t.parent_id=a.id
                  JOIN entity_files x ON x.entity_id=t.id
-                 JOIN library_files_details d ON d.file_id=x.file_id AND d.key IN
+                 JOIN file_details d ON d.file_id=x.file_id AND d.key IN
                      ('probe_music_tag_musicbrainz_artistid',
                       'probe_music_tag_musicbrainz_albumartistid')
                  WHERE a.parent_id=matched.id AND strpos(lower(d.value),matched.record::text)>0)

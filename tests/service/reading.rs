@@ -410,7 +410,7 @@ async fn documents(
     assert_eq!(started["locator"], locator);
     assert_eq!(started["watch_state"], "in_progress");
     let weights: Vec<f64> = sqlx::query_scalar(
-        "SELECT value::float8 FROM library_files_details
+        "SELECT value::float8 FROM file_details
          WHERE file_id=$1 AND key='book_spine_chars' ORDER BY ordinal",
     )
     .bind(uuid(&epub_file["id"]))

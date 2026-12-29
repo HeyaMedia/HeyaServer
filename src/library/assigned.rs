@@ -147,7 +147,7 @@ pub(super) async fn load(conn: &mut PgConnection, files: &[Uuid]) -> Result<Hash
 
 pub async fn choices(conn: &mut PgConnection, files: &[Uuid]) -> Result<HashMap<Uuid, Choice>> {
     let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT file_id,value FROM library_files_details
+        "SELECT file_id,value FROM file_details
          WHERE file_id=ANY($1) AND key=$2 AND ordinal=0",
     )
     .bind(files)
@@ -163,7 +163,7 @@ pub async fn choices(conn: &mut PgConnection, files: &[Uuid]) -> Result<HashMap<
 pub(super) async fn clear_name_errors(conn: &mut PgConnection, files: &[Uuid]) -> Result<()> {
     sqlx::query(
         "UPDATE library_files f SET last_error=NULL WHERE f.id=ANY($1) AND f.last_error=ANY($2)
-         AND EXISTS (SELECT FROM library_files_details d WHERE d.file_id=f.id AND d.key=$3)",
+         AND EXISTS (SELECT FROM file_details d WHERE d.file_id=f.id AND d.key=$3)",
     )
     .bind(files)
     .bind(&NAME_ERRORS[..])
@@ -184,7 +184,7 @@ pub async fn assign(
     super::lock_live(&mut tx, library).await?;
     for (file, choice) in choices {
         sqlx::query(
-            "INSERT INTO library_files_details(file_id,key,ordinal,value) VALUES($1,$2,0,$3)
+            "INSERT INTO file_details(file_id,key,ordinal,value) VALUES($1,$2,0,$3)
              ON CONFLICT(file_id,key,ordinal) DO UPDATE SET value=excluded.value",
         )
         .bind(file)
@@ -210,7 +210,7 @@ pub async fn unassign(conn: &mut PgConnection, library: Uuid, files: &[Uuid]) ->
         .await?;
     let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
         "SELECT f.id,f.library_path_id,f.path FROM library_files f
-         JOIN library_files_details d ON d.file_id=f.id AND d.key=$3
+         JOIN file_details d ON d.file_id=f.id AND d.key=$3
          WHERE f.library_id=$1 AND f.id=ANY($2) ORDER BY f.library_path_id,f.id",
     )
     .bind(library)
@@ -257,7 +257,7 @@ pub async fn unassign(conn: &mut PgConnection, library: Uuid, files: &[Uuid]) ->
     .bind(&found)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM library_files_details WHERE file_id=ANY($1) AND key=$2")
+    sqlx::query("DELETE FROM file_details WHERE file_id=ANY($1) AND key=$2")
         .bind(&found)
         .bind(KEY)
         .execute(&mut *tx)

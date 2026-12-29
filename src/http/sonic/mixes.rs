@@ -570,8 +570,8 @@ async fn albums_with_covers<'a>(
          CROSS JOIN LATERAL (SELECT regexp_replace(f.path, '[^/]*$', '') AS dir) p
          WHERE EXISTS (SELECT FROM entities_details d WHERE d.entity_id = x.album
                        AND d.key IN ('artwork_cover', 'artwork_poster', 'artwork_portrait') AND d.value <> '')
-            OR EXISTS (SELECT FROM library_files_details d WHERE d.file_id = f.id
-                       AND d.key = 'probe_stream_attached_pic' AND d.value = 'true')
+            OR EXISTS (SELECT FROM file_stream_facts d WHERE d.file_id = f.id
+                       AND d.attached_pic = 'true')
             OR (p.dir <> '' AND EXISTS (
                 SELECT FROM library_files art WHERE art.library_path_id = f.library_path_id
                    AND art.class = 'artwork' AND art.status = 'ok'

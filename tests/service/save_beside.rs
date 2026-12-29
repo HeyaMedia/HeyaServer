@@ -20,7 +20,7 @@ fn actions(plan: &Value) -> BTreeMap<String, String> {
 /// The IDs that the scan read from an NFO.
 async fn read(db: &PgPool, path: &str) -> Vec<(String, String)> {
     sqlx::query_as(
-        "SELECT d.key,d.value FROM library_files_details d JOIN library_files f ON f.id=d.file_id
+        "SELECT d.key,d.value FROM file_details d JOIN library_files f ON f.id=d.file_id
          WHERE f.path=$1 AND f.status<>'missing' AND d.key IN ('nfo_imdb','nfo_tmdb') ORDER BY d.key",
     )
     .bind(path)

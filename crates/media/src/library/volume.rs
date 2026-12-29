@@ -246,7 +246,7 @@ impl mirror::Book for Saved {
         Box::pin(async move {
             sqlx::query_as(
                 "SELECT f.path,f.content_stamp,d.value AS object_key
-                 FROM library_files f JOIN library_files_details d
+                 FROM library_files f JOIN file_details d
                      ON d.file_id=f.id AND d.key='object_key' AND d.ordinal=0
                  WHERE f.library_path_id=$1 AND f.path=ANY($2) AND f.status<>'missing'",
             )
@@ -291,7 +291,7 @@ async fn witnesses(
         settled!(),
         " AND id>=(lpad(to_hex(ends.low+(ends.high-ends.low)*n/($2*2-1)),12,'0')
                      ||'00000000000000000000')::uuid ORDER BY id LIMIT 1) f
-             JOIN library_files_details d
+             JOIN file_details d
                  ON d.file_id=f.id AND d.key='object_key' AND d.ordinal=0
              ORDER BY f.id) found
          LIMIT $2"
@@ -362,7 +362,7 @@ async fn reconcile(
     let files = async {
         sqlx::query_as(
             "SELECT f.path,f.content_stamp,d.value FROM library_files f
-             JOIN library_files_details d ON d.file_id=f.id AND d.key='object_key' AND d.ordinal=0
+             JOIN file_details d ON d.file_id=f.id AND d.key='object_key' AND d.ordinal=0
              WHERE f.library_path_id=$1 AND f.class='primary' AND f.status='ok' AND NOT f.rescan_needed
              ORDER BY f.id LIMIT 10",
         )

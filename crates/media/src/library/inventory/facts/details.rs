@@ -60,6 +60,32 @@ const STREAM_FIELDS: &[&str] = &[
     "r_frame_rate",
     "duration",
 ];
+// Only these stream facts have columns. Other tags, including rotation,
+// keep their keys and ordinal in file_details.
+const STREAM_COLUMNS: &[&str] = &[
+    "attached_pic",
+    "avg_frame_rate",
+    "bits_per_raw_sample",
+    "bits_per_sample",
+    "channel_layout",
+    "codec_tag_string",
+    "color_range",
+    "color_space",
+    "display_aspect_ratio",
+    "duration",
+    "dv_level",
+    "dv_profile",
+    "field_order",
+    "level",
+    "pix_fmt",
+    "profile",
+    "r_frame_rate",
+    "sample_aspect_ratio",
+    "sample_fmt",
+    "sample_rate",
+    "tag_title",
+    "hdr10plus",
+];
 const BOOK_TEXT: &[&str] = &[
     "version",
     "reader",
@@ -141,10 +167,36 @@ impl Rows {
     }
 
     async fn save(&self, conn: &mut PgConnection, id: Uuid) -> Result<()> {
-        let rows: Vec<_> = self.0.iter().collect();
+        let mut rows = Vec::new();
+        let mut streams = BTreeMap::new();
+        for ((key, ordinal), value) in &self.0 {
+            if let Some(field) = key.strip_prefix("probe_stream_")
+                && let Some(column) = STREAM_COLUMNS.iter().position(|name| *name == field)
+            {
+                let stream = streams
+                    .entry(*ordinal)
+                    .or_insert([None; STREAM_COLUMNS.len()]);
+                stream[column] = Some(value.as_str());
+            } else {
+                rows.push(((key, ordinal), value));
+            }
+        }
+        let streams: Vec<_> = streams.into_iter().collect();
+        for batch in streams.chunks(512) {
+            let mut query =
+                QueryBuilder::<Postgres>::new("INSERT INTO file_stream_facts (file_id,ordinal,");
+            query.push(STREAM_COLUMNS.join(",")).push(") ");
+            query.push_values(batch, |mut row, (ordinal, facts)| {
+                row.push_bind(id).push_bind(ordinal);
+                for value in facts {
+                    row.push_bind(*value);
+                }
+            });
+            query.build().execute(&mut *conn).await?;
+        }
         for batch in rows.chunks(512) {
             let mut query = QueryBuilder::<Postgres>::new(
-                "INSERT INTO library_files_details (file_id,key,ordinal,value) ",
+                "INSERT INTO file_details (file_id,key,ordinal,value) ",
             );
             query.push_values(batch.iter().copied(), |mut row, ((key, ordinal), value)| {
                 row.push_bind(id)
@@ -160,7 +212,7 @@ impl Rows {
 }
 
 pub async fn save_hints(conn: &mut PgConnection, id: Uuid, hints: Option<&Hints>) -> Result<()> {
-    sqlx::query("DELETE FROM library_files_details WHERE file_id=$1 AND starts_with(key,'nfo_')")
+    sqlx::query("DELETE FROM file_details WHERE file_id=$1 AND starts_with(key,'nfo_')")
         .bind(id)
         .execute(&mut *conn)
         .await?;
@@ -188,8 +240,12 @@ pub(super) async fn save_probe(
     kind: Kind,
     probe: &Value,
 ) -> Result<()> {
-    sqlx::query("DELETE FROM library_files_details WHERE file_id=$1 AND (starts_with(key,'probe_') OR starts_with(key,'book_'))")
+    sqlx::query("DELETE FROM file_details WHERE file_id=$1 AND (starts_with(key,'probe_') OR starts_with(key,'book_'))")
         .bind(id).execute(&mut *conn).await?;
+    sqlx::query("DELETE FROM file_stream_facts WHERE file_id=$1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
     let mut rows = Rows::default();
     rows.add("probe_sample_decoded".into(), 0, &probe["sample_decoded"]);
     rows.add("probe_error".into(), 0, &probe["error"]);
@@ -278,12 +334,12 @@ pub(super) async fn load(
     facts: &mut HashMap<Uuid, FileFacts>,
 ) -> Result<()> {
     let rows = sqlx::query_as::<_, (Uuid, String, i32, String)>(
-        "SELECT file_id,key,ordinal,value FROM library_files_details WHERE file_id=ANY($1)
+        "SELECT file_id,key,ordinal,value FROM file_details WHERE file_id=ANY($1)
             AND (starts_with(key,'probe_') OR starts_with(key,'book_') OR starts_with(key,'nfo_'))
          ORDER BY file_id,key,ordinal",
     )
     .bind(ids)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
     for (id, key, ordinal, raw) in rows {
         let Some(facts) = facts.get_mut(&id) else {
@@ -293,6 +349,30 @@ pub(super) async fn load(
             && key_type.parse(&raw).is_ok()
         {
             restore(facts, &key, ordinal, raw);
+        }
+    }
+    let streams =
+        sqlx::query_as::<_, (Uuid, i32, Vec<Option<String>>)>(sqlx::AssertSqlSafe(format!(
+            "SELECT file_id,ordinal,ARRAY[{}] FROM file_stream_facts
+         WHERE file_id=ANY($1) ORDER BY file_id,ordinal",
+            STREAM_COLUMNS.join(",")
+        )))
+        .bind(ids)
+        .fetch_all(conn)
+        .await?;
+    for (id, ordinal, values) in streams {
+        let Some(facts) = facts.get_mut(&id) else {
+            continue;
+        };
+        for (field, value) in STREAM_COLUMNS.iter().zip(values) {
+            if let Some(raw) = value {
+                let key = format!("probe_stream_{field}");
+                if let Ok(key_type) = Key::lookup(Scope::File, &key)
+                    && key_type.parse(&raw).is_ok()
+                {
+                    restore(facts, &key, ordinal, raw);
+                }
+            }
         }
     }
     Ok(())

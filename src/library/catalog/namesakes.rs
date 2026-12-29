@@ -100,9 +100,9 @@ pub(super) async fn load(
     let mut found = HashMap::new();
     let shared: Vec<String> = sqlx::query_scalar(
         "SELECT lower(btrim(n.value)) FROM library_files f
-         JOIN library_files_details i ON i.file_id=f.id
+         JOIN file_details i ON i.file_id=f.id
            AND i.key='probe_music_tag_musicbrainz_albumartistid'
-         JOIN library_files_details n ON n.file_id=f.id
+         JOIN file_details n ON n.file_id=f.id
            AND n.key='probe_music_tag_albumartist' AND n.ordinal=0
          WHERE f.library_id=$1 AND f.class='primary' AND f.status<>'missing'
            AND lower(btrim(n.value))=ANY($2) AND lower(btrim(n.value))<>'various artists'
@@ -128,20 +128,20 @@ pub(super) async fn load(
     );
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT f.id,f.library_path_id,f.path,lower(btrim(n.value)),
-             coalesce((SELECT lower(btrim(a.value)) FROM library_files_details a
+             coalesce((SELECT lower(btrim(a.value)) FROM file_details a
                  WHERE a.file_id=f.id AND a.key='probe_music_tag_album' AND a.ordinal=0),
                  regexp_replace(f.path,'/[^/]*$','')),
-             ARRAY(SELECT DISTINCT lower(btrim(i.value)) FROM library_files_details i
+             ARRAY(SELECT DISTINCT lower(btrim(i.value)) FROM file_details i
                  WHERE i.file_id=f.id AND i.key='probe_music_tag_musicbrainz_albumartistid'),
-             ARRAY(SELECT DISTINCT lower(btrim(i.value)) FROM library_files_details i
-                 JOIN library_files_details t ON t.file_id=i.file_id
+             ARRAY(SELECT DISTINCT lower(btrim(i.value)) FROM file_details i
+                 JOIN file_details t ON t.file_id=i.file_id
                    AND t.key='probe_music_tag_artist' AND lower(btrim(t.value))=lower(btrim(n.value))
                  WHERE i.file_id=f.id AND i.key='probe_music_tag_musicbrainz_artistid'),
              (SELECT ar.entity_key FROM entity_files ef
                  JOIN entities t ON t.id=ef.entity_id JOIN entities a ON a.id=t.parent_id
                  JOIN entities ar ON ar.id=a.parent_id
                  WHERE ef.file_id=f.id AND t.kind='track' LIMIT 1)
-         FROM library_files f JOIN library_files_details n ON n.file_id=f.id
+         FROM library_files f JOIN file_details n ON n.file_id=f.id
            AND n.key='probe_music_tag_albumartist' AND n.ordinal=0
          WHERE f.library_id=$1 AND f.class='primary' AND f.status<>'missing'
            AND lower(btrim(n.value))=ANY($2)",

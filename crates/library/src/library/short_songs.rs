@@ -59,7 +59,7 @@ async fn check_round(pool: &PgPool, skipped: &mut HashSet<Uuid>) -> sqlx::Result
             } else {
                 skipped.insert(row.file_id);
                 sqlx::query(
-                    "INSERT INTO library_files_details(file_id,key,ordinal,value)
+                    "INSERT INTO file_details(file_id,key,ordinal,value)
                      SELECT id,$2,0,$3 FROM library_files WHERE id=$1
                      ON CONFLICT(file_id,key,ordinal) DO UPDATE SET value=excluded.value",
                 )
@@ -90,7 +90,7 @@ async fn drop_endings(pool: &PgPool, songs: &[Uuid], listed: &[Uuid]) -> sqlx::R
     // It starts from the few rows that hold an ending, so their keys are written
     // as `library_files_details_endings` names them: ENDING and FAILED.
     sqlx::query(
-        "DELETE FROM library_files_details d USING library_files f,entity_files x
+        "DELETE FROM file_details d USING library_files f,entity_files x
          WHERE d.file_id=f.id AND d.key IN ('ending','ending_failed')
              AND f.status='ok' AND NOT f.rescan_needed
              AND x.file_id=f.id AND x.entity_id IN (SELECT unnest($1::uuid[]))
@@ -124,7 +124,7 @@ async fn check(pool: &PgPool, row: &Candidate) -> Result<()> {
     // The answer belongs to this file version only.
     source.checked(pool, Purpose::Playback).await?;
     sqlx::query(
-        "INSERT INTO library_files_details(file_id,key,ordinal,value)
+        "INSERT INTO file_details(file_id,key,ordinal,value)
          SELECT id,$2,0,$3 FROM library_files WHERE id=$1 AND content_stamp=$4
          ON CONFLICT(file_id,key,ordinal) DO UPDATE SET value=excluded.value",
     )
@@ -134,7 +134,7 @@ async fn check(pool: &PgPool, row: &Candidate) -> Result<()> {
     .bind(&row.stamp)
     .execute(pool)
     .await?;
-    sqlx::query("DELETE FROM library_files_details WHERE file_id=$1 AND key=$2")
+    sqlx::query("DELETE FROM file_details WHERE file_id=$1 AND key=$2")
         .bind(row.file_id)
         .bind(FAILED)
         .execute(pool)

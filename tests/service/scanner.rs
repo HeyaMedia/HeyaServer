@@ -237,7 +237,7 @@ impl Scanner<'_> {
         assert_eq!(
             count(
                 db,
-                "SELECT count(*) FROM library_files_details WHERE starts_with(key,'nfo_')"
+                "SELECT count(*) FROM file_details WHERE starts_with(key,'nfo_')"
             )
             .await,
             0

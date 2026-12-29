@@ -452,7 +452,7 @@ async fn write_edits(conn: &mut PgConnection, ids: &[Uuid], wanted: &Edits) -> R
 
 async fn saved(conn: &mut PgConnection, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid, String>> {
     Ok(sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT file_id,value FROM library_files_details
+        "SELECT file_id,value FROM file_details
          WHERE file_id=ANY($1) AND key=$2 AND ordinal=0",
     )
     .bind(files)
@@ -998,7 +998,7 @@ pub async fn apply(conn: &mut PgConnection, season: &Season, moves: &[Move]) -> 
         joins: joins.into_iter().collect(),
     };
     sqlx::query(
-        "UPDATE library_files_details SET value=(value::jsonb || $3::jsonb)::text
+        "UPDATE file_details SET value=(value::jsonb || $3::jsonb)::text
          WHERE file_id=ANY($1) AND key=$2 AND ordinal=0",
     )
     .bind(&files)
@@ -1024,7 +1024,7 @@ pub async fn apply(conn: &mut PgConnection, season: &Season, moves: &[Move]) -> 
 async fn latest(conn: &mut PgConnection, season: &Season) -> Result<Option<Record>> {
     // The key is a literal so that the partial index on assigned rows serves it.
     let values: Vec<Value> = sqlx::query_scalar(
-        "SELECT d.value::jsonb->'moved' FROM library_files_details d
+        "SELECT d.value::jsonb->'moved' FROM file_details d
          JOIN library_files f ON f.id=d.file_id
          WHERE d.key='assigned' AND d.ordinal=0 AND f.library_id=$1
            AND d.value::jsonb->'moved'->>'season'=$2",
@@ -1077,14 +1077,12 @@ pub async fn undo(conn: &mut PgConnection, season: &Season) -> Result<Outcome> {
         let Some(previous) = &file.previous else {
             continue;
         };
-        sqlx::query(
-            "UPDATE library_files_details SET value=$3 WHERE file_id=$1 AND key=$2 AND ordinal=0",
-        )
-        .bind(file.file)
-        .bind(ASSIGNED)
-        .bind(previous)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("UPDATE file_details SET value=$3 WHERE file_id=$1 AND key=$2 AND ordinal=0")
+            .bind(file.file)
+            .bind(ASSIGNED)
+            .bind(previous)
+            .execute(&mut *tx)
+            .await?;
         restored.push((file.file, None));
     }
     catalog::apply_entries(&mut tx, season.library_id, &restored).await?;
@@ -1208,7 +1206,7 @@ pub async fn undo(conn: &mut PgConnection, season: &Season) -> Result<Outcome> {
 /// when a file's content changes, and a new file has none.
 pub async fn keep(conn: &mut PgConnection, season: &Season) -> sqlx::Result<u64> {
     Ok(sqlx::query(
-        "INSERT INTO library_files_details(file_id,key,ordinal,value)
+        "INSERT INTO file_details(file_id,key,ordinal,value)
          SELECT DISTINCT f.id,'numbering_kept',0,$1::text FROM entities e
          JOIN entity_files ef ON ef.entity_id=e.id
          JOIN library_files f ON f.id=ef.file_id AND f.class='primary' AND f.status<>'missing'

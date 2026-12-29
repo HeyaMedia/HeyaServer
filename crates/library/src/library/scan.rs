@@ -397,7 +397,7 @@ async fn previous(conn: &mut PgConnection, path_id: Uuid) -> Result<HashMap<Stri
          SELECT f.id,f.path,f.class,f.content_stamp stamp,d.value object_key,
                 f.status,f.size_bytes,f.modified_at,f.rescan_needed,f.inspection_pending,
                 f.probed_at IS NOT NULL probed,f.arrived_at IS NOT NULL dated,f.retry_count
-         FROM library_files f LEFT JOIN library_files_details d
+         FROM library_files f LEFT JOIN file_details d
            ON d.file_id=f.id AND d.key='object_key' AND d.ordinal=0
          WHERE f.library_path_id=$1",
     )
@@ -1106,7 +1106,7 @@ async fn apply(
 const ROWS: &str = "SELECT f.id,f.path,f.class,f.content_stamp stamp,d.value object_key,
         f.status,f.size_bytes,f.modified_at,f.rescan_needed,f.inspection_pending,
         f.probed_at IS NOT NULL probed,f.arrived_at IS NOT NULL dated,f.retry_count
-    FROM library_files f LEFT JOIN library_files_details d
+    FROM library_files f LEFT JOIN file_details d
       ON d.file_id=f.id AND d.key='object_key' AND d.ordinal=0
     WHERE f.library_path_id=$1";
 
@@ -1294,11 +1294,13 @@ async fn write_changes(
         for query in [
             "DELETE FROM file_mix WHERE file_id=ANY($1)",
             "DELETE FROM file_steps WHERE file_id=ANY($1)",
+            "DELETE FROM file_companions WHERE file_id=ANY($1)",
+            "DELETE FROM file_stream_facts WHERE file_id=ANY($1)",
         ] {
             sqlx::query(query).bind(&reset).execute(&mut *conn).await?;
         }
         // A choice made by hand stays with the file.
-        sqlx::query("DELETE FROM library_files_details WHERE file_id=ANY($1) AND key<>'assigned'")
+        sqlx::query("DELETE FROM file_details WHERE file_id=ANY($1) AND key<>'assigned'")
             .bind(&reset)
             .execute(&mut *conn)
             .await?;
@@ -1338,7 +1340,7 @@ async fn write_object_keys(conn: &mut PgConnection, changes: &[Change<'_>]) -> R
         }
     }
     if !clear.is_empty() {
-        sqlx::query("DELETE FROM library_files_details WHERE file_id=ANY($1) AND key=$2")
+        sqlx::query("DELETE FROM file_details WHERE file_id=ANY($1) AND key=$2")
             .bind(clear)
             .bind(key.name())
             .execute(&mut *conn)
@@ -1346,7 +1348,7 @@ async fn write_object_keys(conn: &mut PgConnection, changes: &[Change<'_>]) -> R
     }
     if !files.is_empty() {
         sqlx::query(
-            "INSERT INTO library_files_details (file_id,key,value)
+            "INSERT INTO file_details (file_id,key,value)
             SELECT id,$3,value FROM unnest($1::uuid[],$2::text[]) AS data(id,value)
             ON CONFLICT (file_id,key,ordinal) DO UPDATE SET value=excluded.value",
         )
@@ -1415,45 +1417,40 @@ async fn write_companions(
         path_key.parse(path)?;
         stamp_key.parse(stamp)?;
     }
-    sqlx::query("DELETE FROM library_files_details WHERE file_id=ANY($1) AND key IN ($2,$3)")
+    sqlx::query("DELETE FROM file_companions WHERE file_id=ANY($1)")
         .bind(&media)
-        .bind(path_key.name())
-        .bind(stamp_key.name())
         .execute(&mut *conn)
         .await?;
     if !parents.is_empty() {
         sqlx::query(
-            "INSERT INTO library_files_details (file_id,key,ordinal,value)
-             SELECT a.id,detail.key,a.ordinal,detail.value
+            "INSERT INTO file_companions (file_id,path,ordinal,stamp)
+             SELECT a.id,a.path,a.ordinal,a.stamp
              FROM unnest($2::uuid[],$3::text[],$4::text[],$5::integer[]) AS a(id,path,stamp,ordinal)
              JOIN library_files f ON f.library_path_id=$1 AND f.path=a.path AND f.content_stamp=a.stamp
-                AND f.class IN ('sidecar','artwork') AND f.status<>'missing'
-             CROSS JOIN LATERAL (VALUES ($6::text,a.path),($7::text,a.stamp)) AS detail(key,value)",
+                AND f.class IN ('sidecar','artwork') AND f.status<>'missing'",
         )
         .bind(path_id)
         .bind(&parents)
         .bind(&paths)
         .bind(&stamps)
         .bind(&ordinals)
-        .bind(path_key.name())
-        .bind(stamp_key.name())
         .execute(&mut *conn)
         .await?;
     }
     sqlx::query(
         "UPDATE library_files f SET primary_file_id=NULL
          WHERE f.library_path_id=$1 AND f.primary_file_id=ANY($2)
-           AND NOT EXISTS (SELECT FROM library_files_details d
-                           WHERE d.file_id=f.primary_file_id AND d.key='companion_path' AND d.value=f.path)",
+           AND NOT EXISTS (SELECT FROM file_companions d
+                           WHERE d.file_id=f.primary_file_id AND d.path=f.path)",
     )
     .bind(path_id)
     .bind(&media)
     .execute(&mut *conn)
     .await?;
     sqlx::query("WITH selected AS (
-        SELECT DISTINCT ON (d.value) d.value path,d.file_id FROM library_files_details d
+        SELECT DISTINCT ON (d.path) d.path,d.file_id FROM file_companions d
         JOIN library_files p ON p.id=d.file_id AND p.class='primary' AND p.status<>'missing'
-        WHERE d.file_id=ANY($2) AND d.key='companion_path' ORDER BY d.value,d.file_id
+        WHERE d.file_id=ANY($2) ORDER BY d.path,d.file_id
         ) UPDATE library_files f SET primary_file_id=selected.file_id FROM selected
         WHERE f.library_path_id=$1 AND f.path=selected.path AND f.status<>'missing'
           AND f.class IN ('sidecar','artwork') AND (f.primary_file_id IS NULL OR f.primary_file_id=ANY($2)
@@ -1461,8 +1458,8 @@ async fn write_companions(
         .bind(path_id).bind(&media).execute(&mut *conn).await?;
     sqlx::query("WITH assets AS (SELECT * FROM unnest($2::uuid[],$3::text[],$4::bool[]) AS a(id,path,subtitle))
         DELETE FROM file_streams s WHERE s.file_id=ANY($1) AND s.source='sidecar'
-           AND NOT EXISTS (SELECT FROM assets a JOIN library_files_details d
-               ON d.file_id=a.id AND d.key='companion_path' AND d.value=a.path
+           AND NOT EXISTS (SELECT FROM assets a JOIN file_companions d
+               ON d.file_id=a.id AND d.path=a.path
                WHERE a.id=s.file_id AND a.path=s.external_path AND a.subtitle)")
         .bind(&media).bind(&parents).bind(&paths).bind(&subtitles).execute(&mut *conn).await?;
     sqlx::query("INSERT INTO file_streams (file_id,kind,source,external_path,language,is_forced,is_default,codec)

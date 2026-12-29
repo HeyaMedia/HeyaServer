@@ -123,14 +123,13 @@ async fn refresh_files(conn: &mut PgConnection, library_id: Uuid, affected: &[Uu
                  FROM file_streams s WHERE s.file_id=f.id AND f.status='ok' AND s.kind IN ('video','audio')
              ) q ON true
              LEFT JOIN LATERAL (
-                 SELECT bool_or(key='probe_stream_dv_profile' OR key='probe_stream_codec_tag_string') AS dolby_vision,
-                        bool_or(key='probe_stream_hdr10plus') AS hdr10_plus,
-                        coalesce(bool_or(key='probe_stream_profile'),false) AS atmos
-                 FROM library_files_details x WHERE x.file_id=f.id AND f.status='ok'
-                   AND (x.key='probe_stream_dv_profile'
-                     OR x.key='probe_stream_codec_tag_string' AND x.value IN ", crate::library::probe::dolby_vision_tags!(), "
-                     OR x.key='probe_stream_hdr10plus' AND x.value='true'
-                     OR x.key='probe_stream_profile' AND x.value ILIKE '%atmos%')
+                 SELECT bool_or(dv_profile IS NOT NULL OR codec_tag_string IN ", crate::library::probe::dolby_vision_tags!(), ") AS dolby_vision,
+                        bool_or(hdr10plus='true') AS hdr10_plus,
+                        coalesce(bool_or(profile ILIKE '%atmos%'),false) AS atmos
+                 FROM file_stream_facts x WHERE x.file_id=f.id AND f.status='ok'
+                   AND (dv_profile IS NOT NULL
+                     OR codec_tag_string IN ", crate::library::probe::dolby_vision_tags!(), "
+                     OR hdr10plus='true' OR profile ILIKE '%atmos%')
              ) d ON true
              GROUP BY ef.entity_id,ef.edition_label,ef.part_number
          ), editions AS (
@@ -259,11 +258,9 @@ mod tests {
                FROM (VALUES ('episode'),('song')) AS f(k);
              INSERT INTO entity_files(entity_id,file_id,part_number,library_id)
                SELECT id,id,1,library_id FROM library_files;
-             INSERT INTO library_files_details(file_id,key,ordinal,value) VALUES
-               (md5('episode')::uuid,'probe_stream_codec_tag_string',0,'dvh1'),
-               (md5('episode')::uuid,'probe_stream_hdr10plus',0,'true'),
-               (md5('song')::uuid,'probe_stream_codec_tag_string',0,'hvc1'),
-               (md5('song')::uuid,'probe_stream_profile',0,'Dolby Digital Plus + Dolby Atmos');
+             INSERT INTO file_stream_facts(file_id,ordinal,codec_tag_string,hdr10plus,profile) VALUES
+               (md5('episode')::uuid,0,'dvh1','true',NULL),
+               (md5('song')::uuid,0,'hvc1',NULL,'Dolby Digital Plus + Dolby Atmos');
              INSERT INTO file_streams(file_id,kind,stream_index,title) VALUES
                (md5('episode')::uuid,'audio',1,'English Atmos');",
         )
