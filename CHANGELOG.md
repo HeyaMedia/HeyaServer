@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+- Subsonic and Jellyfin apps count and name only the songs and genres that the account may open.
+
 ## 0.1.49 (2026-12-29)
 
 - The browser client has the dashboards for libraries, films and streaming of the app 0.1.33.

@@ -51,19 +51,33 @@ async fn music_genres(
     kinds: &[String],
 ) -> Answer<Vec<String>> {
     let libraries = within(pool, caller, params).await?;
-    Ok(sqlx::query_scalar(
+    let age = caller.rights.age;
+    // The kept numbers know nothing of an age limit.
+    let sql = if age.max_age.is_none() {
         "SELECT min(c.genre) FROM (
              SELECT g.genre FROM genre_counts g JOIN libraries l ON l.id=g.library_id
              WHERE g.library_id=ANY($1) AND l.kind='music' AND g.kind=ANY($2)
              GROUP BY g.genre HAVING sum(g.items)>0) c
          WHERE $3::text IS NULL OR strpos(lower(c.genre),lower($3))>0
-         GROUP BY lower(c.genre) ORDER BY lower(c.genre)",
-    )
-    .bind(libraries)
-    .bind(kinds)
-    .bind(params.get("searchterm"))
-    .fetch_all(pool)
-    .await?)
+         GROUP BY lower(c.genre) ORDER BY lower(c.genre)"
+            .to_owned()
+    } else {
+        format!(
+            "SELECT min(d.value) FROM entities e JOIN libraries l ON l.id=e.library_id
+                 JOIN entities_details d ON d.entity_id=e.id AND d.key='genre'
+             WHERE e.library_id=ANY($1) AND l.kind='music' AND e.kind=ANY($2) AND e.available{}
+                 AND octet_length(d.value)<=2500
+                 AND ($3::text IS NULL OR strpos(lower(d.value),lower($3))>0)
+             GROUP BY lower(d.value) ORDER BY lower(d.value)",
+            age.condition("e")
+        )
+    };
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(libraries)
+        .bind(kinds)
+        .bind(params.get("searchterm"))
+        .fetch_all(pool)
+        .await?)
 }
 
 /// Every genre of the music, whatever kinds an app names.

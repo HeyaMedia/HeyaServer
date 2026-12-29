@@ -39,13 +39,20 @@ pub(super) fn token_info(caller: &Caller) -> Node {
 /// there are. An app gets this too when it asks for a scan: it never starts one.
 pub(super) async fn scan(pool: &PgPool, caller: &Caller) -> Answer<Node> {
     let libraries: Vec<Uuid> = lists::chosen(pool, caller, &Params::default()).await?;
-    let (scanning, songs): (bool, i64) = sqlx::query_as(
+    // Stored totals include songs hidden by an age limit.
+    let (scanning, songs): (bool, i64) = sqlx::query_as(concat!(
         "SELECT EXISTS(SELECT FROM river_job WHERE kind='library_scan' AND state='running'
                 AND args->>'id'=ANY($1::uuid[]::text[])),
-            (SELECT coalesce(sum(items),0)::bigint FROM library_counts
-             WHERE library_id=ANY($1) AND kind='track')",
-    )
+            CASE WHEN (SELECT age_ceiling($2))=32767 THEN
+                (SELECT coalesce(sum(items),0)::bigint FROM library_counts
+                 WHERE library_id=ANY($1) AND kind='track')
+            ELSE (SELECT count(*) FROM entities e WHERE e.library_id=ANY($1)
+                  AND e.kind='track' AND e.available",
+        crate::rights::age_open!("e", "$2"),
+        ") END"
+    ))
     .bind(&libraries)
+    .bind(caller.rights.account)
     .fetch_one(pool)
     .await?;
     let status = Node::new().set("scanning", scanning).set("count", songs);
