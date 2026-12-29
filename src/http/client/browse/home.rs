@@ -120,7 +120,7 @@ macro_rules! ranked_shows {
                 GROUP BY s.parent_id
              ), ranked AS MATERIALIZED (
                 SELECT b.id,b.library_id,coalesce(a.at,b.added_at) AS at,
-                    EXISTS(SELECT FROM tv_series t WHERE t.id=b.id AND t.anime) AS anime
+                    EXISTS(SELECT FROM entity_specs t WHERE t.kind='series' AND t.id=b.id AND t.anime) AS anime
                 FROM entities b LEFT JOIN arrived a ON a.id=b.id
                 WHERE b.available AND b.kind='series' AND b.library_id=ANY($1) AND b.id NOT IN (SELECT unnest($2::uuid[]))
              ) "
@@ -479,7 +479,7 @@ pub async fn list_titles(
         return rules.titles(pool, user, libs, copies, Vec::new()).await;
     }
     let mut ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT b.id FROM list_items m JOIN entities b ON b.id=m.entity_id
+        "SELECT b.id FROM list_items m JOIN entities b ON m.origin='saved' AND b.id=m.entity_id
          WHERE m.list_id=$1 AND b.available AND b.library_id=ANY($2){}
          ORDER BY m.position,b.id",
         copies.age_condition("b")
@@ -506,7 +506,7 @@ pub async fn pinned_lists(
     }
     let mut lists: Vec<PinnedList> = sqlx::query_as(
         "SELECT id,coalesce(name,'List') AS name,rules FROM lists
-         WHERE account_id=$1 AND type='list' AND pin_position IS NOT NULL
+         WHERE origin='saved' AND account_id=$1 AND type='list' AND pin_position IS NOT NULL
          ORDER BY pin_position,id",
     )
     .bind(user)

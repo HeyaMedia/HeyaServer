@@ -29,10 +29,10 @@ pub async fn set_continue(
             UNION ALL SELECT e.id FROM target t JOIN entities s ON s.parent_id=t.series AND s.kind='season'
               JOIN entities e ON e.parent_id=s.id AND e.kind='episode' AND e.available
         )
-        UPDATE entity_progress p SET continue_hidden=$3,
+        UPDATE account_items p SET continue_hidden=$3,
           shelf_changed_at=CASE WHEN p.continue_hidden IS DISTINCT FROM $3
                                 THEN clock_timestamp() ELSE p.shelf_changed_at END
-        WHERE p.account_id=$2 AND p.entity_id IN (SELECT id FROM affected) RETURNING p.entity_id"
+        WHERE p.position_unit IS NOT NULL AND p.account_id=$2 AND p.entity_id IN (SELECT id FROM affected) RETURNING p.entity_id"
     ))
     .bind(id)
     .bind(session.user)
@@ -103,7 +103,7 @@ impl Page {
             .ok_or_else(invalid)?;
         let mut keys: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1){}
-             AND EXISTS (SELECT FROM credits c WHERE c.entity_id=b.id AND c.person_id=$2)
+             AND EXISTS (SELECT FROM item_credits c WHERE c.credit_type='person' AND c.entity_id=b.id AND c.person_id=$2)
              ORDER BY {} DESC NULLS LAST,b.id LIMIT 61 OFFSET $3",
             f.copies.age_condition("b"),
             "b.year",

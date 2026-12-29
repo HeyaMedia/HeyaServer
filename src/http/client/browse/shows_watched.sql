@@ -19,8 +19,8 @@ shows_places AS MATERIALIZED (
                sum(CASE WHEN p.finished THEN 1.0::float8
                         ELSE coalesce((SELECT least(1.0,p.position::float8/e.duration_ms)
                             FROM entities e WHERE e.id=p.entity_id AND e.duration_ms>0),0.0) END) AS part
-        FROM entity_progress p
-        WHERE p.account_id=(SELECT account_id FROM viewer) AND p.position_unit='ms' AND NOT p.of_song
+        FROM account_items p
+        WHERE p.position_unit IS NOT NULL AND p.account_id=(SELECT account_id FROM viewer) AND p.position_unit='ms' AND NOT p.of_song
           AND (p.finished OR p.position>0 OR p.reading_progression>0)
           AND p.season_id IS NOT NULL
           AND p.entity_id NOT IN (SELECT id FROM entities WHERE kind='episode' AND NOT available)
@@ -32,14 +32,14 @@ shows_places AS MATERIALIZED (
         FROM (SELECT DISTINCT parent_id FROM shows_places WHERE seen) a
         CROSS JOIN LATERAL (SELECT parent_id FROM entities
             WHERE id=a.parent_id AND available AND kind='season' OFFSET 0) s) b
-    CROSS JOIN LATERAL (SELECT e.id,e.library_id FROM entities e JOIN tv_series t ON t.id=e.id
+    CROSS JOIN LATERAL (SELECT e.id,e.library_id FROM entities e JOIN entity_specs t ON t.kind='series' AND t.id=e.id
         WHERE e.id=b.id AND e.available OFFSET 0) r
 ), shows_counted AS MATERIALIZED (
     SELECT r.id AS root,s.id,s.library_id,s.number,s.total FROM shows_begun r
     CROSS JOIN LATERAL (
         SELECT s.id,s.library_id,ts.season_number AS number,
                c.episodes::bigint AS total
-        FROM entities s JOIN tv_seasons ts ON ts.id=s.id JOIN season_counts c ON c.season_id=s.id
+        FROM entities s JOIN entity_specs ts ON ts.kind='season' AND ts.id=s.id JOIN season_counts c ON c.season_id=s.id
         WHERE s.parent_id=r.id AND s.library_id=r.library_id AND s.kind='season' AND s.available
         OFFSET 0) s
     WHERE s.total>0

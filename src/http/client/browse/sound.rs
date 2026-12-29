@@ -22,10 +22,11 @@ const FASTEST: i32 = 300;
 /// The files with a tempo to rely on: that of steady beats, and without them the
 /// whole BPM of the tags. The tempo that the music analysis estimates is often
 /// half or two thirds of the real one, so it takes no part.
-const TIMED: &str = "(SELECT file_id,round(tempo_bpm)::int AS bpm FROM song_beats
+const TIMED: &str =
+    "(SELECT file_id,round(tempo_bpm)::int AS bpm FROM (SELECT * FROM file_mix WHERE has_beats)
         WHERE start_beat_ms IS NOT NULL OR end_beat_ms IS NOT NULL
     UNION ALL SELECT w.file_id,w.bpm::int FROM file_tempo w
-        WHERE NOT EXISTS (SELECT FROM song_beats b WHERE b.file_id=w.file_id
+        WHERE NOT EXISTS (SELECT FROM file_mix b WHERE b.has_beats AND b.file_id=w.file_id
             AND (b.start_beat_ms IS NOT NULL OR b.end_beat_ms IS NOT NULL)))";
 /// Bounds, both included, and label of each tempo band.
 const TEMPOS: &[(i32, i32, &str)] = &[
@@ -158,7 +159,7 @@ pub(super) async fn facets(
     }
     sql.push(
         "coalesce(c.shown,s.entity_id) NOT IN (SELECT entity_id FROM (
-                SELECT m.entity_id FROM lists l JOIN list_items m ON m.list_id=l.id
+                SELECT m.entity_id FROM lists l JOIN list_items m ON l.origin='saved' AND m.origin='saved' AND m.list_id=l.id
                 WHERE l.type='disliked' AND l.account_id=",
     )
     .push_bind(user)

@@ -345,16 +345,17 @@ pub(super) async fn songs(
         tx.commit().await?;
         return rules.playable(pool, user, libs, f, &songs).await;
     }
-    let old: Option<(DateTime<Utc>, i32)> =
-        sqlx::query_as("SELECT until,round FROM smart_rounds WHERE list_id=$1")
-            .bind(list)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let old: Option<(DateTime<Utc>, i32)> = sqlx::query_as(
+        "SELECT until,round FROM lists WHERE origin='saved' AND round IS NOT NULL AND id=$1",
+    )
+    .bind(list)
+    .fetch_optional(&mut *tx)
+    .await?;
     // Other rules before the day comes draw the same round anew.
     let next = old.is_none_or(|(until, _)| until <= now);
     let round = old.map_or(1, |(_, round)| round + i32::from(next));
     let last: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT song_id FROM smart_round_songs WHERE list_id=$1 AND round=$2 ORDER BY position",
+        "SELECT entity_id FROM list_items WHERE origin='round' AND round_list_id=$1 AND round=$2 ORDER BY round_position",
     )
     .bind(list)
     .bind(round - 1)
@@ -365,24 +366,21 @@ pub(super) async fn songs(
         last,
     };
     let songs = mix.draw(rules, pool, user, libs, f, &round_of).await?;
-    sqlx::query(
-        "INSERT INTO smart_rounds(list_id,round,rules,until) VALUES($1,$2,$3,$4)
-         ON CONFLICT(list_id) DO UPDATE SET round=excluded.round,rules=excluded.rules,until=excluded.until",
-    )
-    .bind(list)
-    .bind(round)
-    .bind(&text)
-    .bind(mix.until(now))
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM smart_round_songs WHERE list_id=$1 AND round<>$2")
+    sqlx::query("UPDATE lists SET round=$2,round_rules=$3,until=$4 WHERE origin='saved' AND id=$1")
+        .bind(list)
+        .bind(round)
+        .bind(&text)
+        .bind(mix.until(now))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM list_items WHERE origin='round' AND round_list_id=$1 AND round<>$2")
         .bind(list)
         .bind(round - 1)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO smart_round_songs(list_id,round,position,song_id)
-         SELECT $1,$2,u.position,e.id FROM unnest($3::uuid[]) WITH ORDINALITY u(id,position)
+        "INSERT INTO list_items(origin,round_list_id,round,round_position,entity_id)
+         SELECT 'round',$1,$2,u.position,e.id FROM unnest($3::uuid[]) WITH ORDINALITY u(id,position)
          JOIN entities e ON e.id=u.id",
     )
     .bind(list)
@@ -404,9 +402,9 @@ async fn kept(
     now: DateTime<Utc>,
 ) -> sqlx::Result<Option<Vec<Uuid>>> {
     sqlx::query_scalar(
-        "SELECT ARRAY(SELECT s.song_id FROM smart_round_songs s
-                WHERE s.list_id=r.list_id AND s.round=r.round ORDER BY s.position)
-         FROM smart_rounds r WHERE r.list_id=$1 AND r.rules=$2 AND r.until>$3",
+        "SELECT ARRAY(SELECT s.entity_id FROM list_items s
+                WHERE s.origin='round' AND s.round_list_id=r.id AND s.round=r.round ORDER BY s.round_position)
+         FROM lists r WHERE r.origin='saved' AND r.id=$1 AND r.round_rules=$2 AND r.until>$3",
     )
     .bind(list)
     .bind(rules)

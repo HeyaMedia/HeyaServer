@@ -89,8 +89,8 @@ macro_rules! on_day {
                     =extract(day FROM now() AT TIME ZONE 'UTC')",
             $events,
             " UNION ALL
-                SELECT entity_id,last_played_at FROM entity_progress
-                WHERE account_id=$1 AND position_unit='ms' AND last_played_at IS NOT NULL
+                SELECT entity_id,last_played_at FROM account_items
+                WHERE position_unit IS NOT NULL AND account_id=$1 AND position_unit='ms' AND last_played_at IS NOT NULL
                   AND extract(day FROM last_played_at AT TIME ZONE 'UTC')
                     =extract(day FROM now() AT TIME ZONE 'UTC')",
             $progress,
@@ -230,12 +230,12 @@ const TOP_GENRE: &str = "WITH hidden AS (
          SELECT d.value,count(*) AS n FROM unnest($2::uuid[]) AS h(id)
          JOIN entities b ON b.id=h.id AND b.available AND b.kind='artist'
              AND b.library_id=ANY($1)
-         JOIN entities_details d ON d.entity_id=b.id AND d.key='genre'
+         JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=b.id AND d.key='genre'
              AND octet_length(d.value)<=2500
          GROUP BY d.value
      ), kept AS (
-         SELECT genre,sum(items) AS n FROM genre_counts
-         WHERE library_id=ANY($1) AND kind='artist' GROUP BY genre
+         SELECT genre,sum(items) AS n FROM library_deltas
+         WHERE measure='genre' AND library_id=ANY($1) AND kind='artist' GROUP BY genre
      )
      SELECT kept.genre,(kept.n-coalesce(hidden.n,0))::bigint AS n FROM kept
      LEFT JOIN hidden ON hidden.value=kept.genre
@@ -562,8 +562,8 @@ mod top_genre_tests {
              INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
                SELECT md5(k)::uuid,md5('l')::uuid,k,k,k,k,'artist'
                FROM unnest(ARRAY['one','two','three','copy']) k;
-             INSERT INTO entities_details(entity_id,key,ordinal,value)
-               SELECT md5(k)::uuid,'genre',0,genre FROM (VALUES
+             INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+               SELECT 'detail',md5(k)::uuid,'genre',0,genre FROM (VALUES
                  ('one','Jazz'),('two','Rock'),('three','Rock'),('copy','Rock')) AS s(k,genre);",
         )
         .execute(&pool)
@@ -593,7 +593,7 @@ mod album_labels_tests {
             .await?;
         Ok(sqlx::query_scalar(
             "SELECT e.title||':'||l.label||CASE WHEN l.main THEN '*' ELSE '' END
-             FROM album_labels l JOIN entities e ON e.id=l.album_id ORDER BY 1",
+             FROM entity_facets l JOIN entities e ON l.facet='label' AND e.id=l.entity_id ORDER BY 1",
         )
         .fetch_all(pool)
         .await?)
@@ -620,7 +620,7 @@ mod album_labels_tests {
                  content_stamp,status)
                SELECT md5('f'||n)::uuid,md5('l')::uuid,md5('p')::uuid,n,1,now(),'primary','s','ok'
                FROM unnest(ARRAY['1','2']) n;
-             INSERT INTO library_files_details(file_id,key,ordinal,value) VALUES
+             INSERT INTO file_details(file_id,key,ordinal,value) VALUES
                (md5('f1')::uuid,'probe_music_tag_label',0,' Blue '),
                (md5('f2')::uuid,'probe_music_tag_publisher',0,'Red');
              INSERT INTO entity_files(entity_id,file_id)
@@ -634,7 +634,7 @@ mod album_labels_tests {
         assert_eq!(labels(&pool).await?, ["a:red*", "b:blue*"]);
         run(
             &pool,
-            "UPDATE library_files_details SET value='Green' WHERE file_id=md5('f1')::uuid",
+            "UPDATE file_details SET value='Green' WHERE file_id=md5('f1')::uuid",
         )
         .await?;
         assert_eq!(labels(&pool).await?, ["a:red*", "b:green*"]);
@@ -666,7 +666,7 @@ mod album_plays_tests {
             SELECT p.account_id,t.parent_id AS album_id,sum(p.play_count)::bigint AS plays,
                 sum(play_taste(p.play_count,coalesce(p.last_played_at,p.updated_at))) AS taste,
                 max(p.last_played_at) AS last_played_at
-            FROM entity_progress p JOIN entities t ON t.id=p.entity_id
+            FROM account_items p JOIN entities t ON p.position_unit IS NOT NULL AND t.id=p.entity_id
             WHERE t.kind='track' AND t.available AND t.parent_id IS NOT NULL
             GROUP BY 1,2
             HAVING sum(p.play_count)>0 OR max(p.last_played_at) IS NOT NULL
@@ -707,8 +707,8 @@ mod album_plays_tests {
                  ('artist','artist',NULL),('a','album','artist'),('b','album','artist'),
                  ('1','track','a'),('2','track','a'),('3','track','b'),('4','track','b'))
                  AS s(k,kind,parent);
-             INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count,last_played_at)
-               SELECT md5(a)::uuid,md5(t)::uuid,'ms',n,now()-n*interval '100 days'
+             INSERT INTO account_items(position,finished,continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,account_id,entity_id,position_unit,play_count,last_played_at)
+               SELECT 0,false,false,now(),now(),false,false,md5(a)::uuid,md5(t)::uuid,'ms',n,now()-n*interval '100 days'
                FROM (VALUES ('me','1',1),('me','3',3),('you','1',2),('you','4',5)) AS s(a,t,n);").await?;
         check(&pool, "new plays").await?;
         // A long history is read another way, with the same rows.
@@ -796,8 +796,8 @@ mod album_plays_tests {
             "INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
                SELECT md5(k)::uuid,md5('l')::uuid,k,k,k,k,'album',md5('artist')::uuid
                FROM unnest(ARRAY['c','d']) k;
-             INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES
-               (md5('b')::uuid,'genre',0,'house'),(md5('artist')::uuid,'genre',0,'trance')",
+             INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value) VALUES
+               ('detail',md5('b')::uuid,'genre',0,'house'),('detail',md5('artist')::uuid,'genre',0,'trance')",
         )
         .await?;
         let pick = picks::more_in_genre(&pool, me, &libs)
@@ -813,8 +813,8 @@ mod album_plays_tests {
         let write = async |song: &'static str, account: &'static str| -> anyhow::Result<()> {
             for _ in 0..50 {
                 sqlx::query(
-                    "INSERT INTO entity_progress AS p(account_id,entity_id,position_unit,play_count,
-                         last_played_at) VALUES (md5($1)::uuid,md5($2)::uuid,'ms',1,now())
+                    "INSERT INTO account_items AS p(position,finished,continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,account_id,entity_id,position_unit,play_count,
+                         last_played_at) VALUES (0,false,false,now(),now(),false,false,md5($1)::uuid,md5($2)::uuid,'ms',1,now())
                      ON CONFLICT(account_id,entity_id) DO UPDATE SET
                          play_count=p.play_count+1,last_played_at=now()",
                 )
@@ -843,8 +843,8 @@ mod album_plays_tests {
         )?;
         check(&pool, "writers at once").await?;
         let plays: i64 = sqlx::query_scalar(
-            "SELECT play_count::bigint FROM entity_progress
-             WHERE account_id=md5('me')::uuid AND entity_id=md5('2')::uuid",
+            "SELECT play_count::bigint FROM account_items
+             WHERE position_unit IS NOT NULL AND account_id=md5('me')::uuid AND entity_id=md5('2')::uuid",
         )
         .fetch_one(&pool)
         .await?;
@@ -871,10 +871,10 @@ mod album_plays_tests {
         // A join takes the progress of one song to another.
         run(
             &pool,
-            "DELETE FROM entity_progress
-               WHERE account_id=md5('me')::uuid AND entity_id=md5('2')::uuid;
-             UPDATE entity_progress SET entity_id=md5('2')::uuid
-               WHERE account_id=md5('me')::uuid AND entity_id=md5('3')::uuid",
+            "DELETE FROM account_items
+               WHERE position_unit IS NOT NULL AND account_id=md5('me')::uuid AND entity_id=md5('2')::uuid;
+             UPDATE account_items SET entity_id=md5('2')::uuid
+               WHERE position_unit IS NOT NULL AND account_id=md5('me')::uuid AND entity_id=md5('3')::uuid",
         )
         .await?;
         check(&pool, "songs joined").await?;

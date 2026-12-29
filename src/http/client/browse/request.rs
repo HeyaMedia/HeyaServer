@@ -254,7 +254,7 @@ pub async fn fingerprint(pool: &PgPool, user: Uuid) -> Result<Revision, ApiError
         md5(concat_ws('|',string_agg(concat_ws('|',l.id,l.name,l.kind,
             (SELECT b.changed_at FROM entities b WHERE b.library_id=l.id ORDER BY b.changed_at DESC LIMIT 1)),
             ',' ORDER BY l.id),
-            (SELECT max(p.shelf_changed_at) FROM entity_progress p WHERE p.account_id=$1),
+            (SELECT max(p.shelf_changed_at) FROM account_items p WHERE p.position_unit IS NOT NULL AND p.account_id=$1),
             (SELECT profile_revision FROM accounts WHERE id=$1),
             (SELECT concat_ws(',',max_age,show_unrated) FROM accounts WHERE id=$1))) AS content,
         coalesce((SELECT max_age IS NOT NULL FROM accounts WHERE id=$1),true) AS age_limited

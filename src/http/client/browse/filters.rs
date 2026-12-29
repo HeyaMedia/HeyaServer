@@ -314,11 +314,11 @@ impl LibraryFilters {
             let leads = self.genre.is_empty() && !years && self.played != Some(true);
             // A count reads a common format as a whole, and compares it once.
             sql.push(if leads && count {
-                " AND b.id IN (SELECT entity_id FROM item_audio_codecs WHERE codec=ANY("
+                " AND b.id IN (SELECT entity_id FROM entity_facets WHERE facet='codec' AND codec=ANY("
             } else if leads {
-                " AND b.id=ANY(ARRAY(SELECT entity_id FROM item_audio_codecs WHERE codec=ANY("
+                " AND b.id=ANY(ARRAY(SELECT entity_id FROM entity_facets WHERE facet='codec' AND codec=ANY("
             } else {
-                " AND EXISTS(SELECT FROM item_audio_codecs v WHERE v.entity_id=b.id AND v.codec=ANY("
+                " AND EXISTS(SELECT FROM entity_facets v WHERE v.facet='codec' AND v.entity_id=b.id AND v.codec=ANY("
             })
             .push_bind(self.audio_codec.clone())
             .push(if leads && !count { ")))" } else { "))" });
@@ -344,15 +344,15 @@ impl LibraryFilters {
         }
         if let Some(played) = self.played {
             let songs = match kind {
-                "track" => "SELECT p.entity_id FROM entity_progress p WHERE ",
+                "track" => "SELECT p.entity_id FROM account_items p WHERE p.position_unit IS NOT NULL AND ",
                 "album" => {
-                    "SELECT t.parent_id FROM entity_progress p
-                     JOIN entities t ON t.id=p.entity_id AND t.kind='track' AND t.available
+                    "SELECT t.parent_id FROM account_items p
+                     JOIN entities t ON p.position_unit IS NOT NULL AND t.id=p.entity_id AND t.kind='track' AND t.available
                      WHERE t.parent_id IS NOT NULL AND "
                 }
                 _ => {
-                    "SELECT a.parent_id FROM entity_progress p
-                     JOIN entities t ON t.id=p.entity_id AND t.kind='track' AND t.available
+                    "SELECT a.parent_id FROM account_items p
+                     JOIN entities t ON p.position_unit IS NOT NULL AND t.id=p.entity_id AND t.kind='track' AND t.available
                      JOIN entities a ON a.id=t.parent_id AND a.kind='album' AND a.available
                      WHERE a.parent_id IS NOT NULL AND "
                 }
@@ -375,7 +375,7 @@ impl LibraryFilters {
     pub fn apply_to_each_song(&self, sql: &mut QueryBuilder<Postgres>, user: Uuid, libs: &[Uuid]) {
         if !self.audio_codec.is_empty() {
             sql.push(
-                " AND EXISTS(SELECT FROM item_audio_codecs v WHERE v.entity_id=b.id AND v.codec=ANY(",
+                " AND EXISTS(SELECT FROM entity_facets v WHERE v.facet='codec' AND v.entity_id=b.id AND v.codec=ANY(",
             )
             .push_bind(self.audio_codec.clone())
             .push(") OFFSET 0)");
@@ -383,8 +383,8 @@ impl LibraryFilters {
         if let Some(played) = self.played {
             sql.push(if played { " AND " } else { " AND NOT " })
                 .push(
-                    "EXISTS(SELECT FROM entity_progress p
-                      WHERE p.entity_id=b.id AND p.play_count>0 AND p.account_id=",
+                    "EXISTS(SELECT FROM account_items p
+                      WHERE p.position_unit IS NOT NULL AND p.entity_id=b.id AND p.play_count>0 AND p.account_id=",
                 )
                 .push_bind(user)
                 .push(" OFFSET 0)");
@@ -414,7 +414,7 @@ impl LibraryFilters {
     /// genre or the format. Gives whether there was one to add.
     pub fn push_few(&self, sql: &mut QueryBuilder<Postgres>, limit: i64) -> bool {
         if !self.audio_codec.is_empty() {
-            sql.push(" OR (SELECT count(*) FROM (SELECT FROM item_audio_codecs WHERE codec=ANY(")
+            sql.push(" OR (SELECT count(*) FROM (SELECT FROM entity_facets WHERE facet='codec' AND codec=ANY(")
                 .push_bind(self.audio_codec.clone())
                 .push(") LIMIT ")
                 .push_bind(limit)
@@ -643,14 +643,20 @@ impl LibraryFilters {
             };
             sql.push(" AND ");
             if stale.is_empty() {
-                ask(sql, "title_streams k WHERE k.title_id");
+                ask(
+                    sql,
+                    "entity_facets k WHERE k.facet='stream' AND k.entity_id",
+                );
             } else {
                 sql.push("CASE WHEN b.id IN (SELECT unnest(")
                     .push_bind(stale.to_vec())
                     .push(")) THEN ");
                 ask(sql, "live k WHERE k.title");
                 sql.push(" ELSE ");
-                ask(sql, "title_streams k WHERE k.title_id");
+                ask(
+                    sql,
+                    "entity_facets k WHERE k.facet='stream' AND k.entity_id",
+                );
                 sql.push(" END");
             }
         }
@@ -677,7 +683,7 @@ impl LibraryFilters {
         ] {
             if !values.is_empty() {
                 sql.push(
-                    " AND EXISTS(SELECT FROM entities_details d WHERE d.entity_id=b.id AND d.key=",
+                    " AND EXISTS(SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=b.id AND d.key=",
                 )
                 .push_bind(key)
                 .push(" AND d.value=ANY(")
@@ -701,7 +707,7 @@ impl LibraryFilters {
         }
         if !self.collection.is_empty() {
             sql.push(
-                " AND EXISTS(SELECT FROM list_items m JOIN lists l ON l.id=m.list_id
+                " AND EXISTS(SELECT FROM list_items m JOIN lists l ON m.origin='saved' AND l.origin='saved' AND l.id=m.list_id
                     WHERE m.entity_id=b.id AND l.type='collection' AND ",
             )
             .push(COLLECTION_KEY)
@@ -710,7 +716,7 @@ impl LibraryFilters {
             .push("))");
         }
         if !self.status.is_empty() {
-            sql.push(" AND EXISTS(SELECT FROM tv_series t WHERE t.id=b.id AND t.status=ANY(")
+            sql.push(" AND EXISTS(SELECT FROM entity_specs t WHERE t.kind='series' AND t.id=b.id AND t.status=ANY(")
                 .push_bind(self.status.clone())
                 .push("))");
         }
@@ -722,7 +728,7 @@ impl LibraryFilters {
         ] {
             if !people.is_empty() {
                 sql.push(
-                    " AND EXISTS(SELECT FROM credits c WHERE c.entity_id=b.id AND c.person_id=ANY(",
+                    " AND EXISTS(SELECT FROM item_credits c WHERE c.credit_type='person' AND c.entity_id=b.id AND c.person_id=ANY(",
                 )
                 .push_bind(people.clone())
                 .push(") AND ")
@@ -864,8 +870,8 @@ pub(super) async fn stream_facets(
     let mut sql = QueryBuilder::new("WITH ");
     live(&mut sql, libs, kinds, &f.copies, &stale);
     sql.push(
-        "found AS (SELECT k.title_id AS title,k.value AS id FROM entities b
-             JOIN title_streams k ON k.title_id=b.id AND k.field=",
+        "found AS (SELECT k.entity_id AS title,k.value AS id FROM entities b
+             JOIN entity_facets k ON k.facet='stream' AND k.entity_id=b.id AND k.field=",
     )
     .push_bind(name);
     scope(&mut sql, libs, kinds, &f.copies);

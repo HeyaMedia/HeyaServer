@@ -115,7 +115,7 @@ async fn export(
     let list = crate::http::profile::named_id(&id, "playlist").ok_or_else(hidden)?;
     let (name, smart): (String, bool) = sqlx::query_as(concat!(
         "SELECT l.name,l.rules IS NOT NULL FROM lists l
-             WHERE l.id=$1 AND l.type='playlist' AND ",
+             WHERE l.origin='saved' AND l.id=$1 AND l.type='playlist' AND ",
         crate::rights::list_open!("$2")
     ))
     .bind(list)
@@ -127,7 +127,7 @@ async fn export(
     let tracks: Vec<Uuid> = if smart {
         smart_songs(&session, &pool, &libs, id).await?
     } else {
-        sqlx::query_scalar("SELECT entity_id FROM list_items WHERE list_id=$1 ORDER BY position,id")
+        sqlx::query_scalar("SELECT entity_id FROM list_items WHERE origin='saved' AND list_id=$1 ORDER BY position,id")
             .bind(list)
             .fetch_all(&pool)
             .await?
@@ -135,9 +135,9 @@ async fn export(
     let rows: Vec<Exported> = sqlx::query_as(
         "SELECT t.display_title AS title,
             coalesce((SELECT string_agg(p.display_title,', ' ORDER BY c.position)
-                      FROM music_credits c JOIN entities p ON p.id=c.artist_id
+                      FROM item_credits c JOIN entities p ON c.credit_type='artist' AND p.id=c.artist_id
                       WHERE c.entity_id=t.id AND c.role='performer' AND c.record IS NOT NULL),
-                     (SELECT value FROM library_files_details
+                     (SELECT value FROM file_details
                       WHERE file_id=file.id AND key='probe_music_tag_artist'
                       ORDER BY ordinal LIMIT 1),artist.display_title) AS artist,
             coalesce(t.duration_ms,file.duration_ms)::bigint AS duration_ms,
@@ -149,7 +149,7 @@ async fn export(
          JOIN LATERAL (
             SELECT f.id,f.path,f.library_path_id,f.duration_ms FROM entity_files s
             JOIN library_files f ON f.id=s.file_id
-            LEFT JOIN entity_progress p ON p.entity_id=s.entity_id AND p.account_id=$3
+            LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.entity_id=s.entity_id AND p.account_id=$3
             WHERE s.entity_id=t.id AND f.status='ok'
             ORDER BY (f.id=p.preferred_file_id) DESC NULLS LAST,f.size_bytes DESC,f.id LIMIT 1
          ) file ON true

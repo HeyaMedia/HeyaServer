@@ -180,7 +180,7 @@ pub async fn saved_shelf(
         "WITH kept AS NOT MATERIALIZED (
             SELECT b.id,b.added_at FROM entities b
             WHERE b.available AND b.library_id=ANY($1) AND b.kind=ANY($2) AND EXISTS(
-                SELECT FROM lists l JOIN list_items m ON m.list_id=l.id
+                SELECT FROM lists l JOIN list_items m ON l.origin='saved' AND m.origin='saved' AND m.list_id=l.id
                 WHERE l.account_id=$3 AND l.type='saved' AND m.entity_id=b.id)",
             crate::rights::age_open!("b", "$3"),
             "
@@ -274,12 +274,12 @@ pub async fn collection_shelf(
     // The length of a viewing order counts titles that the limit may close.
     let ordered = !copies.age_limited();
     let rows=sqlx::query_as::<_,(String,String,i64,Uuid,i64)>(sqlx::AssertSqlSafe(format!(
-        "{}{ordered}{}{age} GROUP BY l.id ORDER BY {order} LIMIT $3 OFFSET $4",
-        "SELECT coalesce(l.collection_key,l.id::text),l.name,coalesce((SELECT nullif(count(*),0) FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
+        "{}{ordered}{}{age} GROUP BY l.id,l.collection_key,l.name ORDER BY {order} LIMIT $3 OFFSET $4",
+        "SELECT coalesce(l.collection_key,l.id::text),l.name,coalesce((SELECT nullif(count(*),0) FROM collection_orders o JOIN collection_slots i ON o.category='viewing' AND i.category='viewing' AND i.view_order_id=o.id
              WHERE o.list_id=l.id AND o.position=0 AND ",
         concat!("),count(DISTINCT b.id)),
          (array_agg(b.id ORDER BY ", "b.year", " NULLS LAST,b.id))[1],count(*) OVER ()
-         FROM lists l JOIN list_items m ON m.list_id=l.id JOIN entities b ON b.id=m.entity_id
+         FROM lists l JOIN list_items m ON l.origin='saved' AND m.origin='saved' AND m.list_id=l.id JOIN entities b ON b.id=m.entity_id
          WHERE l.type='collection' AND l.name IS NOT NULL AND b.available AND b.library_id=ANY($1) AND b.kind=ANY($2)", not_covered!())
     )))
     .bind(libs).bind(roots).bind(limit).bind(offset).fetch_all(pool).await?;
@@ -331,11 +331,11 @@ pub async fn roulette(
     Ok(sqlx::query_scalar(concat!(
         include_str!("unstarted.sql"),
         " SELECT c.id FROM candidates c JOIN entities b ON b.id=c.id
-          WHERE ($4::text IS NULL OR EXISTS(SELECT FROM entities_details d
-                  WHERE d.entity_id=b.id AND d.key='genre' AND octet_length(d.value)<=2500
+          WHERE ($4::text IS NULL OR EXISTS(SELECT FROM entity_fields d
+                  WHERE d.field_type='detail' AND d.entity_id=b.id AND d.key='genre' AND octet_length(d.value)<=2500
                     AND d.value=$4))
-            AND ($9::text IS NULL OR EXISTS(SELECT FROM entities_details d
-                  WHERE d.entity_id=b.id AND d.key='keyword' AND lower(d.value)=lower($9)))
+            AND ($9::text IS NULL OR EXISTS(SELECT FROM entity_fields d
+                  WHERE d.field_type='detail' AND d.entity_id=b.id AND d.key='keyword' AND lower(d.value)=lower($9)))
             AND ($5::integer IS NULL OR (",
         "b.year",
         "/10*10)=$5)
@@ -379,14 +379,14 @@ pub async fn picks(
             WHERE b.available AND b.library_id=ANY($2) AND b.kind=ANY($3)
             ORDER BY a.touched DESC NULLS LAST,b.id LIMIT 40
          ), interests AS (
-            SELECT d.value FROM recent r JOIN entities_details d ON d.entity_id=r.id AND d.key='genre'
+            SELECT d.value FROM recent r JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=r.id AND d.key='genre'
             GROUP BY d.value ORDER BY count(*) DESC,d.value LIMIT 5
          ), matched AS MATERIALIZED (
             -- One probe of the lookup index per interest. A test per candidate
             -- is estimated so high that PostgreSQL compiles it, which costs more
             -- than the query.
-            SELECT DISTINCT entity_id FROM entities_details
-            WHERE key='genre' AND octet_length(value)<=2500
+            SELECT DISTINCT entity_id FROM entity_fields
+            WHERE field_type='detail' AND key='genre' AND octet_length(value)<=2500
               AND value=ANY(ARRAY(SELECT value FROM interests))
          ), ranked AS (
             SELECT id,rating,added_at,id IN (SELECT entity_id FROM matched) AS genre_match

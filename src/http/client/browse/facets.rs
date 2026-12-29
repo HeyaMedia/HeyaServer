@@ -61,30 +61,30 @@ pub(super) const HAS_CONTENT_RATING: &str = crate::metadata::RATED;
 pub(super) const FIELD_AVAILABILITY: &[(&str, &str)] = &[
     (
         "genre",
-        "b.id IN (SELECT entity_id FROM entities_details WHERE key='genre' AND octet_length(value)<=2500)",
+        "b.id IN (SELECT entity_id FROM entity_fields WHERE field_type='detail' AND key='genre' AND octet_length(value)<=2500)",
     ),
     ("year", HAS_YEAR),
     ("decade", HAS_YEAR),
     (
         "country",
-        "b.id IN (SELECT entity_id FROM entities_details WHERE key='country')",
+        "b.id IN (SELECT entity_id FROM entity_fields WHERE field_type='detail' AND key='country')",
     ),
     (
         "studio",
-        "b.id IN (SELECT entity_id FROM entities_details WHERE key='studio')",
+        "b.id IN (SELECT entity_id FROM entity_fields WHERE field_type='detail' AND key='studio')",
     ),
     ("content_rating", HAS_CONTENT_RATING),
     (
         "network",
-        "b.id IN (SELECT entity_id FROM entities_details WHERE key='network')",
+        "b.id IN (SELECT entity_id FROM entity_fields WHERE field_type='detail' AND key='network')",
     ),
     (
         "status",
-        "EXISTS(SELECT FROM tv_series t WHERE t.id=b.id AND t.status<>'')",
+        "EXISTS(SELECT FROM entity_specs t WHERE t.kind='series' AND t.id=b.id AND t.status<>'')",
     ),
     (
         "collection",
-        "EXISTS(SELECT FROM list_items m JOIN lists l ON l.id=m.list_id
+        "EXISTS(SELECT FROM list_items m JOIN lists l ON m.origin='saved' AND l.origin='saved' AND l.id=m.list_id
          WHERE m.entity_id=b.id AND l.type='collection' AND l.name IS NOT NULL)",
     ),
 ];
@@ -127,7 +127,7 @@ pub struct FacetPage {
 
 // Catalog kind `series` remains `tv` or `anime` in the browse API.
 pub(super) const BROWSE_KIND: &str = "CASE WHEN b.kind='series' THEN CASE WHEN EXISTS (
-    SELECT FROM tv_series s WHERE s.id=b.id AND s.anime) THEN 'anime' ELSE 'tv' END
+    SELECT FROM entity_specs s WHERE s.kind='series' AND s.id=b.id AND s.anime) THEN 'anime' ELSE 'tv' END
     ELSE b.kind END";
 
 pub fn scope(
@@ -164,7 +164,9 @@ pub fn scope(
         if tv {
             sql.push("NOT ");
         }
-        sql.push("EXISTS(SELECT FROM tv_series s WHERE s.id=b.id AND s.anime))");
+        sql.push(
+            "EXISTS(SELECT FROM entity_specs s WHERE s.kind='series' AND s.id=b.id AND s.anime))",
+        );
     }
 }
 
@@ -195,13 +197,13 @@ pub async fn facet_page(
         FacetField::AudioCodec => (
             "v.codec",
             codec_label.as_str(),
-            " JOIN item_audio_codecs v ON v.entity_id=b.id",
+            " JOIN entity_facets v ON v.facet='codec' AND v.entity_id=b.id",
             None,
         ),
         FacetField::Genre => (
             "v.value",
             "v.value",
-            " JOIN entities_details v ON v.entity_id=b.id AND v.key='genre' AND octet_length(v.value)<=2500",
+            " JOIN entity_fields v ON v.field_type='detail' AND v.entity_id=b.id AND v.key='genre' AND octet_length(v.value)<=2500",
             None,
         ),
         FacetField::Year => (
@@ -226,7 +228,7 @@ pub async fn facet_page(
             COLLECTION_KEY,
             "l.name",
             concat!(
-                " JOIN list_items m ON m.entity_id=b.id JOIN lists l ON l.id=m.list_id AND l.type='collection'",
+                " JOIN list_items m ON m.origin='saved' AND m.entity_id=b.id JOIN lists l ON l.origin='saved' AND l.id=m.list_id AND l.type='collection'",
                 not_covered!()
             ),
             None,
@@ -234,25 +236,25 @@ pub async fn facet_page(
         FacetField::Country => (
             "v.value",
             "v.value",
-            " JOIN entities_details v ON v.entity_id=b.id AND v.key='country'",
+            " JOIN entity_fields v ON v.field_type='detail' AND v.entity_id=b.id AND v.key='country'",
             None,
         ),
         FacetField::Studio => (
             "v.value",
             "v.value",
-            " JOIN entities_details v ON v.entity_id=b.id AND v.key='studio'",
+            " JOIN entity_fields v ON v.field_type='detail' AND v.entity_id=b.id AND v.key='studio'",
             None,
         ),
         FacetField::Network => (
             "v.value",
             "v.value",
-            " JOIN entities_details v ON v.entity_id=b.id AND v.key='network'",
+            " JOIN entity_fields v ON v.field_type='detail' AND v.entity_id=b.id AND v.key='network'",
             None,
         ),
         FacetField::Status => (
             "nullif(t.status,'')",
             "t.status",
-            " JOIN tv_series t ON t.id=b.id",
+            " JOIN entity_specs t ON t.kind='series' AND t.id=b.id",
             None,
         ),
         person => {
@@ -266,7 +268,7 @@ pub async fn facet_page(
             (
                 "p.id::text",
                 "p.name",
-                " JOIN credits c ON c.entity_id=b.id JOIN people p ON p.id=c.person_id",
+                " JOIN item_credits c ON c.credit_type='person' AND c.entity_id=b.id JOIN people p ON p.id=c.person_id",
                 Some(role),
             )
         }
@@ -393,7 +395,7 @@ pub fn entity_kinds(kinds: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// The genre facet from `genre_counts`: id, label and count of each.
+/// The genre facet from the genre rows of `library_deltas`: id, label and count of each.
 pub(super) fn kept_genres(
     sql: &mut QueryBuilder<Postgres>,
     libs: &[Uuid],
@@ -402,7 +404,7 @@ pub(super) fn kept_genres(
 ) {
     sql.push(
         "SELECT id,id AS label,sum(n)::bigint AS count FROM (
-            SELECT genre AS id,items AS n FROM genre_counts WHERE library_id=ANY(",
+            SELECT genre AS id,items AS n FROM library_deltas WHERE measure='genre' AND library_id=ANY(",
     )
     .push_bind(libs.to_vec())
     .push(") AND kind=ANY(")
@@ -422,7 +424,7 @@ pub(super) fn kept_genres(
         .push_bind(shown)
         .push(
             "::uuid[]) AS copy(id,shown) JOIN entities b ON b.id=copy.id
-             JOIN entities_details v ON v.entity_id=b.id AND v.key='genre' AND octet_length(v.value)<=2500",
+             JOIN entity_fields v ON v.field_type='detail' AND v.entity_id=b.id AND v.key='genre' AND octet_length(v.value)<=2500",
         );
         scope(sql, libs, kinds, copies);
         sql.push(" GROUP BY v.value");
@@ -511,7 +513,9 @@ fn songs_played(
         songs AS (SELECT count(*) AS played,count(coalesce(p.last_played_at,p.updated_at)) AS dated FROM ",
     );
     if kinds.contains(&"track") {
-        sql.push("entity_progress p JOIN entities b ON b.id=p.entity_id");
+        sql.push(
+            "account_items p JOIN entities b ON b.id=p.entity_id AND p.position_unit IS NOT NULL",
+        );
         scope(sql, libs, &["track"], copies);
         sql.push(crate::rights::age_open!("b", "(SELECT account_id FROM viewer)"))
             .push(" AND p.account_id=(SELECT account_id FROM viewer) AND p.of_song AND (p.finished OR p.play_count>0 OR p.reading_progression>0)");
@@ -631,7 +635,7 @@ pub async fn library_options(
     }
     if !music {
         for role in CREDIT_ROLES {
-            sql.push("CASE WHEN EXISTS(SELECT FROM entities b JOIN credits c ON c.entity_id=b.id");
+            sql.push("CASE WHEN EXISTS(SELECT FROM entities b JOIN item_credits c ON c.credit_type='person' AND c.entity_id=b.id");
             scope(&mut sql, libs, kinds, copies);
             sql.push(" AND ")
                 .push(CREDIT_ROLE)
@@ -684,18 +688,18 @@ pub async fn library_options(
     sql.push("CASE WHEN kinds.found IS NOT NULL THEN 'random' END],NULL) sorts, ");
     let kept = !copies.age_limited() && kinds.contains(&"tv") == kinds.contains(&"anime");
     if kept {
-        sql.push("ARRAY(SELECT genre FROM genre_counts WHERE library_id=ANY(")
-            .push_bind(libs.to_vec())
-            .push(") AND kind=ANY(")
-            .push_bind(entity_kinds(kinds))
-            .push(
-                ") GROUP BY genre HAVING sum(items)>0 ORDER BY genre LIMIT 100) genres FROM kinds",
-            );
+        sql.push(
+            "ARRAY(SELECT genre FROM library_deltas WHERE measure='genre' AND library_id=ANY(",
+        )
+        .push_bind(libs.to_vec())
+        .push(") AND kind=ANY(")
+        .push_bind(entity_kinds(kinds))
+        .push(") GROUP BY genre HAVING sum(items)>0 ORDER BY genre LIMIT 100) genres FROM kinds");
     } else if music {
         // Music shares few genres. Step from one name to the next in the index,
         // instead of reading the genres of every song or album.
         let step = |sql: &mut QueryBuilder<Postgres>, after: &str| {
-            sql.push("SELECT g.value FROM entities_details g JOIN entities b ON b.id=g.entity_id");
+            sql.push("SELECT g.value FROM entity_fields g JOIN entities b ON g.field_type='detail' AND b.id=g.entity_id");
             scope(sql, libs, kinds, copies);
             sql.push(" AND g.key='genre' AND g.key IN ('genre','tmdb','imdb') AND octet_length(g.value)<=2500")
                 .push(after)
@@ -712,7 +716,7 @@ pub async fn library_options(
     } else {
         sql.push(
             "ARRAY(SELECT DISTINCT value FROM (SELECT g.value FROM entities b
-              JOIN entities_details g ON g.entity_id=b.id AND g.key='genre' AND octet_length(g.value)<=2500",
+              JOIN entity_fields g ON g.field_type='detail' AND g.entity_id=b.id AND g.key='genre' AND octet_length(g.value)<=2500",
         );
         scope(&mut sql, libs, kinds, copies);
         // Video has few genres. Start from its titles.
@@ -846,7 +850,7 @@ pub fn library_filters(
             return Err(invalid());
         }
         sql.push(
-            " AND EXISTS(SELECT FROM list_items m JOIN lists l ON l.id=m.list_id
+            " AND EXISTS(SELECT FROM list_items m JOIN lists l ON m.origin='saved' AND l.origin='saved' AND l.id=m.list_id
                 WHERE m.entity_id=b.id AND l.type='collection' AND ",
         )
         .push(COLLECTION_KEY)
@@ -879,7 +883,7 @@ pub fn library_filters(
     match (f.person.as_deref(), f.role) {
         (Some(person), Some(role)) => {
             let id = Uuid::parse_str(person).map_err(|_| invalid())?;
-            sql.push(" AND EXISTS (SELECT FROM credits c WHERE c.entity_id=b.id AND c.person_id=")
+            sql.push(" AND EXISTS (SELECT FROM item_credits c WHERE c.credit_type='person' AND c.entity_id=b.id AND c.person_id=")
                 .push_bind(id)
                 .push(" AND ")
                 .push(CREDIT_ROLE)

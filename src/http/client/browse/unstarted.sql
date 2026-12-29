@@ -4,14 +4,14 @@
 -- A null account ($1) counts every account's activity.
 WITH places AS MATERIALIZED (
     SELECT p.season_id AS season,NULL::uuid AS title,max(p.updated_at) AS touched
-    FROM entity_progress p
-    WHERE ($1::uuid IS NULL OR p.account_id=$1) AND NOT p.of_song AND p.season_id IS NOT NULL
+    FROM account_items p
+    WHERE p.position_unit IS NOT NULL AND ($1::uuid IS NULL OR p.account_id=$1) AND NOT p.of_song AND p.season_id IS NOT NULL
       AND (p.finished OR p.position>0 OR p.reading_progression>0)
       AND p.entity_id NOT IN (SELECT id FROM entities WHERE kind='episode' AND NOT available)
     GROUP BY p.season_id
     UNION ALL
     SELECT NULL,b.id,max(p.updated_at)
-    FROM entity_progress p CROSS JOIN LATERAL (SELECT id FROM entities
+    FROM (SELECT * FROM account_items WHERE position_unit IS NOT NULL) p CROSS JOIN LATERAL (SELECT id FROM entities
         WHERE id=p.entity_id AND available AND library_id=ANY($2)
           AND kind IN ('movie','book') OFFSET 0) b
     WHERE ($1::uuid IS NULL OR p.account_id=$1) AND NOT p.of_song AND p.season_id IS NULL

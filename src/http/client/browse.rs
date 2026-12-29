@@ -55,12 +55,12 @@ pub const COLLECTION_KEY: &str = "coalesce(l.collection_key,l.id::text)";
 #[macro_export]
 macro_rules! not_covered {
     () => {
-        " AND l.id<>ALL(ARRAY(SELECT c.id FROM lists c WHERE c.type='collection'
-            AND NOT EXISTS(SELECT FROM list_orders o WHERE o.list_id=c.id)
-            AND EXISTS(SELECT FROM lists f WHERE f.type='collection'
-              AND EXISTS(SELECT FROM list_orders o WHERE o.list_id=f.id)
-              AND NOT EXISTS(SELECT FROM list_items i WHERE i.list_id=c.id
-                AND NOT EXISTS(SELECT FROM list_items g WHERE g.list_id=f.id AND g.entity_id=i.entity_id)))))"
+        " AND l.id<>ALL(ARRAY(SELECT c.id FROM lists c WHERE c.origin='saved' AND c.type='collection'
+            AND NOT EXISTS(SELECT FROM collection_orders o WHERE o.category='viewing' AND o.list_id=c.id)
+            AND EXISTS(SELECT FROM lists f WHERE f.origin='saved' AND f.type='collection'
+              AND EXISTS(SELECT FROM collection_orders o WHERE o.category='viewing' AND o.list_id=f.id)
+              AND NOT EXISTS(SELECT FROM list_items i WHERE i.origin='saved' AND i.list_id=c.id
+                AND NOT EXISTS(SELECT FROM list_items g WHERE g.origin='saved' AND g.list_id=f.id AND g.entity_id=i.entity_id)))))"
     };
 }
 use crate::not_covered;
@@ -114,15 +114,15 @@ use available_sources;
 macro_rules! embedded_video {
     () => {
         " JOIN file_streams s ON s.file_id=f.id AND s.kind='video' AND s.source='embedded'
-          LEFT JOIN library_files_details picture ON picture.file_id=f.id AND picture.ordinal=s.stream_index
-            AND picture.key='probe_stream_attached_pic' AND picture.value='true'"
+          LEFT JOIN file_stream_facts picture ON picture.file_id=f.id AND picture.ordinal=s.stream_index
+            AND picture.attached_pic='true'"
     };
 }
 use embedded_video;
 
 macro_rules! container_bitrate {
     () => {
-        " JOIN library_files_details d ON d.file_id=f.id AND d.key='probe_format_bit_rate' AND d.ordinal=0"
+        " JOIN file_details d ON d.file_id=f.id AND d.key='probe_format_bit_rate' AND d.ordinal=0"
     };
 }
 use container_bitrate;

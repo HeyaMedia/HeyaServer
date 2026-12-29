@@ -76,9 +76,9 @@ impl<'a> Recommend<'a> {
             "SELECT b.id,b.display_title AS title,b.rating,
                     coalesce(b.release_date<=current_date,false) AS released,
                     coalesce(s.anime,false) AS anime,
-                    ARRAY(SELECT d.value FROM entities_details d
-                          WHERE d.entity_id=b.id AND d.key='genre' ORDER BY d.ordinal) AS genres
-             FROM entities b LEFT JOIN tv_series s ON s.id=b.id
+                    ARRAY(SELECT d.value FROM entity_fields d
+                          WHERE d.field_type='detail' AND d.entity_id=b.id AND d.key='genre' ORDER BY d.ordinal) AS genres
+             FROM entities b LEFT JOIN entity_specs s ON s.kind='series' AND s.id=b.id
              WHERE b.available AND b.library_id=ANY($1) AND b.kind=$2{}
              ORDER BY b.release_date DESC NULLS LAST,b.id DESC",
             copies.age_condition("b")
@@ -92,15 +92,15 @@ impl<'a> Recommend<'a> {
                 -- By season first, so that each season is looked up once.
                 SELECT p.season_id AS season,NULL::uuid AS movie,
                        max(p.updated_at) FILTER(WHERE p.finished OR p.play_count>0) AS finished_at
-                FROM entity_progress p
-                WHERE p.account_id=$1 AND NOT p.of_song AND p.season_id IS NOT NULL
+                FROM account_items p
+                WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND NOT p.of_song AND p.season_id IS NOT NULL
                   AND (p.finished OR p.position>0 OR p.play_count>0)
                   AND p.entity_id NOT IN (SELECT id FROM entities WHERE kind='episode' AND NOT available)
                 GROUP BY p.season_id
                 UNION ALL
                 SELECT NULL,b.id,
                        max(p.updated_at) FILTER(WHERE p.finished OR p.play_count>0)
-                FROM entity_progress p
+                FROM (SELECT * FROM account_items WHERE position_unit IS NOT NULL) p
                 CROSS JOIN LATERAL (SELECT id FROM entities
                     WHERE id=p.entity_id AND available AND library_id=ANY($2)
                       AND kind='movie' OFFSET 0) b
@@ -120,7 +120,7 @@ impl<'a> Recommend<'a> {
              SELECT id,finished_at IS NOT NULL FROM (
                 SELECT id,finished_at FROM activity WHERE id IS NOT NULL
                 UNION ALL
-                SELECT m.entity_id,NULL FROM lists l JOIN list_items m ON m.list_id=l.id
+                SELECT m.entity_id,NULL FROM lists l JOIN list_items m ON l.origin='saved' AND m.origin='saved' AND m.list_id=l.id
                 WHERE l.account_id=$1 AND l.type='disliked' AND m.entity_id IS NOT NULL
              ) h ORDER BY finished_at DESC NULLS LAST,id",
         )
@@ -203,9 +203,9 @@ impl<'a> Recommend<'a> {
             "SELECT c.entity_id,
                     3*count(DISTINCT c.person_id) FILTER(WHERE c.role='crew')
                     +count(DISTINCT c.person_id) FILTER(WHERE c.role='cast')
-             FROM (SELECT DISTINCT person_id FROM credits c
-                   WHERE c.entity_id=$1 AND {KEY_CREDIT}) s
-             JOIN credits c ON c.person_id=s.person_id AND {KEY_CREDIT}
+             FROM (SELECT DISTINCT person_id FROM item_credits c
+                   WHERE c.credit_type='person' AND c.entity_id=$1 AND {KEY_CREDIT}) s
+             JOIN item_credits c ON c.credit_type='person' AND c.person_id=s.person_id AND {KEY_CREDIT}
              GROUP BY c.entity_id"
         )))
         .bind(seed)
@@ -253,7 +253,7 @@ impl<'a> Recommend<'a> {
 
     async fn person(&self, role: Role, person: Uuid) -> sqlx::Result<Vec<Uuid>> {
         let credited: HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(AssertSqlSafe(format!(
-            "SELECT c.entity_id FROM credits c WHERE c.person_id=$1 AND {}",
+            "SELECT c.entity_id FROM item_credits c WHERE c.credit_type='person' AND c.person_id=$1 AND {}",
             self.credit_filter(role)
         )))
         .bind(person)
@@ -271,8 +271,8 @@ impl<'a> Recommend<'a> {
         }
         sqlx::query_as(AssertSqlSafe(format!(
             "WITH top AS MATERIALIZED (
-                SELECT c.person_id,count(DISTINCT c.entity_id) AS titles FROM credits c
-                WHERE c.entity_id=ANY($1) AND {}
+                SELECT c.person_id,count(DISTINCT c.entity_id) AS titles FROM item_credits c
+                WHERE c.credit_type='person' AND c.entity_id=ANY($1) AND {}
                 GROUP BY c.person_id HAVING count(DISTINCT c.entity_id)>=2
                 ORDER BY titles DESC,c.person_id LIMIT 6
              )

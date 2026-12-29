@@ -428,7 +428,7 @@ impl SmartRules {
             return Ok(None);
         };
         let rules: SqlJson<Self> = sqlx::query_scalar(concat!(
-            "SELECT coalesce(l.rules||jsonb_build_object('mix',l.mix),l.rules) FROM lists l WHERE l.id=$1 AND l.type=$3 AND l.rules IS NOT NULL AND ",
+            "SELECT coalesce(l.rules||jsonb_build_object('mix',l.mix),l.rules) FROM lists l WHERE l.origin='saved' AND l.id=$1 AND l.type=$3 AND l.rules IS NOT NULL AND ",
             crate::rights::list_open!("$2")
         ))
         .bind(id)
@@ -510,7 +510,7 @@ fn title_condition(
         }
         SmartField::Keyword => keyword_filter(sql, text),
         SmartField::Person => {
-            sql.push(" AND EXISTS(SELECT FROM credits c WHERE c.entity_id=b.id AND c.person_id=")
+            sql.push(" AND EXISTS(SELECT FROM item_credits c WHERE c.credit_type='person' AND c.entity_id=b.id AND c.person_id=")
                 .push_bind(rule.id.unwrap_or_default())
                 .push(")");
         }
@@ -519,7 +519,7 @@ fn title_condition(
             sql.push(" AND b.id IN (SELECT ")
                 .push(saved::COVER)
                 .push(
-                    " FROM lists l JOIN list_items m ON m.list_id=l.id
+                    " FROM lists l JOIN list_items m ON l.origin='saved' AND m.origin='saved' AND m.list_id=l.id
                      JOIN entities b ON b.id=m.entity_id WHERE l.type='saved' AND l.account_id=",
                 )
                 .push_bind(user)
@@ -712,7 +712,7 @@ fn between(sql: &mut QueryBuilder<Postgres>, value: &str, rule: &SmartRule) {
 
 fn in_list(sql: &mut QueryBuilder<Postgres>, user: Uuid, kind: &'static str) {
     sql.push(
-        "EXISTS (SELECT FROM lists l JOIN list_items m ON m.list_id=l.id
+        "EXISTS (SELECT FROM lists l JOIN list_items m ON l.origin='saved' AND m.origin='saved' AND m.list_id=l.id
               WHERE m.entity_id=b.id AND l.type=",
     )
     .push_bind(kind)
@@ -753,8 +753,8 @@ fn condition(sql: &mut QueryBuilder<Postgres>, user: Uuid, rule: &SmartRule, fou
         SmartField::Length => between(sql, "(b.duration_ms/60000.0)", rule),
         SmartField::Genre => {
             sql.push(
-                "b.id IN (WITH tagged AS (SELECT d.entity_id AS id FROM entities_details d
-                    WHERE d.key='genre' AND octet_length(d.value)<=2500 AND d.value=heya_genre(",
+                "b.id IN (WITH tagged AS (SELECT d.entity_id AS id FROM entity_fields d
+                    WHERE d.field_type='detail' AND d.key='genre' AND octet_length(d.value)<=2500 AND d.value=heya_genre(",
             )
             .push_bind(rule.text.clone().unwrap_or_default().trim().to_owned())
             .push(
@@ -907,8 +907,8 @@ impl SmartRules {
                 SELECT b.id,b.duration_ms,b.parent_id,b.search_terms",
         );
         sql.push(
-            " FROM entities b LEFT JOIN music_tracks t ON t.id=b.id
-            LEFT JOIN entity_progress h ON h.entity_id=b.id AND h.account_id=",
+            " FROM entities b LEFT JOIN entity_specs t ON t.kind='track' AND t.id=b.id
+            LEFT JOIN account_items h ON h.position_unit IS NOT NULL AND h.entity_id=b.id AND h.account_id=",
         )
         .push_bind(user);
         if sort == SmartSort::Closest {

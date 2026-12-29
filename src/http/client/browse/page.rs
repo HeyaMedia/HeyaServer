@@ -273,9 +273,9 @@ impl Page {
         let limit = if kind == "artist" { 100 } else { DETAIL_LIMIT };
         let mut children: Vec<Uuid> = sqlx::query_scalar(
             concat!("SELECT b.id FROM entities b
-             LEFT JOIN music_tracks tr ON tr.id=b.id
-             LEFT JOIN tv_seasons se ON se.id=b.id
-             LEFT JOIN tv_episodes ep ON ep.id=b.id
+             LEFT JOIN entity_specs tr ON tr.kind='track' AND tr.id=b.id
+             LEFT JOIN entity_specs se ON se.kind='season' AND se.id=b.id
+             LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id=b.id
              WHERE b.available AND b.parent_id=ANY($1) AND b.library_id=ANY($2) AND b.id NOT IN (SELECT unnest($5::uuid[]))
              ORDER BY CASE WHEN b.kind='album' THEN ", "b.year", " END DESC NULLS LAST,
                  tr.disc_number,coalesce(tr.track_number,se.season_number,ep.episode_number),b.display_title,b.id
@@ -301,7 +301,7 @@ impl Page {
                  CROSS JOIN LATERAL (
                      SELECT b.id,tr.disc_number AS disc,coalesce(tr.track_number,ep.episode_number) AS number,
                             b.display_title AS title FROM entities b
-                     LEFT JOIN music_tracks tr ON tr.id=b.id LEFT JOIN tv_episodes ep ON ep.id=b.id
+                     LEFT JOIN entity_specs tr ON tr.kind='track' AND tr.id=b.id LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id=b.id
                      WHERE b.available AND b.parent_id=root AND b.library_id=ANY($2) AND b.id NOT IN (SELECT unnest($4::uuid[]))
                      ORDER BY disc,number,title,b.id LIMIT $3
                  ) c ORDER BY r.rank,c.disc,c.number,c.title,c.id",

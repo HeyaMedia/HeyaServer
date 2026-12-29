@@ -19,8 +19,8 @@ pub async fn page(
 ) -> Result<Option<Vec<Uuid>>, ApiError> {
     let heard = match kind {
         "track" => {
-            "SELECT entity_id AS id,play_count::bigint AS plays FROM entity_progress
-             WHERE of_song AND play_count>0 AND account_id="
+            "SELECT entity_id AS id,play_count::bigint AS plays FROM account_items
+             WHERE position_unit IS NOT NULL AND of_song AND play_count>0 AND account_id="
         }
         "album" => {
             "SELECT album_id AS id,plays FROM account_album_plays

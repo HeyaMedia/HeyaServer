@@ -160,7 +160,7 @@ pub(super) async fn more_in_genre(
             SELECT g.value FROM (
                 SELECT g.value,sum(played.n) AS n FROM played
                 -- The length lets the small index of genres answer alone.
-                JOIN entities_details g ON g.entity_id=played.id AND g.key='genre'
+                JOIN entity_fields g ON g.field_type='detail' AND g.entity_id=played.id AND g.key='genre'
                     AND octet_length(g.value)<=2500
                 GROUP BY g.value OFFSET 0
             ) g
@@ -182,8 +182,8 @@ pub(super) async fn more_in_genre(
         // three albums before any gives more.
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "WITH drawn AS MATERIALIZED (
-                SELECT entity_id FROM entities_details
-                WHERE key='genre' AND octet_length(value)<=2500 AND value=$1
+                SELECT entity_id FROM entity_fields
+                WHERE field_type='detail' AND key='genre' AND octet_length(value)<=2500 AND value=$1
                 ORDER BY uuid_hash_extended(entity_id,$3) LIMIT $5
              ), found AS (
                 SELECT a.id,1::bigint AS place FROM drawn CROSS JOIN LATERAL (
@@ -241,7 +241,7 @@ pub(super) async fn more_from_label(
         "WITH wanted AS (
             SELECT l.label,sum(h.taste) AS n
             FROM unnest($1::uuid[],$6::float8[]) AS h(album_id,taste)
-            JOIN album_labels l ON l.album_id=h.album_id AND l.main
+            JOIN entity_facets l ON l.facet='label' AND l.entity_id=h.album_id AND l.main
             WHERE l.label<>'[no label]'
             GROUP BY l.label ORDER BY n DESC,l.label LIMIT 40
          ), sized AS (
@@ -249,8 +249,8 @@ pub(super) async fn more_from_label(
             -- passes.
             SELECT wanted.n,wanted.label FROM wanted
             WHERE (SELECT count(*) FROM (
-                SELECT FROM album_labels l
-                JOIN entities album ON album.id=l.album_id AND album.available
+                SELECT FROM entity_facets l
+                JOIN entities album ON l.facet='label' AND album.id=l.entity_id AND album.available
                     AND album.library_id=ANY($2)
                 WHERE l.label=wanted.label LIMIT $4) enough)>=$4
             ORDER BY wanted.n DESC,wanted.label LIMIT 10
@@ -260,8 +260,8 @@ pub(super) async fn more_from_label(
          ) SELECT min(own.name),(array_agg(own.id ORDER BY own.year DESC NULLS LAST,own.id))[1:$5]
          FROM (
             SELECT album.id,album.year,l.name FROM picked
-            JOIN album_labels l ON l.label=picked.label
-            JOIN entities album ON album.id=l.album_id AND album.kind='album'
+            JOIN entity_facets l ON l.facet='label' AND l.label=picked.label
+            JOIN entities album ON album.id=l.entity_id AND album.kind='album'
                 AND album.available AND album.library_id=ANY($2)
             JOIN entities artist ON artist.id=album.parent_id AND artist.available
          ) own HAVING count(*)>=$4",

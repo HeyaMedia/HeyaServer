@@ -29,8 +29,8 @@ pub async fn catalog_totals(
     let age = copies.age_condition("b");
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT kind,sum(n)::bigint FROM (
-            SELECT kind,items AS n FROM library_counts
-            WHERE kind NOT IN {counted_live} AND library_id=ANY($1)
+            SELECT kind,items AS n FROM library_deltas
+            WHERE measure='titles' AND kind NOT IN {counted_live} AND library_id=ANY($1)
             UNION ALL
             SELECT kind,-1 FROM entity_copies WHERE kind NOT IN {counted_live} AND entity_id=ANY($2)
          ) counted GROUP BY kind HAVING sum(n)>0
@@ -94,7 +94,7 @@ pub(super) const BITRATE: &str = concat!(
 );
 
 pub fn detail_filter(sql: &mut QueryBuilder<Postgres>, key: &'static str, value: &str) {
-    sql.push(" AND EXISTS(SELECT FROM entities_details d WHERE d.entity_id=b.id AND d.key=");
+    sql.push(" AND EXISTS(SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=b.id AND d.key=");
     if key == "genre" {
         sql.push("'genre' AND octet_length(d.value)<=2500");
     } else {
@@ -113,7 +113,7 @@ pub fn detail_filter(sql: &mut QueryBuilder<Postgres>, key: &'static str, value:
 
 pub(super) fn keyword_filter(sql: &mut QueryBuilder<Postgres>, keyword: &str) {
     sql.push(
-        " AND EXISTS(SELECT FROM entities_details d WHERE d.entity_id=b.id AND d.key='keyword'
+        " AND EXISTS(SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=b.id AND d.key='keyword'
             AND lower(d.value)=lower(",
     )
     .push_bind(keyword.to_owned())
@@ -123,8 +123,8 @@ pub(super) fn keyword_filter(sql: &mut QueryBuilder<Postgres>, keyword: &str) {
 /// The items that carry one of these genres.
 pub fn tagged(sql: &mut QueryBuilder<Postgres>, genres: &[String]) {
     sql.push(
-        "SELECT d.entity_id FROM entities_details d
-            WHERE d.key='genre' AND octet_length(d.value)<=2500
+        "SELECT d.entity_id FROM entity_fields d
+            WHERE d.field_type='detail' AND d.key='genre' AND octet_length(d.value)<=2500
               AND d.value=ANY(ARRAY(SELECT heya_genre(v) FROM unnest(",
     )
     .push_bind(genres.to_vec())
@@ -151,9 +151,9 @@ pub(super) fn song_genre_filter(sql: &mut QueryBuilder<Postgres>, genres: &[Stri
 /// made short already. With `each`, PostgreSQL may not read the genre as a whole.
 pub(super) fn song_has_genre(sql: &mut QueryBuilder<Postgres>, genres: &[String], each: bool) {
     for (at, owner) in [
-        "entities_details d WHERE d.entity_id=b.id",
-        "entities_details d WHERE d.entity_id=b.parent_id",
-        "entities album JOIN entities_details d ON d.entity_id=album.parent_id
+        "entity_fields d WHERE d.field_type='detail' AND d.entity_id=b.id",
+        "entity_fields d WHERE d.field_type='detail' AND d.entity_id=b.parent_id",
+        "entities album JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=album.parent_id
             WHERE album.id=b.parent_id AND album.kind='album'",
     ]
     .into_iter()

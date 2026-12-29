@@ -185,7 +185,7 @@ pub(super) async fn catalog_links(pool: &PgPool, id: Uuid, links: &mut Value) ->
             'department',c.department)) ORDER BY c.rank)
          FROM (
              SELECT *,row_number() OVER (PARTITION BY role ORDER BY ordinal,person_id,job,character,department) AS rank
-             FROM credits WHERE entity_id=$1 AND role IN ('cast','crew')
+             FROM item_credits WHERE credit_type='person' AND entity_id=$1 AND role IN ('cast','crew')
          ) c JOIN people p ON p.id=c.person_id
          WHERE c.rank<=CASE c.role WHEN 'cast' THEN 60 ELSE 40 END GROUP BY c.role",
     )
@@ -204,9 +204,9 @@ pub(super) async fn catalog_links(pool: &PgPool, id: Uuid, links: &mut Value) ->
         (role, credits)
     }));
     let collection: Option<(String, String)> = sqlx::query_as(
-        "SELECT coalesce(l.collection_key,l.id::text),l.name FROM lists l JOIN list_items m ON m.list_id=l.id
+        "SELECT coalesce(l.collection_key,l.id::text),l.name FROM lists l JOIN list_items m ON l.origin='saved' AND m.origin='saved' AND m.list_id=l.id
          WHERE l.type='collection' AND l.name IS NOT NULL AND m.entity_id=$1
-         ORDER BY NOT EXISTS(SELECT FROM list_orders o WHERE o.list_id=l.id),
+         ORDER BY NOT EXISTS(SELECT FROM collection_orders o WHERE o.category='viewing' AND o.list_id=l.id),
                   l.collection_key IS NULL,l.id LIMIT 1",
     )
     .bind(id)
@@ -262,14 +262,14 @@ impl Page {
             let root_kind = if kind == "movie" { "movie" } else { "series" };
             if let Some(key) = links["collection"]["id"].as_str() {
                 let rows = sqlx::query_as::<_, (Uuid, i64)>(sqlx::AssertSqlSafe(format!(
-                    "SELECT b.id,count(*) OVER () FROM lists l JOIN list_items m ON m.list_id=l.id
+                    "SELECT b.id,count(*) OVER () FROM lists l JOIN list_items m ON l.origin='saved' AND m.origin='saved' AND m.list_id=l.id
                      JOIN entities b ON b.id=m.entity_id
                      WHERE l.type='collection' AND coalesce(l.collection_key,l.id::text)=$2
                        AND b.available AND b.library_id=ANY($1){}
                      -- A viewing order and a hand-made list say their order. An automatic
                      -- collection is by year: its positions are the order of arrival.
                      ORDER BY CASE WHEN l.collection_key IS NULL
-                             OR EXISTS(SELECT FROM list_orders o WHERE o.list_id=l.id) THEN m.position END,
+                             OR EXISTS(SELECT FROM collection_orders o WHERE o.category='viewing' AND o.list_id=l.id) THEN m.position END,
                          b.year NULLS LAST,m.position,b.id LIMIT 16",
                     f.copies.age_condition("b")
                 )))
@@ -311,7 +311,7 @@ impl Page {
                 let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                     "SELECT b.id,count(*) OVER () FROM entities b
                      WHERE b.available AND b.library_id=ANY($1) AND b.kind=$2 AND b.id<>$3{}
-                     AND EXISTS (SELECT FROM credits c WHERE c.entity_id=b.id AND c.person_id=$4
+                     AND EXISTS (SELECT FROM item_credits c WHERE c.credit_type='person' AND c.entity_id=b.id AND c.person_id=$4
                          AND c.role='crew' AND lower(c.job) IN ('director','co-director','creator'))
                      ORDER BY {} DESC NULLS LAST,b.id DESC LIMIT 16",
                     f.copies.age_condition("b"),
@@ -348,9 +348,9 @@ impl Page {
             }
             if related.is_empty() {
                 *related = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    "SELECT b.id FROM entities b JOIN entities_details d ON d.entity_id=b.id AND d.key='genre'
+                    "SELECT b.id FROM entities b JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=b.id AND d.key='genre'
                      WHERE b.available AND b.id<>$1 AND b.library_id=ANY($2) AND b.kind=$3{} AND b.id<>ALL($4::uuid[])
-                       AND d.value IN (SELECT value FROM entities_details WHERE entity_id=$1 AND key='genre')
+                       AND d.value IN (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND key='genre')
                      GROUP BY b.id,b.rating ORDER BY count(DISTINCT d.value) DESC,b.rating DESC NULLS LAST,b.id LIMIT 16",
                     f.copies.age_condition("b")
                 ))).bind(id).bind(libs).bind(root_kind).bind(f.copies.hidden()).fetch_all(pool).await?;

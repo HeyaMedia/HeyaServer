@@ -26,13 +26,13 @@ pub fn start_history(sql: &mut QueryBuilder<Postgres>, user: Uuid, libs: &[Uuid]
         WHEN p.position_unit='percent' THEN p.position::double precision/100
         WHEN p.position_unit='page' THEN (
             SELECT least(1.0,p.position::double precision/nullif(d.value::bigint,0))
-            FROM entities_details d WHERE d.entity_id=b.id AND d.key='pages' AND d.value ~ '^[1-9][0-9]{0,9}$'
+            FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=b.id AND d.key='pages' AND d.value ~ '^[1-9][0-9]{0,9}$'
             ORDER BY d.ordinal LIMIT 1)
         WHEN p.position_unit='ms' AND b.duration_ms>0 THEN
             least(1.0,p.position::double precision/b.duration_ms)
         END progress, CASE WHEN b.kind='track' THEN coalesce(p.last_played_at,p.updated_at)
             ELSE p.updated_at END viewed
-        FROM entity_progress p JOIN entities b ON b.id=p.entity_id CROSS JOIN viewer v
+        FROM account_items p JOIN entities b ON p.position_unit IS NOT NULL AND b.id=p.entity_id CROSS JOIN viewer v
         WHERE p.account_id=v.account_id AND b.available AND b.kind<>'series'")
         // Asked once, not for each place.
         .push(crate::rights::age_open!("b", "(SELECT account_id FROM viewer)"))

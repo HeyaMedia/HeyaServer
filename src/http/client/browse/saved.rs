@@ -6,7 +6,7 @@ pub const ROOTS: &[&str] = &["movie", "tv", "anime", "artist", "book", "audioboo
 /// The group of a saved member. A season or an episode belongs with its series.
 pub const KIND: &str = "CASE
     WHEN b.kind IN ('series','season','episode') THEN
-        CASE WHEN EXISTS (SELECT FROM tv_series s WHERE s.anime AND s.id=CASE b.kind
+        CASE WHEN EXISTS (SELECT FROM entity_specs s WHERE s.kind='series' AND s.anime AND s.id=CASE b.kind
             WHEN 'series' THEN b.id WHEN 'season' THEN b.parent_id
             ELSE (SELECT parent_id FROM entities WHERE id=b.parent_id) END)
         THEN 'anime' ELSE 'tv' END
@@ -96,7 +96,7 @@ pub async fn named_list(pool: &PgPool, user: Uuid, f: &Browse) -> Result<Option<
     let id = crate::http::profile::named_id(list, "list").ok_or_else(invalid)?;
     let row = sqlx::query_as(
         "SELECT id,coalesce(name,'List') AS name FROM lists
-         WHERE account_id=$1 AND type='list' AND id=$2 AND rules IS NULL",
+         WHERE origin='saved' AND account_id=$1 AND type='list' AND id=$2 AND rules IS NULL",
     )
     .bind(user)
     .bind(id)
@@ -109,7 +109,7 @@ pub async fn named_list(pool: &PgPool, user: Uuid, f: &Browse) -> Result<Option<
 pub fn members(sql: &mut QueryBuilder<Postgres>, user: Uuid, named: Option<&Named>) {
     sql.push(
         "saved_members AS (SELECT m.entity_id AS id,min(m.position) AS position
-              FROM lists l JOIN list_items m ON m.list_id=l.id WHERE l.account_id=",
+              FROM lists l JOIN list_items m ON l.origin='saved' AND m.origin='saved' AND m.list_id=l.id WHERE l.account_id=",
     )
     .push_bind(user);
     if let Some(list) = named {
@@ -242,7 +242,7 @@ impl Page {
             concat!("WITH directory AS (
                 SELECT NULL::uuid AS id,'My list' AS name,NULL::jsonb AS rules
                 UNION ALL SELECT id,coalesce(name,'List'),rules FROM lists
-                    WHERE account_id=$1 AND type='list'
+                    WHERE origin='saved' AND account_id=$1 AND type='list'
             ), cards AS (
                 SELECT *,count(*) OVER () AS total FROM directory
                 ORDER BY id IS NOT NULL,lower(name),id LIMIT $3 OFFSET $4
@@ -252,7 +252,7 @@ impl Page {
                 SELECT count(*) n,(array_agg(", cover_id!(), " ORDER BY a.position,", "b.year", " DESC NULLS LAST,b.id DESC))[1] AS cover
                 FROM (
                     SELECT i.entity_id,min(CASE WHEN c.id IS NOT NULL THEN i.position END) AS position
-                    FROM lists l JOIN list_items i ON i.list_id=l.id
+                    FROM lists l JOIN list_items i ON l.origin='saved' AND i.origin='saved' AND i.list_id=l.id
                     WHERE l.account_id=$1 AND ((c.id IS NULL AND l.type='saved') OR l.id=c.id)
                     GROUP BY i.entity_id
                 ) a JOIN entities b ON b.id=a.entity_id
