@@ -231,6 +231,10 @@ def audit(data, mapping):
         if n != 'public' or s not in tables:
             continue
         old = renamed(s, expr)
+        # PostgreSQL expands a leading BETWEEN to a nested AND. A dump and
+        # restore flatten that pair. Keep both bounds and the following test.
+        old = re.sub(r'^\(\((\((\w+\(\w+\)) >= \d+\) AND \(\2 <= \d+\))\) AND ',
+                     r'(\1 AND ', old)
         scope = normalize(scopes[s])
         if old in checks[tables[s]]:
             continue

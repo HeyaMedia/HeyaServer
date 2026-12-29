@@ -177,5 +177,6 @@ jobs:
             "SELECT to_regclass('public._sqlx_migrations') IS NOT NULL AND to_regclass('heya_server._sqlx_migrations') IS NULL")
           if [[ "$legacy" == t ]]; then
             LD_LIBRARY_PATH="$PWD/target/debug" target/debug/heya transfer
+            PGHOST=127.0.0.1 PGUSER=postgres PGDATABASE=postgres python3 scripts/tables/catalog.py | grep -E '^DEFECT | unexplained$'
           fi
           LD_LIBRARY_PATH="$PWD/target/debug" target/debug/heya migrate
