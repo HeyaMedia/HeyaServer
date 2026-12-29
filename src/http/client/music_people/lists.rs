@@ -1,6 +1,6 @@
 //! Keep the rows of the Credits page equal to the credits. Triggers note the
 //! items whose credits changed, and a round writes their credits to
-//! `music_person_credits` and `music_work_credits` and counts again only the
+//! `credit_entries` and counts again only the
 //! names and works that they carry. A read of all credits fills the page until
 //! those tables are filled, and once a week after that.
 use super::names::{self, derived_id};
@@ -29,7 +29,7 @@ macro_rules! people_from {
             WHERE mbid IS NOT NULL GROUP BY library_id,folded HAVING count(DISTINCT mbid)=1),
         artist AS (
             SELECT a.id,min(lower(d.value)) AS first,max(lower(d.value)) AS last FROM entities a
-            LEFT JOIN entities_details d ON d.entity_id=a.id AND d.key='musicbrainz'
+            LEFT JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=a.id AND d.key='musicbrainz'
             WHERE a.kind='artist' AND a.available ",
             $artists,
             " GROUP BY a.id),
@@ -153,7 +153,7 @@ pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> anyhow::Res
 /// changes are followed as they come; this makes up for one that was missed.
 pub(super) async fn weekly(pool: &PgPool, job: &str) -> sqlx::Result<bool> {
     sqlx::query_scalar(
-        "SELECT NOT EXISTS (SELECT FROM background_rounds WHERE job=$1
+        "SELECT NOT EXISTS (SELECT FROM passes WHERE pass_type='round' AND job=$1
              AND marked_at>now()-CASE
                  WHEN extract(hour FROM now() AT TIME ZONE 'utc') BETWEEN 2 AND 4
                  THEN interval '6 days 12 hours' ELSE interval '8 days' END)",
@@ -171,7 +171,7 @@ async fn step(pool: &PgPool, asked: bool) -> sqlx::Result<bool> {
         return Ok(false);
     }
     let fill: Option<(Option<Uuid>, i64)> =
-        sqlx::query_as("SELECT sweep_after,changes FROM background_rounds WHERE job=$1")
+        sqlx::query_as("SELECT sweep_after,changes FROM passes WHERE pass_type='round' AND job=$1")
             .bind(FILL)
             .fetch_optional(pool)
             .await?;
@@ -187,8 +187,8 @@ async fn step(pool: &PgPool, asked: bool) -> sqlx::Result<bool> {
     if full {
         pass(pool).await?;
         sqlx::query(
-            "INSERT INTO background_rounds(job,marked_at,sweep_started_at)
-             VALUES($1,now(),now()) ON CONFLICT(job) DO UPDATE
+            "INSERT INTO passes(pass_type,changes,job,marked_at,sweep_started_at)
+             VALUES('round',0,$1,now(),now()) ON CONFLICT(job) WHERE pass_type='round' DO UPDATE
              SET marked_at=excluded.marked_at,sweep_started_at=excluded.sweep_started_at",
         )
         .bind(JOB)
@@ -205,14 +205,14 @@ async fn look(pool: &PgPool, asked: bool) -> sqlx::Result<()> {
     let changes: i64 = sqlx::query_scalar(
         "SELECT (SELECT coalesce(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint
                  FROM pg_stat_user_tables
-                 WHERE relname IN ('music_contributors','music_works'))
+                 WHERE schemaname='heya_next' AND relname IN ('music_contributors','music_works'))
              +(SELECT count(*) FROM entities WHERE NOT available AND kind IN ('album','track'))
              +(SELECT count(*) FROM libraries WHERE removed_at IS NOT NULL)",
     )
     .fetch_one(pool)
     .await?;
     let due: bool = sqlx::query_scalar(
-        "SELECT NOT EXISTS (SELECT FROM background_rounds WHERE job=$1
+        "SELECT NOT EXISTS (SELECT FROM passes WHERE pass_type='round' AND job=$1
              AND marked_at>now()-interval '1 day'
              AND (changes=$2 OR marked_at>now()-make_interval(secs=>$3)))",
     )
@@ -230,8 +230,8 @@ async fn look(pool: &PgPool, asked: bool) -> sqlx::Result<()> {
         .await?;
     pass(pool).await?;
     sqlx::query(
-        "INSERT INTO background_rounds(job,marked_at,sweep_started_at,changes)
-         VALUES($1,$2,$2,$3) ON CONFLICT(job) DO UPDATE
+        "INSERT INTO passes(pass_type,job,marked_at,sweep_started_at,changes)
+         VALUES('round',$1,$2,$2,$3) ON CONFLICT(job) WHERE pass_type='round' DO UPDATE
          SET marked_at=excluded.marked_at,sweep_started_at=excluded.sweep_started_at,
              changes=excluded.changes",
     )
@@ -246,8 +246,8 @@ async fn look(pool: &PgPool, asked: bool) -> sqlx::Result<()> {
 /// Where the rows of a count are made. These tables refer to nothing, so that
 /// nothing of the library is locked while the rows are computed.
 const SCRATCH: [&str; 2] = [
-    "CREATE TEMP TABLE c_people (LIKE music_role_people) ON COMMIT DROP",
-    "CREATE TEMP TABLE c_works (LIKE music_work_titles) ON COMMIT DROP",
+    "CREATE TEMP TABLE c_people ON COMMIT DROP AS SELECT library_id, fingerprint, role, key, name, spellings, mbid, artist_id, tracks, albums FROM credit_totals WHERE entry_type='person' WITH NO DATA",
+    "CREATE TEMP TABLE c_works ON COMMIT DROP AS SELECT library_id, fingerprint, key, title, spellings, mbid, composer_keys, composers, recordings, movements FROM credit_totals WHERE entry_type='work' WITH NO DATA",
 ];
 /// The names, IDs and titles of one count, and what they lead to.
 const GIVEN: [&str; 7] = [
@@ -281,28 +281,26 @@ async fn publish(tx: &mut sqlx::PgConnection, all: bool) -> sqlx::Result<(u64, u
                 OR (p.mbid IS NULL AND lower(p.title) IN (SELECT folded FROM c_titles)))",
         )
     };
-    for (table, fresh, which) in [
-        ("music_role_people", "c_people", people),
-        ("music_work_titles", "c_works", works),
-    ] {
+    for (kind, fresh, which) in [("person", "c_people", people), ("work", "c_works", works)] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM {table} p WHERE {which} AND NOT EXISTS (SELECT FROM {fresh} f
+            "DELETE FROM credit_totals p WHERE p.entry_type='{kind}' AND {which} AND NOT EXISTS (SELECT FROM {fresh} f
                  WHERE f.library_id=p.library_id AND f.fingerprint=p.fingerprint)"
         )))
         .execute(&mut *tx)
         .await?;
     }
     let mut written = [0; 2];
-    for (at, (table, fresh)) in [
-        ("music_role_people", "c_people"),
-        ("music_work_titles", "c_works"),
+    for (at, (kind, fresh, columns)) in [
+        ("person", "c_people", "library_id, fingerprint, role, key, name, spellings, mbid, artist_id, tracks, albums"),
+        ("work", "c_works", "library_id, fingerprint, key, title, spellings, mbid, composer_keys, composers, recordings, movements"),
     ]
     .into_iter()
     .enumerate()
     {
         written[at] = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO {table} SELECT * FROM {fresh} f WHERE NOT EXISTS (SELECT FROM {table} p
-                 WHERE p.library_id=f.library_id AND p.fingerprint=f.fingerprint)
+            "INSERT INTO credit_totals(entry_type,{columns}) SELECT '{kind}',{columns} FROM {fresh} f
+             WHERE NOT EXISTS (SELECT FROM credit_totals p WHERE p.entry_type='{kind}'
+                 AND p.library_id=f.library_id AND p.fingerprint=f.fingerprint)
              ON CONFLICT DO NOTHING"
         )))
         .execute(&mut *tx)
@@ -366,20 +364,20 @@ async fn pass(pool: &PgPool) -> sqlx::Result<()> {
 /// Replace the stored credits of `items`. With `note`, their names and works are
 /// listed to be counted again; those of the rows that go are noted by a trigger.
 async fn store(tx: &mut sqlx::PgConnection, items: &[Uuid], note: bool) -> sqlx::Result<()> {
-    sqlx::query("DELETE FROM music_person_credits WHERE entity_id=ANY($1)")
+    sqlx::query("DELETE FROM credit_entries WHERE entry_type='person' AND entity_id=ANY($1)")
         .bind(items)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM music_work_credits WHERE entity_id=ANY($1)")
+    sqlx::query("DELETE FROM credit_entries WHERE entry_type='work' AND entity_id=ANY($1)")
         .bind(items)
         .execute(&mut *tx)
         .await?;
     // What `credit!` reads.
     sqlx::query(
         "WITH stored AS (
-            INSERT INTO music_person_credits(entity_id,n,album_id,library_id,role,name,folded,
+            INSERT INTO credit_entries(entry_type,entity_id,n,album_id,library_id,role,name,folded,
                 mbid,artist_id)
-            SELECT c.entity_id,row_number() OVER (PARTITION BY c.entity_id
+            SELECT 'person',c.entity_id,row_number() OVER (PARTITION BY c.entity_id
                     ORDER BY c.source,c.ordinal),
                 CASE WHEN e.kind='track' THEN al.id ELSE e.id END,e.library_id,c.role,c.name,
                 lower(btrim(c.name)),c.musicbrainz_key,c.artist_id
@@ -391,9 +389,9 @@ async fn store(tx: &mut sqlx::PgConnection, items: &[Uuid], note: bool) -> sqlx:
                 AND (e.kind='album' OR (e.kind='track' AND al.id IS NOT NULL))
             RETURNING folded,mbid),
         due AS (
-            INSERT INTO music_names_due(folded) SELECT DISTINCT folded FROM stored WHERE $2)
-        INSERT INTO music_credit_names(work,folded,mbid)
-        SELECT DISTINCT false,folded,mbid FROM stored WHERE $2",
+            INSERT INTO work(queue,folded) SELECT DISTINCT 'names',folded FROM stored WHERE $2)
+        INSERT INTO work(queue,work,folded,mbid)
+        SELECT DISTINCT 'credit_names',false,folded,mbid FROM stored WHERE $2",
     )
     .bind(items)
     .bind(note)
@@ -402,9 +400,9 @@ async fn store(tx: &mut sqlx::PgConnection, items: &[Uuid], note: bool) -> sqlx:
     // What the `work` step of `works!` reads.
     sqlx::query(
         "WITH stored AS (
-            INSERT INTO music_work_credits(entity_id,n,album_id,library_id,mbid,title,folded,
+            INSERT INTO credit_entries(entry_type,entity_id,n,album_id,library_id,mbid,title,folded,
                 movement,number)
-            SELECT w.entity_id,row_number() OVER (PARTITION BY w.entity_id
+            SELECT 'work',w.entity_id,row_number() OVER (PARTITION BY w.entity_id
                     ORDER BY w.source,w.ordinal),
                 al.id,e.library_id,w.musicbrainz_key,nullif(btrim(w.title),''),
                 lower(nullif(btrim(w.title),'')),nullif(btrim(w.movement),''),w.movement_number
@@ -414,8 +412,8 @@ async fn store(tx: &mut sqlx::PgConnection, items: &[Uuid], note: bool) -> sqlx:
             JOIN entities al ON al.id=e.parent_id AND al.available
             WHERE w.entity_id=ANY($1)
             RETURNING folded,mbid)
-        INSERT INTO music_credit_names(work,folded,mbid)
-        SELECT DISTINCT true,folded,mbid FROM stored WHERE $2",
+        INSERT INTO work(queue,work,folded,mbid)
+        SELECT DISTINCT 'credit_names',true,folded,mbid FROM stored WHERE $2",
     )
     .bind(items)
     .bind(note)
@@ -438,11 +436,12 @@ async fn fill(pool: &PgPool, after: Option<Uuid>) -> sqlx::Result<()> {
     let done = items.is_empty();
     if done {
         // Names noted before the read below are part of what it reads.
-        let noted: i64 = sqlx::query_scalar("SELECT coalesce(max(id),0) FROM music_credit_names")
-            .fetch_one(pool)
-            .await?;
+        let noted: i64 =
+            sqlx::query_scalar("SELECT coalesce(max(id),0) FROM work WHERE queue='credit_names'")
+                .fetch_one(pool)
+                .await?;
         pass(pool).await?;
-        sqlx::query("DELETE FROM music_credit_names WHERE id<=$1")
+        sqlx::query("DELETE FROM work WHERE queue='credit_names' AND id<=$1")
             .bind(noted)
             .execute(&mut *tx)
             .await?;
@@ -450,8 +449,8 @@ async fn fill(pool: &PgPool, after: Option<Uuid>) -> sqlx::Result<()> {
         store(&mut tx, &items, false).await?;
     }
     sqlx::query(
-        "INSERT INTO background_rounds(job,marked_at,sweep_started_at,sweep_after,changes)
-         VALUES($1,now(),now(),$2,$3) ON CONFLICT(job) DO UPDATE
+        "INSERT INTO passes(pass_type,job,marked_at,sweep_started_at,sweep_after,changes)
+         VALUES('round',$1,now(),now(),$2,$3) ON CONFLICT(job) WHERE pass_type='round' DO UPDATE
          SET marked_at=excluded.marked_at,sweep_after=excluded.sweep_after,
              changes=excluded.changes",
     )
@@ -470,7 +469,7 @@ async fn fill(pool: &PgPool, after: Option<Uuid>) -> sqlx::Result<()> {
 /// Store the credits of the items that changed, and count their names and works
 /// again. True: more is waiting.
 async fn round(pool: &PgPool) -> sqlx::Result<bool> {
-    let due: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM music_credits_due)")
+    let due: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM work WHERE queue='credits')")
         .fetch_one(pool)
         .await?;
     let mut items: Vec<Uuid> = Vec::new();
@@ -480,8 +479,8 @@ async fn round(pool: &PgPool) -> sqlx::Result<bool> {
         let mut tx = pool.begin().await?;
         // What is deleted here is read below, in the same transaction.
         items = sqlx::query_scalar(
-            "DELETE FROM music_credits_due WHERE entity_id IN (
-                 SELECT entity_id FROM music_credits_due ORDER BY entity_id LIMIT $1 FOR UPDATE)
+            "DELETE FROM work WHERE queue='credits' AND entity_id IN (
+                 SELECT entity_id FROM work WHERE queue='credits' ORDER BY entity_id LIMIT $1 FOR UPDATE)
              RETURNING entity_id",
         )
         .bind(ROUND)
@@ -491,10 +490,10 @@ async fn round(pool: &PgPool) -> sqlx::Result<bool> {
         // An artist among them: the credits that name them. An album: the works
         // on it, whose composers may be the album's.
         sqlx::query(
-            "INSERT INTO music_credit_names(work,folded,mbid)
-             SELECT DISTINCT false,folded,mbid FROM music_person_credits WHERE artist_id=ANY($1)
+            "INSERT INTO work(queue,work,folded,mbid)
+             SELECT DISTINCT 'credit_names',false,folded,mbid FROM credit_entries WHERE entry_type='person' AND artist_id=ANY($1)
              UNION ALL
-             SELECT DISTINCT true,folded,mbid FROM music_work_credits WHERE album_id=ANY($1)",
+             SELECT DISTINCT 'credit_names',true,folded,mbid FROM credit_entries WHERE entry_type='work' AND album_id=ANY($1)",
         )
         .bind(&items)
         .execute(&mut *tx)
@@ -502,9 +501,9 @@ async fn round(pool: &PgPool) -> sqlx::Result<bool> {
         // An artist among them: the names that the artist's credits show, and
         // the artist's own, which means the artist on all of its albums.
         sqlx::query(
-            "INSERT INTO music_names_due(folded)
-             SELECT folded FROM music_person_credits WHERE artist_id=ANY($1)
-             UNION SELECT lower(btrim(title)) FROM entities WHERE id=ANY($1) AND kind='artist'",
+            "INSERT INTO work(queue,folded)
+             SELECT 'names',folded FROM credit_entries WHERE entry_type='person' AND artist_id=ANY($1)
+             UNION SELECT 'names',lower(btrim(title)) FROM entities WHERE id=ANY($1) AND kind='artist'",
         )
         .bind(&items)
         .execute(&mut *tx)
@@ -512,11 +511,12 @@ async fn round(pool: &PgPool) -> sqlx::Result<bool> {
         tx.commit().await?;
     }
     // The names stay noted until their count is committed.
-    let noted: Vec<Noted> =
-        sqlx::query_as("SELECT id,work,folded,mbid FROM music_credit_names ORDER BY id LIMIT $1")
-            .bind(NAMES)
-            .fetch_all(pool)
-            .await?;
+    let noted: Vec<Noted> = sqlx::query_as(
+        "SELECT id,work,folded,mbid FROM work WHERE queue='credit_names' ORDER BY id LIMIT $1",
+    )
+    .bind(NAMES)
+    .fetch_all(pool)
+    .await?;
     if noted.is_empty() {
         return Ok(items.len() as i64 == ROUND);
     }
@@ -527,7 +527,7 @@ async fn round(pool: &PgPool) -> sqlx::Result<bool> {
         Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("57014") => {
             tracing::warn!(%error, "could not count the changed music credits in time");
             pass(pool).await?;
-            sqlx::query("DELETE FROM music_credit_names WHERE id=ANY($1)")
+            sqlx::query("DELETE FROM work WHERE queue='credit_names' AND id=ANY($1)")
                 .bind(&ids)
                 .execute(pool)
                 .await?;
@@ -600,13 +600,13 @@ async fn count(pool: &PgPool, noted: &[Noted], ids: &[i64]) -> sqlx::Result<()> 
         &mut tx,
         &[
             "ANALYZE c_names",
-            "INSERT INTO c_ids SELECT DISTINCT mbid FROM music_person_credits
-             WHERE folded=ANY(ARRAY(SELECT folded FROM c_names)) AND mbid IS NOT NULL
+            "INSERT INTO c_ids SELECT DISTINCT mbid FROM credit_entries
+             WHERE entry_type='person' AND folded=ANY(ARRAY(SELECT folded FROM c_names)) AND mbid IS NOT NULL
              UNION SELECT mbid FROM music_name_people
              WHERE folded=ANY(ARRAY(SELECT folded FROM c_names))",
             "ANALYZE c_ids",
             "INSERT INTO c_spellings SELECT folded FROM c_names UNION
-             SELECT folded FROM music_person_credits WHERE mbid=ANY(ARRAY(SELECT mbid FROM c_ids))
+             SELECT folded FROM credit_entries WHERE entry_type='person' AND mbid=ANY(ARRAY(SELECT mbid FROM c_ids))
              UNION
              SELECT folded FROM music_name_people WHERE mbid=ANY(ARRAY(SELECT mbid FROM c_ids))",
             "INSERT INTO c_keys SELECT 'mbid:'||mbid::text FROM c_ids UNION
@@ -624,24 +624,24 @@ async fn count(pool: &PgPool, noted: &[Noted], ids: &[i64]) -> sqlx::Result<()> 
         &mut tx,
         &[
             "CREATE TEMP TABLE c_composed ON COMMIT DROP AS
-             SELECT entity_id FROM music_person_credits WHERE role='composer'
+             SELECT entity_id FROM credit_entries WHERE entry_type='person' AND role='composer'
                  AND folded=ANY(ARRAY(SELECT folded FROM c_spellings))",
             "ANALYZE c_composed",
             "CREATE TEMP TABLE c_theirs ON COMMIT DROP AS
-             SELECT folded,mbid FROM music_work_credits
-                 WHERE entity_id=ANY(ARRAY(SELECT entity_id FROM c_composed))
+             SELECT folded,mbid FROM credit_entries
+                 WHERE entry_type='work' AND entity_id=ANY(ARRAY(SELECT entity_id FROM c_composed))
              UNION
-             SELECT folded,mbid FROM music_work_credits
-                 WHERE album_id=ANY(ARRAY(SELECT entity_id FROM c_composed))",
+             SELECT folded,mbid FROM credit_entries
+                 WHERE entry_type='work' AND album_id=ANY(ARRAY(SELECT entity_id FROM c_composed))",
             "INSERT INTO c_titles SELECT folded FROM c_theirs WHERE folded IS NOT NULL",
             "INSERT INTO c_work_ids SELECT mbid FROM c_theirs WHERE mbid IS NOT NULL",
             "ANALYZE c_titles",
-            "INSERT INTO c_work_ids SELECT DISTINCT mbid FROM music_work_credits
-             WHERE folded=ANY(ARRAY(SELECT folded FROM c_titles)) AND mbid IS NOT NULL",
+            "INSERT INTO c_work_ids SELECT DISTINCT mbid FROM credit_entries
+             WHERE entry_type='work' AND folded=ANY(ARRAY(SELECT folded FROM c_titles)) AND mbid IS NOT NULL",
             "ANALYZE c_work_ids",
             "INSERT INTO c_work_titles SELECT folded FROM c_titles UNION
-             SELECT folded FROM music_work_credits
-             WHERE mbid=ANY(ARRAY(SELECT mbid FROM c_work_ids)) AND folded IS NOT NULL",
+             SELECT folded FROM credit_entries
+             WHERE entry_type='work' AND mbid=ANY(ARRAY(SELECT mbid FROM c_work_ids)) AND folded IS NOT NULL",
             "ANALYZE c_work_titles",
         ],
     )
@@ -649,7 +649,7 @@ async fn count(pool: &PgPool, noted: &[Noted], ids: &[i64]) -> sqlx::Result<()> 
     run_each(&mut tx, &WORKS_INPUT).await?;
     count_works(&mut tx).await?;
     let (people, works) = publish(&mut tx, false).await?;
-    sqlx::query("DELETE FROM music_credit_names WHERE id=ANY($1)")
+    sqlx::query("DELETE FROM work WHERE queue='credit_names' AND id=ANY($1)")
         .bind(ids)
         .execute(&mut *tx)
         .await?;
@@ -682,7 +682,7 @@ const PEOPLE_INPUT: [&str; 2] = [
         ),
         ") AS mbid,artist_id,
          CASE WHEN entity_id<>album_id THEN entity_id END AS track_id,album_id
-     FROM music_person_credits c WHERE folded=ANY(ARRAY(SELECT folded FROM c_spellings))"
+     FROM credit_entries c WHERE c.entry_type='person' AND folded=ANY(ARRAY(SELECT folded FROM c_spellings))"
     ),
     "ANALYZE c_credit_people",
 ];
@@ -692,9 +692,9 @@ const WORKS_INPUT: [&str; 5] = [
     "CREATE TEMP TABLE c_work ON COMMIT DROP AS
      SELECT entity_id AS track_id,album_id,library_id,mbid,title,folded,movement,number,
          0 AS priority,n AS ordinal
-     FROM music_work_credits
-     WHERE folded=ANY(ARRAY(SELECT folded FROM c_work_titles))
-         OR mbid=ANY(ARRAY(SELECT mbid FROM c_work_ids))",
+     FROM credit_entries WHERE entry_type='work'
+       AND (folded=ANY(ARRAY(SELECT folded FROM c_work_titles))
+         OR mbid=ANY(ARRAY(SELECT mbid FROM c_work_ids)))",
     "ANALYZE c_work",
     // Who composed these works: their rows on them, and for a name without an
     // ID there one row for each ID that it is known by elsewhere.
@@ -709,8 +709,8 @@ const WORKS_INPUT: [&str; 5] = [
             "c.folded",
             "c.artist_id"
         ),
-        ") AS mbid FROM music_person_credits c
-         WHERE role='composer' AND entity_id=ANY(ARRAY(
+        ") AS mbid FROM credit_entries c
+         WHERE c.entry_type='person' AND role='composer' AND entity_id=ANY(ARRAY(
              SELECT track_id FROM c_work UNION SELECT album_id FROM c_work)))
      SELECT * FROM own
      UNION ALL
@@ -722,8 +722,8 @@ const WORKS_INPUT: [&str; 5] = [
             "c.folded",
             "c.artist_id"
         ),
-        ") AS mbid FROM music_person_credits c
-     WHERE folded=ANY(ARRAY(SELECT folded FROM own WHERE mbid IS NULL))"
+        ") AS mbid FROM credit_entries c
+     WHERE c.entry_type='person' AND folded=ANY(ARRAY(SELECT folded FROM own WHERE mbid IS NULL))"
     ),
     "CREATE INDEX ON c_credit(entity_id)",
     "ANALYZE c_credit",
@@ -760,8 +760,8 @@ async fn count_works(tx: &mut sqlx::PgConnection) -> sqlx::Result<()> {
         composer_names AS (
             SELECT library_id,key,name FROM c_people WHERE role='composer'
             UNION ALL
-            SELECT library_id,key,name FROM music_role_people
-            WHERE role='composer' AND key NOT IN (SELECT key FROM c_keys)),",
+            SELECT library_id,key,name FROM credit_totals
+            WHERE entry_type='person' AND role='composer' AND key NOT IN (SELECT key FROM c_keys)),",
         works_listed!(
             "composer_names",
             "WHERE i.mbid IN (SELECT mbid FROM c_work_ids)

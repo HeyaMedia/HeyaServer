@@ -107,7 +107,7 @@ macro_rules! visible_artist {
             " AND a.available AND a.kind='artist'
              JOIN library_access ag ON ag.library_id=a.library_id AND ag.account_id=$1
              JOIN libraries al ON al.id=a.library_id AND al.removed_at IS NULL
-             AND NOT EXISTS (SELECT FROM entities_details d WHERE d.entity_id=a.id
+             AND NOT EXISTS (SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=a.id
                  AND d.key='musicbrainz' AND lower(d.value)<>",
             $mbid,
             "::text)"

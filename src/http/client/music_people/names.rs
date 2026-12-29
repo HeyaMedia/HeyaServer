@@ -34,7 +34,7 @@ macro_rules! derived_id {
             $artist,
             ") AND p.folded=",
             $folded,
-            " AND NOT EXISTS (SELECT FROM entities_details k WHERE k.entity_id=",
+            " AND NOT EXISTS (SELECT FROM entity_fields k WHERE k.field_type='detail' AND k.entity_id=",
             $link,
             " AND k.key='musicbrainz') LIMIT 1)"
         )
@@ -50,13 +50,13 @@ macro_rules! wanted {
         concat!("
     CREATE TEMP TABLE wanted_names ON COMMIT DROP AS
     WITH artist_key AS MATERIALIZED (
-        SELECT entity_id, min(lower(value)) AS mbid FROM entities_details
-        WHERE key='musicbrainz' AND pg_input_is_valid(value,'uuid')", $keys, "
+        SELECT entity_id, min(lower(value)) AS mbid FROM entity_fields
+        WHERE field_type='detail' AND key='musicbrainz' AND pg_input_is_valid(value,'uuid')", $keys, "
         GROUP BY entity_id HAVING min(lower(value))=max(lower(value))
     ), nameless AS MATERIALIZED (
         -- A linked artist with an ID is the file's own answer.
-        SELECT DISTINCT library_id, album_id, folded FROM music_person_credits c
-        WHERE mbid IS NULL
+        SELECT DISTINCT library_id, album_id, folded FROM credit_entries c
+        WHERE c.entry_type='person' AND mbid IS NULL
             AND NOT EXISTS (SELECT FROM artist_key k WHERE k.entity_id=c.artist_id)", $nameless, "
     ), album AS MATERIALIZED (
         -- A compilation artist stands for no one artist: its albums have nothing
@@ -66,7 +66,7 @@ macro_rules! wanted {
                               '125ec42a-7229-4250-afc5-e057484327fe')
             THEN al.id ELSE al.parent_id END AS scope_id,
             lower(btrim(r.title)) AS artist_name, k.mbid::uuid AS artist_mbid
-        FROM (SELECT DISTINCT album_id FROM music_person_credits", $used, ") used
+        FROM (SELECT DISTINCT album_id FROM credit_entries WHERE entry_type='person'", $used, ") used
         JOIN entities al ON al.id=used.album_id
         JOIN entities r ON r.id=al.parent_id
         LEFT JOIN artist_key k ON k.entity_id=r.id
@@ -75,7 +75,7 @@ macro_rules! wanted {
         FROM nameless n JOIN album a ON a.id=n.album_id
     ), bearer AS (
         SELECT c.entity_id, c.library_id, c.album_id, c.folded, coalesce(c.mbid, k.mbid::uuid) AS mbid
-        FROM music_person_credits c LEFT JOIN artist_key k ON k.entity_id=c.artist_id
+        FROM (SELECT * FROM credit_entries WHERE entry_type='person') c LEFT JOIN artist_key k ON k.entity_id=c.artist_id
         WHERE c.folded IN (SELECT folded FROM nameless)
             AND (c.mbid IS NOT NULL OR k.mbid IS NOT NULL)
     ), holder AS MATERIALIZED (
@@ -103,13 +103,13 @@ const WANTED: &str = wanted!("", "", "");
 const WANTED_CHANGED: &str = wanted!(
     // As an array, so that each artist is looked up by itself.
     " AND entity_id = ANY(ARRAY(
-        SELECT c.artist_id FROM music_person_credits c
-        WHERE c.folded IN (SELECT folded FROM changed_names) AND c.artist_id IS NOT NULL
-        UNION SELECT al.parent_id FROM music_person_credits c
-        JOIN entities al ON al.id=c.album_id
+        SELECT c.artist_id FROM credit_entries c
+        WHERE c.entry_type='person' AND c.folded IN (SELECT folded FROM changed_names) AND c.artist_id IS NOT NULL
+        UNION SELECT al.parent_id FROM credit_entries c
+        JOIN entities al ON c.entry_type='person' AND al.id=c.album_id
         WHERE c.folded IN (SELECT folded FROM changed_names)))",
     " AND c.folded IN (SELECT folded FROM changed_names)",
-    " WHERE folded IN (SELECT folded FROM changed_names)"
+    " AND folded IN (SELECT folded FROM changed_names)"
 );
 
 /// Work the changed names, or everything once a week. Only rows that
@@ -125,7 +125,7 @@ pub(super) async fn rebuild(pool: &PgPool) -> sqlx::Result<()> {
     let written = write(pool, due).await;
     if written.is_err() && due {
         // Again in the next night, not in a week.
-        sqlx::query("UPDATE background_rounds SET marked_at=now()-interval '6 days' WHERE job=$1")
+        sqlx::query("UPDATE passes SET marked_at=now()-interval '6 days' WHERE pass_type='round' AND job=$1")
             .bind(JOB)
             .execute(pool)
             .await?;
@@ -144,8 +144,8 @@ pub(super) async fn rebuild(pool: &PgPool) -> sqlx::Result<()> {
 /// A pass over everything begins.
 async fn noted(pool: &PgPool) -> sqlx::Result<()> {
     sqlx::query(
-        "INSERT INTO background_rounds(job,marked_at,sweep_started_at,changes)
-         VALUES($1,now(),now(),0) ON CONFLICT(job) DO UPDATE
+        "INSERT INTO passes(pass_type,job,marked_at,sweep_started_at,changes)
+         VALUES('round',$1,now(),now(),0) ON CONFLICT(job) WHERE pass_type='round' DO UPDATE
          SET marked_at=now(),sweep_started_at=now(),changes=0",
     )
     .bind(JOB)
@@ -159,9 +159,10 @@ async fn write(pool: &PgPool, mut all: bool) -> sqlx::Result<usize> {
     // Taken with the work: a failed pass puts them back. One task runs the
     // rounds and this pass in turn; a second one could take a name here whose
     // credits it does not see yet.
-    let mut names: Vec<String> = sqlx::query_scalar("DELETE FROM music_names_due RETURNING folded")
-        .fetch_all(&mut *tx)
-        .await?;
+    let mut names: Vec<String> =
+        sqlx::query_scalar("DELETE FROM work WHERE queue='names' RETURNING folded")
+            .fetch_all(&mut *tx)
+            .await?;
     names.sort_unstable();
     names.dedup();
     if !all && names.is_empty() {
@@ -218,8 +219,8 @@ async fn write(pool: &PgPool, mut all: bool) -> sqlx::Result<usize> {
     .await?;
     let (names, ids): (Vec<String>, Vec<Uuid>) = changed.into_iter().chain(added).unzip();
     sqlx::query(
-        "INSERT INTO music_credit_names(work,folded,mbid)
-         SELECT DISTINCT false,folded,mbid FROM unnest($1::text[],$2::uuid[]) AS c(folded,mbid)",
+        "INSERT INTO work(queue,work,folded,mbid)
+         SELECT DISTINCT 'credit_names',false,folded,mbid FROM unnest($1::text[],$2::uuid[]) AS c(folded,mbid)",
     )
     .bind(&names)
     .bind(&ids)
