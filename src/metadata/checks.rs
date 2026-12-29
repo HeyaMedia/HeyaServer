@@ -1,4 +1,4 @@
-//! What the background checks have done, in the check rows in `steps`. A pass over a
+//! Background checks store their results in `steps`. A pass over a
 //! whole library takes hours, so a restart must go on where the last run ended.
 //! A job's name ends in a number that counts up when its rules change.
 

@@ -1,7 +1,7 @@
 //! Keep `entity_copies` true: the items that are the same title in several
 //! libraries. Triggers note an item when its record, parent or number changes,
 //! and this task works out only the groups of those. It also adds up
-//! `library_counts`, where every item that comes or goes leaves a row.
+//! title changes, where every item that comes or goes leaves a row.
 use anyhow::Result;
 use sqlx::PgPool;
 use std::time::{Duration, Instant};
@@ -13,8 +13,7 @@ const BATCH: i64 = 500;
 const LOOK_ANYWAY: Duration = Duration::from_secs(600);
 
 pub async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> {
-    let mut genres = None;
-    let mut letters = None;
+    let mut seen = None;
     loop {
         if let Err(error) = fold_sizes(&pool).await {
             tracing::warn!(%error, "could not fold the library sizes");
@@ -24,7 +23,7 @@ pub async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> {
         }
         // Only a new row in a table of changes can ask for these. They read the
         // whole table, and most rounds have nothing new.
-        if let Some(rows) = news(&pool, "genre_counts", genres).await {
+        if let Some(rows) = news(&pool, seen).await {
             let folded = fold_genres(&pool).await;
             let named = name_genres(&pool).await;
             if let Err(error) = &folded {
@@ -33,14 +32,12 @@ pub async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> {
             if let Err(error) = &named {
                 tracing::warn!(%error, "could not name new genres");
             }
-            genres = (folded.is_ok() && named.is_ok()).then_some((Instant::now(), rows));
-        }
-        if let Some(rows) = news(&pool, "letter_counts", letters).await {
-            let folded = fold_letters(&pool).await;
-            if let Err(error) = &folded {
+            let letters = fold_letters(&pool).await;
+            if let Err(error) = &letters {
                 tracing::warn!(%error, "could not add up the letter counts");
             }
-            letters = folded.is_ok().then_some((Instant::now(), rows));
+            seen = (folded.is_ok() && named.is_ok() && letters.is_ok())
+                .then_some((Instant::now(), rows));
         }
         let more = match pass(&pool).await {
             Ok(items) => items as i64 == BATCH,
@@ -63,20 +60,20 @@ pub async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> {
 /// How many rows this table ever got, when that is another number than at the
 /// last look, or when that look is long ago. PostgreSQL counts them itself. It
 /// counts a row about a second after its commit, never before.
-async fn news(pool: &PgPool, table: &str, seen: Option<(Instant, i64)>) -> Option<i64> {
-    let rows: i64 =
-        sqlx::query_scalar("SELECT coalesce(pg_stat_get_tuples_inserted(to_regclass($1)::oid),0)")
-            .bind(table)
-            .fetch_one(pool)
-            .await
-            .unwrap_or_default();
+async fn news(pool: &PgPool, seen: Option<(Instant, i64)>) -> Option<i64> {
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT coalesce(pg_stat_get_tuples_inserted('heya_next.library_deltas'::regclass),0)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or_default();
     match seen {
         Some((at, old)) if old == rows && at.elapsed() < LOOK_ANYWAY => None,
         _ => Some(rows),
     }
 }
 
-/// Turn the changes in `library_sizes` into one row for each library.
+/// Fold file changes into one row for each library.
 async fn fold_sizes(pool: &PgPool) -> sqlx::Result<()> {
     sqlx::query(
         "WITH old AS (DELETE FROM library_deltas
@@ -90,7 +87,7 @@ async fn fold_sizes(pool: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Turn the changes in `library_counts` into one row for each library and kind.
+/// Fold title changes into one row for each library and kind.
 async fn fold_counts(pool: &PgPool) -> sqlx::Result<()> {
     const MANY: i64 = 500;
     let rows: i64 = sqlx::query_scalar(

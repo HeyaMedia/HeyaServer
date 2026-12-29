@@ -1,8 +1,7 @@
 //! Keep hand edits in front of the values that scans and refreshes write.
 //!
-//! `entity_overrides` holds each edit. Readers of `entities`, `music_albums`
-//! and `entities_details` need no knowledge of it: this module writes the edit
-//! into the place that they read. Detail rows of an edited key move to
+//! `entity_fields` stores edits separately from details. This module also writes
+//! each edit to the field that readers use. Detail rows of an edited key move to
 //! `<key>_source`, so a reset returns them without a new scan or download.
 use std::collections::BTreeMap;
 
@@ -16,7 +15,7 @@ use super::{documents, writer};
 
 /// Edited detail rows start here, above scanner, NFO and provider rows.
 pub const EDIT_ORDINAL: i32 = 20_000;
-/// Override keys that are also `entities_details` keys. `genre` and `keyword`
+/// Edit keys that also identify details. `genre` and `keyword`
 /// hold a JSON array.
 pub const DETAIL_KEYS: [&str; 6] = [
     "genre",

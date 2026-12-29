@@ -13,7 +13,7 @@
 //! version than the file, or a Deezer ID stands beside the recording ID (those
 //! tools searched by title), or the length is far off.
 //!
-//! Only songs that are queued for the job in the check rows in `steps` are looked at.
+//! Check only songs queued for this job in `steps`.
 //! The queued state names the proposed recording, or is empty.
 
 pub(super) mod crossed;

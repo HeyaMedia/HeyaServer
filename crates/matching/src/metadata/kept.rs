@@ -8,9 +8,8 @@
 //! own, before it changes anything, and leaves a group that no longer looks
 //! the same.
 //!
-//! The mark is in `background_rounds`, and the groups that still wait for
-//! their check are in the check rows in `steps`. A start reads those and what
-//! changed, not everything.
+//! `passes` stores the round marker. On restart, read pending checks from
+//! `steps` and include the groups that changed.
 
 use crate::{Timestamp, rounds};
 use heya_metadata_client::Uuid;

@@ -298,7 +298,7 @@ enum Check {
 impl Check {
     const ALL: [Self; 4] = [Self::Whole, Self::Albums, Self::Foreign, Self::Unmatched];
 
-    /// The name in the check rows in `steps`.
+    /// The check name in `steps`.
     fn job(self) -> &'static str {
         match self {
             Self::Whole => "artist_entry:1",

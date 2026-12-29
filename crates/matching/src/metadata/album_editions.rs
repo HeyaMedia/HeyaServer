@@ -4,7 +4,7 @@
 //! the files' is exchanged for the one that is, and the songs follow. A release
 //! group stays bound, its edition is only noted.
 //!
-//! Only albums that are queued for the job in the check rows in `steps` are looked at.
+//! Check only albums queued for this job in `steps`.
 //! A round queues those that were never compared and those whose songs changed.
 
 use super::{

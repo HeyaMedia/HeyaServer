@@ -35,7 +35,7 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
     }
 }
 
-/// Albums that a round takes from `barcode_due` at most.
+/// Maximum number of albums to take from the barcode queue per round.
 const TAKEN: i64 = 5_000;
 
 /// Queue the unmatched albums whose files name a barcode. A round looks at the
