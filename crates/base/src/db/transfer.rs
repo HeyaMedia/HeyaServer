@@ -461,6 +461,23 @@ mod tests {
         .fetch_one(&next)
         .await?;
         assert_eq!(counts, (1, 1, 1, 208));
+        // Matching row hashes cannot tell whether a title moved to another
+        // page. Check the sort order of every mapped text column as well.
+        let mut check = next.begin().await?;
+        sqlx::raw_sql(MAP).execute(&mut *check).await?;
+        let changed: Vec<String> = sqlx::query_scalar(
+            "SELECT old.relname || '.' || src.attname
+             FROM pg_class old JOIN pg_attribute src ON src.attrelid=old.oid
+             JOIN pg_class mapped ON mapped.relname=old.relname
+             JOIN pg_attribute dst ON dst.attrelid=mapped.oid AND dst.attname=src.attname
+             WHERE old.relnamespace='public'::regnamespace
+               AND mapped.relnamespace='check_0217'::regnamespace
+               AND src.attcollation<>dst.attcollation ORDER BY 1",
+        )
+        .fetch_all(&mut *check)
+        .await?;
+        check.rollback().await?;
+        assert!(changed.is_empty(), "collation changed for {changed:?}");
         let visible: bool = sqlx::query_scalar(
             "SELECT relpages > 0 AND relallvisible = relpages FROM pg_class
              WHERE oid='heya_next.credit_totals'::regclass",
