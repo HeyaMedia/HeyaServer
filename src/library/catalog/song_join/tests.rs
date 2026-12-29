@@ -15,8 +15,8 @@ async fn joining_songs_keeps_a_lyric_change_in_progress() -> Result<()> {
              ('kept','track','album'),('gone','track','album')) AS songs(k,kind,parent);
          INSERT INTO account_items(account_id,entity_id,hidden,shift_ms)
            VALUES(md5('me')::uuid,md5('kept')::uuid,'{}',25);
-         INSERT INTO account_items(account_id,entity_id,position_unit,play_count)
-           VALUES(md5('me')::uuid,md5('gone')::uuid,'ms',4);",
+         INSERT INTO account_items(account_id,entity_id,position_unit,play_count,hidden,shift_ms)
+           VALUES(md5('me')::uuid,md5('gone')::uuid,'ms',4,'{hidden}',50);",
     )
     .execute(&pool)
     .await?;
@@ -62,6 +62,18 @@ async fn joining_songs_keeps_a_lyric_change_in_progress() -> Result<()> {
     .fetch_one(&pool)
     .await?;
     assert_eq!(result, (75, 4));
+    let progress: serde_json::Value =
+        sqlx::query_scalar("SELECT kept->'progress' FROM song_joins WHERE gone_id=$1")
+            .bind(gone)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(progress[0]["play_count"], 4);
+    for key in ["chosen", "hidden", "shift_ms"] {
+        assert!(
+            progress[0].get(key).is_none(),
+            "progress snapshot contains {key}"
+        );
+    }
     Ok(())
 }
 

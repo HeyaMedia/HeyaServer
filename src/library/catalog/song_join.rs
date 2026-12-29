@@ -543,7 +543,7 @@ async fn apply(
                      'metadata',(SELECT to_jsonb(m) FROM entity_metadata m WHERE entity_id=$1),
                      'details',(SELECT jsonb_agg(to_jsonb(d)) FROM entity_fields d WHERE d.field_type='detail' AND entity_id=$1),
                      'files',(SELECT jsonb_agg(to_jsonb(f)) FROM entity_files f WHERE entity_id=$1),
-                     'progress',(SELECT jsonb_agg(to_jsonb(p)) FROM account_items p
+                     'progress',(SELECT jsonb_agg(to_jsonb(p)-'chosen'-'hidden'-'shift_ms') FROM account_items p
                          WHERE p.position_unit IS NOT NULL AND entity_id IN ($1,$4)),
                      'lists',(SELECT jsonb_agg(to_jsonb(i)) FROM list_items i WHERE i.origin='saved' AND entity_id=$1),
                      'plays',(SELECT jsonb_agg(p.id) FROM play_events p WHERE entity_id=$1)))",

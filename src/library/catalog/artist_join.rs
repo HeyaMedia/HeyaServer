@@ -272,7 +272,7 @@ async fn join(
                  WHERE c.entry_type='person' AND artist_id=ANY($2)),
              'albums',(SELECT jsonb_agg(jsonb_build_object('album',id,'artist',parent_id))
                  FROM entities WHERE parent_id=ANY($1)),
-             'progress',(SELECT jsonb_agg(to_jsonb(p)) FROM account_items p WHERE p.position_unit IS NOT NULL AND entity_id=ANY($1)),
+             'progress',(SELECT jsonb_agg(to_jsonb(p)-'chosen'-'hidden'-'shift_ms') FROM account_items p WHERE p.position_unit IS NOT NULL AND entity_id=ANY($1)),
              'lists',(SELECT jsonb_agg(to_jsonb(i)) FROM list_items i WHERE i.origin='saved' AND entity_id=ANY($1)),
              'plays',(SELECT jsonb_agg(to_jsonb(p)) FROM play_events p WHERE entity_id=ANY($1))
          )::text",
@@ -432,6 +432,15 @@ mod tests {
         .fetch_all(&pool)
         .await?;
         assert_eq!(rows, [(4, None), (4, Some(75))]);
+        let path = std::fs::read_dir(saved.path())?.next().unwrap()?.path();
+        let snapshot: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let progress = snapshot["progress"].as_array().unwrap();
+        assert_eq!(progress.len(), 2);
+        for row in progress {
+            for key in ["chosen", "hidden", "shift_ms"] {
+                assert!(row.get(key).is_none(), "progress snapshot contains {key}");
+            }
+        }
         Ok(())
     }
 }
