@@ -226,7 +226,7 @@ async fn music_people_and_works_follow_identity_and_grants() {
     assert_eq!(api.answer(Method::GET, &hidden).await.0, 404);
     let anna = "name:anna / nameless";
 
-    // The worker lists the people of the Credits page a minute after its start.
+    // Wait for the worker to list the people of the Credits page.
     let worker = service.start("worker").await;
     for _ in 0..600 {
         if api.get("/v1/music/credits").await["works"] == 2
@@ -428,6 +428,7 @@ async fn a_name_without_an_id_follows_the_credits_of_its_album_artist() {
     let (url, db) = pg.database("backend").await;
     let data = tempfile::tempdir().unwrap();
     let mut service = Service::new(url);
+    service.setting("HEYA_TEST_FAST_PASSES", "1");
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.cli(&["migrate"]).await;
     for name in ["Music", "hidden"] {

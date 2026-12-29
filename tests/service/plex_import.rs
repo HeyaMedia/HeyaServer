@@ -1795,6 +1795,7 @@ async fn plex_reads_the_songs_once_for_a_run() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let mut service = Service::new(url);
+    service.setting("HEYA_TEST_FAST_PASSES", "1");
     service.setting("HEYA_PLEX_TV_URL", plex_url.clone());
     let data = tempfile::tempdir().unwrap();
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());

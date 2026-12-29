@@ -207,6 +207,16 @@ pub(crate) async fn after_start(seconds: u64) {
     }
 }
 
+/// Service tests that watch several successive maintenance passes need not
+/// wait a minute between them. The work and its due dates stay unchanged.
+pub(crate) fn pass_interval(normal: Duration) -> Duration {
+    if cfg!(debug_assertions) && std::env::var_os("HEYA_TEST_FAST_PASSES").is_some() {
+        normal.min(Duration::from_millis(250))
+    } else {
+        normal
+    }
+}
+
 /// How often the runtime shows that it moves, and how late it may be.
 const BEAT: Duration = Duration::from_millis(250);
 const LATE: Duration = Duration::from_secs(1);

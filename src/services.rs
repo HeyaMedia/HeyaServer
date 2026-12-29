@@ -44,7 +44,7 @@ const GENERATED_HOURS: i64 = 24;
 
 /// Put arrived titles into their places, and follow the linked lists.
 pub(crate) async fn maintain(pool: &PgPool) -> anyhow::Result<()> {
-    let mut timer = tokio::time::interval(SWEEP);
+    let mut timer = tokio::time::interval(crate::runtime::pass_interval(SWEEP));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut added: Option<Option<DateTime<Utc>>> = None;
     let mut followed: Option<Instant> = None;

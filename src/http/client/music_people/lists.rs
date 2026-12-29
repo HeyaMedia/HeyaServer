@@ -124,7 +124,7 @@ pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> anyhow::Res
     // A start has enough to do. The rows of the last pass are still there.
     tokio::select! {
         () = stop.cancelled() => return Ok(()),
-        () = tokio::time::sleep(Duration::from_secs(60)) => {}
+        () = crate::runtime::after_start(60) => {}
     }
     loop {
         let wait = match step(&pool, asked).await {
@@ -138,7 +138,7 @@ pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> anyhow::Res
         asked = false;
         tokio::select! {
             () = stop.cancelled() => return Ok(()),
-            () = tokio::time::sleep(wait) => {}
+            () = tokio::time::sleep(crate::runtime::pass_interval(wait)) => {}
             () = EDITED.notified() => {
                 asked = true;
                 // One edit is often followed by more.
