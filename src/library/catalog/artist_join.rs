@@ -315,14 +315,21 @@ async fn join(
                  SELECT FROM entity_fields k WHERE k.field_type='detail' AND k.entity_id=$1 AND k.key=d.key)",
             "UPDATE entity_fields o SET entity_id=$1 WHERE o.field_type='edit' AND o.entity_id=$2 AND NOT EXISTS (
                  SELECT FROM entity_fields k WHERE k.field_type='edit' AND k.entity_id=$1 AND k.key=o.key)",
-            "UPDATE account_items g SET chosen=k.chosen,hidden=k.hidden,shift_ms=k.shift_ms
-             FROM account_items k WHERE k.entity_id=$1 AND g.entity_id=$2 AND k.account_id=g.account_id
-             AND k.position_unit IS NULL AND k.shift_ms IS NOT NULL AND g.position_unit IS NOT NULL",
-            "DELETE FROM account_items k USING account_items g
-             WHERE k.entity_id=$1 AND g.entity_id=$2 AND k.account_id=g.account_id
-             AND k.position_unit IS NULL AND k.shift_ms IS NOT NULL AND g.position_unit IS NOT NULL",
+            // Only progress moves. Keep a choice already on the destination,
+            // even if the source also has one.
+            "WITH kept AS (
+                 DELETE FROM account_items k USING account_items g
+                 WHERE k.entity_id=$1 AND g.entity_id=$2 AND k.account_id=g.account_id
+                   AND k.position_unit IS NULL AND k.shift_ms IS NOT NULL AND g.position_unit IS NOT NULL
+                 RETURNING k.account_id,k.chosen,k.hidden,k.shift_ms
+             )
+             UPDATE account_items g SET (chosen,hidden,shift_ms)=(
+                 SELECT chosen,hidden,shift_ms FROM kept WHERE account_id=g.account_id)
+             WHERE g.entity_id=$2 AND g.position_unit IS NOT NULL
+               AND (g.shift_ms IS NOT NULL OR g.account_id IN (SELECT account_id FROM kept))",
             "UPDATE account_items p SET entity_id=$1 WHERE p.position_unit IS NOT NULL AND p.entity_id=$2
-             AND NOT EXISTS (SELECT FROM account_items k WHERE k.entity_id=$1 AND k.account_id=p.account_id)",
+             AND NOT EXISTS (SELECT FROM account_items k WHERE k.position_unit IS NOT NULL
+                 AND k.entity_id=$1 AND k.account_id=p.account_id)",
             "UPDATE lists l SET current_item_id=k.id FROM list_items i JOIN list_items k
                  ON k.origin='saved' AND i.origin='saved' AND k.list_id=i.list_id AND k.entity_id=$1
              WHERE l.origin='saved' AND l.current_item_id=i.id AND i.entity_id=$2",
@@ -378,5 +385,53 @@ fn forget_old(saved: &Path) {
         if old && let Err(error) = std::fs::remove_file(entry.path()) {
             tracing::warn!(%error, "could not remove an old record of a join");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn moving_artist_progress_does_not_move_lyric_choices() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("artist_progress").await;
+        crate::db::migrate(&pool).await?;
+        // A transfer can have a choice on any entity, even though the
+        // lyrics page only offers choices for tracks.
+        sqlx::raw_sql(
+            "INSERT INTO accounts(id,username,password_hash)
+               SELECT md5(n)::uuid,n,'x' FROM unnest(ARRAY['one','two']) n;
+             INSERT INTO libraries(id,name,kind) VALUES(md5('music')::uuid,'music','music');
+             INSERT INTO entities(id,library_id,entity_key,kind,title,sort_title,display_title)
+               SELECT md5(k)::uuid,md5('music')::uuid,k,'artist',k,k,k FROM unnest(ARRAY['kept','gone']) k;
+             INSERT INTO entity_specs(id,kind) SELECT id,'artist' FROM entities WHERE kind='artist';
+             INSERT INTO entity_metadata(entity_id,kind,match_state,provider_entity_key,refreshed_at)
+               SELECT id,'artist','ready',md5('record')::uuid,now() FROM entities WHERE kind='artist';
+             INSERT INTO account_items(account_id,entity_id,position_unit,play_count,hidden,shift_ms)
+               SELECT id,md5('gone')::uuid,'ms',4,'{}',25 FROM accounts;
+             INSERT INTO account_items(account_id,entity_id,hidden,shift_ms)
+               VALUES(md5('two')::uuid,md5('kept')::uuid,'{}',75);",
+        )
+        .execute(&pool)
+        .await?;
+        let (library, record, kept, gone): (Uuid, String, Uuid, Uuid) = sqlx::query_as(
+            "SELECT md5('music')::uuid,md5('record')::uuid::text,md5('kept')::uuid,md5('gone')::uuid",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let saved = tempfile::tempdir()?;
+        let mut conn = pool.acquire().await?;
+        assert!(join(&mut conn, library, &record, kept, &[gone], saved.path()).await?);
+        let rows: Vec<(i32, Option<i32>)> = sqlx::query_as(
+            "SELECT p.play_count,p.shift_ms FROM account_items p JOIN accounts a ON a.id=p.account_id
+             WHERE p.position_unit IS NOT NULL AND p.entity_id=$1 ORDER BY a.username",
+        )
+        .bind(kept)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(rows, [(4, None), (4, Some(75))]);
+        Ok(())
     }
 }
