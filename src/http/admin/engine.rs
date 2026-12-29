@@ -720,6 +720,14 @@ struct MusicAnalysis {
     beats: sonic::ends::Progress,
     /// How far each model and measurement is, in the order to show them.
     steps: Vec<sonic::steps::counts::Progress>,
+    /// Songs and successful steps in the last 24 hours, oldest hour first.
+    hours: Vec<sonic::steps::counts::Hour>,
+    /// Different songs that finished at least one measurement in the last day.
+    songs_last_day: i64,
+    /// Different eligible songs with at least one failed current measurement.
+    failed_songs: i64,
+    /// Songs with a running analysis job, and whether library analysis is paused.
+    batch: sonic::steps::counts::Batch,
 }
 
 async fn music_analysis(_: Admin, State(pool): State<PgPool>) -> Result<Json<MusicAnalysis>> {
@@ -727,6 +735,10 @@ async fn music_analysis(_: Admin, State(pool): State<PgPool>) -> Result<Json<Mus
     let default_memory_gb = sonic::room::default_gb();
     let models = sonic::inventory().await.map_err(ApiError::unavailable)?;
     let finder = models.iter().any(sonic::Model::finds_beats);
+    let (steps, failed_songs) = sonic::steps::counts::progress(&pool)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let (hours, songs_last_day) = sonic::steps::counts::hours(&pool).await?;
     Ok(Json(MusicAnalysis {
         tracks_at_once: engine.sonic_tracks,
         default_tracks_at_once: settings::default_sonic_tracks(),
@@ -740,9 +752,11 @@ async fn music_analysis(_: Admin, State(pool): State<PgPool>) -> Result<Json<Mus
         beats: sonic::ends::progress(&pool, finder)
             .await
             .map_err(ApiError::unavailable)?,
-        steps: sonic::steps::counts::progress(&pool)
-            .await
-            .map_err(ApiError::unavailable)?,
+        hours,
+        songs_last_day,
+        failed_songs,
+        batch: sonic::steps::counts::batch(&pool).await?,
+        steps,
     }))
 }
 

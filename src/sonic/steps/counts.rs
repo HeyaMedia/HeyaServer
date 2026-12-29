@@ -57,6 +57,7 @@ impl Count {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Library {
     pub id: Uuid,
+    failed_songs: i64,
     steps: BTreeMap<&'static str, Count>,
     /// The mean time of an analysis, and the file that was analyzed last.
     pub mean_ms: Option<f64>,
@@ -97,9 +98,11 @@ async fn count(pool: &PgPool) -> Result<Vec<Library>> {
     .bind(filled)
     .fetch_all(&mut *tx)
     .await?;
-    let rows: Vec<(Uuid, bool, String, String, bool, i64)> = sqlx::query_as(concat!(
+    // Collect only failures while counting. One song can fail several measurements.
+    type Totals = (Uuid, bool, String, String, bool, i64, Option<Vec<Uuid>>);
+    let rows: Vec<Totals> = sqlx::query_as(concat!(
         "SELECT f.library_id,f.file_id>$1 AS beyond,d.step,d.state,d.version<>w.version AS old,
-             count(*)
+             count(*), array_agg(f.file_id) FILTER (WHERE d.state='failed' AND d.version=w.version)
          FROM (",
         eligible_files!(),
         ") f JOIN file_steps d ON d.file_id=f.file_id AND d.stamp=f.content_stamp
@@ -134,10 +137,17 @@ async fn count(pool: &PgPool) -> Result<Vec<Library>> {
             }
         }
     }
-    for (id, beyond, step, state, old, songs) in rows {
+    let mut failed = std::collections::HashSet::new();
+    for (id, beyond, step, state, old, songs, files) in rows {
         let (Some(library), Some(step)) = (found.get_mut(&id), find(&step)) else {
             continue;
         };
+        if let Some(files) = files {
+            library.failed_songs += files
+                .into_iter()
+                .filter(|file| failed.insert(*file))
+                .count() as i64;
+        }
         let count = library.steps.entry(step.name).or_default();
         if beyond {
             count.unknown -= songs;
@@ -250,7 +260,7 @@ pub(crate) struct Progress {
     version_in_use: String,
 }
 
-pub(crate) async fn progress(pool: &PgPool) -> Result<Vec<Progress>> {
+pub(crate) async fn progress(pool: &PgPool) -> Result<(Vec<Progress>, i64)> {
     let counts = all(pool).await?;
     let paces: BTreeMap<String, i64> = paces(pool).await?.into_iter().collect();
     let mut steps = Vec::with_capacity(ALL.len());
@@ -279,7 +289,7 @@ pub(crate) async fn progress(pool: &PgPool) -> Result<Vec<Progress>> {
             version_in_use: super::in_use(pool, step).await?,
         });
     }
-    Ok(steps)
+    Ok((steps, counts.iter().map(|l| l.failed_songs).sum()))
 }
 
 /// Songs in an hour, for each step that was at work in the last one. Less than
@@ -300,6 +310,87 @@ pub(crate) async fn pace(pool: &PgPool, step: &Step) -> sqlx::Result<Option<i64>
     Ok(found
         .into_iter()
         .find_map(|(name, pace)| (name == step.name).then_some(pace)))
+}
+
+/// Each row covers an hour. One song can finish several steps in that hour.
+#[derive(Clone, Serialize, JsonSchema)]
+#[schemars(rename = "MusicHour")]
+pub(crate) struct Hour {
+    at: crate::Timestamp,
+    pub(super) songs: i64,
+    pub(super) steps: BTreeMap<String, i64>,
+}
+
+/// Read only the indexed day. Never join these rows to the whole library.
+pub(crate) async fn hours(pool: &PgPool) -> sqlx::Result<(Vec<Hour>, i64)> {
+    // A first import or an unsummarized BRIN range can cover the whole library.
+    // Share that slow reading for one minute, including simultaneous requests.
+    type Reading = (
+        std::sync::Weak<sqlx::postgres::PgConnectOptions>,
+        Instant,
+        (Vec<Hour>, i64),
+    );
+    static READING: tokio::sync::Mutex<Option<Reading>> = tokio::sync::Mutex::const_new(None);
+    let mut reading = READING.lock().await;
+    let database = Arc::downgrade(&pool.connect_options());
+    if let Some((source, when, hours)) = &*reading
+        && database.ptr_eq(source)
+        && when.elapsed() < Duration::from_secs(60)
+    {
+        return Ok(hours.clone());
+    }
+    let started = Instant::now();
+    type Row = (
+        crate::Timestamp,
+        i64,
+        sqlx::types::Json<BTreeMap<String, i64>>,
+        i64,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "WITH counts AS (
+             SELECT floor(extract(epoch FROM now()-done_at)/3600)::int AS age,
+                 step, count(DISTINCT file_id) AS songs
+             FROM file_steps
+             WHERE done_at > now()-interval '24 hours' AND done_at <= now()
+               AND state IN ('done','nothing')
+             GROUP BY GROUPING SETS ((1,step),(1),())
+         )
+         SELECT now()-make_interval(hours=>h.age+1) AS at,
+             coalesce(max(songs) FILTER (WHERE step IS NULL),0),
+             coalesce(jsonb_object_agg(step,songs) FILTER (WHERE step IS NOT NULL),'{}'),
+             (SELECT songs FROM counts WHERE age IS NULL)
+         FROM generate_series(23,0,-1) AS h(age) LEFT JOIN counts c USING(age)
+         GROUP BY h.age ORDER BY h.age DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    let day = rows.first().map_or(0, |row| row.3);
+    let hours: Vec<_> = rows
+        .into_iter()
+        .map(|(at, songs, sqlx::types::Json(steps), _)| Hour { at, songs, steps })
+        .collect();
+    let hours = (hours, day);
+    *reading = (started.elapsed() > Duration::from_millis(100))
+        .then(|| (database, Instant::now(), hours.clone()));
+    Ok(hours)
+}
+
+/// Count the current batch without counting a dispatcher or model download.
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+#[schemars(rename = "MusicBatch")]
+pub(crate) struct Batch {
+    songs: i64,
+    paused: bool,
+}
+
+pub(crate) async fn batch(pool: &PgPool) -> sqlx::Result<Batch> {
+    sqlx::query_as(
+        "SELECT count(DISTINCT args#>>'{target,file_id}') AS songs,
+             EXISTS(SELECT FROM river_queue WHERE name='sonic' AND paused_at IS NOT NULL) AS paused
+         FROM river_job WHERE state='running' AND kind='sonic_analysis'",
+    )
+    .fetch_one(pool)
+    .await
 }
 
 /// Which songs of a step to list.

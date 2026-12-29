@@ -102,7 +102,12 @@ It runs as long as a song lacks one. Then it waits for the task `song_edges`, wh
 
 After the update that brings the table, the server fills it once from its older tables, in the background. Until then a song that is not in it counts as `unknown`, and only songs that are played are analyzed.
 
-`GET /v1/admin/music-analysis` counts the songs of each step in `steps`. The counts are up to a minute old. `GET /v1/admin/music-analysis/steps/{step}/songs?state=` lists the songs behind a number.
+`GET /v1/admin/music-analysis` counts the songs of each step in `steps`. The counts are up to a minute old.
+While `unknown` is positive, the first count is incomplete.
+The 24 entries of `hours` count distinct songs and the steps they finished in each hour. A song can finish steps in several hours.
+The totals `songs_last_day` and `failed_songs` count a song only once, even if several measurements finished or failed.
+The first hour starts 24 hours ago. The last hour ends now.
+The current `batch` counts distinct files with running analysis jobs. Its pause flag applies to the library queue. `GET /v1/admin/music-analysis/steps/{step}/songs?state=` lists the songs behind a number.
 
 ### Add a model or a new version
 

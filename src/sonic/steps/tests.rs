@@ -100,7 +100,7 @@ async fn the_list_is_filled_from_what_was_there() -> Result<()> {
 
     // Before it is through, a song without a row is not known, and not missing.
     assert!(!ready(&pool).await?);
-    let before = counts::progress(&pool).await?;
+    let before = counts::progress(&pool).await?.0;
     let before = serde_json::to_value(before)?;
     assert_eq!(
         (&before[4]["missing"], &before[4]["unknown"]),
@@ -148,7 +148,7 @@ async fn the_list_is_filled_from_what_was_there() -> Result<()> {
     fill(&pool).await?;
     assert_eq!(count().await?, all);
 
-    let styles = serde_json::to_value(counts::progress(&pool).await?)?[3].clone();
+    let styles = serde_json::to_value(counts::progress(&pool).await?.0)?[3].clone();
     assert_eq!(styles["name"], "styles");
     let numbers = ["done", "old", "unfit", "missing", "unknown"].map(|name| styles[name].clone());
     assert_eq!(numbers, [1, 1, 1, 6, 0].map(serde_json::Value::from));
@@ -257,5 +257,32 @@ async fn a_failure_waits_and_what_is_done_stays() -> Result<()> {
     let setup = anyhow::anyhow!("model_setup_failed");
     failed(&pool, song, "s1", &[&CLAP], &setup).await?;
     assert_eq!(state(&pool, 1, "clap").await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn each_hour_counts_songs_and_their_finished_steps() -> Result<()> {
+    let pg = crate::test_postgres::Postgres::start().await;
+    let (_, pool) = pg.database("music_hours").await;
+    library(&pool, 4).await?;
+    sqlx::query(
+        "INSERT INTO file_steps(file_id,step,stamp,version,state,done_at)
+         SELECT md5('f'||n)::uuid,step,'s'||n,'1',state,now()-make_interval(mins=>age)
+         FROM (VALUES (1,'styles','done',20),(1,'clap','done',10),
+                      (2,'beats','nothing',1350),(3,'beats','failed',15),(3,'levels','failed',15),
+                      (4,'styles','done',1450)) AS s(n,step,state,age)",
+    )
+    .execute(&pool)
+    .await?;
+    let (hours, day) = counts::hours(&pool).await?;
+    assert_eq!(day, 2);
+    assert_eq!(counts::progress(&pool).await?.1, 1);
+    assert_eq!(hours.len(), 24);
+    assert_eq!(hours[23].songs, 1);
+    assert_eq!(hours[1].songs, 1);
+    assert_eq!(hours[23].steps["styles"], 1);
+    assert_eq!(hours[23].steps["clap"], 1);
+    assert_eq!(hours.iter().map(|h| h.songs).sum::<i64>(), 2);
     Ok(())
 }

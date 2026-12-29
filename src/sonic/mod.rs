@@ -404,6 +404,8 @@ pub struct SonicLibrary {
     pending: bool,
     eligible: i64,
     analyzed: i64,
+    /// The first count is incomplete. Do not display coverage yet.
+    counting: bool,
     failed: i64,
     queued: i64,
     mean_ms: Option<f64>,
@@ -545,6 +547,8 @@ pub async fn status(pool: &PgPool) -> Result<Vec<SonicLibrary>> {
                 pending: row.pending,
                 eligible: found.map_or(0, |one| one.of(&steps::STYLES).able()),
                 analyzed: found.map_or(0, steps::counts::Library::analyzed),
+                counting: found
+                    .is_some_and(|one| steps::ANALYSIS.iter().any(|s| one.of(s).unknown > 0)),
                 failed: row.failed,
                 queued: row.queued,
                 mean_ms: found.and_then(|one| one.mean_ms),
