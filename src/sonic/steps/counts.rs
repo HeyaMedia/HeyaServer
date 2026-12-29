@@ -193,6 +193,10 @@ pub(crate) async fn all(pool: &PgPool) -> Result<Arc<Vec<Library>>> {
         *KNOWN.lock().unwrap_or_else(PoisonError::into_inner) = kept;
         Ok(counts)
     }
+    if cfg!(test) {
+        // Unit tests share this process, and each has a database of its own.
+        return Ok(Arc::new(count(pool).await?));
+    }
     let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner).clone();
     if let Some((at, counts)) = known().filter(|(at, _)| at.elapsed() < OLD) {
         if at.elapsed() > FRESH
