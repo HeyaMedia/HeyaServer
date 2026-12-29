@@ -143,7 +143,7 @@ async fn reach(options: &PgConnectOptions) -> Result<()> {
 }
 
 async fn connect_up_to(most: u32, open: u32, statements: usize, commit: Commit) -> Result<PgPool> {
-    let url = crate::first_start::secret("HEYA_DATABASE_URL")?.context(
+    let url = heya_base::environment::secret("HEYA_DATABASE_URL")?.context(
         "Set HEYA_DATABASE_URL to the address of a PostgreSQL database of Heya's own, such as postgres://heya:PASSWORD@db:5432/heya.",
     )?;
     // JIT compiles a statement on every run. Planner overestimates trigger it on
