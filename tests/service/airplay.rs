@@ -140,7 +140,14 @@ async fn a_speaker_plays_an_album_and_loses_nothing_in_a_pause() {
     player(&api, |p| p["item"].is_null()).await;
     let whole = seconds(&there);
     assert!((17.95..18.1).contains(&whole), "{whole}");
-    assert!(there.heard().stretches().len() <= 2);
+    let stretches = there.heard().stretches();
+    assert!(stretches.len() <= 2);
+    // Packets may still arrive when the deck runs out of samples.
+    for samples in &stretches {
+        for block in samples.as_chunks::<{ RATE as usize / 10 * 2 }>().0 {
+            assert!(block.iter().any(|s| s.unsigned_abs() > 64), "silent audio");
+        }
+    }
     eventually("the speaker is free", async || {
         (!there.heard().open).then_some(())
     })

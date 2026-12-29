@@ -447,9 +447,10 @@ impl Mixer {
         }
         let deck = self.atomics.active_deck().other();
         let mut pipe = Pipe::open(&input, at, self.rate, song.mono)?;
-        let first = pipe.read(self.rate).await?;
+        let mut first = pipe.read(self.rate).await?;
         input.reached()?;
         ensure!(!first.is_empty(), "no sound");
+        heya_audio::deck::prepare_pcm_ring(&mut first, self.rate, DECODED);
         lock(&self.wish).0 = song.crossfade;
         self.tell_wish();
         let key = KEYS.fetch_add(1, Ordering::Relaxed);

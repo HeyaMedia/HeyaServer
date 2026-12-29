@@ -46,12 +46,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 crossbeam-channel = "0.5"
 ebur128 = "0.1.11"
 # Cargo pins each package separately. Update them together with scripts/pin-shared.
-heya-airplay = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
-heya-audio = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
-heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
-heya-keys = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
-heya-media = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
-heya-watch = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
+heya-airplay = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "2503246ab45e04af743316ef732ea9c490550c6c" }
+heya-audio = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "2503246ab45e04af743316ef732ea9c490550c6c" }
+heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "2503246ab45e04af743316ef732ea9c490550c6c" }
+heya-keys = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "2503246ab45e04af743316ef732ea9c490550c6c" }
+heya-media = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "2503246ab45e04af743316ef732ea9c490550c6c" }
+heya-watch = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "2503246ab45e04af743316ef732ea9c490550c6c" }
 flate2 = "1"
 hex = "0.4"
 hmac = "0.13"

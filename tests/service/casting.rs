@@ -967,8 +967,9 @@ async fn songs_reach_a_chromecast_as_one_stream() {
     })
     .await;
     // The first song began anew after about a second, and two overlap.
-    let (seconds, _) = sound(&flac).await;
+    let (seconds, quietest) = sound(&flac).await;
     assert!((7.5..9.5).contains(&seconds), "{seconds}");
+    assert!(quietest.1 > 0.005, "silence in the mix at {quietest:?}");
 
     // A seek and a pause.
     command(&api, &id, json!({"command": "pause"})).await;

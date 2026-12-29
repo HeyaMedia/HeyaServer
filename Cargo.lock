@@ -1791,7 +1791,7 @@ dependencies = [
 [[package]]
 name = "heya-airplay"
 version = "0.1.0"
-source = "git+https://github.com/HeyaMedia/HeyaShared?rev=391e6631bc0eb1cfe1d2ee32a4839d7b502849f7#391e6631bc0eb1cfe1d2ee32a4839d7b502849f7"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=2503246ab45e04af743316ef732ea9c490550c6c#2503246ab45e04af743316ef732ea9c490550c6c"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
@@ -1861,7 +1861,7 @@ dependencies = [
 [[package]]
 name = "heya-audio"
 version = "0.2.1"
-source = "git+https://github.com/HeyaMedia/HeyaShared?rev=391e6631bc0eb1cfe1d2ee32a4839d7b502849f7#391e6631bc0eb1cfe1d2ee32a4839d7b502849f7"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=2503246ab45e04af743316ef732ea9c490550c6c#2503246ab45e04af743316ef732ea9c490550c6c"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -2024,7 +2024,7 @@ dependencies = [
 [[package]]
 name = "heya-files"
 version = "0.1.0"
-source = "git+https://github.com/HeyaMedia/HeyaShared?rev=391e6631bc0eb1cfe1d2ee32a4839d7b502849f7#391e6631bc0eb1cfe1d2ee32a4839d7b502849f7"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=2503246ab45e04af743316ef732ea9c490550c6c#2503246ab45e04af743316ef732ea9c490550c6c"
 dependencies = [
  "anyhow",
  "axum",
@@ -2082,7 +2082,7 @@ dependencies = [
 [[package]]
 name = "heya-keys"
 version = "0.1.0"
-source = "git+https://github.com/HeyaMedia/HeyaShared?rev=391e6631bc0eb1cfe1d2ee32a4839d7b502849f7#391e6631bc0eb1cfe1d2ee32a4839d7b502849f7"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=2503246ab45e04af743316ef732ea9c490550c6c#2503246ab45e04af743316ef732ea9c490550c6c"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2159,7 +2159,7 @@ dependencies = [
 [[package]]
 name = "heya-media"
 version = "0.1.0"
-source = "git+https://github.com/HeyaMedia/HeyaShared?rev=391e6631bc0eb1cfe1d2ee32a4839d7b502849f7#391e6631bc0eb1cfe1d2ee32a4839d7b502849f7"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=2503246ab45e04af743316ef732ea9c490550c6c#2503246ab45e04af743316ef732ea9c490550c6c"
 dependencies = [
  "anyhow",
  "hex",
@@ -2284,7 +2284,7 @@ dependencies = [
 [[package]]
 name = "heya-watch"
 version = "0.1.0"
-source = "git+https://github.com/HeyaMedia/HeyaShared?rev=391e6631bc0eb1cfe1d2ee32a4839d7b502849f7#391e6631bc0eb1cfe1d2ee32a4839d7b502849f7"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=2503246ab45e04af743316ef732ea9c490550c6c#2503246ab45e04af743316ef732ea9c490550c6c"
 dependencies = [
  "inotify",
  "libc",
@@ -4894,7 +4894,7 @@ dependencies = [
 [[package]]
 name = "smb2"
 version = "0.44.0"
-source = "git+https://github.com/HeyaMedia/HeyaShared?rev=391e6631bc0eb1cfe1d2ee32a4839d7b502849f7#391e6631bc0eb1cfe1d2ee32a4839d7b502849f7"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=2503246ab45e04af743316ef732ea9c490550c6c#2503246ab45e04af743316ef732ea9c490550c6c"
 dependencies = [
  "aes",
  "aes-gcm",
