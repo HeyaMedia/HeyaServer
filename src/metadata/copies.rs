@@ -79,11 +79,11 @@ async fn news(pool: &PgPool, table: &str, seen: Option<(Instant, i64)>) -> Optio
 /// Turn the changes in `library_sizes` into one row for each library.
 async fn fold_sizes(pool: &PgPool) -> sqlx::Result<()> {
     sqlx::query(
-        "WITH old AS (DELETE FROM library_sizes
-             WHERE (SELECT count(*) FROM (SELECT FROM library_sizes LIMIT 500) x)=500
+        "WITH old AS (DELETE FROM library_deltas
+             WHERE measure='files' AND (SELECT count(*) FROM (SELECT FROM library_deltas WHERE measure='files' LIMIT 500) x)=500
              RETURNING library_id,files,bytes)
-         INSERT INTO library_sizes(library_id,files,bytes)
-         SELECT library_id,sum(files),sum(bytes) FROM old GROUP BY library_id",
+         INSERT INTO library_deltas(measure,library_id,files,bytes)
+         SELECT 'files',library_id,sum(files),sum(bytes) FROM old GROUP BY library_id",
     )
     .execute(pool)
     .await?;
@@ -93,18 +93,19 @@ async fn fold_sizes(pool: &PgPool) -> sqlx::Result<()> {
 /// Turn the changes in `library_counts` into one row for each library and kind.
 async fn fold_counts(pool: &PgPool) -> sqlx::Result<()> {
     const MANY: i64 = 500;
-    let rows: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM (SELECT FROM library_counts LIMIT $1) x")
-            .bind(MANY)
-            .fetch_one(pool)
-            .await?;
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (SELECT FROM library_deltas WHERE measure='titles' LIMIT $1) x",
+    )
+    .bind(MANY)
+    .fetch_one(pool)
+    .await?;
     if rows < MANY {
         return Ok(());
     }
     sqlx::query(
-        "WITH old AS (DELETE FROM library_counts RETURNING library_id,kind,items,roots)
-         INSERT INTO library_counts(library_id,kind,items,roots)
-         SELECT library_id,kind,sum(items),sum(roots) FROM old GROUP BY library_id,kind
+        "WITH old AS (DELETE FROM library_deltas WHERE measure='titles' RETURNING library_id,kind,items,roots)
+         INSERT INTO library_deltas(measure,library_id,kind,items,roots)
+         SELECT 'titles',library_id,kind,sum(items),sum(roots) FROM old GROUP BY library_id,kind
          HAVING sum(items)<>0 OR sum(roots)<>0",
     )
     .execute(pool)
@@ -112,16 +113,16 @@ async fn fold_counts(pool: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Turn the changes in `genre_counts` into one row for each library, kind and
+/// Turn the changes in the genre rows of `library_deltas` into one row for each library, kind and
 /// genre. There are some thousand of those, so it takes more rows to be worth it.
 async fn fold_genres(pool: &PgPool) -> sqlx::Result<()> {
     sqlx::query(
-        "WITH old AS (DELETE FROM genre_counts
-             WHERE (SELECT count(*) FROM genre_counts)>
-                   2*(SELECT count(*) FROM (SELECT DISTINCT library_id,kind,genre FROM genre_counts) g)+500
+        "WITH old AS (DELETE FROM library_deltas
+             WHERE measure='genre' AND (SELECT count(*) FROM library_deltas WHERE measure='genre')>
+                   2*(SELECT count(*) FROM (SELECT DISTINCT library_id,kind,genre FROM library_deltas WHERE measure='genre') g)+500
              RETURNING library_id,kind,genre,items)
-         INSERT INTO genre_counts(library_id,kind,genre,items)
-         SELECT library_id,kind,genre,sum(items) FROM old GROUP BY library_id,kind,genre
+         INSERT INTO library_deltas(measure,library_id,kind,genre,items)
+         SELECT 'genre',library_id,kind,genre,sum(items) FROM old GROUP BY library_id,kind,genre
          HAVING sum(items)<>0",
     )
     .execute(pool)
@@ -129,16 +130,16 @@ async fn fold_genres(pool: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Turn the changes in `letter_counts` into one row for each library, kind and
+/// Turn the changes in the letter rows of `library_deltas` into one row for each library, kind and
 /// first character.
 async fn fold_letters(pool: &PgPool) -> sqlx::Result<()> {
     sqlx::query(
-        "WITH old AS (DELETE FROM letter_counts
-             WHERE (SELECT count(*) FROM letter_counts)>
-                   2*(SELECT count(*) FROM (SELECT DISTINCT library_id,kind,first FROM letter_counts) l)+500
+        "WITH old AS (DELETE FROM library_deltas
+             WHERE measure='letter' AND (SELECT count(*) FROM library_deltas WHERE measure='letter')>
+                   2*(SELECT count(*) FROM (SELECT DISTINCT library_id,kind,first FROM library_deltas WHERE measure='letter') l)+500
              RETURNING library_id,kind,first,items)
-         INSERT INTO letter_counts(library_id,kind,first,items)
-         SELECT library_id,kind,first,sum(items) FROM old GROUP BY library_id,kind,first
+         INSERT INTO library_deltas(measure,library_id,kind,first,items)
+         SELECT 'letter',library_id,kind,first,sum(items) FROM old GROUP BY library_id,kind,first
          HAVING sum(items)<>0",
     )
     .execute(pool)
@@ -148,12 +149,12 @@ async fn fold_letters(pool: &PgPool) -> sqlx::Result<()> {
 
 /// Name the genres that are new, by their most frequent spelling, and write the
 /// other spellings as that name. Only this task adds to `genres`, so no two
-/// imports wait for each other over a new name. `genre_counts` lists every
+/// imports wait for each other over a new name. The genre rows of `library_deltas` list every
 /// spelling that items carry.
 async fn name_genres(pool: &PgPool) -> sqlx::Result<()> {
     let new: Vec<String> = sqlx::query_scalar(
-        "SELECT genre FROM genre_counts c
-         WHERE NOT EXISTS (SELECT FROM genres g WHERE g.name=c.genre)
+        "SELECT genre FROM library_deltas c
+         WHERE c.measure='genre' AND NOT EXISTS (SELECT FROM genres g WHERE g.name=c.genre)
          GROUP BY genre HAVING sum(items)>0",
     )
     .fetch_all(pool)
@@ -165,7 +166,7 @@ async fn name_genres(pool: &PgPool) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO genres(key,name)
          SELECT DISTINCT ON (heya_genre_key(genre)) heya_genre_key(genre),genre
-         FROM genre_counts WHERE genre=ANY($1) GROUP BY genre
+         FROM library_deltas WHERE measure='genre' AND genre=ANY($1) GROUP BY genre
          ORDER BY heya_genre_key(genre),sum(items) DESC,genre
          ON CONFLICT (key) DO NOTHING",
     )
@@ -180,22 +181,22 @@ async fn name_genres(pool: &PgPool) -> sqlx::Result<()> {
     if !other.is_empty() {
         // An item that has two spellings keeps the first.
         sqlx::query(
-            "DELETE FROM entities_details d USING (
+            "DELETE FROM entity_fields d USING (
                  SELECT entity_id,ordinal,row_number() OVER (
                      PARTITION BY entity_id,heya_genre(value) ORDER BY ordinal) AS nth
-                 FROM entities_details WHERE key='genre' AND octet_length(value)<=2500
-                     AND entity_id IN (SELECT entity_id FROM entities_details
-                         WHERE key='genre' AND octet_length(value)<=2500 AND value=ANY($1))
+                 FROM entity_fields WHERE field_type='detail' AND key='genre' AND octet_length(value)<=2500
+                     AND entity_id IN (SELECT entity_id FROM entity_fields
+                         WHERE field_type='detail' AND key='genre' AND octet_length(value)<=2500 AND value=ANY($1))
              ) twice
-             WHERE d.entity_id=twice.entity_id AND d.key='genre' AND d.ordinal=twice.ordinal
+             WHERE d.field_type='detail' AND d.entity_id=twice.entity_id AND d.key='genre' AND d.ordinal=twice.ordinal
                AND twice.nth>1",
         )
         .bind(&other)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "UPDATE entities_details SET value=heya_genre(value)
-             WHERE key='genre' AND octet_length(value)<=2500 AND value=ANY($1)",
+            "UPDATE entity_fields SET value=heya_genre(value)
+             WHERE field_type='detail' AND key='genre' AND octet_length(value)<=2500 AND value=ANY($1)",
         )
         .bind(&other)
         .execute(&mut *tx)
@@ -214,9 +215,9 @@ async fn pass(pool: &PgPool) -> sqlx::Result<usize> {
         return Ok(0);
     }
     let changed: Vec<Uuid> = sqlx::query_scalar(
-        "DELETE FROM entity_copies_due WHERE entity_id IN (
-             SELECT entity_id FROM entity_copies_due LIMIT $1 FOR UPDATE SKIP LOCKED)
-         RETURNING entity_id",
+        "DELETE FROM work WHERE queue='copies' AND changed_id IN (
+             SELECT changed_id FROM work WHERE queue='copies' ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED)
+         RETURNING changed_id",
     )
     .bind(BATCH)
     .fetch_all(&mut *tx)
@@ -239,7 +240,7 @@ mod tests {
     async fn letters(pool: &PgPool) -> sqlx::Result<(Option<String>, Option<String>)> {
         sqlx::query_as(
             "SELECT (SELECT string_agg(concat_ws(':',library_id,kind,first,n),' ' ORDER BY library_id,kind,first)
-                     FROM (SELECT library_id,kind,first,sum(items) AS n FROM letter_counts
+                     FROM (SELECT library_id,kind,first,sum(items) AS n FROM library_deltas WHERE measure='letter'
                            GROUP BY 1,2,3 HAVING sum(items)<>0) kept),
                     (SELECT string_agg(concat_ws(':',library_id,kind,first,n),' ' ORDER BY library_id,kind,first)
                      FROM (SELECT library_id,kind,left(sort_title,1) AS first,count(*) AS n
@@ -286,7 +287,11 @@ mod tests {
         )
         .execute(&pool)
         .await?;
-        let rows = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM letter_counts");
+        let rows = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM library_deltas WHERE measure='letter'",
+            )
+        };
         let (kept, counted) = letters(&pool).await?;
         assert!(counted.is_some());
         assert_eq!(kept, counted);

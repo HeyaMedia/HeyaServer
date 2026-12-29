@@ -69,7 +69,7 @@ pub async fn enqueue_library(conn: &mut PgConnection, items: Vec<(Uuid, Discover
                 // A year typed by hand stays.
                 sqlx::query(
                     "UPDATE entities SET year=$2 WHERE id=$1 AND NOT EXISTS (
-                         SELECT FROM entity_overrides WHERE entity_id=$1 AND key='year')",
+                         SELECT FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND key='year')",
                 )
                 .bind(id)
                 .bind(year)
@@ -373,11 +373,12 @@ pub async fn cached(pool: &PgPool, item: &str) -> Result<Value> {
     .fetch_optional(pool)
     .await?
     .context("unknown local entity")?;
-    let overrides: Vec<(String, String)> =
-        sqlx::query_as("SELECT key,value FROM entity_overrides WHERE entity_id=$1 ORDER BY key")
-            .bind(id)
-            .fetch_all(pool)
-            .await?;
+    let overrides: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key,value FROM entity_fields WHERE field_type='edit' AND entity_id=$1 ORDER BY key",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
     let edits = overrides
         .into_iter()
         .map(|(key, value)| {

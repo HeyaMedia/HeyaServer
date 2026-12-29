@@ -150,7 +150,7 @@ fn kept(name: &OtherName) -> Option<Name> {
 
 async fn stored(pool: &PgPool, ids: Vec<Uuid>) -> sqlx::Result<HashMap<Uuid, Vec<Name>>> {
     let rows: Vec<(Uuid, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT entity_id,name,language,source FROM entity_names WHERE entity_id=ANY($1)
+        "SELECT entity_id,name,language,source FROM entity_fields WHERE field_type='name' AND entity_id=ANY($1)
          ORDER BY entity_id,position",
     )
     .bind(ids)
@@ -188,7 +188,7 @@ async fn write(
     if !same {
         return Ok(());
     }
-    sqlx::query("DELETE FROM entity_names WHERE entity_id=$1")
+    sqlx::query("DELETE FROM entity_fields WHERE field_type='name' AND entity_id=$1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -196,8 +196,8 @@ async fn write(
     let languages: Vec<Option<&str>> = new.iter().map(|name| name.1.as_deref()).collect();
     let sources: Vec<&str> = new.iter().map(|name| name.2.as_str()).collect();
     sqlx::query(
-        "INSERT INTO entity_names(entity_id,position,name,language,source)
-         SELECT $1,n.position,n.name,n.language,n.source
+        "INSERT INTO entity_fields(field_type,entity_id,position,name,language,source)
+         SELECT 'name',$1,n.position,n.name,n.language,n.source
          FROM unnest($2::text[],$3::text[],$4::text[])
               WITH ORDINALITY n(name,language,source,position)",
     )
@@ -233,7 +233,7 @@ async fn unmatched(pool: &PgPool) -> Result<()> {
         " UNION SELECT e.id,e.display_title FROM entities e WHERE ",
         foreign_artist!(),
         " UNION SELECT e.id,e.display_title FROM entities e
-             WHERE e.id IN (SELECT entity_id FROM entity_names)
+             WHERE e.id IN (SELECT entity_id FROM entity_fields WHERE field_type='name')
          ) o LEFT JOIN entity_metadata m ON m.entity_id=o.id
          WHERE m.provider_entity_key IS NULL ORDER BY o.id"
     ))
@@ -251,8 +251,8 @@ async fn unmatched(pool: &PgPool) -> Result<()> {
              JOIN entities q ON q.id=s.parent_id
              JOIN entities b ON b.id=CASE s.kind WHEN 'track' THEN q.parent_id ELSE q.id END
               AND b.search_title=a.search_title
-             WHERE e.id=ANY($1) AND EXISTS (SELECT FROM entity_names n
-                 WHERE n.entity_id=s.id AND n.source<>'sound')
+             WHERE e.id=ANY($1) AND EXISTS (SELECT FROM entity_fields n
+                 WHERE n.field_type='name' AND n.entity_id=s.id AND n.source<>'sound')
              ORDER BY e.id,s.id",
         )
         .bind(&ids)
@@ -370,7 +370,7 @@ pub async fn known_as(
         return Ok(Vec::new());
     }
     let rows: Vec<(Uuid, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT n.entity_id,n.name,n.language,m.language FROM entity_names n
+        "SELECT n.entity_id,n.name,n.language,m.language FROM (SELECT * FROM entity_fields WHERE field_type='name') n
          LEFT JOIN entity_metadata m ON m.entity_id=n.entity_id
          WHERE n.entity_id=ANY($1) AND n.source IN ('release','alias','store')
          ORDER BY n.entity_id,n.position",

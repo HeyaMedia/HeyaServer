@@ -1,4 +1,4 @@
-//! What the background checks have done, in `background_checks`. A pass over a
+//! What the background checks have done, in the check rows in `steps`. A pass over a
 //! whole library takes hours, so a restart must go on where the last run ended.
 //! A job's name ends in a number that counts up when its rules change.
 
@@ -52,8 +52,8 @@ pub fn stamp(facts: impl Hash) -> u64 {
 /// The items that are not due yet, with their state and the time left.
 pub async fn load(pool: &PgPool, job: &str) -> sqlx::Result<HashMap<Uuid, (String, Duration)>> {
     let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
-        "SELECT entity_id,state,ceil(extract(epoch FROM due_at-now()))::bigint
-         FROM background_checks WHERE job=$1 AND due_at>now()",
+        "SELECT entity_id,input_state,ceil(extract(epoch FROM due_at-now()))::bigint
+         FROM steps WHERE family='check' AND step=$1 AND due_at>now()",
     )
     .bind(job)
     .fetch_all(pool)
@@ -67,7 +67,7 @@ pub async fn load(pool: &PgPool, job: &str) -> sqlx::Result<HashMap<Uuid, (Strin
 /// The item that a job checked last, for a pass that goes through all in order.
 pub async fn last(pool: &PgPool, job: &str) -> sqlx::Result<Option<Uuid>> {
     sqlx::query_scalar(
-        "SELECT entity_id FROM background_checks WHERE job=$1
+        "SELECT entity_id FROM steps WHERE family='check' AND step=$1
          ORDER BY due_at-make_interval(secs=>waited) DESC,entity_id DESC LIMIT 1",
     )
     .bind(job)
@@ -92,11 +92,11 @@ pub async fn save(
     // A state that a crash loses is only looked up again.
     let mut tx = crate::db::begin_unsynced(pool).await?;
     sqlx::query(
-        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-         SELECT $1,e.id,i.state,now()+make_interval(secs=>$4),$4
+        "INSERT INTO steps(family,step,entity_id,input_state,due_at,waited)
+         SELECT 'check',$1,e.id,i.state,now()+make_interval(secs=>$4),$4
          FROM unnest($2::uuid[],$3::text[]) i(id,state) JOIN entities e ON e.id=i.id
-         ON CONFLICT(job,entity_id) DO UPDATE
-         SET state=excluded.state,due_at=excluded.due_at,waited=excluded.waited",
+         ON CONFLICT(step,entity_id) WHERE family='check' DO UPDATE
+         SET input_state=excluded.input_state,due_at=excluded.due_at,waited=excluded.waited",
     )
     .bind(job)
     .bind(ids)

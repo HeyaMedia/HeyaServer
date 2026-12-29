@@ -26,7 +26,7 @@ pub async fn queue(
             JOIN entity_files ef ON ef.entity_id=t.id
             JOIN library_files f ON f.id=ef.file_id AND f.class='primary' AND f.status='ok'
                 AND NOT f.rescan_needed AND NOT f.inspection_pending AND f.last_error IS NULL
-            JOIN library_files_details d ON d.file_id=f.id
+            JOIN file_details d ON d.file_id=f.id
                 AND d.key IN ('probe_music_tag_itunes_album_id','probe_music_tag_itunes_track_id',
                               'probe_music_tag_deezer_track_id') AND d.value ~ '^[1-9][0-9]{0,17}$'
             CROSS JOIN LATERAL (SELECT CASE WHEN d.key='probe_music_tag_itunes_album_id'
@@ -76,11 +76,11 @@ pub async fn claims(conn: &mut PgConnection, id: Uuid, kind: &str) -> sqlx::Resu
          JOIN entity_files ef ON ef.entity_id=t.id
          JOIN library_files f ON f.id=ef.file_id AND f.class='primary' AND f.status='ok'
              AND NOT f.rescan_needed AND NOT f.inspection_pending AND f.last_error IS NULL
-         JOIN library_files_details d ON d.file_id=f.id AND d.key=ANY($3)
+         JOIN file_details d ON d.file_id=f.id AND d.key=ANY($3)
          WHERE t.kind='track' AND t.available AND t.library_id=a.library_id AND artist.library_id=a.library_id
            AND NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id=$1 AND m.provider_entity_key IS NOT NULL)
            AND (($2=0 AND t.id=$1) OR ($2=1 AND a.id=$1) OR ($2=2 AND artist.id=$1))
-           AND ($2<>2 OR EXISTS (SELECT FROM library_files_details credit
+           AND ($2<>2 OR EXISTS (SELECT FROM file_details credit
                 WHERE credit.file_id=f.id AND credit.key='probe_music_tag_artist'
                   AND lower(btrim(credit.value))=lower(btrim(artist.title))))
          GROUP BY d.key ORDER BY d.key",
@@ -102,7 +102,7 @@ pub async fn song_claims(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uu
          JOIN entity_files ef ON ef.entity_id=t.id
          JOIN library_files f ON f.id=ef.file_id AND f.class='primary' AND f.status='ok'
              AND NOT f.rescan_needed AND NOT f.inspection_pending AND f.last_error IS NULL
-         JOIN library_files_details d ON d.file_id=f.id AND d.key IN
+         JOIN file_details d ON d.file_id=f.id AND d.key IN
              ('probe_music_tag_deezer_track_id','probe_music_tag_itunes_track_id')
          WHERE t.id=ANY($1) AND t.kind='track' AND t.available
            AND t.library_id=a.library_id AND artist.library_id=a.library_id

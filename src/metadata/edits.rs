@@ -41,7 +41,7 @@ fn detail_keys() -> Vec<String> {
 /// wrote their rows. Items without edits do not change.
 pub async fn apply_edits(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<()> {
     let edited: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT entity_id FROM entity_overrides WHERE entity_id=ANY($1)
+        "SELECT DISTINCT entity_id FROM entity_fields WHERE field_type='edit' AND entity_id=ANY($1)
          AND (key=ANY($2) OR key IN ('sort_title','release_date','release_type'))",
     )
     .bind(ids)
@@ -54,8 +54,8 @@ pub async fn apply_edits(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<
     let keys = detail_keys();
     // A new source row replaces the saved row at the same position.
     sqlx::query(
-        "DELETE FROM entities_details s USING entities_details d, entity_overrides o
-         WHERE o.entity_id=ANY($1) AND o.key=ANY($2) AND d.entity_id=o.entity_id AND d.key=o.key
+        "DELETE FROM entity_fields s USING entity_fields d, entity_fields o
+         WHERE s.field_type='detail' AND d.field_type='detail' AND o.field_type='edit' AND o.entity_id=ANY($1) AND o.key=ANY($2) AND d.entity_id=o.entity_id AND d.key=o.key
            AND d.ordinal<$3 AND s.entity_id=d.entity_id AND s.key=d.key||'_source'
            AND s.ordinal=d.ordinal",
     )
@@ -65,8 +65,8 @@ pub async fn apply_edits(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "UPDATE entities_details d SET key=d.key||'_source' FROM entity_overrides o
-         WHERE o.entity_id=ANY($1) AND o.key=ANY($2) AND d.entity_id=o.entity_id AND d.key=o.key
+        "UPDATE entity_fields d SET key=d.key||'_source' FROM entity_fields o
+         WHERE o.field_type='edit' AND d.field_type='detail' AND o.entity_id=ANY($1) AND o.key=ANY($2) AND d.entity_id=o.entity_id AND d.key=o.key
            AND d.ordinal<$3",
     )
     .bind(&edited)
@@ -75,8 +75,8 @@ pub async fn apply_edits(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "DELETE FROM entities_details d USING entity_overrides o
-         WHERE o.entity_id=ANY($1) AND o.key=ANY($2) AND d.entity_id=o.entity_id AND d.key=o.key
+        "DELETE FROM entity_fields d USING entity_fields o
+         WHERE d.field_type='detail' AND o.field_type='edit' AND o.entity_id=ANY($1) AND o.key=ANY($2) AND d.entity_id=o.entity_id AND d.key=o.key
            AND d.ordinal>=$3",
     )
     .bind(&edited)
@@ -85,8 +85,8 @@ pub async fn apply_edits(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT o.entity_id,o.key,$3+v.n::integer-1,v.value FROM entity_overrides o
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',o.entity_id,o.key,$3+v.n::integer-1,v.value FROM (SELECT * FROM entity_fields WHERE field_type='edit') o
          CROSS JOIN LATERAL jsonb_array_elements_text(
              CASE WHEN o.key IN ('genre','keyword') THEN o.value::jsonb ELSE jsonb_build_array(o.value) END
          ) WITH ORDINALITY v(value,n)
@@ -100,23 +100,23 @@ pub async fn apply_edits(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<
     writer::drop_superseded_nfo(conn, &edited).await?;
     sqlx::query(
         "UPDATE entities e SET sort_title=heya_search_fold(o.value),changed_at=now()
-         FROM entity_overrides o WHERE o.entity_id=e.id AND o.key='sort_title' AND e.id=ANY($1)
+         FROM entity_fields o WHERE o.field_type='edit' AND o.entity_id=e.id AND o.key='sort_title' AND e.id=ANY($1)
            AND heya_search_fold(o.value)<>'' AND e.sort_title<>heya_search_fold(o.value)",
     )
     .bind(&edited)
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "UPDATE entities e SET release_date=o.value::date,changed_at=now() FROM entity_overrides o
-         WHERE o.entity_id=e.id AND o.key='release_date' AND e.id=ANY($1)
+        "UPDATE entities e SET release_date=o.value::date,changed_at=now() FROM entity_fields o
+         WHERE o.field_type='edit' AND o.entity_id=e.id AND o.key='release_date' AND e.id=ANY($1)
            AND e.release_date IS DISTINCT FROM o.value::date",
     )
     .bind(&edited)
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "UPDATE music_albums a SET release_type=o.value FROM entity_overrides o
-         WHERE o.entity_id=a.id AND o.key='release_type' AND a.id=ANY($1)
+        "UPDATE entity_specs a SET release_type=o.value FROM entity_fields o
+         WHERE o.field_type='edit' AND a.kind='album' AND o.entity_id=a.id AND o.key='release_type' AND a.id=ANY($1)
            AND a.release_type IS DISTINCT FROM o.value",
     )
     .bind(&edited)
@@ -149,9 +149,9 @@ pub fn record_date(record: &Value) -> Option<NaiveDate> {
 async fn set_year(conn: &mut PgConnection, id: Uuid, value: Option<&str>) -> sqlx::Result<()> {
     if let Some(value) = value {
         sqlx::query(
-            "INSERT INTO entity_overrides(entity_id,key,value,original)
-             SELECT id,'year',$2,year::text FROM entities WHERE id=$1
-             ON CONFLICT(entity_id,key) DO UPDATE SET value=excluded.value",
+            "INSERT INTO entity_fields(field_type,entity_id,key,value,original)
+             SELECT 'edit',id,'year',$2,year::text FROM entities WHERE id=$1
+             ON CONFLICT(entity_id,key) WHERE field_type='edit' DO UPDATE SET value=excluded.value",
         )
         .bind(id)
         .bind(value)
@@ -165,17 +165,19 @@ async fn set_year(conn: &mut PgConnection, id: Uuid, value: Option<&str>) -> sql
                  (SELECT extract(year FROM a.release_date)::integer FROM entities a
                   WHERE a.id=e.parent_id AND e.kind='track'))
              ELSE o.original::integer END
-         FROM entity_overrides o WHERE e.id=$1 AND o.entity_id=e.id AND o.key='year'",
+         FROM entity_fields o WHERE o.field_type='edit' AND e.id=$1 AND o.entity_id=e.id AND o.key='year'",
     )
     .bind(id)
     .bind(value.is_some())
     .execute(&mut *conn)
     .await?;
     if value.is_none() {
-        sqlx::query("DELETE FROM entity_overrides WHERE entity_id=$1 AND key='year'")
-            .bind(id)
-            .execute(conn)
-            .await?;
+        sqlx::query(
+            "DELETE FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND key='year'",
+        )
+        .bind(id)
+        .execute(conn)
+        .await?;
     }
     Ok(())
 }
@@ -188,9 +190,9 @@ const RESTORED: &str = "edits_restored";
 /// takes back later stays away. Call `apply_edits` afterwards.
 pub async fn restore_edits(conn: &mut PgConnection, id: Uuid, edits: &[String]) -> Result<()> {
     let first = sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT $1,$2,0,'true' WHERE NOT EXISTS (SELECT FROM entity_overrides
-             WHERE entity_id=$1 AND NOT starts_with(key,'artwork_'))
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',$1,$2,0,'true' WHERE NOT EXISTS (SELECT FROM entity_fields
+             WHERE field_type='edit' AND entity_id=$1 AND NOT starts_with(key,'artwork_'))
          ON CONFLICT DO NOTHING",
     )
     .bind(id)
@@ -210,7 +212,7 @@ pub async fn restore_edits(conn: &mut PgConnection, id: Uuid, edits: &[String]) 
         if key == "title" {
             // `set_title` is for a title that people can open. The scan shows
             // this one only after it.
-            sqlx::query("INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,'title',$2)")
+            sqlx::query("INSERT INTO entity_fields(field_type,entity_id,key,value) VALUES('edit',$1,'title',$2)")
                 .bind(id)
                 .bind(all[0])
                 .execute(&mut *conn)
@@ -243,8 +245,8 @@ pub async fn set_edit(
     }
     if let Some(value) = value {
         sqlx::query(
-            "INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,$2,$3)
-             ON CONFLICT(entity_id,key) DO UPDATE SET value=excluded.value",
+            "INSERT INTO entity_fields(field_type,entity_id,key,value) VALUES('edit',$1,$2,$3)
+             ON CONFLICT(entity_id,key) WHERE field_type='edit' DO UPDATE SET value=excluded.value",
         )
         .bind(id)
         .bind(name)
@@ -252,19 +254,21 @@ pub async fn set_edit(
         .execute(&mut *conn)
         .await?;
     } else {
-        let removed = sqlx::query("DELETE FROM entity_overrides WHERE entity_id=$1 AND key=$2")
-            .bind(id)
-            .bind(name)
-            .execute(&mut *conn)
-            .await?
-            .rows_affected()
+        let removed = sqlx::query(
+            "DELETE FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND key=$2",
+        )
+        .bind(id)
+        .bind(name)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected()
             != 0;
         if !removed {
             return Ok(());
         }
         if name == LABEL || DETAIL_KEYS.contains(&name) {
             sqlx::query(
-                "DELETE FROM entities_details WHERE entity_id=$1 AND key=$2 AND ordinal>=$3",
+                "DELETE FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND key=$2 AND ordinal>=$3",
             )
             .bind(id)
             .bind(name)
@@ -272,7 +276,7 @@ pub async fn set_edit(
             .execute(&mut *conn)
             .await?;
             sqlx::query(
-                "UPDATE entities_details SET key=$2 WHERE entity_id=$1 AND key=$2||'_source'",
+                "UPDATE entity_fields SET key=$2 WHERE field_type='detail' AND entity_id=$1 AND key=$2||'_source'",
             )
             .bind(id)
             .bind(name)
@@ -292,7 +296,7 @@ pub async fn set_edit(
         }
         "release_type" if value.is_none() => {
             let record = record(conn, id).await?;
-            sqlx::query("UPDATE music_albums SET release_type=$2 WHERE id=$1")
+            sqlx::query("UPDATE entity_specs SET release_type=$2 WHERE kind='album' AND id=$1")
                 .bind(id)
                 .bind(record["detail"]["data"]["primary_type"].as_str())
                 .execute(conn)

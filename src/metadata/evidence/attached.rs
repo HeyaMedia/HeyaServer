@@ -19,18 +19,18 @@ pub(super) async fn series(
 ) -> sqlx::Result<Option<(String, i32, Claims)>> {
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "WITH companions AS MATERIALIZED (
-            SELECT DISTINCT f.library_path_id,d.value path FROM entities season
+            SELECT DISTINCT f.library_path_id,d.path FROM entities season
             JOIN entities ep ON ep.parent_id=season.id AND ep.available
             JOIN entity_files ef ON ef.entity_id=ep.id
             JOIN library_files f ON f.id=ef.file_id AND f.status='ok' AND NOT f.rescan_needed
-            JOIN library_files_details d ON d.file_id=f.id AND d.key='companion_path'
+            JOIN file_companions d ON d.file_id=f.id
             WHERE season.parent_id=$1 AND season.available
-              AND (d.value LIKE '%/tvshow.nfo' OR d.value LIKE '%/.plexmatch')
+              AND (d.path LIKE '%/tvshow.nfo' OR d.path LIKE '%/.plexmatch')
             LIMIT 3
          ) SELECT c.path,d.key,d.value FROM companions c
            JOIN library_files n ON n.library_path_id=c.library_path_id AND n.path=c.path
              AND n.status='ok' AND n.class='sidecar' AND NOT n.rescan_needed AND NOT n.inspection_pending
-           JOIN library_files_details d ON d.file_id=n.id AND d.ordinal=0
+           JOIN file_details d ON d.file_id=n.id AND d.ordinal=0
            WHERE (SELECT count(*) FROM companions)=2
              AND d.key IN ('nfo_imdb','nfo_tvdb','nfo_tmdb','nfo_kind','nfo_title','nfo_year')",
     )
@@ -98,16 +98,16 @@ pub(super) async fn series(
 /// one unambiguous performer MBID and an exact credit in the scanned tags.
 pub async fn performer(pool: &sqlx::PgPool, id: Uuid) -> sqlx::Result<Option<Uuid>> {
     let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT DISTINCT a.title,artist.value,mb.value FROM music_credits c
-         JOIN entities a ON a.id=c.artist_id AND a.available
+        "SELECT DISTINCT a.title,artist.value,mb.value FROM item_credits c
+         JOIN entities a ON c.credit_type='artist' AND a.id=c.artist_id AND a.available
          JOIN entities t ON t.id=c.entity_id AND t.kind='track' AND t.available AND t.library_id=a.library_id
          JOIN entity_files ef ON ef.entity_id=t.id
          JOIN library_files f ON f.id=ef.file_id AND f.status='ok' AND NOT f.rescan_needed
-         JOIN library_files_details artist ON artist.file_id=f.id AND artist.key='probe_music_tag_artist'
-         JOIN library_files_details mb ON mb.file_id=f.id AND mb.key='probe_music_tag_musicbrainz_artistid'
+         JOIN file_details artist ON artist.file_id=f.id AND artist.key='probe_music_tag_artist'
+         JOIN file_details mb ON mb.file_id=f.id AND mb.key='probe_music_tag_musicbrainz_artistid'
          WHERE c.artist_id=$1 AND c.role='performer' AND c.record IS NULL
            -- A tag that proved wrong says nothing.
-           AND NOT EXISTS (SELECT FROM entities_details r WHERE r.entity_id=a.id
+           AND NOT EXISTS (SELECT FROM entity_fields r WHERE r.field_type='detail' AND r.entity_id=a.id
                AND r.key='musicbrainz_rejected' AND r.value=lower(mb.value))
          LIMIT 2",
     ).bind(id).fetch_all(pool).await?;

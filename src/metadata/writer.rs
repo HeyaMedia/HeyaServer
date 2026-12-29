@@ -18,8 +18,8 @@ pub const NFO_ORDINAL: i32 = 5_000;
 /// Call in the transaction that writes downloaded details.
 pub async fn drop_superseded_nfo(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<()> {
     sqlx::query(
-        "DELETE FROM entities_details n WHERE n.entity_id=ANY($1) AND n.ordinal>=$2 AND n.ordinal<$3
-           AND EXISTS (SELECT FROM entities_details d WHERE d.entity_id=n.entity_id AND d.key=n.key
+        "DELETE FROM entity_fields n WHERE n.field_type='detail' AND n.entity_id=ANY($1) AND n.ordinal>=$2 AND n.ordinal<$3
+           AND EXISTS (SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=n.entity_id AND d.key=n.key
                        AND d.ordinal>=$3)",
     )
     .bind(ids)
@@ -84,11 +84,11 @@ async fn title(
                    coalesce(creator.display_title,parent.display_title) AS creator,
                    extract(year FROM parent.release_date)::integer AS album_year,
                    ordering.value AS ordering, original.value AS original,
-                   (SELECT string_agg(n.name,' ' ORDER BY n.position) FROM entity_names n
-                    WHERE n.entity_id=e.id) AS others
-            FROM entities e LEFT JOIN entity_overrides o ON o.entity_id=e.id AND o.key='title'
-            LEFT JOIN entity_overrides ordering ON ordering.entity_id=e.id AND ordering.key='sort_title'
-            LEFT JOIN entity_overrides original ON original.entity_id=e.id AND original.key='original_title'
+                   (SELECT string_agg(n.name,' ' ORDER BY n.position) FROM entity_fields n
+                    WHERE n.field_type='name' AND n.entity_id=e.id) AS others
+            FROM entities e LEFT JOIN entity_fields o ON o.field_type='edit' AND o.entity_id=e.id AND o.key='title'
+            LEFT JOIN entity_fields ordering ON ordering.field_type='edit' AND ordering.entity_id=e.id AND ordering.key='sort_title'
+            LEFT JOIN entity_fields original ON original.field_type='edit' AND original.entity_id=e.id AND original.key='original_title'
             LEFT JOIN entities parent ON parent.id=e.parent_id
             LEFT JOIN entities creator ON creator.id=parent.parent_id WHERE e.id=$1
          ), projection AS (
@@ -101,7 +101,7 @@ async fn title(
             -- release counts, unless a person set the year. No song came out
             -- after its album. A later year than that of the tags proves nothing.
             year=CASE WHEN e.kind IN ('album','track') AND $4 IS NOT NULL AND NOT EXISTS (
-                     SELECT FROM entity_overrides y WHERE y.entity_id=e.id AND y.key='year')
+                     SELECT FROM entity_fields y WHERE y.field_type='edit' AND y.entity_id=e.id AND y.key='year')
                  THEN least(e.year,$4,CASE WHEN e.kind='track' THEN p.album_year END)
                  ELSE coalesce(e.year,$4) END,
             release_date=CASE WHEN $9 THEN $5 ELSE e.release_date END,
@@ -145,21 +145,21 @@ async fn details(tx: &mut Tx<'_>, id: Uuid, values: Vec<(&str, String)>) -> Resu
     // item, which one statement that deletes too may not.
     const WANT: &str = "SELECT d.key,d.ordinal,d.value
         FROM unnest($2::text[],$3::int[],$4::text[]) d(key,ordinal,value)
-        WHERE NOT EXISTS (SELECT FROM entities_details local WHERE local.entity_id=$1
+        WHERE NOT EXISTS (SELECT FROM entity_fields local WHERE local.field_type='detail' AND local.entity_id=$1
             AND local.key=d.key AND local.ordinal<$5
             AND ((d.key IN ('genre','country','studio') AND local.value=d.value)
               OR d.key IN ('publisher','language','rating_imdb','overview','original_title')))";
     for sql in [
         format!(
-            "DELETE FROM entities_details s WHERE s.entity_id=$1 AND s.ordinal>=$6
+            "DELETE FROM entity_fields s WHERE s.field_type='detail' AND s.entity_id=$1 AND s.ordinal>=$6
              AND NOT EXISTS (SELECT FROM ({WANT}) w WHERE w.key=s.key AND w.ordinal=s.ordinal
                  AND w.value=s.value)"
         ),
         format!(
-            "INSERT INTO entities_details(entity_id,key,ordinal,value)
-             SELECT $1,w.key,w.ordinal,w.value FROM ({WANT}) w
-             WHERE w.ordinal>=$6 AND NOT EXISTS (SELECT FROM entities_details s
-                 WHERE s.entity_id=$1 AND s.key=w.key AND s.ordinal=w.ordinal)"
+            "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+             SELECT 'detail',$1,w.key,w.ordinal,w.value FROM ({WANT}) w
+             WHERE w.ordinal>=$6 AND NOT EXISTS (SELECT FROM entity_fields s
+                 WHERE s.field_type='detail' AND s.entity_id=$1 AND s.key=w.key AND s.ordinal=w.ordinal)"
         ),
     ] {
         sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -305,7 +305,7 @@ pub async fn apply(
             values.extend(film.original_language.clone().map(|v| ("language", v)));
         }
         Detail::Tv(series) | Detail::Anime(series) => {
-            sqlx::query("UPDATE tv_series SET status=$2 WHERE id=$1")
+            sqlx::query("UPDATE entity_specs SET status=$2 WHERE kind='series' AND id=$1")
                 .bind(id)
                 .bind(&series.status)
                 .execute(&mut **tx)
@@ -322,7 +322,7 @@ pub async fn apply(
         }
         Detail::ReleaseGroup(album) => {
             sqlx::query(
-                "UPDATE music_albums SET release_type=coalesce($2,release_type) WHERE id=$1",
+                "UPDATE entity_specs SET release_type=coalesce($2,release_type) WHERE kind='album' AND id=$1",
             )
             .bind(id)
             .bind(&album.primary_type)
@@ -332,7 +332,7 @@ pub async fn apply(
         // A kind set by hand or taken from a release group stays.
         Detail::Release(release) => {
             sqlx::query(
-                "UPDATE music_albums SET release_type=coalesce(release_type,$2) WHERE id=$1",
+                "UPDATE entity_specs SET release_type=coalesce(release_type,$2) WHERE kind='album' AND id=$1",
             )
             .bind(id)
             .bind(&release.primary_type)
@@ -386,9 +386,9 @@ pub async fn set_title(conn: &mut PgConnection, id: Uuid, value: Option<&str>) -
     }
     let changed = if let Some(value) = value {
         sqlx::query(
-            "INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,'title',$2)
-            ON CONFLICT (entity_id,key) DO UPDATE SET value=excluded.value
-            WHERE entity_overrides.value IS DISTINCT FROM excluded.value",
+            "INSERT INTO entity_fields(field_type,entity_id,key,value) VALUES('edit',$1,'title',$2)
+            ON CONFLICT (entity_id,key) WHERE field_type='edit' DO UPDATE SET value=excluded.value
+            WHERE entity_fields.value IS DISTINCT FROM excluded.value",
         )
         .bind(id)
         .bind(value)
@@ -397,11 +397,13 @@ pub async fn set_title(conn: &mut PgConnection, id: Uuid, value: Option<&str>) -
         .rows_affected()
             != 0
     } else {
-        sqlx::query("DELETE FROM entity_overrides WHERE entity_id=$1 AND key='title'")
-            .bind(id)
-            .execute(&mut *conn)
-            .await?
-            .rows_affected()
+        sqlx::query(
+            "DELETE FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND key='title'",
+        )
+        .bind(id)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected()
             != 0
     };
     if changed {
@@ -482,7 +484,7 @@ pub async fn replace_overrides(pool: &sqlx::PgPool, id: Uuid, fields: Value) -> 
         .map(|(_, value)| value.as_str());
     sqlx::query(
         "UPDATE entities SET changed_at=now() WHERE id=$1 AND $2::text IS DISTINCT FROM (
-            SELECT value FROM entity_overrides WHERE entity_id=$1 AND key='year'
+            SELECT value FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND key='year'
         )",
     )
     .bind(id)
@@ -491,10 +493,12 @@ pub async fn replace_overrides(pool: &sqlx::PgPool, id: Uuid, fields: Value) -> 
     .await?;
     super::set_edit(&mut tx, id, "year", year).await?;
     // The page writes `overview`. The other name is from before it.
-    sqlx::query("DELETE FROM entity_overrides WHERE entity_id=$1 AND key='summary'")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "DELETE FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND key='summary'",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     let overview = values
         .iter()
         .find(|(name, _)| matches!(name.as_str(), "summary" | "overview"))

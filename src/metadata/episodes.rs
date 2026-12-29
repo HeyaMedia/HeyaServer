@@ -270,7 +270,7 @@ pub async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Result<()
         "SELECT m.entity_id AS id,m.provider_entity_key AS provider,m.language,m.document_key,
             m.xmin::text AS version,t.status
          FROM entity_metadata m {ACTIVE}
-         JOIN tv_series t ON t.id=m.entity_id AND NOT t.anime AND t.episode_order IS NULL
+         JOIN entity_specs t ON t.kind='series' AND t.id=m.entity_id AND NOT t.anime AND t.episode_order IS NULL
          WHERE e.available AND m.match_state='ready' AND m.provider_entity_key IS NOT NULL
            AND m.document_key IS NOT NULL AND m.season_order IS NULL AND m.entity_id>$1
          ORDER BY m.entity_id LIMIT $2"

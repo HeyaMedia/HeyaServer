@@ -70,8 +70,8 @@ pub fn usable_claim(key: &str, value: &str) -> bool {
 
 pub async fn local_details(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Claims> {
     let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT ON (key) key,value FROM entities_details
-         WHERE entity_id=$1 AND ordinal<$2 ORDER BY key,ordinal",
+        "SELECT DISTINCT ON (key) key,value FROM entity_fields
+         WHERE field_type='detail' AND entity_id=$1 AND ordinal<$2 ORDER BY key,ordinal",
     )
     .bind(id)
     // NFO text is a display fallback, not evidence about identity.
@@ -110,7 +110,7 @@ fn store_number(value: &str, letter: char) -> Option<u64> {
 pub async fn barcode(conn: &mut PgConnection, album: Uuid) -> sqlx::Result<Option<String>> {
     let tags: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT d.value FROM entities t JOIN entity_files f ON f.entity_id=t.id
-         JOIN library_files_details d ON d.file_id=f.file_id AND d.key='probe_music_tag_barcode'
+         JOIN file_details d ON d.file_id=f.file_id AND d.key='probe_music_tag_barcode'
          WHERE t.parent_id=$1 AND t.kind='track' AND t.available LIMIT 50",
     )
     .bind(album)
@@ -196,7 +196,7 @@ async fn store_hints(
     // The numbers are no IDs, so only the tags of the files hold them.
     let tags: Vec<(String, String)> = sqlx::query_as(
         "SELECT DISTINCT substr(d.key,29),d.value FROM entity_files x
-         JOIN library_files_details d ON d.file_id=x.file_id
+         JOIN file_details d ON d.file_id=x.file_id
          WHERE x.entity_id=ANY(ARRAY(SELECT id FROM entities WHERE parent_id=$1)||$1::uuid)
            AND d.key IN ('probe_music_tag_musicbrainz_releasegroupid',
              'probe_music_tag_musicbrainz_albumid','probe_music_tag_musicbrainz_trackid')",
@@ -237,7 +237,7 @@ async fn song_numbers(
 ) -> sqlx::Result<(Option<u64>, Option<String>)> {
     let tags: Vec<(String, String)> = sqlx::query_as(
         "SELECT DISTINCT d.key,d.value FROM entity_files f
-         JOIN library_files_details d ON d.file_id=f.file_id
+         JOIN file_details d ON d.file_id=f.file_id
           AND d.key IN ('probe_music_tag_deezer_track_id','probe_music_tag_isrc')
          WHERE f.entity_id=$1 LIMIT 50",
     )
@@ -642,8 +642,8 @@ pub async fn load_with(
                     (SELECT string_agg(k.name||coalesce(k.join_phrase,''),'' ORDER BY k.ordinal)
                      FROM music_contributors k WHERE k.entity_id=e.id AND k.source='local'
                        AND k.label='joint_artist'),
-                    (SELECT string_agg(a.title,' & ' ORDER BY a.title,a.id) FROM music_credits c
-                     JOIN entities a ON a.id=c.artist_id WHERE c.entity_id=e.id AND c.role='performer' AND c.record IS NULL
+                    (SELECT string_agg(a.title,' & ' ORDER BY a.title,a.id) FROM item_credits c
+                     JOIN entities a ON c.credit_type='artist' AND a.id=c.artist_id WHERE c.entity_id=e.id AND c.role='performer' AND c.record IS NULL
                        AND NOT EXISTS (SELECT FROM music_contributors k WHERE k.entity_id=e.id
                            AND k.label='album_artist' AND k.artist_id=c.artist_id)),
                     grandparent.title) END AS artist,
@@ -656,10 +656,10 @@ pub async fn load_with(
          FROM entities e JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
          LEFT JOIN entities parent ON parent.id=e.parent_id
          LEFT JOIN entities grandparent ON grandparent.id=parent.parent_id
-         LEFT JOIN tv_seasons own_season ON own_season.id=e.id
-         LEFT JOIN tv_seasons parent_season ON parent_season.id=parent.id
-         LEFT JOIN tv_episodes episode ON episode.id=e.id
-         LEFT JOIN tv_series series ON series.id=CASE e.kind WHEN 'episode' THEN grandparent.id
+         LEFT JOIN entity_specs own_season ON own_season.kind='season' AND own_season.id=e.id
+         LEFT JOIN entity_specs parent_season ON parent_season.kind='season' AND parent_season.id=parent.id
+         LEFT JOIN entity_specs episode ON episode.kind='episode' AND episode.id=e.id
+         LEFT JOIN entity_specs series ON series.kind='series' AND series.id=CASE e.kind WHEN 'episode' THEN grandparent.id
                WHEN 'season' THEN parent.id ELSE e.id END
          LEFT JOIN entity_metadata order_choice ON order_choice.entity_id=parent_season.id
          WHERE e.id=$1 AND e.available",
@@ -803,7 +803,7 @@ pub async fn load_with(
     store_hints(conn, id, kind, &ids, &mut hints).await?;
     if matches!(kind, "book" | "audiobook") {
         let people: Vec<(String,String)> = sqlx::query_as(
-            "SELECT c.role,p.name FROM credits c JOIN people p ON p.id=c.person_id
+            "SELECT c.role,p.name FROM item_credits c JOIN people p ON c.credit_type='person' AND p.id=c.person_id
              WHERE c.entity_id=$1 AND c.role IN ('author','narrator') ORDER BY c.ordinal,p.id LIMIT 32",
         ).bind(id).fetch_all(conn).await?;
         let names = |role: &str| {

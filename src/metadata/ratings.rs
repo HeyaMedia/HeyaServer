@@ -23,25 +23,25 @@ pub const RATING: &str = " LEFT JOIN LATERAL (
                     (SELECT value FROM config WHERE account_id IS NULL AND key='rating_country')
                 WHEN r.us IS NOT NULL THEN 'US' END AS country
     FROM (SELECT
-        (SELECT value FROM entity_overrides
-         WHERE entity_id=b.id AND key='content_rating') AS manual,
-        (SELECT substr(d.value,4) FROM entities_details d
+        (SELECT value FROM entity_fields
+         WHERE field_type='edit' AND entity_id=b.id AND key='content_rating') AS manual,
+        (SELECT substr(d.value,4) FROM (SELECT * FROM entity_fields WHERE field_type='detail') d
          -- Never run for the US, the default.
          WHERE (SELECT value FROM config WHERE account_id IS NULL AND key='rating_country') <> 'US'
            AND d.entity_id=b.id AND d.key='certification' AND d.value LIKE
              (SELECT value FROM config WHERE account_id IS NULL AND key='rating_country')||':%'
          LIMIT 1) AS local,
-        (SELECT value FROM entities_details WHERE entity_id=b.id AND key='content_rating'
+        (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=b.id AND key='content_rating'
          ORDER BY ordinal LIMIT 1) AS us
     ) r
 ) certification ON true";
 
 macro_rules! rated_ids {
     () => {
-        "SELECT entity_id FROM entities_details WHERE key='content_rating'
-    UNION ALL SELECT entity_id FROM entities_details WHERE key='certification' AND value LIKE
+        "SELECT entity_id FROM entity_fields WHERE field_type='detail' AND key='content_rating'
+    UNION ALL SELECT entity_id FROM entity_fields WHERE field_type='detail' AND key='certification' AND value LIKE
         (SELECT value FROM config WHERE account_id IS NULL AND key='rating_country')||':%'
-    UNION ALL SELECT entity_id FROM entity_overrides WHERE key='content_rating' AND value<>''"
+    UNION ALL SELECT entity_id FROM entity_fields WHERE field_type='edit' AND key='content_rating' AND value<>''"
     };
 }
 
@@ -200,10 +200,10 @@ async fn add(pool: &PgPool, id: Uuid, record: &Record) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT $1,r.key,$2+(row_number() OVER (PARTITION BY r.key ORDER BY r.n)-1)::int,r.value
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',$1,r.key,$2+(row_number() OVER (PARTITION BY r.key ORDER BY r.n)-1)::int,r.value
          FROM unnest($3::text[],$4::text[]) WITH ORDINALITY r(key,value,n)
-         WHERE NOT EXISTS (SELECT FROM entities_details d WHERE d.entity_id=$1 AND d.key=r.key)",
+         WHERE NOT EXISTS (SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=$1 AND d.key=r.key)",
     )
     .bind(id)
     .bind(writer::PROVIDER_ORDINAL)

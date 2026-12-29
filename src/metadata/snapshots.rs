@@ -102,7 +102,7 @@ pub async fn queue_page(
 }
 
 pub async fn unmark(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
-    sqlx::query("DELETE FROM entities_details WHERE entity_id=$1 AND key=$2")
+    sqlx::query("DELETE FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND key=$2")
         .bind(id)
         .bind(CHOICE)
         .execute(&mut **tx)
@@ -115,12 +115,14 @@ pub async fn clear_projection(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     writer::clear(tx, id).await?;
     credits::clear(tx, id).await?;
     collections::apply(tx, id, &Value::Null, "und").await?;
-    sqlx::query("UPDATE tv_series SET status=NULL WHERE id=$1 AND status IS NOT NULL")
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
     sqlx::query(
-        "UPDATE music_albums SET release_type=NULL WHERE id=$1 AND release_type IS NOT NULL",
+        "UPDATE entity_specs SET status=NULL WHERE kind='series' AND id=$1 AND status IS NOT NULL",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE entity_specs SET release_type=NULL WHERE kind='album' AND id=$1 AND release_type IS NOT NULL",
     )
     .bind(id)
     .execute(&mut **tx)

@@ -83,7 +83,7 @@ async fn round(pool: &PgPool) -> Result<usize> {
         let page: Vec<(Uuid, String)> = sqlx::query_as(
             "SELECT e.id,m.document_key FROM entity_metadata m
              JOIN entities e ON e.id=m.entity_id AND e.kind='artist' AND e.available
-             LEFT JOIN artist_releases_read r ON r.artist_id=e.id
+             LEFT JOIN steps r ON r.family='releases' AND r.entity_id=e.id
              WHERE m.kind='artist' AND m.match_state='ready' AND m.document_key IS NOT NULL
                AND r.document_key IS DISTINCT FROM m.document_key AND e.id>$1
              ORDER BY e.id LIMIT $2",
@@ -133,8 +133,8 @@ async fn round(pool: &PgPool) -> Result<usize> {
                     > 0;
             }
             sqlx::query(
-                "INSERT INTO artist_releases_read(artist_id,document_key) VALUES ($1,$2)
-                 ON CONFLICT (artist_id) DO UPDATE SET document_key=excluded.document_key",
+                "INSERT INTO steps(family,entity_id,document_key) VALUES ('releases',$1,$2)
+                 ON CONFLICT (entity_id) WHERE family='releases' DO UPDATE SET document_key=excluded.document_key",
             )
             .bind(artist)
             .bind(key)

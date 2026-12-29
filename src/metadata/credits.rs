@@ -93,7 +93,7 @@ pub async fn apply(
     // Preserve local book credits. Provider-only credits are replaced on refresh.
     let saved: Vec<Saved> = sqlx::query_as(
         "SELECT c.person_id,c.role,c.character,c.job,c.department,c.ordinal
-        FROM credits c JOIN people p ON p.id=c.person_id WHERE c.entity_id=$1
+        FROM item_credits c JOIN people p ON c.credit_type='person' AND p.id=c.person_id WHERE c.entity_id=$1
         AND c.role=ANY($2) AND (c.role IN ('cast','crew') OR EXISTS (
             SELECT FROM unnest(p.external_keys) k WHERE k LIKE 'provider:book:%'))",
     )
@@ -106,7 +106,7 @@ pub async fn apply(
         .any(|c| matches!(c.role, "author" | "narrator"))
     {
         let local: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT c.role FROM credits c JOIN people p ON p.id=c.person_id
+            "SELECT DISTINCT c.role FROM item_credits c JOIN people p ON c.credit_type='person' AND p.id=c.person_id
             WHERE c.entity_id=$1 AND c.role IN ('author','narrator') AND NOT EXISTS (
                 SELECT FROM unnest(p.external_keys) k WHERE k LIKE 'provider:book:%')",
         )
@@ -135,7 +135,7 @@ pub async fn apply(
     }
     if !saved.is_empty() {
         sqlx::query(
-            "DELETE FROM credits c USING people p WHERE c.entity_id=$1 AND c.person_id=p.id
+            "DELETE FROM item_credits c USING people p WHERE c.credit_type='person' AND c.entity_id=$1 AND c.person_id=p.id
             AND c.role=ANY($2) AND (c.role IN ('cast','crew') OR EXISTS (
                 SELECT FROM unnest(p.external_keys) k WHERE k LIKE 'provider:book:%'))",
         )
@@ -148,8 +148,8 @@ pub async fn apply(
         return Ok(());
     }
     sqlx::query(
-        "INSERT INTO credits(entity_id,person_id,role,character,job,ordinal)
-        SELECT $1,c.person,c.role,c.character,c.job,c.ordinal
+        "INSERT INTO item_credits(credit_type,entity_id,person_id,role,character,job,ordinal)
+        SELECT 'person',$1,c.person,c.role,c.character,c.job,c.ordinal
         FROM unnest($2::uuid[],$3::text[],$4::text[],$5::text[],$6::int[])
             c(person,role,character,job,ordinal) ON CONFLICT DO NOTHING",
     )
@@ -232,7 +232,7 @@ async fn people<'a>(
 }
 
 pub(super) async fn clear(tx: &mut Tx<'_>, id: Uuid) -> sqlx::Result<()> {
-    sqlx::query("DELETE FROM credits c USING people p WHERE c.entity_id=$1 AND c.person_id=p.id
+    sqlx::query("DELETE FROM item_credits c USING people p WHERE c.credit_type='person' AND c.entity_id=$1 AND c.person_id=p.id
         AND (c.role IN ('cast','crew') OR EXISTS (SELECT FROM unnest(p.external_keys) k WHERE k LIKE 'provider:book:%'))")
         .bind(id).execute(&mut **tx).await?;
     Ok(())

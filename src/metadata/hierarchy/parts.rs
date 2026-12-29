@@ -21,13 +21,13 @@ pub async fn titles(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<BTreeMap<Uuid, 
             SELECT DISTINCT f.id,d.value FROM entity_files link
             JOIN library_files f ON f.id=link.file_id AND f.status='ok' AND f.class='primary'
               AND NOT f.rescan_needed AND NOT f.inspection_pending
-            JOIN library_files_details d ON d.file_id=f.id AND d.key='probe_format_tag_title'
+            JOIN file_details d ON d.file_id=f.id AND d.key='probe_format_tag_title'
               AND d.ordinal=0 AND length(d.value)<=1024 AND strpos(d.value,'/')>0
             WHERE link.entity_id=ANY($1)
          ) SELECT array_agg(e.id ORDER BY ep.episode_number), t.value
            FROM tagged t JOIN entity_files link ON link.file_id=t.id
            JOIN entities e ON e.id=link.entity_id AND e.available
-           JOIN tv_episodes ep ON ep.id=e.id
+           JOIN entity_specs ep ON ep.kind='episode' AND ep.id=e.id
            GROUP BY t.id,t.value
            HAVING count(*) BETWEEN 2 AND 16 AND count(DISTINCT e.parent_id)=1
               AND count(DISTINCT ep.episode_number)=count(*)
