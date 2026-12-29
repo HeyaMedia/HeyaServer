@@ -22,8 +22,8 @@ pub async fn note_change(
 ) -> sqlx::Result<()> {
     sqlx::query(
         "WITH counted AS (
-             INSERT INTO change_marks AS m (account_id) VALUES ($1)
-             ON CONFLICT (account_id) DO UPDATE SET revision=m.revision+1 RETURNING revision
+             INSERT INTO revisions AS m (scope,account_id) VALUES ('changes',$1)
+             ON CONFLICT (account_id) WHERE scope='changes' DO UPDATE SET revision=m.revision+1 RETURNING revision
          ) SELECT pg_notify($2,json_build_object('account',$1::uuid,'revision',revision,'of',$3::text)::text)
            FROM counted",
     )
@@ -47,7 +47,7 @@ macro_rules! runs {
         "(greatest(p.heard_at,CASE WHEN s.app IS NOT NULL THEN p.last_read_at END)
               >clock_timestamp()-CASE WHEN p.paused AND s.app IS NOT NULL
                   THEN interval '5 minutes' ELSE interval '30 seconds' END
-          AND NOT EXISTS (SELECT FROM playback_sessions later
+          AND NOT EXISTS (SELECT FROM playbacks later
               WHERE later.account_session_id=p.account_session_id AND later.id<>p.id
                 AND later.heard_at>p.heard_at AND later.expires_at>clock_timestamp()))"
     };
@@ -57,7 +57,7 @@ pub use crate::runs;
 /// How many sign-ins play now. A paused player counts only when asked for.
 pub async fn playing(pool: &PgPool, paused: bool) -> sqlx::Result<i64> {
     sqlx::query_scalar(concat!(
-        "SELECT count(DISTINCT p.account_session_id) FROM playback_sessions p
+        "SELECT count(DISTINCT p.account_session_id) FROM playbacks p
          JOIN account_sessions s ON s.id=p.account_session_id
          WHERE p.expires_at>clock_timestamp() AND s.revoked_at IS NULL AND ($1 OR NOT p.paused) AND ",
         runs!()

@@ -189,11 +189,11 @@ async fn snapshot(pool: &PgPool, session: &Session, catalog: bool) -> Result<Sna
                     ',' ORDER BY g.id) content FROM grants g
         ), marks AS (
             SELECT coalesce(jsonb_object_agg(m.section,m.revision),'{}'::jsonb) AS sections
-            FROM profile_marks m JOIN principal p ON p.account_id=m.account_id
+            FROM revisions m JOIN principal p ON p.account_id=m.account_id AND m.scope='profile'
         ), user_state AS (
             SELECT p.*,
-                (SELECT max(shelf_changed_at) FROM entity_progress
-                   WHERE account_id=p.account_id) AS shelf_revision
+                (SELECT max(shelf_changed_at) FROM account_items
+                   WHERE position_unit IS NOT NULL AND account_id=p.account_id) AS shelf_revision
             FROM principal p
         )
         SELECT md5(concat_ws('/',p.id,p.is_admin,scope.grant_scope,scope.content,
@@ -202,7 +202,7 @@ async fn snapshot(pool: &PgPool, session: &Session, catalog: bool) -> Result<Sna
           CASE WHEN p.is_admin THEN md5(concat_ws('/',p.id,
             (SELECT string_agg(concat_ws('|',r.id,r.version),',' ORDER BY r.id)
                 FROM (SELECT s.id,s.xmin AS version FROM task_runs s
-                      WHERE s.library_id IS NULL OR s.library_id IN (SELECT id FROM grants)
+                      WHERE s.record_type='task' AND (s.library_id IS NULL OR s.library_id IN (SELECT id FROM grants))
                       ORDER BY s.id DESC LIMIT 64) r),
             (SELECT string_agg(concat_ws('|',j.id,j.state,j.attempt,j.finalized_at),',' ORDER BY j.id)
                 FROM (
@@ -219,7 +219,7 @@ async fn snapshot(pool: &PgPool, session: &Session, catalog: bool) -> Result<Sna
           )) END jobs,
           CASE WHEN p.is_admin THEN md5(concat_ws('/',p.id,
             (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1),
-            (SELECT string_agg(concat(p.id,p.paused),',' ORDER BY p.id) FROM playback_sessions p
+            (SELECT string_agg(concat(p.id,p.paused),',' ORDER BY p.id) FROM playbacks p
                 JOIN account_sessions s ON s.id=p.account_session_id
                 WHERE p.expires_at>now() AND "#, super::playback::runs!(), r#"),
             (SELECT count(*) FROM account_sessions WHERE revoked_at IS NULL AND expires_at>now())

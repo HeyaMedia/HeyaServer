@@ -30,10 +30,10 @@ async fn nearest(
     // Frequencies are computed after scope and restrictions. A title in a
     // different library must not even influence the ranking here.
     let mut sql = QueryBuilder::new(
-        "WITH eligible AS MATERIALIZED (SELECT b.id,v.terms,1-(v.embedding::vector(384) <=> ",
+        "WITH eligible AS MATERIALIZED (SELECT b.id,v.terms,1-(v.embedding::public.vector(384) OPERATOR(public.<=>) ",
     );
     sql.push_bind(vector).push(
-        "::real[]::vector(384)) AS similarity
+        "::real[]::public.vector(384)) AS similarity
          FROM video_embeddings v JOIN entities b ON b.id=v.entity_id",
     );
     let kinds: &[&str] = match request.group.as_deref() {
@@ -215,7 +215,7 @@ mod tests {
             );
             return Ok(());
         }
-        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
             .execute(&pool)
             .await?;
         crate::db::migrate(&pool).await?;

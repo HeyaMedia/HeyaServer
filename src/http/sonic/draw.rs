@@ -64,7 +64,7 @@ pub(super) async fn titles(
     loop {
         let mut ids: Vec<Uuid> = sqlx::query_scalar(
             // Only a table can be sampled, so the age is asked here.
-            "SELECT e.id FROM public.entities e TABLESAMPLE SYSTEM ($3) REPEATABLE ($4)
+            "SELECT e.id FROM heya_next.entities e TABLESAMPLE SYSTEM ($3) REPEATABLE ($4)
              JOIN library_access g ON g.library_id=e.library_id AND g.account_id=$1
              JOIN libraries l ON l.id=e.library_id AND l.kind='music' AND l.removed_at IS NULL
              WHERE e.kind=$2 AND e.available
@@ -224,7 +224,7 @@ pub(super) async fn kin(
     names.sort_unstable();
     names.dedup();
     let genres: Vec<String> = sqlx::query_scalar(
-        "SELECT value FROM entities_details WHERE key='genre' AND octet_length(value)<=2500
+        "SELECT value FROM entity_fields WHERE field_type='detail' AND key='genre' AND octet_length(value)<=2500
            AND value=ANY(ARRAY(SELECT heya_genre(n) FROM unnest($1::text[]) n))
          GROUP BY value ORDER BY count(*),value LIMIT $2",
     )

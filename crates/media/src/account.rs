@@ -152,7 +152,7 @@ pub async fn revoke<'e>(db: impl sqlx::PgExecutor<'e>, target: Revoke) -> sqlx::
                AND ($4::boolean IS NULL OR api_token=$4)
                AND ($4::boolean IS NOT TRUE OR expires_at>clock_timestamp()) RETURNING id
          ), discarded AS (
-             DELETE FROM playback_sessions p USING revoked r WHERE p.account_session_id=r.id
+             DELETE FROM playbacks p USING revoked r WHERE p.account_session_id=r.id
          ) SELECT count(*) FROM revoked",
     )
     .bind(owner)
@@ -313,7 +313,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
                     .execute(&mut *tx)
                     .await?;
                 sqlx::query(
-                    "DELETE FROM playback_sessions p USING library_files f, library_paths l
+                    "DELETE FROM playbacks p USING library_files f, library_paths l
                      WHERE p.account_id=$1 AND f.id=p.file_id AND l.id=f.library_path_id
                        AND l.library_id=$2",
                 )
@@ -482,7 +482,7 @@ async fn end_left_behind(
          ), revoked AS (
              UPDATE account_sessions s SET revoked_at=clock_timestamp() FROM old
              WHERE s.id=old.id AND s.last_seen_at<now()-interval '7 days' RETURNING s.id
-         ) DELETE FROM playback_sessions p USING revoked r WHERE p.account_session_id=r.id",
+         ) DELETE FROM playbacks p USING revoked r WHERE p.account_session_id=r.id",
     )
     .bind(account)
     .bind(app.name())
@@ -499,7 +499,7 @@ async fn end_left_behind(
              ), revoked AS (
                  UPDATE account_sessions s SET revoked_at=clock_timestamp() FROM excess
                  WHERE s.id=excess.id RETURNING s.id
-             ) DELETE FROM playback_sessions p USING revoked r WHERE p.account_session_id=r.id",
+             ) DELETE FROM playbacks p USING revoked r WHERE p.account_session_id=r.id",
         )
         .bind(account)
         .bind(MAX_JELLYFIN_SESSIONS)

@@ -176,7 +176,7 @@ impl Changes {
         // The whole table: a connection for accounts below 18 does not know the
         // explicit songs that it has to leave out.
         let closed: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT e.id FROM public.entities e WHERE e.id=ANY($2)
+            "SELECT e.id FROM heya_next.entities e WHERE e.id=ANY($2)
                AND NOT coalesce(e.min_age,(SELECT age_unrated($1)))<=(SELECT age_ceiling($1))",
         )
         .bind(account)
@@ -231,7 +231,7 @@ impl Changes {
             "SELECT i.* FROM unnest($1::uuid[]) AS scope(id) CROSS JOIN LATERAL (
                  SELECT e.id,e.library_id,e.parent_id,e.kind,e.available,e.xmin::text AS version,
                         coalesce(uuid_extract_timestamp(e.id),e.added_at) AS made_at,e.changed_at
-                 FROM public.entities e WHERE e.library_id=scope.id AND e.changed_at >= $2
+                 FROM heya_next.entities e WHERE e.library_id=scope.id AND e.changed_at >= $2
                  ORDER BY e.changed_at DESC,e.id LIMIT $3
              ) i ORDER BY i.changed_at DESC,i.id LIMIT $3",
         )

@@ -277,7 +277,7 @@ async fn page(pool: &PgPool, after: Option<Uuid>) -> Result<Vec<Document>> {
            SELECT max(value) FILTER (WHERE key='overview') AS overview,
                   max(value) FILTER (WHERE key='tagline') AS tagline,
                   string_agg(value,', ' ORDER BY key,ordinal) FILTER (WHERE key IN ('genre','keyword','theme')) AS words
-           FROM entities_details WHERE entity_id=p.id
+           FROM entity_fields WHERE field_type='detail' AND entity_id=p.id
              AND key IN ('overview','tagline','keyword','genre','theme') AND btrim(value)<>''
          ) d ORDER BY p.id"
     ).bind(after).bind(VERSION).fetch_all(pool).await?)
@@ -421,8 +421,8 @@ mod tests {
             "INSERT INTO libraries(id,name,kind) VALUES (md5('tv')::uuid,'Evenings','tv');
              INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,available)
              VALUES (md5('drama')::uuid, md5('tv')::uuid,'drama','Quiet Harbour','Quiet Harbour','Quiet Harbour','series',true);
-             INSERT INTO entities_details(entity_id,key,value)
-             SELECT md5('drama')::uuid,k,v FROM (VALUES ('overview','A storm approaches'),('genre','Drama'),('keyword','flood')) s(k,v);"
+             INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+             SELECT 'detail',md5('drama')::uuid,k,0,v FROM (VALUES ('overview','A storm approaches'),('genre','Drama'),('keyword','flood')) s(k,v);"
         ).execute(&pool).await?;
         let first = page(&pool, None).await?.pop().unwrap();
         assert_eq!(
@@ -446,7 +446,7 @@ mod tests {
             .fetch_one(&pool)
             .await?
         {
-            sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+            sqlx::query("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
                 .execute(&pool)
                 .await?;
             index(&pool).await?;
@@ -463,13 +463,13 @@ mod tests {
                 .await
                 .context("missing query")?;
             let similarity: f64 = sqlx::query_scalar(
-                "SELECT 1-(embedding::vector <=> $1::real[]::vector) FROM video_embeddings",
+                "SELECT 1-(embedding::public.vector OPERATOR(public.<=>) $1::real[]::public.vector) FROM video_embeddings",
             )
             .bind(query)
             .fetch_one(&pool)
             .await?;
             assert!(similarity.is_finite());
-            sqlx::query("UPDATE entities_details SET value='A calm day' WHERE key='overview'")
+            sqlx::query("UPDATE entity_fields SET value='A calm day' WHERE field_type='detail' AND key='overview'")
                 .execute(&pool)
                 .await?;
             index(&pool).await?;
@@ -477,7 +477,7 @@ mod tests {
                 page(&pool, None).await?.pop().unwrap().previous,
                 Some(fingerprint)
             );
-            sqlx::query("DELETE FROM entities_details WHERE entity_id=$1")
+            sqlx::query("DELETE FROM entity_fields WHERE field_type='detail' AND entity_id=$1")
                 .bind(first.id)
                 .execute(&pool)
                 .await?;

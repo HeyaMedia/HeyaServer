@@ -30,7 +30,7 @@ pub async fn list(
     Ok(Json(
         sqlx::query_as(
             "SELECT s.id, s.device_name AS client_name, s.app, s.id = $2 AS current, s.created_at, s.expires_at,
-                (SELECT count(*) FROM playback_sessions t
+                (SELECT count(*) FROM playbacks t
                  WHERE t.account_session_id = s.id AND t.expires_at > now()) AS valid_tickets
              FROM account_sessions s
              WHERE s.account_id = $1 AND NOT s.api_token AND s.revoked_at IS NULL

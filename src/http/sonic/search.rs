@@ -62,7 +62,7 @@ pub(super) async fn parent(conn: &mut PgConnection, seed: &Seed) -> Result<Optio
         "SELECT p.id FROM entities e JOIN entities p ON p.id = e.parent_id WHERE e.id = $1
            AND NOT (p.kind = 'artist' AND (
                lower(p.title) IN ('various artists', '[unknown]') OR EXISTS (
-                   SELECT FROM entities_details d WHERE d.entity_id = p.id AND d.key = 'musicbrainz'
+                   SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id = p.id AND d.key = 'musicbrainz'
                      AND lower(d.value) IN ('89ad4ac3-39f7-470e-963a-56509c546377',
                                             '125ec42a-7229-4250-afc5-e057484327fe'))))",
     )
@@ -118,7 +118,7 @@ async fn centers(
     let query = match kind {
         Kind::Track => seed_tracks!("SELECT g.id"),
         Kind::Album => seed_tracks!(
-            "SELECT e.id FROM entities e JOIN music_tracks t ON t.id = e.id
+            "SELECT e.id FROM entities e JOIN entity_specs t ON t.id = e.id AND t.kind='track'
              WHERE e.library_id = g.library_id AND e.parent_id = g.id AND e.available
              ORDER BY t.disc_number, t.track_number, e.sort_title, e.id LIMIT 256"
         ),
@@ -129,7 +129,7 @@ async fn centers(
                  ORDER BY release_date, sort_title, id LIMIT 64
              ) a CROSS JOIN LATERAL (
                  SELECT e.id, m.disc_number, m.track_number FROM entities e
-                 JOIN music_tracks m ON m.id = e.id
+                 JOIN entity_specs m ON m.id = e.id AND m.kind='track'
                  WHERE e.library_id = g.library_id AND e.parent_id = a.id AND e.available
                  ORDER BY m.disc_number, m.track_number, e.sort_title, e.id LIMIT 8
              ) t ORDER BY t.disc_number, t.track_number, a.id, t.id LIMIT 256"
@@ -208,7 +208,7 @@ pub(super) async fn neighbors(
         "SELECT file_id FROM sonic_analysis
          WHERE embedding IS NOT NULL AND cardinality(embedding)=1280
            AND (SELECT count(*) FROM few)>$3
-         ORDER BY embedding::halfvec(1280) <=> ($6::real[])::halfvec(1280) LIMIT $3"
+         ORDER BY embedding::public.halfvec(1280) OPERATOR(public.<=>) ($6::real[])::public.halfvec(1280) LIMIT $3"
     } else {
         "SELECT NULL::uuid AS file_id WHERE false"
     };
@@ -218,7 +218,7 @@ pub(super) async fn neighbors(
     let sql = format!(
         "WITH disliked AS MATERIALIZED (
              SELECT li.entity_id FROM lists l JOIN list_items li ON li.list_id = l.id
-             WHERE l.account_id = $1 AND l.type = 'disliked'
+             WHERE l.origin='saved' AND li.origin='saved' AND l.account_id = $1 AND l.type = 'disliked'
              UNION SELECT id FROM {shunned} shunned(id)
          ), playable AS NOT MATERIALIZED (
              SELECT p.file_id, r.library_id, f.content_stamp AS stamp, p.projection_bands
@@ -421,8 +421,8 @@ pub(super) async fn similar(
         let mut ids: Vec<_> = matches.iter().map(|(item, _)| item.id).collect();
         ids.push(seed.id);
         let identities: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT DISTINCT ON (entity_id) entity_id, lower(value) FROM entities_details
-             WHERE entity_id = ANY($1) AND key = 'musicbrainz'
+            "SELECT DISTINCT ON (entity_id) entity_id, lower(value) FROM entity_fields
+             WHERE field_type='detail' AND entity_id = ANY($1) AND key = 'musicbrainz'
                AND value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
                AND value <> '00000000-0000-0000-0000-000000000000'
              ORDER BY entity_id, ordinal DESC",

@@ -176,19 +176,19 @@ async fn scope(conn: &mut PgConnection, session: &Session) -> sqlx::Result<Optio
     sqlx::query_as(concat!(
         "SELECT a.is_admin AS admin,statement_timestamp() AS observed_at,
                 concat_ws(',',a.max_age,a.show_unrated) AS age,a.max_age IS NOT NULL AS limited,
-                coalesce((SELECT jsonb_object_agg(m.section,m.revision) FROM profile_marks m
-                          WHERE m.account_id=a.id),'{}'::jsonb) AS sections,
+                coalesce((SELECT jsonb_object_agg(m.section,m.revision) FROM revisions m
+                          WHERE m.scope='profile' AND m.account_id=a.id),'{}'::jsonb) AS sections,
                 a.profile_revision::text AS edit_revision,
                 pg_postmaster_start_time() AS database_since,
-                coalesce((SELECT m.revision FROM change_marks m WHERE m.account_id=a.id),0) AS own_changes,
-                coalesce((SELECT m.revision FROM change_marks m WHERE m.account_id IS NULL),0) AS admin_changes,
+                coalesce((SELECT m.revision FROM revisions m WHERE m.scope='changes' AND m.account_id=a.id),0) AS own_changes,
+                coalesce((SELECT m.revision FROM revisions m WHERE m.scope='changes' AND m.account_id IS NULL),0) AS admin_changes,
                 (SELECT max(n.found_at) FROM podcast_state p CROSS JOIN LATERAL (
                      SELECT max(e.found_at) AS found_at FROM podcast_episodes e
                      WHERE e.feed_key=p.feed_key AND e.found_at IS NOT NULL) n
                  WHERE p.account_id=a.id AND p.episode_key IS NULL) AS episode_found,
                 EXISTS (SELECT FROM room_members r WHERE r.account_id=a.id
                         AND r.state IN ('invited','here','away','apart')) AS in_rooms,
-                CASE WHEN a.is_admin THEN concat_ws('/',(SELECT id FROM task_runs ORDER BY id DESC LIMIT 1),
+                CASE WHEN a.is_admin THEN concat_ws('/',(SELECT id FROM task_runs WHERE record_type='task' ORDER BY id DESC LIMIT 1),
                     (SELECT max(id) FROM river_job)) END AS newest_jobs,
                 coalesce(o.names,'') AS names,coalesce(o.newest,'') AS newest,
                 ARRAY(SELECT l.id FROM library_access g JOIN libraries l ON l.id=g.library_id

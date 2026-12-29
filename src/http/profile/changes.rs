@@ -59,11 +59,11 @@ async fn read_feed(pool: &PgPool, session: Session, input: Since) -> Result<Feed
                 FROM library_access g JOIN libraries l ON l.id=g.library_id WHERE g.account_id=$1),
              (SELECT string_agg(concat_ws(':',f.id,f.status,f.probed_at),',' ORDER BY f.id)
                 FROM (SELECT DISTINCT i.entity_id FROM lists l JOIN list_items i ON i.list_id=l.id
-                      WHERE l.account_id=$1 AND (i.bookmark_chapter_id IS NOT NULL
+                      WHERE l.origin='saved' AND i.origin='saved' AND l.account_id=$1 AND (i.bookmark_chapter_id IS NOT NULL
                           OR i.bookmark_file_id IS NOT NULL)) held
                 JOIN entity_files ef USING(entity_id) JOIN library_files f ON f.id=ef.file_id),
              (SELECT string_agg(section||':'||revision,',' ORDER BY section)
-                FROM profile_marks WHERE account_id=$1)))::uuid"
+                FROM revisions WHERE scope='profile' AND account_id=$1)))::uuid"
     ))
     .bind(session.user)
     .fetch_one(&mut *tx)

@@ -166,7 +166,7 @@ async fn reindex(
 async fn reset_statements(actor: Admin, State(pool): State<PgPool>) -> Result<StatusCode> {
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "SELECT pg_stat_statements_reset(
+        "SELECT public.pg_stat_statements_reset(
              (SELECT oid FROM pg_roles WHERE rolname=current_user),
              (SELECT oid FROM pg_database WHERE datname=current_database()),0)",
     )

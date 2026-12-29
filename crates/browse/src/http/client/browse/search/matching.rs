@@ -157,7 +157,7 @@ impl Terms {
         // too. The other conditions keep to the kinds and what is available.
         if !self.short() {
             sql.push(
-                " UNION ALL SELECT n.entity_id FROM entity_names n WHERE heya_search_squashed(",
+                " UNION ALL SELECT n.entity_id FROM entity_fields n WHERE n.field_type='name' AND heya_search_squashed(",
             )
             .push("n.search_name) LIKE ")
             .push_bind(format!("{}%", escape(&self.start())));
@@ -321,7 +321,7 @@ impl Terms {
             self.title_rank(sql, "n.search_name", |sql| {
                 sql.push(ELSEWHERE.to_string());
             });
-            sql.push(") FROM entity_names n WHERE n.entity_id=b.id),CASE WHEN (' '||b.search_loose||' ') LIKE ALL(")
+            sql.push(") FROM entity_fields n WHERE n.field_type='name' AND n.entity_id=b.id),CASE WHEN (' '||b.search_loose||' ') LIKE ALL(")
                 .push_bind(whole)
                 .push(") THEN 5 ELSE ")
                 .push(ELSEWHERE.to_string())
@@ -400,7 +400,7 @@ pub(super) async fn close(
     );
     terms.person_matches(&mut sql);
     sql.push(
-        " AND EXISTS(SELECT FROM credits c JOIN entities b ON b.id=c.entity_id
+        " AND EXISTS(SELECT FROM item_credits c JOIN entities b ON b.id=c.entity_id AND c.credit_type='person'
             WHERE c.person_id=p.id AND b.available AND b.library_id=ANY(",
     )
     .push_bind(libs)
@@ -481,7 +481,7 @@ fn any_alike(sql: &mut QueryBuilder<Postgres>, terms: &Terms, long: &[usize], ex
             sql.push(" OR ");
         }
         sql.push_bind(terms.words[i].text.clone())
-            .push(" <% ")
+            .push(" OPERATOR(public.<%) ")
             .push(folded(expression));
     }
     sql.push(" OR ")

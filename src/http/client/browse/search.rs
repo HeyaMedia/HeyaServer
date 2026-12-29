@@ -169,7 +169,7 @@ pub async fn similar(
         .push(" AND b.id<>ALL(")
         .push_bind(request.copies.hidden().to_vec())
         .push("::uuid[])")
-        .push(" ORDER BY v.embedding::vector(384) <=> seed.embedding::vector(384), b.id LIMIT 16");
+        .push(" ORDER BY v.embedding::public.vector(384) OPERATOR(public.<=>) seed.embedding::public.vector(384), b.id LIMIT 16");
     tokio::time::timeout(
         std::time::Duration::from_millis(300),
         sql.build_query_scalar().fetch_all(pool),

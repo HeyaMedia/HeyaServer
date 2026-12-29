@@ -78,10 +78,11 @@ pub(super) async fn report(pool: &PgPool) -> sqlx::Result<DatabaseReport> {
         Ok(stats) => {
             report.tracking = Tracking::Active;
             (report.most_time, report.slowest) = stats.into_iter().partition(|s| s.by_total);
-            report.reset_at = sqlx::query_scalar("SELECT stats_reset FROM pg_stat_statements_info")
-                .fetch_one(pool)
-                .await
-                .ok();
+            report.reset_at =
+                sqlx::query_scalar("SELECT stats_reset FROM public.pg_stat_statements_info")
+                    .fetch_one(pool)
+                    .await
+                    .ok();
         }
         Err(_) => report.tracking = Tracking::Unreadable,
     }
@@ -95,7 +96,7 @@ async fn statements(pool: &PgPool) -> sqlx::Result<Vec<StatementStats>> {
         "WITH measured AS MATERIALIZED (
             SELECT queryid, calls, rows, total_exec_time, mean_exec_time, max_exec_time,
                    temp_blks_written, lower(left(query,4096)) AS sql
-            FROM pg_stat_statements
+            FROM public.pg_stat_statements
             WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
               AND userid=(SELECT oid FROM pg_roles WHERE rolname=current_user)
               AND toplevel AND calls>0 AND queryid IS NOT NULL

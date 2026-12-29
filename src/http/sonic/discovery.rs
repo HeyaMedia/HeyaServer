@@ -231,7 +231,7 @@ impl Songs<'_> {
     fn fits(&self, words: &[&str], columns: &str, more: &str) -> String {
         let mut sql = format!("SELECT p.file_id,{columns} FROM sonic_analysis p");
         if self.filters.lower.is_some() || self.filters.upper.is_some() {
-            sql += " LEFT JOIN song_beats b ON b.file_id=p.file_id
+            sql += " LEFT JOIN file_mix b ON b.file_id=p.file_id AND b.has_beats
                 LEFT JOIN file_tempo w ON w.file_id=p.file_id";
         }
         sql += " WHERE cardinality(p.styles)>0";
@@ -303,7 +303,7 @@ impl Songs<'_> {
                AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed
                AND EXISTS (SELECT FROM file_streams a WHERE a.file_id=f.id AND a.kind='audio')
                AND NOT EXISTS (SELECT FROM lists d JOIN list_items m ON m.list_id=d.id
-                   WHERE d.account_id=$1 AND d.type='disliked' AND m.entity_id=t.id)
+                   WHERE d.origin='saved' AND m.origin='saved' AND d.account_id=$1 AND d.type='disliked' AND m.entity_id=t.id)
                AND t.id NOT IN {}
              {more}",
             marked!("disliked")
@@ -328,7 +328,7 @@ impl Songs<'_> {
             let count: Vec<(i64,)> = self.ask(&mut *conn, words, None, some).await?;
             if count.first().is_some_and(|c| c.0 > FEW) {
                 let nearest = format!(
-                    "{SOUND} ORDER BY p.clap_embedding::halfvec(512) <=> ($6::real[])::halfvec(512)
+                    "{SOUND} ORDER BY p.clap_embedding::public.halfvec(512) OPERATOR(public.<=>) ($6::real[])::public.halfvec(512)
                      LIMIT {near}"
                 );
                 let fits = self.fits(words, revision, &nearest);
@@ -628,7 +628,7 @@ pub async fn credits(
     let rows = sqlx::query_as::<_, Credit>(
         "WITH albums AS MATERIALIZED (
             SELECT a.id, a.display_title, a.library_id, m.primary_artist_id
-            FROM entities a JOIN music_albums m ON m.id = a.id
+            FROM entities a JOIN entity_specs m ON m.id = a.id AND m.kind='album'
             JOIN library_access g ON g.library_id = a.library_id AND g.account_id = $1
             JOIN libraries l ON l.id = a.library_id AND l.removed_at IS NULL
             WHERE a.available AND (a.id = $2 OR a.parent_id = $2)
@@ -638,19 +638,19 @@ pub async fn credits(
             FROM albums a
             UNION ALL
             SELECT c.artist_id, a.display_title, CASE WHEN c.role = 'performer' THEN 'Album artist' ELSE c.role END
-            FROM albums a JOIN music_credits c ON c.entity_id = a.id
+            FROM albums a JOIN item_credits c ON c.credit_type='artist' AND c.entity_id = a.id
             UNION ALL
             SELECT c.artist_id, a.display_title, CASE WHEN c.role = 'performer' THEN 'Track credit' ELSE c.role END
             FROM albums a JOIN entities t ON t.parent_id = a.id AND t.library_id = a.library_id
                 AND t.kind = 'track' AND t.available
-            JOIN music_credits c ON c.entity_id = t.id WHERE c.artist_id <> a.primary_artist_id
+            JOIN item_credits c ON c.credit_type='artist' AND c.entity_id = t.id WHERE c.artist_id <> a.primary_artist_id
          ), matches AS (
             SELECT r.id, r.display_title AS title, c.album, c.role,
                    coalesce(nullif(m.value, '00000000-0000-0000-0000-000000000000'), r.id::text) AS identity
             FROM roles c JOIN entities r ON r.id = c.artist_id AND r.available AND r.kind = 'artist'
             JOIN library_access g ON g.library_id = r.library_id AND g.account_id = $1
             JOIN libraries l ON l.id = r.library_id AND l.removed_at IS NULL
-            LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id = r.id
+            LEFT JOIN LATERAL (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id = r.id
          AND key = 'musicbrainz' ORDER BY ordinal DESC LIMIT 1) m ON true
             WHERE r.id <> $2
          ) SELECT DISTINCT ON (identity) id, title, album, role FROM matches
@@ -671,7 +671,7 @@ async fn many_songs_are_searched_by_their_sound() -> anyhow::Result<()> {
     let able = "SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name='vector')";
     let able: bool = sqlx::query_scalar(able).fetch_one(&pool).await?;
     if able {
-        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
             .execute(&pool)
             .await?;
     }
