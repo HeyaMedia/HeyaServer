@@ -22,9 +22,8 @@ const FASTEST: i32 = 300;
 /// The files with a tempo to rely on: that of steady beats, and without them the
 /// whole BPM of the tags. The tempo that the music analysis estimates is often
 /// half or two thirds of the real one, so it takes no part.
-const TIMED: &str =
-    "(SELECT file_id,round(tempo_bpm)::int AS bpm FROM (SELECT * FROM file_mix WHERE has_beats)
-        WHERE start_beat_ms IS NOT NULL OR end_beat_ms IS NOT NULL
+const TIMED: &str = "(SELECT file_id,round(tempo_bpm)::int AS bpm FROM file_mix
+        WHERE has_beats AND (start_beat_ms IS NOT NULL OR end_beat_ms IS NOT NULL)
     UNION ALL SELECT w.file_id,w.bpm::int FROM file_tempo w
         WHERE NOT EXISTS (SELECT FROM file_mix b WHERE b.has_beats AND b.file_id=w.file_id
             AND (b.start_beat_ms IS NOT NULL OR b.end_beat_ms IS NOT NULL)))";
@@ -71,12 +70,15 @@ pub(super) fn tempo_condition(
     from: Option<i32>,
     to: Option<i32>,
 ) {
-    // The songs of the range are found once, from the files that have a tempo.
+    // Read the short list of unavailable files once. Without OFFSET 0 the planner
+    // can look up the status of every file in the tempo range.
     sql.push("b.id IN (SELECT s.entity_id FROM ")
         .push(TIMED)
         .push(
             " t JOIN entity_files s ON s.file_id=t.file_id
-            WHERE NOT EXISTS (SELECT FROM library_files f WHERE f.id=s.file_id AND f.status<>'ok')
+            WHERE NOT EXISTS (
+                SELECT FROM (SELECT id FROM library_files WHERE status<>'ok' OFFSET 0) bad
+                WHERE bad.id=s.file_id)
                 AND t.bpm BETWEEN ",
         )
         .push_bind(from.unwrap_or(SLOWEST).max(SLOWEST))
