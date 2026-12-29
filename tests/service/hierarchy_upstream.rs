@@ -15,6 +15,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{Postgres, Service};
+use crate::receipts::{Exchange, Receipts};
 use crate::support::eventually;
 
 #[path = "metadata_edits.rs"]
@@ -35,7 +36,8 @@ struct Catalogue {
     throttled: BTreeSet<Uuid>,
     gone: BTreeSet<Uuid>,
     pending: BTreeMap<Uuid, Uuid>,
-    receipts: BTreeMap<Uuid, String>,
+    refreshes: BTreeMap<Uuid, String>,
+    receipts: Receipts,
     discographies: BTreeMap<Uuid, Value>,
 }
 
@@ -87,6 +89,7 @@ impl Metadata {
                 }),
             )
             .route("/v1/lookups", post(lookup))
+            .route("/v1/exchange", post(exchange))
             .route("/v1/catalog/{id}", get(record))
             .route("/v1/catalog/{id}/links", get(links))
             .route("/v1/catalog/{id}/discography", get(discography))
@@ -130,20 +133,25 @@ async fn lookup(State(index): State<Index>, Json(payload): Json<Value>) -> Json<
     index.submissions.push(payload.clone());
     // A record that a person chose is the answer.
     if let Some(id) = payload["entity_id"].as_str() {
-        return Json(json!({"request_id":Uuid::new_v4(),"state":"ready","entity_id":id}));
+        return index.receipts.save(json!({"state":"ready","entity_id":id}));
     }
     if payload["evidence"]["ids"]["tmdb"]
         .as_str()
         .is_some_and(|id| index.rejected.contains(id))
     {
-        return Json(
-            json!({"request_id":Uuid::new_v4(),"state":"failed","error_code":"identity_conflict"}),
-        );
+        return index
+            .receipts
+            .save(json!({"state":"failed","error_code":"identity_conflict"}));
     }
-    Json(match index.roots.get(kind) {
-        Some(id) => json!({"request_id":Uuid::new_v4(),"state":"ready","entity_id":id}),
-        None => json!({"request_id":Uuid::new_v4(),"state":"no_match"}),
-    })
+    let result = match index.roots.get(kind) {
+        Some(id) => json!({"state":"ready","entity_id":id}),
+        None => json!({"state":"no_match"}),
+    };
+    index.receipts.save(result)
+}
+
+async fn exchange(State(index): State<Index>, Json(batch): Json<Exchange>) -> Json<Value> {
+    index.lock().unwrap().receipts.answer(batch)
 }
 
 async fn record(State(index): State<Index>, Path(id): Path<Uuid>, request: HeaderMap) -> Response {
@@ -222,7 +230,7 @@ async fn discography(State(index): State<Index>, Path(id): Path<Uuid>) -> Json<V
 async fn status(State(index): State<Index>, Path(id): Path<Uuid>) -> Response {
     let mut index = index.lock().unwrap();
     *index.requests.entry((id, "status".to_owned())).or_default() += 1;
-    match index.receipts.get(&id) {
+    match index.refreshes.get(&id) {
         Some(state) => Json(json!({"state":state,"attempts":0,"revision":0})).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({"code":"not_found"}))).into_response(),
     }
@@ -577,7 +585,7 @@ async fn receipts(service: &Service, db: &PgPool, metadata: &Metadata, entity: U
             .index
             .lock()
             .unwrap()
-            .receipts
+            .refreshes
             .insert(receipt, state.to_owned());
         due().await.unwrap();
         service.cli(&["metadata", "sync"]).await;
@@ -588,7 +596,7 @@ async fn receipts(service: &Service, db: &PgPool, metadata: &Metadata, entity: U
     {
         let mut index = metadata.index.lock().unwrap();
         index.pending.remove(&entity);
-        index.receipts.insert(receipt, "ready".to_owned());
+        index.refreshes.insert(receipt, "ready".to_owned());
     }
     due().await.unwrap();
     service.cli(&["metadata", "sync"]).await;
@@ -612,7 +620,7 @@ async fn receipts(service: &Service, db: &PgPool, metadata: &Metadata, entity: U
             .index
             .lock()
             .unwrap()
-            .receipts
+            .refreshes
             .insert(receipt, state.to_owned());
         due().await.unwrap();
         service.cli(&["metadata", "sync"]).await;
@@ -632,7 +640,7 @@ async fn receipts(service: &Service, db: &PgPool, metadata: &Metadata, entity: U
     {
         let mut index = metadata.index.lock().unwrap();
         index.pending.remove(&entity);
-        index.receipts.remove(&receipt);
+        index.refreshes.remove(&receipt);
     }
     due().await.unwrap();
     service.cli(&["metadata", "sync"]).await;

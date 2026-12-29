@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::receipts::{Exchange, Receipts};
 use crate::support::{Api, Postgres, Service, eventually};
 
 /// What AcoustID answers for one fingerprint, chosen by its length in seconds.
@@ -29,6 +30,7 @@ enum Answer {
 
 #[derive(Default)]
 struct Catalogue {
+    receipts: Receipts,
     records: BTreeMap<Uuid, Value>,
     links: BTreeMap<(Uuid, String), Vec<Value>>,
     roots: BTreeMap<String, Uuid>,
@@ -108,6 +110,7 @@ impl Metadata {
                 }),
             )
             .route("/v1/lookups", post(lookup))
+            .route("/v1/exchange", post(exchange))
             .route("/v2/lookup", post(fingerprint))
             .route("/v2/user/request_link", get(link_request))
             .route("/v2/user/link_status", get(link_status))
@@ -152,8 +155,12 @@ impl Drop for Metadata {
     }
 }
 
+async fn exchange(State(index): State<Index>, Json(batch): Json<Exchange>) -> Json<Value> {
+    index.lock().unwrap().receipts.answer(batch)
+}
+
 async fn lookup(State(index): State<Index>, Json(payload): Json<Value>) -> Json<Value> {
-    let index = index.lock().unwrap();
+    let mut index = index.lock().unwrap();
     let target = match payload["entity_id"].as_str() {
         Some(id) => Some(id.parse::<Uuid>().unwrap()),
         None => index
@@ -161,9 +168,9 @@ async fn lookup(State(index): State<Index>, Json(payload): Json<Value>) -> Json<
             .get(payload["evidence"]["kind"].as_str().unwrap())
             .copied(),
     };
-    Json(match target {
-        Some(id) => json!({"request_id":Uuid::new_v4(),"state":"ready","entity_id":id}),
-        None => json!({"request_id":Uuid::new_v4(),"state":"no_match"}),
+    index.receipts.save(match target {
+        Some(id) => json!({"state":"ready","entity_id":id}),
+        None => json!({"state":"no_match"}),
     })
 }
 
