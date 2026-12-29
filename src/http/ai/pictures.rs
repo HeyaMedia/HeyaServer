@@ -75,7 +75,7 @@ async fn paint(
     let hidden = || ApiError::new(StatusCode::NOT_FOUND, "not_found");
     let id = Uuid::parse_str(id.strip_prefix("playlist-").unwrap_or(&id)).map_err(|_| hidden())?;
     let name: String = sqlx::query_scalar(
-        "SELECT name FROM lists WHERE id=$1 AND account_id=$2 AND type='playlist'",
+        "SELECT name FROM lists WHERE origin='saved' AND id=$1 AND account_id=$2 AND type='playlist'",
     )
     .bind(id)
     .bind(session.user)
@@ -125,12 +125,12 @@ async fn paint(
 async fn sound(pool: &PgPool, list: Uuid) -> sqlx::Result<(Vec<String>, Option<i32>)> {
     let genres = sqlx::query_scalar(
         "SELECT mode() WITHIN GROUP (ORDER BY g.value)
-         FROM (SELECT entity_id FROM list_items WHERE list_id=$1 ORDER BY position LIMIT 500) i
+         FROM (SELECT entity_id FROM list_items WHERE origin='saved' AND list_id=$1 ORDER BY position LIMIT 500) i
          JOIN entities s ON s.id=i.entity_id AND s.kind='track'
          JOIN entities a ON a.id=s.parent_id
          CROSS JOIN LATERAL (
-             SELECT d.value FROM entities_details d
-             WHERE d.key='genre' AND d.entity_id IN (s.id,a.id,a.parent_id)
+             SELECT d.value FROM entity_fields d
+             WHERE d.field_type='detail' AND d.key='genre' AND d.entity_id IN (s.id,a.id,a.parent_id)
              ORDER BY array_position(ARRAY[s.id,a.id,a.parent_id],d.entity_id),d.ordinal
              LIMIT 2) g
          WHERE length(g.value)<=60
@@ -143,7 +143,7 @@ async fn sound(pool: &PgPool, list: Uuid) -> sqlx::Result<(Vec<String>, Option<i
         "SELECT decade FROM (
              SELECT (coalesce(s.year,a.year)/10*10)::int4 AS decade,count(*) AS songs,
                     sum(count(*)) OVER () AS every
-             FROM (SELECT entity_id FROM list_items WHERE list_id=$1 ORDER BY position LIMIT 500) i
+             FROM (SELECT entity_id FROM list_items WHERE origin='saved' AND list_id=$1 ORDER BY position LIMIT 500) i
              JOIN entities s ON s.id=i.entity_id AND s.kind='track'
              JOIN entities a ON a.id=s.parent_id
              GROUP BY 1) d

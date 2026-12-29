@@ -243,13 +243,13 @@ async fn candidates(
     let mut all: Vec<Candidate> = sqlx::query_as(
         "SELECT c.id,c.kind='movie' AS film,c.display_title AS title,c.year,c.rating,
              (coalesce(c.duration_ms,episode.ms)/60000)::int AS minutes,
-             ARRAY(SELECT d.value FROM entities_details d WHERE d.entity_id=c.id AND d.key='genre'
+             ARRAY(SELECT d.value FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=c.id AND d.key='genre'
                  ORDER BY d.ordinal LIMIT 3) AS genres
          FROM unnest($1::text[]) k(kind) CROSS JOIN LATERAL (
              SELECT e.id,e.kind,e.display_title,e.year,e.rating,e.duration_ms,
                  array_position($7::uuid[],e.id) AS preferred,
-                 EXISTS (SELECT FROM (SELECT value FROM entities_details
-                         WHERE entity_id=e.id AND key IN ('genre','keyword') OFFSET 0) d
+                 EXISTS (SELECT FROM (SELECT value FROM entity_fields
+                         WHERE field_type='detail' AND entity_id=e.id AND key IN ('genre','keyword') OFFSET 0) d
                      WHERE length(d.value)>=4 AND position(lower(d.value) IN lower($2))>0) AS named,
                  random()*(coalesce(e.rating,50)+20) AS luck
              FROM entities e WHERE e.available AND e.kind=k.kind AND e.id<>ALL($8::uuid[])
@@ -258,7 +258,7 @@ async fn candidates(
                    EXISTS (SELECT FROM library_access l WHERE l.library_id=e.library_id AND l.account_id=a.id)
                    AND coalesce(e.min_age,age_unrated(a.id))<=age_ceiling(a.id)))
                AND (e.kind<>'movie' OR ($5::int IS NULL OR e.duration_ms<=$5*60000::bigint)
-                   AND NOT EXISTS (SELECT FROM entity_progress p WHERE p.entity_id=e.id
+                   AND NOT EXISTS (SELECT FROM account_items p WHERE p.position_unit IS NOT NULL AND p.entity_id=e.id
                        AND p.account_id=ANY($4) AND (p.finished OR p.play_count>0)))
              ORDER BY preferred NULLS LAST,named DESC,luck DESC LIMIT $6) c
          -- The length of a show is that of an episode in the middle.

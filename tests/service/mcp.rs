@@ -154,7 +154,7 @@ async fn an_ai_app_uses_the_library_with_a_token() {
          SELECT f.id,ARRAY['mood_aggressive','mood_party','mood_relaxed'],
              ARRAY[t.track_number*0.3,0.3,0.3]::real[]
          FROM library_files f JOIN entity_files s ON s.file_id=f.id
-         JOIN music_tracks t ON t.id=s.entity_id",
+         JOIN entity_specs t ON t.kind='track' AND t.id=s.entity_id",
     )
     .execute(&db)
     .await
@@ -166,7 +166,7 @@ async fn an_ai_app_uses_the_library_with_a_token() {
         .unwrap();
     sqlx::query(
         "INSERT INTO file_tempo(file_id,bpm) SELECT s.file_id,140 FROM entity_files s
-         JOIN music_tracks t ON t.id=s.entity_id WHERE t.track_number=1
+         JOIN entity_specs t ON t.kind='track' AND t.id=s.entity_id WHERE t.track_number=1
          ON CONFLICT (file_id) DO UPDATE SET bpm=excluded.bpm",
     )
     .execute(&db)
@@ -183,9 +183,9 @@ async fn an_ai_app_uses_the_library_with_a_token() {
     );
     // Steady beats go before the tag.
     sqlx::query(
-        "INSERT INTO song_beats(file_id,tempo_bpm,start_beat_ms,start_bar_ms,
+        "INSERT INTO file_mix(has_beats,file_id,tempo_bpm,start_beat_ms,start_bar_ms,
              start_from_ms,start_low,start_all)
-         SELECT file_id,127.8,469.5,0,0,'\\x01','\\x01' FROM file_tempo",
+         SELECT true,file_id,127.8,469.5,0,0,'\\x01','\\x01' FROM file_tempo",
     )
     .execute(&db)
     .await

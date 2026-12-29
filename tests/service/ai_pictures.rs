@@ -60,9 +60,9 @@ async fn a_playlist_gets_a_painted_cover() {
     let other = Api::login(&service, &running, &other).await;
     sqlx::raw_sql(
         "UPDATE accounts SET may_use_ai=true WHERE username='other';
-         DELETE FROM entities_details WHERE key='genre';
-         INSERT INTO entities_details(entity_id,key,ordinal,value)
-             SELECT id,'genre',0,'Dream Trance' FROM entities WHERE kind='album';
+         DELETE FROM entity_fields WHERE field_type='detail' AND key='genre';
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+             SELECT 'detail',id,'genre',0,'Dream Trance' FROM entities WHERE kind='album';
          UPDATE entities SET year=1996 WHERE kind='album';
          UPDATE entities SET year=NULL WHERE kind='track'",
     )
@@ -70,10 +70,12 @@ async fn a_playlist_gets_a_painted_cover() {
     .await
     .unwrap();
     let list: uuid::Uuid = sqlx::query_scalar(
-        "WITH list AS (INSERT INTO lists(account_id,type,name)
-             SELECT id,'playlist','Night drive' FROM accounts WHERE username='owner' RETURNING id),
-         items AS (INSERT INTO list_items(list_id,entity_id,position)
-             SELECT list.id,e.id,row_number() OVER (ORDER BY e.id)
+        "WITH list AS (INSERT INTO lists(origin,id,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,
+                 account_id,type,name)
+             SELECT 'saved',uuidv7(),false,'off',false,now(),'{}',false,id,'playlist','Night drive' FROM accounts WHERE username='owner' RETURNING id),
+         items AS (INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,
+                 list_id,entity_id,position)
+             SELECT 'saved',uuidv7(),false,false,false,list.id,e.id,row_number() OVER (ORDER BY e.id)
              FROM entities e,list WHERE e.kind='track')
          SELECT id FROM list",
     )
@@ -148,11 +150,12 @@ async fn a_playlist_gets_a_painted_cover() {
             .unwrap();
     assert_eq!(micros, 500 + 13_170);
     // Nothing is kept until the person uploads it.
-    let kept: Option<String> = sqlx::query_scalar("SELECT cover FROM lists WHERE id=$1")
-        .bind(list)
-        .fetch_one(&db)
-        .await
-        .unwrap();
+    let kept: Option<String> =
+        sqlx::query_scalar("SELECT cover FROM lists WHERE origin='saved' AND id=$1")
+            .bind(list)
+            .fetch_one(&db)
+            .await
+            .unwrap();
     assert_eq!(kept, None);
 
     told.lock().unwrap().refuse = Some((400, "moderation_blocked"));

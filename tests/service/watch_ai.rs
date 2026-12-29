@@ -43,25 +43,25 @@ async fn watching_answers_locally_and_sends_only_finished_dialogue() {
         .fetch_one(&db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO entities_details(entity_id,key,value) VALUES($1,'overview','The ending is the lighthouse.'),($1,'genre','Mystery')")
+    sqlx::query("INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value) VALUES('detail',0,$1,'overview','The ending is the lighthouse.'),('detail',0,$1,'genre','Mystery')")
         .bind(film).execute(&db).await.unwrap();
     sqlx::query(
         "WITH person AS (INSERT INTO people(name) VALUES('Avery Finch') RETURNING id),
-         credit AS (INSERT INTO credits(entity_id,person_id,role,character,ordinal)
-             SELECT $1,id,'cast','Captain Finch',0 FROM person),
+         credit AS (INSERT INTO item_credits(credit_type,entity_id,person_id,role,character,ordinal)
+             SELECT 'person',$1,id,'cast','Captain Finch',0 FROM person),
          watched AS (INSERT INTO on_screen_files(file_id,stamp,state)
              SELECT f.id,f.content_stamp,'working' FROM library_files f JOIN entity_files x ON x.file_id=f.id
              WHERE x.entity_id=$1 RETURNING file_id)
-         INSERT INTO on_screen_times(file_id,person_id,from_ms,to_ms,x,face_group)
-         SELECT file_id,id,4000,6000,200,0 FROM watched,person"
+         INSERT INTO face_intervals(interval_type,file_id,person_id,from_ms,to_ms,x,face_group)
+         SELECT 'display',file_id,id,4000,6000,200,0 FROM watched,person"
     ).bind(film).execute(&db).await.unwrap();
     sqlx::query(
         "WITH other AS (
             INSERT INTO entities(library_id,entity_key,title,sort_title,display_title,kind)
             SELECT library_id,'Tin Compass','Tin Compass','Tin Compass','Tin Compass','movie'
             FROM entities WHERE id=$1 RETURNING id
-         ) INSERT INTO credits(entity_id,person_id,role,character,ordinal)
-         SELECT other.id,c.person_id,'cast','Pilot',0 FROM other,credits c WHERE c.entity_id=$1",
+         ) INSERT INTO item_credits(credit_type,entity_id,person_id,role,character,ordinal)
+         SELECT 'person',other.id,c.person_id,'cast','Pilot',0 FROM other,item_credits c WHERE c.credit_type='person' AND c.entity_id=$1",
     )
     .bind(film)
     .execute(&db)

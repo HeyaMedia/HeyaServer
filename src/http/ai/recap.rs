@@ -138,13 +138,13 @@ async fn tell(
 async fn watched(pool: &PgPool, account: Uuid, show: Uuid) -> sqlx::Result<Vec<Episode>> {
     let mut episodes: Vec<Episode> = sqlx::query_as(
         "SELECT ts.season_number AS season,te.episode_number AS episode,e.display_title AS title,
-             (SELECT d.value FROM entities_details d WHERE d.entity_id=e.id AND d.key='overview'
+             (SELECT d.value FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key='overview'
                  AND btrim(d.value)<>'' ORDER BY d.ordinal LIMIT 1) AS summary
-         FROM entities s JOIN tv_seasons ts ON ts.id=s.id AND ts.season_number>0
+         FROM entities s JOIN entity_specs ts ON ts.kind='season' AND ts.id=s.id AND ts.season_number>0
          JOIN entities e ON e.parent_id=s.id AND e.kind='episode' AND e.available
-         JOIN tv_episodes te ON te.id=e.id AND te.episode_number IS NOT NULL
-         WHERE s.parent_id=$2 AND s.kind='season' AND EXISTS (SELECT FROM entity_progress p
-             WHERE p.account_id=$1 AND p.entity_id=e.id AND (p.finished OR p.play_count>0))
+         JOIN entity_specs te ON te.kind='episode' AND te.id=e.id AND te.episode_number IS NOT NULL
+         WHERE s.parent_id=$2 AND s.kind='season' AND EXISTS (SELECT FROM account_items p
+             WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=e.id AND (p.finished OR p.play_count>0))
          ORDER BY ts.season_number DESC,te.episode_number DESC,e.id LIMIT $3",
     )
     .bind(account)

@@ -84,17 +84,17 @@ impl Song {
         let text = |name: &str| row[name].as_str().map(line);
         let more: Option<Row> = sqlx::query_as(
             "SELECT t.duration_ms,b.id,b.release_date,a.id,a.display_title,m.document_key,
-                 (SELECT left(d.value,4000) FROM entities_details d
-                  WHERE d.entity_id=a.id AND d.key='overview' ORDER BY d.ordinal LIMIT 1)
+                 (SELECT left(d.value,4000) FROM entity_fields d
+                  WHERE d.field_type='detail' AND d.entity_id=a.id AND d.key='overview' ORDER BY d.ordinal LIMIT 1)
              FROM entities t JOIN entities b ON b.id=t.parent_id
              LEFT JOIN LATERAL (
-                 SELECT p.id,p.display_title FROM music_credits c
-                 JOIN entities p ON p.id=c.artist_id AND p.library_id=t.library_id AND p.available
+                 SELECT p.id,p.display_title FROM item_credits c
+                 JOIN entities p ON c.credit_type='artist' AND p.id=c.artist_id AND p.library_id=t.library_id AND p.available
                  WHERE c.entity_id=t.id AND c.role='performer'
                  UNION
                  SELECT p.id,p.display_title FROM entities p
                  WHERE p.id=b.parent_id AND p.kind='artist' AND NOT EXISTS (
-                     SELECT FROM music_credits c WHERE c.entity_id=t.id AND c.role='performer')
+                     SELECT FROM item_credits c WHERE c.credit_type='artist' AND c.entity_id=t.id AND c.role='performer')
                  ORDER BY 1 LIMIT 1) a ON true
              LEFT JOIN entity_metadata m ON m.entity_id=a.id AND m.match_state='ready'
              WHERE t.id=$1",
@@ -409,8 +409,8 @@ async fn shared(pool: &PgPool, last: &Song, next: &Song) -> sqlx::Result<Vec<Fac
         && last.artist != next.artist
     {
         let label: Option<String> = sqlx::query_scalar(
-            "SELECT n.name FROM album_labels n JOIN album_labels l ON l.album_id=$2 AND l.label=n.label
-             WHERE n.album_id=$1 ORDER BY n.main DESC,n.name LIMIT 1",
+            "SELECT n.name FROM entity_facets n JOIN entity_facets l ON l.facet='label' AND l.entity_id=$2 AND l.label=n.label
+             WHERE n.facet='label' AND n.entity_id=$1 ORDER BY n.main DESC,n.name LIMIT 1",
         )
         .bind(b)
         .bind(a)
@@ -459,8 +459,8 @@ async fn heard(
     today: NaiveDate,
 ) -> sqlx::Result<Option<Fact>> {
     let (plays, last): (i32, Option<NaiveDate>) = sqlx::query_as(
-        "SELECT play_count,last_played_at::date FROM entity_progress
-         WHERE account_id=$1 AND entity_id=$2",
+        "SELECT play_count,last_played_at::date FROM account_items
+         WHERE position_unit IS NOT NULL AND account_id=$1 AND entity_id=$2",
     )
     .bind(account)
     .bind(next.id)

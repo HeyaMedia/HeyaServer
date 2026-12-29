@@ -269,7 +269,7 @@ pub(super) async fn answer(
             // Descriptions have no time codes and can give away the ending.
             let lines = sqlx::query_scalar(
                 "SELECT DISTINCT d.value FROM entities item LEFT JOIN entities season ON season.id=item.parent_id
-                 JOIN entities_details d ON d.entity_id IN (item.id,season.parent_id) AND d.key='genre'
+                 JOIN entity_fields d ON d.field_type='detail' AND d.entity_id IN (item.id,season.parent_id) AND d.key='genre'
                  WHERE item.id=$1 ORDER BY d.value LIMIT 6",
             ).bind(ctx.item).fetch_all(pool).await?;
             Answer {
@@ -283,7 +283,7 @@ pub(super) async fn answer(
         Intent::Ending if !confirmed => Answer::status("confirm_ending"),
         Intent::Ending => {
             let lines = sqlx::query_scalar(
-                "SELECT value FROM entities_details WHERE entity_id=$1 AND key IN ('plot','overview','description')
+                "SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND key IN ('plot','overview','description')
                  ORDER BY ordinal LIMIT 1",
             ).bind(ctx.item).fetch_all(pool).await?;
             Answer {
@@ -414,7 +414,7 @@ async fn role_credits(pool: &PgPool, item: Uuid, role: &str) -> sqlx::Result<Vec
                 WHERE ep.id=$1 AND ep.kind='episode'
          ), matches AS (
             SELECT DISTINCT ON (c.person_id) c.person_id,c.character,t.priority,c.ordinal
-            FROM title t JOIN credits c ON c.entity_id=t.id AND c.role='cast'
+            FROM title t JOIN item_credits c ON c.credit_type='person' AND c.entity_id=t.id AND c.role='cast'
             WHERE strpos(' ' || regexp_replace(lower(c.character),'[^[:alnum:]]+',' ','g') || ' ',
                         ' ' || $2 || ' ') > 0
             ORDER BY c.person_id,t.priority,c.ordinal
@@ -432,13 +432,13 @@ async fn recognized(pool: &PgPool, ctx: &Context, now: i64) -> sqlx::Result<Vec<
             UNION SELECT season.parent_id,2 FROM entities e JOIN entities season ON season.id=e.parent_id WHERE e.id=$1
          ), roles AS (
             SELECT DISTINCT ON (c.person_id) c.person_id,c.character,priority,c.ordinal
-            FROM title JOIN credits c ON c.entity_id=title.id AND c.role='cast'
+            FROM title JOIN item_credits c ON c.credit_type='person' AND c.entity_id=title.id AND c.role='cast'
             ORDER BY c.person_id,priority,c.ordinal
          )
          SELECT p.id,p.name,r.character AS role,p.photo
          FROM roles r JOIN people p ON p.id=r.person_id
          WHERE EXISTS (SELECT FROM on_screen_files o JOIN library_files f ON f.id=o.file_id AND f.content_stamp=o.stamp
-            JOIN on_screen_times seen ON seen.file_id=o.file_id AND seen.person_id=p.id
+            JOIN face_intervals seen ON seen.interval_type='display' AND seen.file_id=o.file_id AND seen.person_id=p.id
             WHERE o.file_id=$2 AND o.state IN ('working','ready') AND seen.from_ms::bigint<=$3 AND seen.to_ms::bigint>$3
               AND NOT EXISTS (SELECT FROM libraries_config cfg WHERE cfg.library_id=f.library_id
                   AND cfg.library_path_id IS NULL AND cfg.key='on_screen' AND cfg.value='false'))
@@ -448,7 +448,7 @@ async fn recognized(pool: &PgPool, ctx: &Context, now: i64) -> sqlx::Result<Vec<
 
 async fn cast(pool: &PgPool, item: Uuid) -> sqlx::Result<Vec<Person>> {
     sqlx::query_as(
-        "SELECT p.id,p.name,c.character AS role,p.photo FROM credits c JOIN people p ON p.id=c.person_id
+        "SELECT p.id,p.name,c.character AS role,p.photo FROM item_credits c JOIN people p ON c.credit_type='person' AND p.id=c.person_id
          WHERE c.entity_id=$1 AND c.role='cast' ORDER BY c.ordinal,p.id LIMIT 8",
     ).bind(item).fetch_all(pool).await
 }
@@ -460,7 +460,7 @@ async fn credits(
     person: Uuid,
 ) -> sqlx::Result<Vec<Title>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT DISTINCT e.id,e.title FROM credits c JOIN entities e ON e.id=c.entity_id
+        "SELECT DISTINCT e.id,e.title FROM item_credits c JOIN entities e ON c.credit_type='person' AND e.id=c.entity_id
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
          JOIN library_access a ON a.library_id=e.library_id AND a.account_id=$1
          WHERE c.person_id=$2 AND c.role='cast' AND e.available AND e.id<>$3
