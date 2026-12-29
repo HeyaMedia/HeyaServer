@@ -58,8 +58,8 @@ async fn pass(pool: &PgPool) -> sqlx::Result<i64> {
         return Ok(0);
     }
     let (changes, artists): (i64, Vec<Uuid>) = sqlx::query_as(
-        "WITH due AS (DELETE FROM work WHERE queue='collections' AND id IN (
-             SELECT id FROM work WHERE queue='collections' ORDER BY id LIMIT $1) RETURNING artist_id)
+        "WITH due AS (DELETE FROM work WHERE queue='collections' AND ctid=ANY(ARRAY(
+             SELECT ctid FROM work WHERE queue='collections' ORDER BY id LIMIT $1)) RETURNING artist_id)
          SELECT count(*),coalesce(array_agg(DISTINCT artist_id),'{}') FROM due",
     )
     .bind(BATCH)

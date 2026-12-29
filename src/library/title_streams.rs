@@ -163,8 +163,8 @@ pub async fn pass(pool: &PgPool) -> sqlx::Result<i64> {
         return Ok(0);
     }
     let (changes, titles): (i64, Vec<Uuid>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "WITH due AS (DELETE FROM work WHERE queue='streams' AND id IN (
-             SELECT id FROM work WHERE queue='streams' ORDER BY id LIMIT $1) RETURNING changed_id AS entity_id)
+        "WITH due AS (DELETE FROM work WHERE queue='streams' AND ctid=ANY(ARRAY(
+             SELECT ctid FROM work WHERE queue='streams' ORDER BY id LIMIT $1)) RETURNING changed_id AS entity_id)
          SELECT (SELECT count(*) FROM due),ARRAY({TITLES})"
     )))
     .bind(BATCH)
