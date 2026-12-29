@@ -28,6 +28,18 @@ class Selection(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan.select([], set(), {}, True)
 
+    def test_names_uncovered_sources_and_excluded_tests_separately(self):
+        chosen, units, notes = plan.local_plan(
+            {"src/network.rs", "src/trash.rs", "src/other.rs", "src/fresh.rs", "docs/note.md"},
+            self.names, {"fresh::check", "fresh::compare_clap_reference"}, {}, {self.trash},
+        )
+        self.assertEqual(chosen, {self.guard, self.network})
+        self.assertEqual(units, {"fresh::check"})
+        for name in ("src/trash.rs", "src/other.rs", self.trash, "fresh::compare_clap_reference"):
+            self.assertIn(name, notes)
+        for name in ("docs/note.md", "src/network.rs", "src/fresh.rs"):
+            self.assertNotIn(name, notes)
+
     def test_incomplete_or_stale_recordings_cannot_replace_module_checks(self):
         with tempfile.TemporaryDirectory() as folder:
             cache = Path(folder) / "coverage.gz"

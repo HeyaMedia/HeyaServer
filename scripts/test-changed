@@ -12,7 +12,7 @@ import sys
 import time
 import tempfile
 
-from test_selection import BASE, CACHE, changes, git, groups, publish, recording, select
+from test_selection import BASE, CACHE, changes, git, groups, local_plan, publish, recording
 
 ROOT = Path(__file__).resolve().parents[1]
 MAP = CACHE / "heya-service.json.gz"
@@ -123,7 +123,9 @@ def main():
     unit = not (args.publish or args.record) and any(p.startswith(("src/", "migrations/")) for p in paths)
     if not args.list:
         guards(paths)
+    build = time.monotonic()
     progs = artifacts(unit)
+    elapsed = time.monotonic() - build
     service = names(progs["service"])
     alone, left, slow = groups()
     missing = (alone | left | slow) - service
@@ -135,20 +137,24 @@ def main():
         print(f"Recorded {len(eligible)} service tests in {MAP} ({MAP.stat().st_size} bytes)")
         return
     files, reason = recording(MAP)
-    selected = select(paths, eligible, files, True) - alone
-    units = select(paths, names(progs["heya"]), {}, False) if unit else set()
-    units = {t for t in units if "compare_clap_reference" not in t}
+    selected, units, notes = local_plan(
+        paths, service, names(progs["heya"]) if unit else set(), files, alone | (service - eligible)
+    )
     if args.list:
+        if notes:
+            print(notes, file=sys.stderr)
         print("\n".join(sorted(selected | units)))
         return
     run("scripts/check-client-types", client(), env=dict(os.environ, HEYA=progs["server"]))
+    testing = time.monotonic()
     if units:
         test(progs["heya"], units)
     test(progs["service"], selected)
+    end = time.monotonic()
     print(f"Passed {len(selected)} service and {len(units)} unit tests plus guards "
-          f"in {time.monotonic()-start:.1f}s ({reason}, module matches). "
+          f"in {end-start:.1f}s (build {elapsed:.1f}s, tests {end-testing:.1f}s, {reason}, module matches). "
           f"GitHub runs the other {len(eligible-selected)} service tests, remaining units, "
-          "upgrade from the last release and Clippy.")
+          f"upgrade from the last release and Clippy. {notes}".rstrip())
 
 
 if __name__ == "__main__":

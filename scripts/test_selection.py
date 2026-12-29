@@ -143,6 +143,28 @@ def select(paths, names, files, service):
     return selected
 
 
+def local_plan(paths, service, unit, files, excluded):
+    """Report each gap even if another file selected plenty of tests."""
+    picked = select([], service, files, True)
+    units, skipped, uncovered = set(), set(), set()
+    for path in paths:
+        candidates = select([path], service, files, True)
+        unit_tests = select([path], unit, {}, False)
+        private = {t for t in unit_tests if "compare_clap_reference" in t}
+        skipped.update((candidates & excluded) | private)
+        local = candidates - excluded
+        available = unit_tests - private
+        picked.update(local)
+        units.update(available)
+        if path.startswith(("src/", "tests/", "migrations/", ".sqlx/")) and not (
+                local - {GUARD} or available):
+            uncovered.add(path)
+    notes = [f"No local test covers {p}, GitHub checks it." for p in sorted(uncovered)]
+    if skipped:
+        notes.append(f"Skipped locally (run alone or left out): {', '.join(sorted(skipped))}.")
+    return picked, units, " ".join(notes)
+
+
 def groups():
     # Keep the list of expensive or unbundled tests in scripts/test-part.
     script = Path("scripts/test-part").read_text()
