@@ -85,6 +85,15 @@ class Selection(unittest.TestCase):
                 run.return_value.stdout = "@@ -16 +16,2 @@"
                 self.assertEqual(set(plan.recording(cache, ["src/a.rs"])[0]["src/a.rs"]), names)
 
+    def test_casting_setting_does_not_run_the_whole_player(self):
+        path = "src/http/admin/casting.rs"
+        address = "casting::an_administrator_sets_the_casting_address"
+        others = {"admin::settings", "casting::stream"}
+        names = {self.guard, address} | others
+        self.assertEqual(plan.select([path], names, {path: list(names)}), {self.guard, address})
+        self.assertEqual(plan.select(["src/http/cast/mod.rs"], names, {}),
+                         {self.guard, address, "casting::stream"})
+
     def test_incomplete_or_stale_recordings_cannot_replace_module_checks(self):
         with tempfile.TemporaryDirectory() as folder:
             cache = Path(folder) / "coverage.gz"

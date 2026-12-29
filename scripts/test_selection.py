@@ -161,6 +161,13 @@ def select(paths, names, files):
             selected.update(n for n in names if n.startswith(("first_start::", "admin::")))
         if not path.startswith(("src/", "tests/", "migrations/", ".sqlx/")):
             continue
+        # This handler only reads and writes the address. Registering its
+        # route during startup touches the file in every HTTP test.
+        if path == "src/http/admin/casting.rs":
+            address = "casting::an_administrator_sets_the_casting_address"
+            if address in names:
+                selected.add(address)
+                continue
         # Test harness and crate-root sentinels occur even in tests that never
         # run the changed branch. Use the module checks for those files.
         if path not in {"src/main.rs", "tests/service.rs",

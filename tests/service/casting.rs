@@ -715,6 +715,26 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
     let off = player(&api, |p| p["state"] == "unreachable").await;
     assert!(off["item"].is_null());
 
+    // Without a report the device leaves the list.
+    let none = json!({"server": server.url(""), "devices": []});
+    api.request(Method::PUT, nearby, Some(&none), 204).await;
+    let list = api.get("/v1/players").await;
+    assert_eq!(list["players"], json!([]));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_administrator_sets_the_casting_address() {
+    let pg = Postgres::start().await;
+    let (url, _db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+
     // The address for devices is a setting.
     let setting = "/v1/admin/network/casting";
     assert_eq!(api.get(setting).await, json!({"address": null}));
@@ -723,13 +743,6 @@ async fn a_chromecast_plays_the_queue_and_films_without_the_app() {
     let right = json!({"address": "http://192.168.1.2:3070"});
     api.request(Method::PUT, setting, Some(&right), 204).await;
     assert_eq!(api.get(setting).await, right);
-
-    // Without a report the device leaves the list.
-    let none = json!({"server": server.url(""), "devices": []});
-    api.request(Method::PUT, nearby, Some(&none), 204).await;
-    let list = api.get("/v1/players").await;
-    assert_eq!(list["players"], json!([]));
-    tokio::time::sleep(Duration::from_millis(50)).await;
     server.stop().await;
 }
 
