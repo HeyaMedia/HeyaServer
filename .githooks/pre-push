@@ -46,4 +46,17 @@ while read -r _local_ref local_oid _remote_ref remote_oid <&3; do
         fi
         "$repo_root/scripts/check-tree" "$snapshot" "$config"
     fi
+
+    # A new key to a song that no list names fails the service tests later.
+    if git cat-file -e "$remote_oid^{commit}" 2>/dev/null; then
+        base=$remote_oid
+    else
+        base=$(git merge-base "$commit" origin/main 2>/dev/null || true)
+    fi
+    if [[ -n "$base" ]]; then
+        added=()
+        while IFS= read -r file; do added+=("$file"); done < <(
+            git diff --name-only --diff-filter=A "$base" "$commit" -- migrations)
+        ((${#added[@]} == 0)) || "$repo_root/scripts/check-song-keys" "$snapshot" "${added[@]}"
+    fi
 done 3<&0
