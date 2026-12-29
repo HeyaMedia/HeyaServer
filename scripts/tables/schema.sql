@@ -2084,7 +2084,9 @@ CREATE TABLE collection_orders (
     musicbrainz_id uuid,
     viewing_ref uuid GENERATED ALWAYS AS (CASE WHEN category = 'viewing' THEN id END) STORED UNIQUE,
     series_ref uuid GENERATED ALWAYS AS (CASE WHEN category = 'series' THEN id END) STORED UNIQUE,
-    CHECK (NOT (category = 'viewing') OR (list_id IS NOT NULL AND "position" IS NOT NULL AND name IS NOT NULL)),
+    CHECK ((category = 'viewing') = (list_id IS NOT NULL)),
+    CHECK (category = 'series' OR (artist_key IS NULL AND title_key IS NULL AND musicbrainz_id IS NULL)),
+    CHECK (NOT (category = 'viewing') OR ("position" IS NOT NULL AND name IS NOT NULL)),
     CHECK (NOT (category = 'viewing') OR (("position" >= 0))),
     CHECK (NOT (category = 'series') OR (title IS NOT NULL)),
     CHECK (NOT (category = 'series') OR (((artist_key IS NULL) = (title_key IS NULL))))
@@ -2107,6 +2109,7 @@ CREATE TABLE collection_slots (
     volume_number integer,
     label text,
     musicbrainz_id uuid,
+    CHECK (num_nonnulls(view_order_id, collection_id) = 1),
     CHECK (NOT (category = 'viewing') OR (view_order_id IS NOT NULL AND "position" IS NOT NULL AND record IS NOT NULL AND kind IS NOT NULL AND title IS NOT NULL)),
     CHECK (NOT (category = 'viewing') OR ((last_episode >= first_episode))),
     CHECK (NOT (category = 'viewing') OR ((first_episode > 0))),

@@ -296,3 +296,39 @@ async fn musicbrainz_adds_the_missing_volumes_and_keeps_the_id() {
     worker.stop().await;
     upstream.abort();
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn album_series_and_viewing_orders_cannot_take_each_others_keys() {
+    let pg = Postgres::start().await;
+    let (_, db) = pg.database("backend").await;
+    sqlx::raw_sql(
+        "INSERT INTO lists(origin,id,type,name,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned)
+         VALUES ('saved',md5('videos')::uuid,'collection','Videos',false,'off',false,now(),'{}',false);
+         INSERT INTO collection_orders(category,id,list_id,name,position)
+         VALUES ('viewing',md5('films')::uuid,md5('videos')::uuid,'First',0);
+         INSERT INTO collection_orders(category,id,title) VALUES ('series',md5('albums')::uuid,'Albums');
+         INSERT INTO collection_slots(category,view_order_id,position,record,kind,title)
+         VALUES ('viewing',md5('films')::uuid,0,uuidv7(),'movie','Film');
+         INSERT INTO collection_slots(category,collection_id,place,special)
+         VALUES ('series',md5('albums')::uuid,1,false)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    // A second parent would let either deletion take the row with it.
+    for change in [
+        "UPDATE collection_orders SET list_id=md5('videos')::uuid,name='Second' WHERE category='series'",
+        "UPDATE collection_orders SET artist_key='a',title_key='b' WHERE category='viewing'",
+        "UPDATE collection_orders SET musicbrainz_id=uuidv7() WHERE category='viewing'",
+        "UPDATE collection_slots SET view_order_id=md5('films')::uuid WHERE category='series'",
+        "UPDATE collection_slots SET collection_id=md5('albums')::uuid WHERE category='viewing'",
+    ] {
+        let error = sqlx::query(change).execute(&db).await.unwrap_err();
+        assert!(
+            error.as_database_error().unwrap().is_check_violation(),
+            "{error}"
+        );
+    }
+}
