@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+- Ask Heya about the scene you are watching, with local cast answers and subtitle excerpts that stop at your place.
+
 ## 0.1.44 (2026-12-29)
 
 ### Changed

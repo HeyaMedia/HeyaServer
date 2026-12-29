@@ -54,6 +54,8 @@ struct View {
     /// `assistant`, `titles`, `tonight` and `recap`. An administrator can turn
     /// off each one.
     tasks: Vec<&'static str>,
+    /// Whether this account can ask about its playing video. Local answers need no provider.
+    watch: bool,
 }
 
 /// The codes of [`may_ask`] and of the question after it, by their status.
@@ -84,6 +86,19 @@ pub(super) async fn may_ask(
         Some(trouble) => Err(refused(trouble)),
         None => Ok((settings, chosen)),
     }
+}
+
+/// Local answers need the feature switches, but no provider or budget.
+pub(super) async fn may_watch(pool: &PgPool, session: &Session) -> Result<Settings, ApiError> {
+    let chosen = Chosen::read(pool, session).await?;
+    let settings = Settings::read(pool).await?;
+    if let Some(trouble) = chosen.closed(session) {
+        return Err(refused(trouble));
+    }
+    if !settings.on || !settings.has(Task::Assistant) {
+        return Err(refused(Trouble::Off));
+    }
+    Ok(settings)
 }
 
 /// What an account chose.
@@ -133,6 +148,7 @@ async fn read(session: Session, State(pool): State<PgPool>) -> Result<Json<View>
         None => settings.state(&pool, Task::Assistant).await?,
     };
     Ok(Json(View {
+        watch: chosen.closed(&session).is_none() && settings.on && settings.has(Task::Assistant),
         tasks: Task::ALL
             .into_iter()
             // Only administrators have the one, and the other is a part of the host.

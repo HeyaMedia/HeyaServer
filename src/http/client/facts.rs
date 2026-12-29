@@ -237,6 +237,22 @@ async fn answer(
     }))
 }
 
+pub(in crate::http) async fn watch_places(
+    pool: &PgPool,
+    session: &Session,
+    item: Uuid,
+) -> Result<Vec<String>, ApiError> {
+    let (record, lookups) = known(pool, session.user, session.rights.age, item).await?;
+    let Json(facts) = answer(session, pool, record, lookups).await?;
+    Ok(facts
+        .filmed_in
+        .into_iter()
+        .flat_map(|list| list.items)
+        .take(8)
+        .map(|item| item.name)
+        .collect())
+}
+
 /// The record of an item that the account can open, and whether its library
 /// allows lookups.
 async fn known(

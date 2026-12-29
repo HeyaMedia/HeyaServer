@@ -14,6 +14,7 @@ mod sound;
 mod titles;
 mod tonight;
 mod voices;
+mod watch;
 mod weather;
 
 use std::{

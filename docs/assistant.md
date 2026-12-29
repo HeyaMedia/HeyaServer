@@ -174,3 +174,12 @@ The weather comes from [Open-Meteo](https://open-meteo.com/), under [CC BY 4.0](
 
 - [AI features](../src/http/ai/)
 - [Tools of the assistant](../src/http/tools/)
+
+
+## Questions over a playing video
+
+`GET /v1/assistant/watch/{id}` lists the questions the server can answer about the playback with that ID. The playback must belong to the same signed-in session. Send the playback ID and position in `watch` when posting to `/v1/assistant/answers`. The usual assistant event stream carries the result.
+
+The server reads the playing title and tracks from the playback session. It answers cast and title questions from its own data. It does not show a plot description before the viewer confirms that they want the ending. It never uses a synopsis of a later episode. An unrecognized scene falls back to the billed cast.
+
+Finished lines from the selected subtitle track can describe the last five minutes. With the viewer's permission, the provider can choose which lines to show. It receives only those earlier lines and can only return indices. Film images, cast photos, account data, title information, and conversation history stay on the server.

@@ -40,6 +40,8 @@ mod casting;
 mod client;
 #[path = "service/item_pages.rs"]
 mod item_pages;
+#[path = "service/watch_ai.rs"]
+mod watch_ai;
 
 #[path = "service/command_line.rs"]
 mod command_line;
