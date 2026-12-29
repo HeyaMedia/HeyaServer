@@ -1,0 +1,70 @@
+name: Service test coverage
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: service-test-map
+  cancel-in-progress: false
+
+jobs:
+  record:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: true
+          cache-targets: false
+      - name: Install pinned coverage tools
+        run: |
+          cargo install --locked --version '=0.9.154' cargo-nextest
+          cargo install --locked --git https://github.com/max-sixty/cargo-affected --rev b9b8988b262552b22b50b1304d70f1b7c624e1b7 cargo-affected
+      - run: scripts/test-tools
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: models
+        with:
+          path: ~/heya-models
+          key: sonic-models-${{ hashFiles('src/sonic/manifest.json') }}
+      - name: Prepare missing models before starting the isolated tests
+        if: steps.models.outputs.cache-hit != 'true'
+        run: |
+          cargo build --locked --bin heya
+          HEYA_DATA_DIR="$HOME/heya-models" LD_LIBRARY_PATH="$PWD/target/debug" target/debug/heya sonic models
+      - name: Keep audio processing fast under LLVM instrumentation
+        run: |
+          cat >> "$HOME/.cargo/config.toml" <<'EOF'
+          [profile.dev.package.ebur128]
+          opt-level = 3
+          [profile.dev.package.heya-audio]
+          opt-level = 3
+          [profile.dev.package.rustfft]
+          opt-level = 3
+          EOF
+      - name: Record service tests and their child processes
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/test-cache
+        run: |
+          python3 scripts/test_selection_test.py
+          HEYA_TEST_MODELS_SOURCE="$HOME/heya-models/models" scripts/test-changed --record
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: heya-service-map
+          path: ${{ runner.temp }}/test-cache/heya/test-coverage/heya-service.json.gz
+          if-no-files-found: error
+          retention-days: 3

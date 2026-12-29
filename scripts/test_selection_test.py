@@ -1,6 +1,9 @@
 """Run with python3 scripts/test_selection_test.py. No server or network is needed."""
 
+import gzip
+import json
 import os
+import runpy
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -17,6 +20,46 @@ class Selection(unittest.TestCase):
         self.network = "network::proxy"
         self.trash = "trash::restore"
         self.names = {self.guard, self.network, self.trash, "first_start::empty", "profile::ops::songs"}
+
+    def test_wide_matches_keep_changed_modules_units_and_guards(self):
+        path = 'src/network.rs'
+        extra = {f'other::case{i}' for i in range(29)}
+        modules = {plan.GUARD, 'network::proxy'}
+        units = {'network::tests::works'}
+        def checks(matches, **options):
+            return plan.local_checks({path}, modules | matches, units, {path: list(matches)},
+                                     set(), {path: {'network::'}}, **options)
+        picked, chosen, note = checks(extra)
+        self.assertEqual((picked, chosen), (modules, units))
+        self.assertIn('29 more', note)
+        self.assertIn('--all', note)
+        self.assertEqual(checks(extra, all_matches=True)[0], modules | extra)
+        extra.pop()
+        self.assertEqual(len(checks(extra)[0]), 30)
+
+    def test_fetch_only_installs_the_recorded_revision(self):
+        fetch = runpy.run_path(str(Path(__file__).with_name('test-changed')))['fetch']
+        sha = 'a' * 40
+        data = dict(sha=sha, base=sha, recorded=time.time(), tests=[plan.GUARD],
+                    files={'src/main.rs': [plan.GUARD]})
+        def gh(*args):
+            if args[2] == 'list':
+                return json.dumps([dict(databaseId=1, headSha=sha)])
+            self.assertEqual(args[2], 'download')
+            (Path(args[-1]) / cache.name).write_bytes(gzip.compress(json.dumps(data).encode()))
+        with tempfile.TemporaryDirectory() as folder, patch('subprocess.run') as check:
+            check.return_value.returncode = 0
+            cache = Path(folder) / 'map.gz'
+            with patch.dict(fetch.__globals__, MAP=cache, run=gh), patch('builtins.print'):
+                fetch()
+                first = cache.read_bytes()
+                data['sha'] = 'b' * 40
+                with self.assertRaisesRegex(ValueError, 'different commit'):
+                    fetch()
+                data.update(sha=sha, recorded=0)
+                with self.assertRaisesRegex(ValueError, 'stale'):
+                    fetch()
+                self.assertEqual(cache.read_bytes(), first)
 
     def test_helpers_and_unmapped_paths_still_keep_guards(self):
         self.assertEqual(plan.select(["README.md"], self.names, {}), {self.guard})

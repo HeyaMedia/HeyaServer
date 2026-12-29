@@ -129,10 +129,13 @@ def recording(cache, paths=()):
                 for v in data["files"].values()):
             return {}, "invalid recording"
         shared = set(paths).intersection(data.get("regions", {}))
-        if shared and re.fullmatch(r"[a-f0-9]{40,64}", data["sha"]):
+        # A local recording made before a rebase can retain ranges for files
+        # that are byte-for-byte identical at the shared base commit.
+        lines_at = data.get("lines_at", data["sha"])
+        if shared and re.fullmatch(r"[a-f0-9]{40,64}", lines_at):
             for path in shared:
                 diff = subprocess.run(
-                    ["git", "diff", "--no-renames", "--unified=0", data["sha"], "--", path],
+                    ["git", "diff", "--no-renames", "--unified=0", lines_at, "--", path],
                     text=True, capture_output=True,
                 )
                 if diff.returncode == 0:
@@ -236,6 +239,20 @@ def local_plan(paths, service, unit, files, excluded, prefixes):
     if skipped:
         notes.append(f"Skipped locally (run alone or left out): {', '.join(sorted(skipped))}.")
     return picked, units, " ".join(notes)
+
+
+def local_checks(paths, service, unit, files, excluded, prefixes, *, all_matches=False):
+    """Keep every changed module and unit test even for a broad recording."""
+    full = local_plan(paths, service, unit, files, excluded, prefixes)
+    if all_matches or len(full[0]) <= 30:
+        return full
+    selected, units, notes = local_plan(paths, service, unit, {}, excluded, prefixes)
+    deferred = len(full[0] - selected)
+    if not deferred:
+        return full
+    notice = (f"Coverage matched {len(full[0])} service tests. Running changed modules and "
+              f"leaving {deferred} more to GitHub. Use --all to include them locally.")
+    return selected, units, f"{notice} {notes}".rstrip()
 
 
 def groups():

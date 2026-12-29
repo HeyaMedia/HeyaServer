@@ -31,7 +31,8 @@ These rules are for everyone who changes this repository, people and coding agen
 
 - Run `scripts/test-changed` for changes since `origin/main`. It checks migrations, song keys and client API types.
 - Use `scripts/test-changed --list` to see the selection. With no recent coverage, it uses the changed modules.
-- Run `scripts/test-changed --record` in a clean checkout with cargo-affected and nextest to share coverage across local copies.
+- Above 30 service matches, local checks run the changed modules, relevant units and guards. Use `--all` to include the remaining matches.
+- GitHub records coverage daily. Use `scripts/test-changed --fetch` to share it across local copies. Maps expire after 36 hours.
 
 - Test the behavior that you change. Run only the tests of that area while you work.
 - Use invented names for people, titles, albums and hosts, in tests, examples and commit messages.
