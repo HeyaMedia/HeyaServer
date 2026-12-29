@@ -28,15 +28,17 @@ BEGIN
         SELECT e.id, first_value(e.id) OVER same AS group_id, count(*) OVER same AS copies
         FROM entity_metadata m JOIN entities e ON e.id = m.entity_id
         LEFT JOIN entity_metadata p ON p.entity_id = e.parent_id AND p.match_state = 'ready'
-        LEFT JOIN entity_specs t ON t.kind = 'track' AND t.id = e.id
-        LEFT JOIN entity_specs s ON s.kind = 'series' AND s.id = e.id
-        LEFT JOIN entity_specs n ON n.kind = 'season' AND n.id = e.id
-        LEFT JOIN entity_specs ep ON ep.kind = 'episode' AND ep.id = e.id
+        LEFT JOIN entity_specs s ON s.id = e.id AND s.kind = e.kind
+            AND s.kind IN ('track', 'series', 'season', 'episode')
         WHERE m.match_state = 'ready' AND m.provider_entity_key = ANY(records)
         -- A recording can be on several albums, or on one of them twice. Those
         -- stay apart: a copy has the same place under the same parent record.
         WINDOW same AS (PARTITION BY e.kind, m.provider_entity_key, coalesce(p.provider_entity_key, e.parent_id),
-            s.anime, n.season_number, ep.episode_number, t.disc_number, t.track_number
+            CASE WHEN s.kind = 'series' THEN s.anime END,
+            CASE WHEN s.kind = 'season' THEN s.season_number END,
+            CASE WHEN s.kind = 'episode' THEN s.episode_number END,
+            CASE WHEN s.kind = 'track' THEN s.disc_number END,
+            CASE WHEN s.kind = 'track' THEN s.track_number END
             ORDER BY e.id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
     ), gone AS (
         DELETE FROM entity_copies c
@@ -107,6 +109,20 @@ BEGIN
     INSERT INTO work(queue, entity_id)
     SELECT 'credits', e.id FROM (SELECT DISTINCT entity_id FROM changed) c
     JOIN entities e ON e.id = c.entity_id
+    ORDER BY e.id
+    ON CONFLICT (entity_id) WHERE queue = 'credits' DO UPDATE SET entity_id = excluded.entity_id;
+    RETURN NULL;
+END $$;
+
+-- A credit can move between items. Rebuild both and let the deletion
+-- triggers on credit_entries retain the old spellings for the recount.
+CREATE FUNCTION heya_next.music_credits_reassigned() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_next, pg_temp AS $$
+BEGIN
+    INSERT INTO work(queue, entity_id)
+    SELECT 'credits', e.id FROM (
+        SELECT entity_id FROM previous UNION SELECT entity_id FROM changed
+    ) c JOIN entities e ON e.id = c.entity_id
     ORDER BY e.id
     ON CONFLICT (entity_id) WHERE queue = 'credits' DO UPDATE SET entity_id = excluded.entity_id;
     RETURN NULL;
@@ -481,8 +497,8 @@ CREATE TRIGGER music_contributors_due_added AFTER INSERT ON heya_next.music_cont
     FOR EACH STATEMENT EXECUTE FUNCTION music_credits_note();
 
 CREATE TRIGGER music_contributors_due_changed AFTER UPDATE ON heya_next.music_contributors
-    REFERENCING NEW TABLE AS changed
-    FOR EACH STATEMENT EXECUTE FUNCTION music_credits_note();
+    REFERENCING OLD TABLE AS previous NEW TABLE AS changed
+    FOR EACH STATEMENT EXECUTE FUNCTION music_credits_reassigned();
 
 CREATE TRIGGER music_contributors_due_removed AFTER DELETE ON heya_next.music_contributors
     REFERENCING OLD TABLE AS changed
@@ -493,8 +509,8 @@ CREATE TRIGGER music_works_due_added AFTER INSERT ON heya_next.music_works
     FOR EACH STATEMENT EXECUTE FUNCTION music_credits_note();
 
 CREATE TRIGGER music_works_due_changed AFTER UPDATE ON heya_next.music_works
-    REFERENCING NEW TABLE AS changed
-    FOR EACH STATEMENT EXECUTE FUNCTION music_credits_note();
+    REFERENCING OLD TABLE AS previous NEW TABLE AS changed
+    FOR EACH STATEMENT EXECUTE FUNCTION music_credits_reassigned();
 
 CREATE TRIGGER music_works_due_removed AFTER DELETE ON heya_next.music_works
     REFERENCING OLD TABLE AS changed

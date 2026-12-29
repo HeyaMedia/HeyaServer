@@ -448,14 +448,26 @@ async fn mixed_catalog_changes_count_only_their_own_rows() {
     .await
     .unwrap();
     assert_eq!(genres().await, [("South".to_owned(), 1)]);
-    let due: Vec<String> = sqlx::query_scalar(
-        "SELECT e.kind FROM work w JOIN entities e ON e.id=w.entity_id
-         WHERE w.queue='credits' ORDER BY e.kind",
+    let due = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT e.kind FROM work w JOIN entities e ON e.id=w.entity_id
+             WHERE w.queue='credits' ORDER BY e.kind",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(due().await, ["album", "track"]);
+    sqlx::raw_sql(
+        "INSERT INTO music_contributors(entity_id,source,ordinal,role,label,name)
+         VALUES (md5('album')::uuid,'local',0,'composer','Composer','River');
+         DELETE FROM work WHERE queue='credits';
+         UPDATE music_contributors SET entity_id=md5('track')::uuid WHERE entity_id=md5('album')::uuid;",
     )
-    .fetch_all(&db)
+    .execute(&db)
     .await
     .unwrap();
-    assert_eq!(due, ["album", "track"]);
+    assert_eq!(due().await, ["album", "track"]);
     sqlx::raw_sql(
         "DELETE FROM entity_fields WHERE entity_id=md5('artist')::uuid AND field_type IN ('detail','edit','name');
          DELETE FROM credit_entries WHERE entity_id=md5('track')::uuid AND entry_type IN ('person','work');
