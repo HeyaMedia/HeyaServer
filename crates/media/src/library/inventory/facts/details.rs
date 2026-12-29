@@ -333,24 +333,8 @@ pub(super) async fn load(
     ids: &[Uuid],
     facts: &mut HashMap<Uuid, FileFacts>,
 ) -> Result<()> {
-    let rows = sqlx::query_as::<_, (Uuid, String, i32, String)>(
-        "SELECT file_id,key,ordinal,value FROM file_details WHERE file_id=ANY($1)
-            AND (starts_with(key,'probe_') OR starts_with(key,'book_') OR starts_with(key,'nfo_'))
-         ORDER BY file_id,key,ordinal",
-    )
-    .bind(ids)
-    .fetch_all(&mut *conn)
-    .await?;
-    for (id, key, ordinal, raw) in rows {
-        let Some(facts) = facts.get_mut(&id) else {
-            continue;
-        };
-        if let Ok(key_type) = Key::lookup(Scope::File, &key)
-            && key_type.parse(&raw).is_ok()
-        {
-            restore(facts, &key, ordinal, raw);
-        }
-    }
+    // Restore Dolby Vision and HDR before rotation, as in the original
+    // order of side_data_list. Rotation is a sparse detail.
     let streams =
         sqlx::query_as::<_, (Uuid, i32, Vec<Option<String>>)>(sqlx::AssertSqlSafe(format!(
             "SELECT file_id,ordinal,ARRAY[{}] FROM file_stream_facts
@@ -358,7 +342,7 @@ pub(super) async fn load(
             STREAM_COLUMNS.join(",")
         )))
         .bind(ids)
-        .fetch_all(conn)
+        .fetch_all(&mut *conn)
         .await?;
     for (id, ordinal, values) in streams {
         let Some(facts) = facts.get_mut(&id) else {
@@ -367,18 +351,34 @@ pub(super) async fn load(
         for (field, value) in STREAM_COLUMNS.iter().zip(values) {
             if let Some(raw) = value {
                 let key = format!("probe_stream_{field}");
-                if let Ok(key_type) = Key::lookup(Scope::File, &key)
-                    && key_type.parse(&raw).is_ok()
-                {
-                    restore(facts, &key, ordinal, raw);
-                }
+                restore(facts, &key, ordinal, raw);
             }
         }
+    }
+    let rows = sqlx::query_as::<_, (Uuid, String, i32, String)>(
+        "SELECT file_id,key,ordinal,value FROM file_details WHERE file_id=ANY($1)
+            AND (starts_with(key,'probe_') OR starts_with(key,'book_') OR starts_with(key,'nfo_'))
+         ORDER BY file_id,key,ordinal",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?;
+    for (id, key, ordinal, raw) in rows {
+        let Some(facts) = facts.get_mut(&id) else {
+            continue;
+        };
+        restore(facts, &key, ordinal, raw);
     }
     Ok(())
 }
 
 fn restore(facts: &mut FileFacts, key: &str, ordinal: i32, raw: String) {
+    let Ok(key_type) = Key::lookup(Scope::File, key) else {
+        return;
+    };
+    if key_type.parse(&raw).is_err() {
+        return;
+    }
     if let Some(field) = key.strip_prefix("nfo_") {
         let hints = facts.hints.get_or_insert_with(Hints::default);
         match field {
