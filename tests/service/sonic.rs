@@ -66,6 +66,32 @@ impl Check<'_> {
             .clone()
     }
 
+    async fn analyzed_files(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM library_files f
+             JOIN file_steps s ON s.file_id=f.id AND s.step='styles' AND s.stamp=f.content_stamp
+             JOIN file_steps c ON c.file_id=f.id AND c.step='clap' AND c.stamp=f.content_stamp
+             WHERE f.library_id=$1 AND s.state='done' AND c.state='done'",
+        )
+        .bind(self.library)
+        .fetch_one(self.db)
+        .await
+        .unwrap()
+    }
+
+    // The queue is live. A slow count can leave the page a minute behind.
+    // Check the receipts immediately, then wait for the page to catch up.
+    async fn wait_for_counts(&self, expected: i64) {
+        assert_eq!(self.analyzed_files().await, expected);
+        eventually_within(
+            Duration::from_secs(90),
+            Duration::from_secs(1),
+            "the analysis count after the steps changed",
+            async || (self.coverage().await["analyzed"] == expected).then_some(()),
+        )
+        .await;
+    }
+
     async fn queue(&self, options: Value) -> Value {
         let endpoint = format!("/v1/admin/libraries/{}/sonic", self.library);
         self.admin
@@ -769,6 +795,7 @@ async fn analyze(check: &Check<'_>, music: &Path, first: &Path) {
         },
     )
     .await;
+    check.wait_for_counts(3).await;
     let report = check.coverage().await;
     assert_eq!(report["analyzed"], 3, "{report}");
     // The silent song is noted. That is no failure.
@@ -858,6 +885,7 @@ async fn analyze(check: &Check<'_>, music: &Path, first: &Path) {
     .fetch_one(check.db)
     .await
     .unwrap();
+    check.wait_for_counts(2).await;
     assert_eq!(check.coverage().await["analyzed"], 2);
     assert_eq!(check.cli_queue("music").await, 1);
     let after = eventually("CLAP backfill", async || {
@@ -866,6 +894,7 @@ async fn analyze(check: &Check<'_>, music: &Path, first: &Path) {
             .bind(check.track).fetch_optional(check.db).await.unwrap()
     }).await;
     assert_eq!(before, after);
+    check.wait_for_counts(3).await;
     assert_eq!(check.coverage().await["analyzed"], 3);
     assert_eq!(check.cli_queue("music").await, 0);
     sqlx::query("WITH forgotten AS (DELETE FROM file_steps d USING entity_files f WHERE d.step='loudness' AND d.file_id=f.file_id AND f.entity_id=$1)
@@ -894,6 +923,7 @@ async fn analyze(check: &Check<'_>, music: &Path, first: &Path) {
     )
     .await;
     check.service.cli(&["library", "scan", "music"]).await;
+    check.wait_for_counts(2).await;
     assert_eq!(check.coverage().await["analyzed"], 2);
     check.viewer.request(Method::GET, &route, None, 404).await;
     check.service.cli(&["cron", "run", "sonic_analysis"]).await;
@@ -902,9 +932,11 @@ async fn analyze(check: &Check<'_>, music: &Path, first: &Path) {
         Duration::from_secs(45),
         Duration::from_millis(100),
         "reanalyze changed audio",
-        async || (check.coverage().await["analyzed"] == 3).then_some(()),
+        async || (check.analyzed_files().await == 3).then_some(()),
     )
     .await;
+    check.wait_for_counts(3).await;
+    assert_eq!(check.coverage().await["analyzed"], 3);
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM sonic_analysis WHERE embedding IS NOT NULL"
