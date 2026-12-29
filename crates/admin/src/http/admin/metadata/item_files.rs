@@ -286,7 +286,7 @@ async fn files(pool: &PgPool, items: &[Uuid], size: i64, skip: i64) -> Result<Ve
              f.profile,f.avg_frame_rate,f.pix_fmt,f.bits_per_raw_sample,f.attached_pic,
              f.channel_layout,f.sample_rate,f.dv_profile,f.hdr10plus,f.codec_tag_string
          FROM file_streams s LEFT JOIN file_stream_facts f
-           ON s.source='embedded' AND f.file_id=s.file_id AND f.ordinal=s.stream_index
+           ON s.source='embedded' AND f.file_id=ANY($1) AND f.file_id=s.file_id AND f.ordinal=s.stream_index
          WHERE s.file_id=ANY($1)
          ORDER BY s.file_id,s.source<>'embedded',s.stream_index,s.external_path",
     )
