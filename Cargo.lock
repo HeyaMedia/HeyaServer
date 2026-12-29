@@ -2148,11 +2148,13 @@ version = "0.1.0"
 dependencies = [
  "aide",
  "axum",
+ "futures-util",
  "heya-engine",
  "schemars",
  "serde",
  "serde_json",
  "sqlx",
+ "tokio",
  "uuid",
 ]
 

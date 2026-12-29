@@ -13,7 +13,7 @@ pub struct Cue {
     text: String,
 }
 
-pub(super) async fn read(
+pub async fn read(
     pool: &PgPool,
     id: Uuid,
     key: &Key,
@@ -41,19 +41,6 @@ pub(super) async fn read(
         return Err(playback_changed());
     }
     Ok((bytes, live.plan.stream_start_ms))
-}
-
-pub async fn serve(
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-    Query(key): Query<Key>,
-) -> Result<Response> {
-    let (bytes, _) = read(&pool, id, &key, SubtitleDelivery::Cues).await?;
-    let cues = tokio::task::spawn_blocking(move || parse(&bytes))
-        .await
-        .map_err(ApiError::unavailable)??;
-    load(&pool, id, &key).await?;
-    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(cues)).into_response())
 }
 
 /// The lines of a WebVTT file without markup: start and end in milliseconds, text.
@@ -84,7 +71,7 @@ fn plain(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn parse(bytes: &[u8]) -> Result<Vec<Cue>> {
+pub fn parse(bytes: &[u8]) -> Result<Vec<Cue>> {
     let src = std::str::from_utf8(bytes)
         .map_err(|_| bad("unsupported_subtitle"))?
         .replace("\r\n", "\n");
@@ -108,10 +95,7 @@ fn parse(bytes: &[u8]) -> Result<Vec<Cue>> {
             continue;
         };
         let until = until.split_whitespace().next().unwrap_or_default();
-        let (Some(start_ms), Some(end_ms)) = (
-            progressive::parse_time(from.trim()),
-            progressive::parse_time(until),
-        ) else {
+        let (Some(start_ms), Some(end_ms)) = (parse_time(from.trim()), parse_time(until)) else {
             continue;
         };
         if start_ms >= end_ms {
@@ -148,4 +132,19 @@ mod tests {
         assert_eq!((rows[1].start_ms, rows[1].end_ms), (2000, 3250));
         assert_eq!(rows[1].text, "A & B\n<i> 2 < 3");
     }
+}
+
+pub fn parse_time(value: &str) -> Option<u64> {
+    let (time, ms) = value.split_once('.')?;
+    if ms.len() != 3 {
+        return None;
+    }
+    let mut fields = time.rsplit(':');
+    let seconds = fields.next()?.parse::<u64>().ok()?;
+    let minutes = fields.next()?.parse::<u64>().ok()?;
+    let hours = fields.next().unwrap_or("0").parse::<u64>().ok()?;
+    if hours > 9999 || minutes >= 60 || seconds >= 60 || fields.next().is_some() {
+        return None;
+    }
+    Some(((hours * 60 + minutes) * 60 + seconds) * 1000 + ms.parse::<u64>().ok()?)
 }

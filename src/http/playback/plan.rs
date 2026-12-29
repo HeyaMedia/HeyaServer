@@ -16,7 +16,7 @@ enum Preset {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum SubtitleDelivery {
+pub enum SubtitleDelivery {
     #[default]
     Webvtt,
     Cues,

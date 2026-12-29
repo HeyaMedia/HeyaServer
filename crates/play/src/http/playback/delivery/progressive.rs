@@ -166,20 +166,7 @@ async fn deliver(pool: PgPool, id: Uuid, digest: Vec<u8>, mut pipe: render::Pipe
     let _ = tx.try_send(Err(io::Error::other("MP4 conversion stopped")));
 }
 
-pub(super) fn parse_time(value: &str) -> Option<u64> {
-    let (time, ms) = value.split_once('.')?;
-    if ms.len() != 3 {
-        return None;
-    }
-    let mut fields = time.rsplit(':');
-    let seconds = fields.next()?.parse::<u64>().ok()?;
-    let minutes = fields.next()?.parse::<u64>().ok()?;
-    let hours = fields.next().unwrap_or("0").parse::<u64>().ok()?;
-    if hours > 9999 || minutes >= 60 || seconds >= 60 || fields.next().is_some() {
-        return None;
-    }
-    Some(((hours * 60 + minutes) * 60 + seconds) * 1000 + ms.parse::<u64>().ok()?)
-}
+use ::server::http::playback::cues::parse_time;
 
 fn timestamp(ms: u64) -> String {
     format!(

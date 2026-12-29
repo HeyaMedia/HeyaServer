@@ -5,6 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "process", "fs", "io-util"] }
 aide = { version = "=0.16.0-alpha.4", features = ["axum", "axum-json", "axum-query", "axum-ws"] }
 axum = { version = "0.8", features = ["ws"] }
 schemars = { version = "1", features = ["uuid1", "chrono04"] }

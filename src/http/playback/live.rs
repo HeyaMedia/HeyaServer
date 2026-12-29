@@ -17,7 +17,7 @@ static REASONS: LazyLock<Mutex<HashMap<Uuid, (Ended, std::time::Instant)>>> =
 
 /// Whom a playback was issued to, and for what.
 #[derive(Clone, Copy)]
-pub(super) struct Issued {
+pub struct Issued {
     pub session: Uuid,
     /// The account may hear the smaller copy of this file, not the file.
     pub copy_only: bool,
@@ -28,10 +28,10 @@ pub(super) struct Issued {
     pub song: Option<[Uuid; 2]>,
 }
 
-pub(super) struct Runtime {
+pub struct Runtime {
     pub plan: Plan,
     pub boundaries: Vec<i64>,
-    pub video: Option<intent::StateData>,
+    pub(super) video: Option<intent::StateData>,
     pub issued: Issued,
     expires: Arc<Mutex<crate::Timestamp>>,
     stats: Arc<Mutex<Stats>>,
@@ -41,7 +41,7 @@ pub(super) struct Runtime {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Stats {
+pub struct Stats {
     pub last_segment: Option<i32>,
     pub last_segment_kbps: Option<i64>,
     pub seeks: i32,
@@ -113,7 +113,7 @@ fn runtime(
     })
 }
 
-pub(super) fn get(id: Uuid) -> Option<Arc<Runtime>> {
+pub fn get(id: Uuid) -> Option<Arc<Runtime>> {
     let mut entries = PLANS.lock().unwrap();
     if entries
         .get(&id)
@@ -152,7 +152,7 @@ pub enum Ended {
 }
 
 /// Remember for a while why a playback ended, for the sockets of its sign-in.
-pub(super) fn ended(id: Uuid, why: Ended) {
+pub fn ended(id: Uuid, why: Ended) {
     let mut reasons = REASONS.lock().unwrap();
     reasons.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(60));
     reasons.insert(id, (why, std::time::Instant::now()));

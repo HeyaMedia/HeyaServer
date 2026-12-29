@@ -5,7 +5,7 @@ mod device;
 pub mod encoded;
 pub mod intent;
 pub mod languages;
-mod live;
+pub mod live;
 mod loudness;
 pub mod mp4;
 pub mod on_screen;
@@ -14,11 +14,10 @@ pub mod prepared;
 pub mod still;
 pub mod watch;
 pub use still::{StillError, still};
-pub mod progressive;
-mod render;
+pub mod render;
 mod saved;
 pub use saved::recall;
-mod playing;
+pub mod playing;
 mod steps;
 pub(crate) use saved::recall_all;
 pub mod tracks;
@@ -40,9 +39,9 @@ use aide::axum::{
 use aide::transform::TransformOperation;
 use axum::{
     Json,
-    extract::{Path, Query, State, rejection::JsonRejection},
-    http::{StatusCode, header},
-    response::{IntoResponse, Response},
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::Response,
 };
 pub use device::Abilities;
 pub use plan::AppPlayer;
@@ -71,12 +70,12 @@ fn preference<'a>(key: &str, value: &'a str) -> Option<&'a str> {
         .public_text()
 }
 
-fn bad(code: &'static str) -> ApiError {
+pub fn bad(code: &'static str) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code)
 }
 
 /// Why a file cannot be planned. A limit of the account is a missing right.
-fn refused(code: &'static str) -> ApiError {
+pub fn refused(code: &'static str) -> ApiError {
     if matches!(code, "quality_not_allowed" | "conversion_not_allowed") {
         ApiError::new(StatusCode::FORBIDDEN, code)
     } else {
@@ -91,21 +90,22 @@ pub fn ticketed(op: TransformOperation<'_>) -> TransformOperation<'_> {
         .response::<503, Json<Problem>>()
 }
 
-struct Source {
-    file: files::LocalFile,
+pub struct Source {
+    pub file: files::LocalFile,
     probe: Value,
     /// What the account that asks may receive.
-    limits: crate::rights::Limits,
-    device: Abilities,
+    pub limits: crate::rights::Limits,
+    pub device: Abilities,
 }
 
+#[macro_export]
 macro_rules! source_access {
     // The same rights for a list of files in `$1`.
     (many $select:literal, $joins:literal) => {
-        source_access!(@"f.id=ANY($1)", $select, "", $joins)
+        $crate::source_access!(@"f.id=ANY($1)", $select, "", $joins)
     };
     ($select:literal, $filter:literal $(, $joins:literal)?) => {
-        source_access!(@"f.id=$1", $select, $filter $(, $joins)?)
+        $crate::source_access!(@"f.id=$1", $select, $filter $(, $joins)?)
     };
     (@$which:literal, $select:literal, $filter:literal $(, $joins:literal)?) => {
         concat!(
@@ -125,7 +125,7 @@ macro_rules! source_access {
         )
     };
 }
-use source_access;
+pub use crate::source_access;
 
 async fn stored_probe(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Value> {
     crate::library::inventory::facts::load(conn, &[id])
@@ -136,7 +136,7 @@ async fn stored_probe(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Value> 
         .ok_or_else(hidden)
 }
 
-async fn source(pool: &PgPool, session: &Session, id: Uuid) -> Result<Source> {
+pub async fn source(pool: &PgPool, session: &Session, id: Uuid) -> Result<Source> {
     let file: files::LocalFile = sqlx::query_as(source_access!(
         "SELECT f.library_path_id,f.path,f.content_stamp AS stamp,f.container",
         ""
@@ -226,7 +226,7 @@ async fn inspect_pending(
     stored_probe(&mut conn, id).await
 }
 
-fn decision(source: &Source, p: &Profile) -> Result<Plan> {
+pub fn decision(source: &Source, p: &Profile) -> Result<Plan> {
     let mut own = p.clone();
     own.device = source.device;
     let p = &own;
@@ -758,11 +758,11 @@ impl Prepared {
 #[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "PlaybackTicket")]
 pub struct Key {
-    ticket: String,
-    rendition: Option<usize>,
+    pub ticket: String,
+    pub rendition: Option<usize>,
 }
 impl Key {
-    fn variant(&self, plan: &Plan) -> Result<Option<usize>> {
+    pub fn variant(&self, plan: &Plan) -> Result<Option<usize>> {
         match self.rendition {
             // The one variant in the master playlist of a copied stream.
             Some(0) if plan.segmented_mp4() => Ok(None),
@@ -782,10 +782,10 @@ struct Delivery {
     file: files::LocalFile,
 }
 
-struct Live {
-    account_id: Uuid,
-    file_id: Uuid,
-    file: files::LocalFile,
+pub struct Live {
+    pub account_id: Uuid,
+    pub file_id: Uuid,
+    pub file: files::LocalFile,
     runtime: std::sync::Arc<live::Runtime>,
 }
 
@@ -797,7 +797,7 @@ impl std::ops::Deref for Live {
     }
 }
 
-fn conversion_failed(live: &Live) -> ApiError {
+pub fn conversion_failed(live: &Live) -> ApiError {
     live.record(|stats| stats.error_code = Some("conversion_failed".into()));
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "conversion_failed")
 }
@@ -808,7 +808,7 @@ fn playback_changed() -> ApiError {
 
 pub use live::{Ended, open_playbacks, why_ended};
 
-fn clear(id: Uuid) {
+pub fn clear(id: Uuid) {
     live::remove(id);
     intent::discard(id);
     render::clear(id);
@@ -881,7 +881,7 @@ pub async fn still_read(pool: &PgPool, id: Uuid, ticket: &str) -> Result<bool> {
     Ok(touch(pool, id, &account::digest(ticket)).await?)
 }
 
-async fn touch(pool: &PgPool, id: Uuid, digest: &[u8]) -> sqlx::Result<bool> {
+pub async fn touch(pool: &PgPool, id: Uuid, digest: &[u8]) -> sqlx::Result<bool> {
     let Some(runtime) = live::get(id) else {
         return Ok(false);
     };
@@ -918,7 +918,7 @@ async fn touch(pool: &PgPool, id: Uuid, digest: &[u8]) -> sqlx::Result<bool> {
     Ok(expires.is_some())
 }
 
-async fn load(pool: &PgPool, id: Uuid, key: &Key) -> Result<Live> {
+pub async fn load(pool: &PgPool, id: Uuid, key: &Key) -> Result<Live> {
     if key.ticket.len() != 64 || !key.ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(unauthorized());
     }
@@ -942,207 +942,8 @@ async fn load(pool: &PgPool, id: Uuid, key: &Key) -> Result<Live> {
     })
 }
 
-pub async fn playlist(
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-    Query(key): Query<Key>,
-) -> Result<Response> {
-    let live = load(&pool, id, &key).await?;
-    if live.plan.action == Action::Direct || live.plan.fragmented() {
-        return Err(hidden());
-    }
-    files::open(&pool, &live.file).await?;
-    load(&pool, id, &key).await?;
-    let text = if live.plan.segmented_mp4() {
-        key.variant(&live.plan)?;
-        if key.rendition.is_some() {
-            render::playlist_mp4(&live.boundaries, &key.ticket)
-        } else {
-            // The master names the codecs, which the first segment records.
-            let input = files::input(&pool, &live.file).await?;
-            let first = render::chunk(id, 0, None, &input, &live.plan, &live.boundaries)
-                .await
-                .map_err(|_| conversion_failed(&live))?;
-            load(&pool, id, &key).await?;
-            render::master_mp4(&live.plan, &live.boundaries, &first, &key.ticket)
-                .map_err(|_| conversion_failed(&live))?
-        }
-    } else if !live.plan.renditions.is_empty() && key.rendition.is_none() {
-        render::master(&live.plan.renditions, &key.ticket)
-    } else {
-        render::playlist(
-            &live.boundaries,
-            &key.ticket,
-            key.variant(&live.plan)?,
-            live.plan.action == Action::Transcode,
-            render::joins(&live.plan),
-        )
-    };
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/vnd.apple.mpegurl"),
-            (header::CACHE_CONTROL, "private, no-store"),
-        ],
-        text,
-    )
-        .into_response())
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[schemars(rename = "SegmentPath")]
-pub struct Part {
-    id: Uuid,
-    /// A zero-based segment number followed by .ts, or by .m4s for copied
-    /// video in MP4. The name init.mp4 returns the MP4 initialization segment.
-    part: String,
-}
-
-pub async fn segment(
-    State(pool): State<PgPool>,
-    Path(Part { id, part }): Path<Part>,
-    Query(key): Query<Key>,
-) -> Result<Response> {
-    let live = load(&pool, id, &key).await?;
-    if live.plan.action == Action::Direct || live.plan.fragmented() {
-        return Err(hidden());
-    }
-    let mp4 = live.plan.segmented_mp4();
-    let init = mp4 && part == "init.mp4";
-    let n: usize = if init {
-        0
-    } else {
-        part.strip_suffix(if mp4 { ".m4s" } else { ".ts" })
-            .and_then(|v| v.parse().ok())
-            .ok_or_else(hidden)?
-    };
-    let variant = key.variant(&live.plan)?;
-    if n >= live.boundaries.len().saturating_sub(1) {
-        return Err(hidden());
-    }
-    let input = files::input(&pool, &live.file).await?;
-    let job = render::chunk(id, n, variant, &input, &live.plan, &live.boundaries);
-    tokio::pin!(job);
-    let result = loop {
-        tokio::select! {
-            r=&mut job=>break r,
-            _=tokio::time::sleep(Duration::from_secs(1))=>{load(&pool,id,&key).await?;}
-        }
-    };
-    let chunk = match result {
-        Ok(chunk) => chunk,
-        Err(_) => return Err(conversion_failed(&live)),
-    };
-    if let Err(error) = load(&pool, id, &key).await {
-        render::clear(id);
-        return Err(error);
-    }
-    if !touch(&pool, id, &account::digest(&key.ticket)).await? {
-        live::ended(id, live::Ended::Revoked);
-        clear(id);
-        return Err(hidden());
-    }
-    let data = if init { chunk.init } else { chunk.data };
-    let bytes = data.len() as i64;
-    let kind = if mp4 { "video/mp4" } else { "video/mp2t" };
-    live.record(|stats| {
-        stats.decoder = Some(chunk.decoder.to_owned());
-        stats.encoder = Some(chunk.encoder.to_owned());
-        stats.error_code = None;
-        stats.pipeline_failover |= chunk.retries > 0;
-        stats.delivered_bytes = stats.delivered_bytes.saturating_add(bytes);
-        if init {
-            return;
-        }
-        let current = n as i32;
-        if current
-            != stats
-                .last_segment
-                .map_or(0, |previous| previous.saturating_add(1))
-            && stats.last_segment != Some(current)
-        {
-            stats.seeks = stats.seeks.saturating_add(1);
-        }
-        stats.last_segment = Some(current);
-        stats.last_segment_kbps =
-            Some(bytes.saturating_mul(8) / (live.boundaries[n + 1] - live.boundaries[n]).max(1));
-    });
-    Ok((
-        [
-            (header::CONTENT_TYPE, kind),
-            (header::CACHE_CONTROL, "private, no-store"),
-        ],
-        data,
-    )
-        .into_response())
-}
-
-pub async fn subtitle(
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-    Query(key): Query<Key>,
-) -> Result<Response> {
-    let (bytes, start) = cues::read(&pool, id, &key, plan::SubtitleDelivery::Webvtt).await?;
-    let bytes = progressive::rebase_subtitles(bytes, start)?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "text/vtt; charset=utf-8"),
-            (header::CACHE_CONTROL, "private, no-store"),
-        ],
-        bytes,
-    )
-        .into_response())
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct Preview {
-    at_ms: u64,
-}
-pub async fn preview(
-    session: Session,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-    Query(q): Query<Preview>,
-) -> Result<Response> {
-    let mut src = source(&pool, &session, id).await?;
-    // A still picture for the seek bar is within every limit.
-    src.limits = crate::rights::Limits::NONE;
-    src.device = Abilities::default();
-    let plan = decision(&src, &Profile::default())?;
-    if q.at_ms >= plan.duration_ms {
-        return Err(bad("invalid_position"));
-    }
-    let video = plan.video.ok_or_else(hidden)?;
-    let index = prepared::Video::new(id, &src.file.stamp, video, plan.duration_ms);
-    // Pictures beside the video come first, then those that Heya made.
-    let made = match beside(&pool, id, q.at_ms).await {
-        Some(bytes) => Some(bytes),
-        None => match index.sheets().await {
-            Some(sheets) => sheets.picture(&pool, q.at_ms).await.ok(),
-            None => None,
-        },
-    };
-    let bytes = match made {
-        Some(bytes) => bytes,
-        None => {
-            let input = files::input(&pool, &src.file).await?;
-            render::preview(&input, q.at_ms, video, &plan.workload)
-                .await
-                .map_err(ApiError::unavailable)?
-        }
-    };
-    files::open(&pool, &src.file).await?;
-    sqlx::query(source_access!("SELECT f.id", "AND f.content_stamp=$4"))
-        .bind(id)
-        .bind(session.id)
-        .bind(&session.digest)
-        .bind(&src.file.stamp)
-        .fetch_one(&pool)
-        .await?;
-    Ok(([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response())
-}
-
 /// A picture from the ready-made sheets beside a video.
-async fn beside(pool: &PgPool, id: Uuid, at_ms: u64) -> Option<Vec<u8>> {
+pub async fn beside(pool: &PgPool, id: Uuid, at_ms: u64) -> Option<Vec<u8>> {
     let read = async {
         let Some(sheets) = Sheets::find(pool, id).await? else {
             return Ok(None);
@@ -1155,7 +956,7 @@ async fn beside(pool: &PgPool, id: Uuid, at_ms: u64) -> Option<Vec<u8>> {
     })
 }
 
-async fn end(
+pub async fn end(
     pool: &PgPool,
     id: Uuid,
     session: Option<&[u8]>,
@@ -1221,259 +1022,4 @@ async fn player_on_title(
     .fetch_one(conn)
     .await?;
     Ok(same.then_some((account, session)))
-}
-
-// A direct player may have the whole file buffered by the time an administrator
-// stops it. Check the original login and ticket without reading any media.
-pub async fn check(
-    session: Session,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-) -> Result<StatusCode> {
-    let subtitle: Option<String> = sqlx::query_scalar(files::active_ticket!(
-        "SELECT subtitle.stamp",
-        "AND p.id=$1 AND s.id=$2 AND s.token_hash=$3 AND p.container IS NOT NULL"
-    ))
-    .bind(id)
-    .bind(session.id)
-    .bind(&session.digest)
-    .fetch_one(&pool)
-    .await?;
-    recall(&pool, id).await?;
-    check_direct_state(id, subtitle.as_deref())?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-pub async fn close(
-    session: Session,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-) -> Result<StatusCode> {
-    end(&pool, id, Some(&session.digest), None).await
-}
-pub async fn stop(
-    actor: Admin,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-) -> Result<StatusCode> {
-    end(&pool, id, None, Some(&actor)).await
-}
-
-fn invalid_input() -> ApiError {
-    ApiError::new(StatusCode::BAD_REQUEST, "invalid_input")
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
-pub enum PlaybackCommand {
-    Pause {},
-    Play {},
-    Message {
-        /// From 1 to 300 characters after trimming. Newlines are the only
-        /// control characters allowed.
-        text: String,
-    },
-}
-
-pub async fn command_player(
-    actor: Admin,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-    input: std::result::Result<Json<PlaybackCommand>, JsonRejection>,
-) -> Result<StatusCode> {
-    let Ok(Json(input)) = input else {
-        return Err(invalid_input());
-    };
-    let message = match &input {
-        PlaybackCommand::Message { text } => {
-            let text = text.trim();
-            if !(1..=300).contains(&text.chars().count())
-                || text.chars().any(|c| c.is_control() && c != '\n')
-            {
-                return Err(invalid_input());
-            }
-            Some(text.to_owned())
-        }
-        _ => None,
-    };
-    let mut tx = pool.begin().await?;
-    let (account, session, username, title, from): (Uuid, Uuid, String, Option<String>, String) =
-        sqlx::query_as(files::active_ticket!(
-            "SELECT p.account_id,p.account_session_id,a.username,
-                (SELECT e.display_title FROM entity_files link JOIN entities e ON e.id=link.entity_id
-                 WHERE link.file_id=f.id AND (p.entity_id IS NULL OR e.id=p.entity_id)
-                 ORDER BY link.part_number,e.id LIMIT 1),
-                (SELECT username FROM accounts WHERE id=$2)",
-            "AND p.id=$1 AND p.container IS NOT NULL"
-        ))
-        .bind(id)
-        .bind(actor.0.user)
-        .fetch_optional(&mut *tx)
-        .await?
-        .filter(|_| live::get(id).is_some())
-        .ok_or_else(hidden)?;
-    let (action, command) = match input {
-        PlaybackCommand::Pause {} => (
-            "playback.paused",
-            players::Instruction::Control(players::Command::Pause {}),
-        ),
-        PlaybackCommand::Play {} => (
-            "playback.resumed",
-            players::Instruction::Control(players::Command::Play {}),
-        ),
-        PlaybackCommand::Message { .. } => (
-            "playback.messaged",
-            players::Instruction::Message(players::Message {
-                text: message.unwrap_or_default(),
-                from,
-            }),
-        ),
-    };
-    // The record names the listener and the title, never the text.
-    let title = title.unwrap_or_else(|| id.to_string());
-    super::admin::audit(&mut tx, &actor, action, format!("{username}: {title}")).await?;
-    if !players::send_to(account, session, command) {
-        return Err(ApiError::new(StatusCode::CONFLICT, "player_unreachable"));
-    }
-    tx.commit().await?;
-    Ok(StatusCode::ACCEPTED)
-}
-
-#[derive(Serialize, JsonSchema)]
-pub struct Playback {
-    id: Uuid,
-    file_id: Uuid,
-    title: Option<String>,
-    /// The title that plays, when the file belongs to one.
-    entity_id: Option<Uuid>,
-    entity_kind: Option<String>,
-    /// The series, or the artist, of the title.
-    parent_title: Option<String>,
-    /// The entity with the poster or cover: the series, the album or the title.
-    art_id: Option<Uuid>,
-    /// Where the player is in the title, or where the account last reported to be.
-    position_ms: Option<i64>,
-    client_name: Option<String>,
-    username: String,
-    created_at: crate::Timestamp,
-    last_read_at: Option<crate::Timestamp>,
-    expires_at: crate::Timestamp,
-    plan: Plan,
-    last_segment: Option<i32>,
-    /// Transport stream bytes multiplied by eight, divided by segment duration in milliseconds.
-    last_segment_kbps: Option<i64>,
-    seeks: i32,
-    delivered_bytes: i64,
-    decoder: Option<String>,
-    encoder: Option<String>,
-    error_code: Option<String>,
-    paused: bool,
-    /// Null when the player takes no commands or has nothing open.
-    player: Option<PlaybackPlayer>,
-}
-
-#[derive(Serialize, JsonSchema)]
-struct PlaybackPlayer {
-    paused: bool,
-}
-
-pub async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<Playback>>> {
-    if !session.rights.permissions.may_see_activity {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "activity_not_allowed"));
-    }
-    #[derive(sqlx::FromRow)]
-    struct Row {
-        id: Uuid,
-        account_id: Uuid,
-        account_session_id: Uuid,
-        file_id: Uuid,
-        title: Option<String>,
-        entity_id: Option<Uuid>,
-        entity_kind: Option<String>,
-        parent_title: Option<String>,
-        art_id: Option<Uuid>,
-        position_ms: Option<i64>,
-        client_name: Option<String>,
-        username: String,
-        created_at: crate::Timestamp,
-        last_read_at: Option<crate::Timestamp>,
-        expires_at: crate::Timestamp,
-        paused: bool,
-    }
-    let running = playing::running(&pool).await?;
-    let rows: Vec<Row> = sqlx::query_as(files::active_ticket!(
-        "SELECT p.id,p.account_id,p.account_session_id,p.file_id,a.username,s.device_name AS client_name,p.created_at,p.last_read_at,p.expires_at,p.paused,
-            item.title,item.entity_id,item.entity_kind,item.parent_title,item.art_id,
-            CASE WHEN item.entity_kind='track' THEN
-                (SELECT e.last_position_ms FROM play_events e WHERE e.account_id=p.account_id
-                   AND e.entity_id=item.entity_id AND e.playback_id=p.id)
-            ELSE (SELECT h.position FROM entity_progress h WHERE h.account_id=p.account_id
-               AND h.entity_id=item.entity_id AND h.position_unit='ms') END AS position_ms",
-        "AND p.container IS NOT NULL AND p.id=ANY($3) AND ($1::uuid[] IS NULL OR l.id=ANY($1))
-           AND ($2::uuid IS NULL OR age_allows_file($2,f.id))
-         ORDER BY p.created_at DESC LIMIT 200",
-        "LEFT JOIN LATERAL (SELECT e.display_title AS title,e.id AS entity_id,e.kind AS entity_kind,
-                CASE WHEN e.kind IN ('episode','track') THEN coalesce(top.display_title,up.display_title)
-                     ELSE up.display_title END AS parent_title,
-                CASE WHEN e.kind='episode' THEN coalesce(top.id,up.id,e.id)
-                     ELSE coalesce(up.id,e.id) END AS art_id
-             FROM entity_files link JOIN entities e ON e.id=link.entity_id
-             LEFT JOIN entities up ON up.id=e.parent_id LEFT JOIN entities top ON top.id=up.parent_id
-             WHERE link.file_id=f.id AND e.library_id=l.id AND e.available
-               AND (p.entity_id IS NULL OR e.id=p.entity_id)
-             ORDER BY link.part_number,e.id LIMIT 1) item ON true"
-    ))
-    // Others see only what plays from libraries that they can open.
-    .bind((!session.rights.admin).then_some(&session.rights.libraries))
-    .bind(session.rights.age.max_age.map(|_| session.rights.account))
-    .bind(running)
-    .fetch_all(&pool).await?;
-    let entries = rows
-        .into_iter()
-        .filter_map(|row| {
-            let runtime = live::get(row.id)?;
-            let stats = runtime.stats();
-            let mut plan = runtime.plan.clone();
-            if stats.pipeline_failover {
-                plan.reasons.push("pipeline_failover".into());
-            }
-            let shown = |title: Uuid| {
-                row.entity_id == Some(title)
-                    || runtime
-                        .issued
-                        .song
-                        .is_some_and(|song| song.contains(&title))
-            };
-            let place = players::place(row.account_id, row.account_session_id)
-                .filter(|(title, _)| shown(*title))
-                .map(|(_, ms)| ms as i64);
-            Some(Playback {
-                id: row.id,
-                file_id: row.file_id,
-                title: row.title,
-                entity_id: row.entity_id,
-                entity_kind: row.entity_kind,
-                parent_title: row.parent_title,
-                art_id: row.art_id,
-                position_ms: place.or(row.position_ms),
-                client_name: row.client_name,
-                username: row.username,
-                created_at: row.created_at,
-                last_read_at: row.last_read_at,
-                expires_at: row.expires_at,
-                paused: row.paused,
-                plan,
-                last_segment: stats.last_segment,
-                last_segment_kbps: stats.last_segment_kbps,
-                seeks: stats.seeks,
-                delivered_bytes: stats.delivered_bytes,
-                decoder: stats.decoder,
-                encoder: stats.encoder,
-                error_code: stats.error_code,
-                player: players::paused(row.account_id, row.account_session_id)
-                    .map(|paused| PlaybackPlayer { paused }),
-            })
-        })
-        .collect();
-    Ok(Json(entries))
 }

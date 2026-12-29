@@ -556,7 +556,7 @@ impl Video {
     }
 
     /// The seek-bar pictures that Heya made of this video.
-    pub(super) async fn sheets(self) -> Option<Sheets> {
+    pub async fn sheets(self) -> Option<Sheets> {
         let folder = self.path(SHEETS);
         spawn_blocking(move || Sheets::own(&folder, self.duration))
             .await
@@ -583,7 +583,7 @@ pub(super) fn workplace() -> Result<TempDir> {
 
 /// Make the seek-bar pictures in the form of Jellyfin. The folder goes
 /// when it is dropped.
-async fn sheets(
+pub async fn sheets(
     input: &MediaInput,
     video: Video,
     workload: &str,

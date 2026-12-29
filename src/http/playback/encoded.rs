@@ -9,7 +9,6 @@ use std::{
 };
 
 use axum::{
-    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -22,10 +21,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{Key, Result, Session, hidden};
+use super::{Result, hidden};
 use crate::{
     account,
-    http::{ApiError, client::Identity, files},
+    http::{ApiError, files},
     library::{probe, volume::range},
 };
 
@@ -331,37 +330,15 @@ pub(super) fn attach(playback: Uuid, folder: PathBuf) {
     sessions.insert(playback, (folder, now + Duration::from_secs(4 * 3600)));
 }
 
-/// The same ticket, grant and file checks as the original file's route.
-pub async fn serve(
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-    Query(key): Query<Key>,
-    headers: HeaderMap,
-) -> Result<Response> {
-    if key.ticket.len() != 64 || !key.ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(super::unauthorized());
-    }
-    let quiet: Option<bool> = sqlx::query_scalar(files::active_ticket!(
-        "SELECT (a.max_streams IS NOT NULL OR p.outside) AND coalesce(p.last_read_at,p.created_at)<=clock_timestamp()-interval '60 seconds'",
-        "AND p.id=$1 AND p.ticket_hash=$2 AND p.mode='direct'"
-    ))
-    .bind(id)
-    .bind(account::digest(&key.ticket))
-    .fetch_optional(&pool)
-    .await?;
-    let quiet = quiet.ok_or_else(hidden)?;
-    super::recall(&pool, id).await?;
-    super::check_direct_state(id, None)?;
-    if quiet && !crate::rights::resume_stream(&pool, id).await? {
-        return Err(ApiError::new(StatusCode::CONFLICT, "stream_limit"));
-    }
+/// Serve the copy attached to a checked playback ticket.
+pub async fn attached(pool: &PgPool, id: Uuid, headers: &HeaderMap) -> Result<Response> {
     let folder = SESSIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
         .map(|entry| entry.0.clone())
         .ok_or_else(hidden)?;
-    read(&pool, id, &folder, &headers).await
+    read(pool, id, &folder, headers).await
 }
 
 /// The bytes that a session asks for, after its checks.
@@ -409,32 +386,17 @@ pub(super) async fn send(
     read(pool, playback, folder, headers).await
 }
 
-#[derive(Deserialize)]
-pub struct Copy {
+/// Serve a completed copy for a download the account may read.
+pub async fn completed(
+    id: Uuid,
+    stamp: &str,
     stream: u32,
     kbps: u32,
-}
-
-/// A copy for a client that keeps songs on its disk. The account token opens
-/// it, as it opens the original.
-pub async fn download(
-    session: Session,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-    Query(copy): Query<Copy>,
-    headers: HeaderMap,
+    headers: &HeaderMap,
 ) -> Result<Response> {
-    let source = super::source(&pool, &session, id).await?;
-    if !crate::rights::download_allowed(&pool, &session.rights, id).await? {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "download_not_allowed"));
-    }
-    let most = session.rights.limits.max_music_kbps;
-    if most.is_some_and(|most| copy.kbps > u32::try_from(most).unwrap_or_default()) {
-        return Err(super::refused("quality_not_allowed"));
-    }
-    let folder = folder_of(&version(id, &source.file.stamp, copy.stream, copy.kbps));
+    let folder = folder_of(&version(id, stamp, stream, kbps));
     cached(&folder).await.ok_or_else(hidden)?;
-    Ok(deliver(&folder, &headers).await?.0)
+    Ok(deliver(&folder, headers).await?.0)
 }
 
 /// The requested bytes of a copy, and how many they are.

@@ -8,7 +8,7 @@ use super::*;
 pub(crate) use heya_server_media::{http::playing, runs};
 
 /// Which playbacks run or are paused.
-pub(super) async fn running(pool: &PgPool) -> sqlx::Result<Vec<Uuid>> {
+pub async fn running(pool: &PgPool) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(concat!(
         "SELECT p.id FROM playback_sessions p JOIN account_sessions s ON s.id=p.account_session_id
          WHERE p.expires_at>clock_timestamp() AND ",

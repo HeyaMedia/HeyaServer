@@ -10,6 +10,8 @@ use aide::axum::{
 };
 use axum::Json;
 use client::protected;
+mod delivery;
+use delivery::*;
 use openapi::{media_types, text_media_type};
 use sqlx::PgPool;
 
@@ -26,12 +28,12 @@ pub fn routes() -> ApiRouter<PgPool> {
         // Outside the OpenAPI document: only the native player reads it.
         .route(
             "/v1/playback/{id}/audio.m4a",
-            axum::routing::get(encoded::serve),
+            axum::routing::get(copies::serve),
         )
         // A download, for a client that keeps songs on its disk.
         .route(
             "/v1/files/{id}/audio.m4a",
-            axum::routing::get(encoded::download),
+            axum::routing::get(copies::download),
         )
         .api_route(
             "/v1/files/{id}/plan",
@@ -132,7 +134,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         )
         .api_route(
             "/v1/playback/{id}/subtitles.json",
-            get_with(cues::serve, |op| {
+            get_with(subtitle_cues, |op| {
                 ticketed(op)
                     .id("playbackCues")
                     .tag("Playback")

@@ -25,6 +25,7 @@ use crate::{
 };
 
 // Shared by token reads, bearer playback checks, and transition locking.
+#[macro_export]
 macro_rules! active_ticket {
     ($select:literal, $filter:literal $(, $joins:literal)?) => {
         concat!(
@@ -59,7 +60,7 @@ macro_rules! active_ticket {
         )
     };
 }
-pub(super) use active_ticket;
+pub use crate::active_ticket;
 
 #[derive(Serialize, JsonSchema)]
 pub struct Ticket {

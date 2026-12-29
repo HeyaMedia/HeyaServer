@@ -273,7 +273,7 @@ impl Segment<'_> {
 }
 
 /// Whether pieces continue each other without a new start of the player's clock.
-pub(super) fn joins(plan: &Plan) -> bool {
+pub fn joins(plan: &Plan) -> bool {
     !plan.fragmented() && (!plan.copies_video() || plan.cuts_fragments())
 }
 
@@ -1347,7 +1347,7 @@ fn remember(key: SegmentKey, chunk: Chunk) {
     cache.entries.push_back((key, chunk));
 }
 
-pub(super) struct Pipe {
+pub struct Pipe {
     pub child: tokio::process::Child,
     pub stdout: tokio::process::ChildStdout,
     pub initial: Bytes,
@@ -1396,7 +1396,7 @@ async fn start_pipe(mut command: Command) -> Option<Pipe> {
     })
 }
 
-pub(super) async fn stream(path: &MediaInput, plan: &Plan) -> Result<Pipe> {
+pub async fn stream(path: &MediaInput, plan: &Plan) -> Result<Pipe> {
     ensure!(
         plan.fragmented() && plan.stream_start_ms < plan.duration_ms,
         "invalid MP4 stream"
