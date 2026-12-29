@@ -5,6 +5,11 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.47 (2026-12-29)
+
+- The browser client has the fixes of the app 0.1.31: Undo in the queue, the remembered sort order and the filter menu.
+- The server is a workspace of crates, one for each area. A change in one of them builds in seconds. [Source layout](docs/develop.md#source-layout) says what belongs where.
+
 ## 0.1.46 (2026-12-29)
 
 - The browser client has the new settings pages and the artist page with details on demand.
