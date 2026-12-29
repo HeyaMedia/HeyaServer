@@ -404,7 +404,8 @@ async fn kept(
     sqlx::query_scalar(
         "SELECT ARRAY(SELECT s.entity_id FROM list_items s
                 WHERE s.origin='round' AND s.round_list_id=r.id AND s.round=r.round ORDER BY s.round_position)
-         FROM lists r WHERE r.origin='saved' AND r.id=$1 AND r.round_rules=$2 AND r.until>$3",
+         FROM lists r WHERE r.origin='saved' AND r.round IS NOT NULL AND r.id=$1
+           AND r.round_rules=$2 AND r.until>$3",
     )
     .bind(list)
     .bind(rules)
@@ -425,6 +426,35 @@ mod tests {
             },
             days: days.to_vec(),
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_missing_round_is_different_from_an_empty_draw() -> anyhow::Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("rounds").await;
+        let list = Uuid::now_v7();
+        let now = Utc::now();
+        sqlx::query(
+            "WITH listener AS (
+                INSERT INTO accounts(username,password_hash) VALUES ('listener','x') RETURNING id
+             )
+             INSERT INTO lists(origin,id,account_id,type,name,shuffle,repeat_mode,queue_music_approximate,
+                               updated_at,tags,unlearned,round_rules,until)
+             SELECT 'saved',$1,id,'playlist','Daily',false,'off',false,now(),'{}',false,'rules',$2
+             FROM listener",
+        )
+        .bind(list)
+        .bind(now + chrono::Duration::days(1))
+        .execute(&pool)
+        .await?;
+        assert_eq!(kept(&pool, list, "rules", now).await?, None);
+        sqlx::query("UPDATE lists SET round=1 WHERE origin='saved' AND id=$1")
+            .bind(list)
+            .execute(&pool)
+            .await?;
+        assert_eq!(kept(&pool, list, "rules", now).await?, Some(vec![]));
+        Ok(())
     }
 
     #[test]
