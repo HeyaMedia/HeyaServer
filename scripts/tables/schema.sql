@@ -1922,6 +1922,7 @@ CREATE TABLE lists (
     personal boolean,
     round_ref uuid GENERATED ALWAYS AS (CASE WHEN round IS NOT NULL THEN id END) STORED UNIQUE,
     CHECK ((origin = 'mix') = (mix_key IS NOT NULL)),
+    CHECK ((origin = 'saved') = (id IS NOT NULL)),
     CHECK (round IS NULL OR origin = 'saved'),
     CHECK (NOT (origin = 'saved') OR (id IS NOT NULL AND type IS NOT NULL AND shuffle IS NOT NULL AND repeat_mode IS NOT NULL AND queue_music_approximate IS NOT NULL AND updated_at IS NOT NULL AND tags IS NOT NULL AND unlearned IS NOT NULL)),
     CHECK (NOT (origin = 'saved') OR ((queue_page_list_id <> id))),
@@ -3551,8 +3552,8 @@ CREATE VIEW heya_next.unlearned_songs AS
  SELECT DISTINCT l.account_id,
     i.entity_id
    FROM (heya_next.lists l
-     JOIN heya_next.list_items i ON ((i.list_id = l.id)))
-  WHERE ((l.type = 'unlearned'::text) OR ((l.type = 'playlist'::text) AND l.unlearned));
+     JOIN heya_next.list_items i ON i.list_id = l.id AND i.origin = 'saved')
+  WHERE l.origin = 'saved' AND (l.type = 'unlearned' OR (l.type = 'playlist' AND l.unlearned));
 CREATE VIEW heya_next.tvdb_episodes AS
  SELECT t.id,
     COALESCE(t.tvdb_season, s.season_number) AS season,

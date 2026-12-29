@@ -985,3 +985,29 @@ async fn bounded_music_browse_and_private_catalog() {
 async fn large_music_browse() {
     explore(400_000, Postgres::with_storage("3g").await).await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn generated_mixes_cannot_own_saved_song_exclusions() {
+    let postgres = Postgres::start().await;
+    let (_, db) = postgres.database("backend").await;
+    sqlx::query(
+        "WITH listener AS (
+            INSERT INTO accounts(username,password_hash) VALUES ('listener','x') RETURNING id
+         )
+         INSERT INTO lists(origin,account_id,mix_key,kind,title,mix_description,made_at,expires_at,
+                           renew_at,revision,turn,libraries,place,personal)
+         SELECT 'mix',id,'daily','daily','Daily','Daily',now(),now(),now(),1,1,'{}',1,false FROM listener",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    // Only a saved list may own list_items through its ID. Otherwise the mix
+    // could hide their songs in unlearned_songs and delete them on expiry.
+    let error = sqlx::query("UPDATE lists SET id=uuidv7(),type='unlearned' WHERE origin='mix'")
+        .execute(&db)
+        .await
+        .unwrap_err();
+    assert!(error.as_database_error().unwrap().is_check_violation());
+}
