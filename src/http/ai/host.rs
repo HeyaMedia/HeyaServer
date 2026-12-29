@@ -44,7 +44,7 @@ use crate::{
         admin::errors,
         client::{Identity, Session, SignedIn, hidden, protected, signed_in},
         openapi::{TICKET_SECURITY, media_types, response_header},
-        tools::{Caller, Change},
+        tools::{Caller, Change, Tools},
     },
     library::volume::range,
 };
@@ -69,7 +69,7 @@ const DRY: Duration = Duration::from_secs(60 * 60);
 /// one of these only wait for each other.
 static MAKING: [tokio::sync::Mutex<()>; 16] = [const { tokio::sync::Mutex::const_new(()) }; 16];
 
-pub fn routes() -> ApiRouter<PgPool> {
+pub fn routes<T: Tools>() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/account/radio-host",
@@ -104,7 +104,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         )
         .api_route(
             "/v1/assistant/breaks",
-            post_with(speak, |op| {
+            post_with(speak::<T>, |op| {
                 let op = protected(op)
                     .id("speakBreak")
                     .tag("Assistant")
@@ -636,7 +636,7 @@ fn conflict(code: &'static str) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, code)
 }
 
-async fn speak(
+async fn speak<T: Tools>(
     session: Session,
     State(pool): State<PgPool>,
     Json(wish): Json<Wish>,
@@ -660,9 +660,9 @@ async fn speak(
         change: Change::None,
         history,
     };
-    let next = Song::read(&pool, &caller, wish.before).await?;
+    let next = Song::read::<T>(&pool, &caller, wish.before).await?;
     let last = match wish.after {
-        Some(id) => Some(Song::read(&pool, &caller, id).await?),
+        Some(id) => Some(Song::read::<T>(&pool, &caller, id).await?),
         None => None,
     };
     if script::room(next.duration_ms).is_none() {

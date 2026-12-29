@@ -68,7 +68,7 @@ pub(super) async fn search(pool: &PgPool, caller: &Caller, asked: Search) -> Out
             ],
         ),
     };
-    let page = client::page_of(
+    let page = client::browse::page_of(
         &caller.session,
         pool,
         json!({"view": "search", "q": asked.query.trim(), "group": group, "limit": most}),
@@ -385,7 +385,7 @@ pub(super) async fn genres(pool: &PgPool, caller: &Caller, asked: Genres) -> Out
         Shelf::Shows => "tv",
     };
     let offset = asked.offset.unwrap_or_default();
-    let page = client::page_of(
+    let page = client::browse::page_of(
         &caller.session,
         pool,
         json!({"view": "facets", "group": group, "field": "genre", "sort": "count",
@@ -519,7 +519,7 @@ pub(super) async fn titles(pool: &PgPool, caller: &Caller, asked: Films) -> Outc
     {
         return Err(Refusal::arguments("rating_from must be from 0 to 10."));
     }
-    let page = client::page_of(
+    let page = client::browse::page_of(
         &caller.session,
         pool,
         json!({"view": "smart", "rules": asked.rules().to_string(),

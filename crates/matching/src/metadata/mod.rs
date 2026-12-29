@@ -35,7 +35,10 @@ mod wrong_artists;
 
 pub use sync::{consume, merged_artists, read_album_series, read_performers};
 
-pub async fn run(command: Metadata) -> Result<()> {
+pub async fn run(
+    command: Metadata,
+    reindex: impl AsyncFn(&sqlx::PgPool, &str) -> Result<()>,
+) -> Result<()> {
     let action = match command.action {
         Action::Enqueue {
             item,
@@ -55,7 +58,7 @@ pub async fn run(command: Metadata) -> Result<()> {
             return json(&items::cached(&pool, &item).await?);
         }
         Action::Reindex { library } => {
-            return (crate::http::areas().library_reindex)(&local().await?, &library).await;
+            return reindex(&local().await?, &library).await;
         }
         Action::Refresh { library } => {
             let pool = local().await?;

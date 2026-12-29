@@ -356,7 +356,7 @@ fn zipped(files: &[(&str, Vec<u8>)]) -> zip::result::ZipResult<Vec<u8>> {
 
 /// Removes secrets from a log line or name. File paths, titles, host names and
 /// account names can remain.
-pub struct Redactor {
+pub(super) struct Redactor {
     /// Secret values from the environment, removed wherever they occur.
     known: Vec<String>,
     url: Regex,
@@ -369,7 +369,7 @@ pub struct Redactor {
 
 impl Redactor {
     /// One that also knows the secrets of this process.
-    pub fn from_environment() -> Result<Self> {
+    pub(super) fn from_environment() -> Result<Self> {
         Self::new(std::env::vars_os().filter_map(|(name, value)| {
             Some((name.into_string().ok()?, value.into_string().ok()?))
         }))
@@ -377,7 +377,7 @@ impl Redactor {
     }
 
     /// Cleans a log line as the log routes send it out.
-    pub fn line(&self, message: &mut String, details: &mut String) {
+    pub(super) fn line(&self, message: &mut String, details: &mut String) {
         *message = self.clean(message);
         *details = self.clean(details);
     }

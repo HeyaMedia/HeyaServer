@@ -1,6 +1,5 @@
 //! The values of a request, from its address and from a form.
 
-use percent_encoding::percent_decode_str;
 use uuid::Uuid;
 
 use super::answer::{Answer, Refusal};
@@ -10,20 +9,7 @@ pub(super) struct Params(Vec<(String, String)>);
 
 impl Params {
     pub(super) fn read(text: &str) -> Self {
-        let decode = |text: &str| {
-            percent_decode_str(&text.replace('+', " "))
-                .decode_utf8_lossy()
-                .into_owned()
-        };
-        Self(
-            text.split('&')
-                .filter(|pair| !pair.is_empty())
-                .map(|pair| {
-                    let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-                    (decode(name), decode(value))
-                })
-                .collect(),
-        )
+        Self(crate::account::form(text).collect())
     }
 
     pub(super) fn add(&mut self, more: Self) {

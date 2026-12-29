@@ -126,22 +126,3 @@ macro_rules! container_bitrate {
     };
 }
 use container_bitrate;
-
-/// The tools run the same handlers as the two HTTP routes.
-pub type Read = for<'a> fn(
-    &'a Session,
-    &'a PgPool,
-    Value,
-) -> futures_util::future::BoxFuture<'a, Result<Value, ApiError>>;
-
-pub async fn page_of(session: &Session, pool: &PgPool, question: Value) -> Result<Value, ApiError> {
-    (crate::http::areas().browse_page)(session, pool, question).await
-}
-
-pub async fn stats_of(
-    session: &Session,
-    pool: &PgPool,
-    question: Value,
-) -> Result<Value, ApiError> {
-    (crate::http::areas().play_stats)(session, pool, question).await
-}

@@ -157,7 +157,7 @@ pub async fn queues(pool: &PgPool) -> Result<Vec<Queue>> {
 }
 
 /// The queues as the admin page lists them, for `queues list`.
-pub(crate) async fn queue_states(pool: &PgPool) -> anyhow::Result<impl Serialize + use<>> {
+pub async fn queue_states(pool: &PgPool) -> anyhow::Result<impl Serialize + use<>> {
     queues(pool)
         .await
         .map_err(|_| anyhow::anyhow!("cannot read the queues"))

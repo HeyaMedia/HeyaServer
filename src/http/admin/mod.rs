@@ -5,7 +5,7 @@ pub mod undo;
 pub(crate) use system::measure_folders;
 pub mod operations;
 pub use libraries::latest_scans;
-pub(crate) use operations::queue_states;
+pub use operations::queue_states;
 pub mod system;
 
 use aide::{

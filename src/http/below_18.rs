@@ -140,12 +140,12 @@ async fn asker(request: Request) -> (Asker, Request) {
             }
             false => (query, body),
         };
-        let (name, digest) = (super::areas().subsonic_asker)(&text);
+        let (name, digest) = crate::account::subsonic::asker(&text);
         asker.name = name;
         asker.digests.extend(digest);
         return (asker, Request::from_parts(parts, body));
     }
-    asker.digests.extend((super::areas().jellyfin_asker)(
+    asker.digests.extend(crate::account::jellyfin::asker(
         method,
         uri.path(),
         uri.query(),

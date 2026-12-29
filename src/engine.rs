@@ -2,7 +2,7 @@ pub use heya_base::addresses;
 pub use heya_server_media::accelerator;
 pub use heya_server_media::account;
 pub use heya_server_media::background;
-mod cli;
+pub mod cli;
 pub use heya_base::db;
 pub mod diagnostics;
 pub use heya_analysis::faces;
@@ -33,8 +33,6 @@ mod test_postgres;
 use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use clap::Parser;
-use cli::{Cli, Command};
 use sqlx::PgPool;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -45,137 +43,9 @@ pub const NAME: &str = "heya";
 pub const TITLE: &str = "Heya media server";
 pub const VERSION: &str = env!("HEYA_SERVER_VERSION");
 
-pub fn serve(areas: http::Areas) -> Result<()> {
-    http::install(areas);
-    let services = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        // Unoptimised builds need far more stack for each nested step.
-        .thread_stack_size(8 << 20)
-        .build()?;
-    let result = services.block_on(start());
-    // Leftover tasks own child processes, such as FFmpeg. Drop them first, but
-    // do not wait for a blocked thread.
-    services.shutdown_timeout(Duration::from_secs(5));
-    if !runtime::restarting() {
-        return result;
-    }
-    if let Err(error) = result {
-        tracing::warn!(%error, "a service failed while it stopped");
-    }
-    runtime::replace()
-}
-
-async fn start() -> Result<()> {
-    let cli = Cli::parse();
-    if matches!(cli.command, Command::Doctor | Command::Ready { .. }) {
-        // Keep driver logs and raw connection errors out of diagnostic output.
-        return operations::support(cli.command).await;
-    }
-    cli.logging()?;
-    if let Command::Sonic { action } = cli.command {
-        return sonic::command(action).await;
-    }
-    if let Command::Hardware = cli.command {
-        return cli::json(&accelerator::diagnostics().await);
-    }
-    if let Command::Openapi = cli.command {
-        return cli::json(&http::documented().1);
-    }
-    if let Command::Metadata(command) = cli.command {
-        return (http::areas().metadata_command)(command).await;
-    }
-    if let Command::Clock { listen, address } = cli.command {
-        tracing::info!(%listen, "a clock for AirPlay speakers");
-        return tokio::select! {
-            end = heya_airplay::clock::serve(listen, address) => end,
-            () = shutdown() => Ok(()),
-        };
-    }
-
-    let serves = matches!(
-        cli.command,
-        Command::Serve { .. } | Command::Worker { .. } | Command::Cron { action: None }
-    );
-    let pool = if serves {
-        db::connect_for_work().await?
-    } else {
-        db::connect().await?
-    };
-    if let Command::Migrate = cli.command {
-        db::migrate(&pool).await?;
-        println!("{TITLE} · database up to date");
-        return Ok(());
-    }
-
-    db::ready(&pool)
-        .await
-        .context("check the database and run `migrate`")?;
-    let changes = matches!(
-        cli.command,
-        Command::Setup
-            | Command::Session { .. }
-            | Command::User { .. }
-            | Command::Library { .. }
-            | Command::Cron { action: Some(_) }
-    );
-    match cli.command {
-        Command::Doctor | Command::Ready { .. } => unreachable!(),
-        Command::Setup => operations::setup(&pool).await?,
-        Command::Session { action } => operations::sessions(&pool, action).await?,
-        Command::User { action } => account::command(&pool, action).await?,
-        Command::Library { action } => (http::areas().library_command)(&pool, action).await?,
-        Command::Queues {
-            action: cli::Queues::List,
-        } => cli::json(&http::queue_states(&pool).await?)?,
-        Command::Serve {
-            listen,
-            worker,
-            cron,
-            web_dir,
-        } => {
-            let web = web_dir
-                .filter(|directory| !directory.is_empty())
-                .map(|directory| http::Web::new(directory.as_ref()))
-                .transpose()?;
-            run(&pool, Some((listen, web)), worker, cron).await?;
-        }
-        Command::Worker { cron } => run(&pool, None, true, cron).await?,
-        Command::Cron { action: None } => run(&pool, None, false, true).await?,
-        Command::Cron {
-            action: Some(action),
-        } => scheduler::command(&pool, action).await?,
-        Command::QueuePing => {
-            let id = jobs::ping(pool.clone()).await?;
-            println!("Queued probe {id}");
-        }
-        Command::Stats { json } => {
-            let stats = stats::read(&pool).await?;
-            if json {
-                cli::json(&stats)?;
-            } else {
-                stats.print();
-            }
-        }
-        Command::Sonic { .. }
-        | Command::Migrate
-        | Command::Openapi
-        | Command::Clock { .. }
-        | Command::Hardware
-        | Command::Metadata(_) => {
-            unreachable!()
-        }
-    }
-    if changes {
-        // The open clients of administrators read again what they show.
-        http::tell_administrators(&pool, "/v1/admin").await;
-    }
-    tokio::time::timeout(Duration::from_secs(5), pool.close()).await?;
-    Ok(())
-}
-
 // Bind before starting background work. A failed role must not leave the
 // other roles running and reporting a healthy process.
-async fn run(
+pub async fn run(
     pool: &PgPool,
     http: Option<(SocketAddr, Option<http::Web>)>,
     worker: bool,
@@ -440,7 +310,7 @@ async fn test_parent_gone() {
     let _ = pipe.read(&mut [0]).await;
 }
 
-async fn shutdown() {
+pub async fn shutdown() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

@@ -47,7 +47,7 @@ fn cut(text: &str) -> &str {
 }
 
 pub(super) async fn title(pool: &PgPool, caller: &Caller, asked: Title) -> Outcome {
-    let page = client::page_of(
+    let page = client::browse::page_of(
         &caller.session,
         pool,
         json!({"view": "detail", "id": asked.id}),
@@ -237,7 +237,7 @@ pub(super) async fn statistics(pool: &PgPool, caller: &Caller, asked: Statistics
         Played::Films => "movies",
         Played::Shows => "tv",
     });
-    let stats = client::stats_of(
+    let stats = client::browse::stats_of(
         &caller.session,
         pool,
         json!({"days": asked.days, "year": asked.year, "group": group, "part": "numbers"}),

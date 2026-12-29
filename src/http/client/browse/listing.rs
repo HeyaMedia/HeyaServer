@@ -1,7 +1,7 @@
 use super::*;
 
 /// The mood and tempo filters of a song view.
-pub fn sound_filters(sql: &mut QueryBuilder<Postgres>, f: &Browse) {
+pub(super) fn sound_filters(sql: &mut QueryBuilder<Postgres>, f: &Browse) {
     if let Some(mood) = &f.mood {
         sql.push(" AND ");
         sound::mood_condition(sql, mood);
@@ -86,7 +86,7 @@ pub const VIDEO_SORT: &str = concat!(
     embedded_video!(),
     " WHERE picture.file_id IS NULL) video ON true"
 );
-pub const BITRATE: &str = concat!(
+pub(super) const BITRATE: &str = concat!(
     "(SELECT max(d.value::numeric)",
     available_sources!(),
     container_bitrate!(),
@@ -111,7 +111,7 @@ pub fn detail_filter(sql: &mut QueryBuilder<Postgres>, key: &'static str, value:
     }
 }
 
-pub fn keyword_filter(sql: &mut QueryBuilder<Postgres>, keyword: &str) {
+pub(super) fn keyword_filter(sql: &mut QueryBuilder<Postgres>, keyword: &str) {
     sql.push(
         " AND EXISTS(SELECT FROM entities_details d WHERE d.entity_id=b.id AND d.key='keyword'
             AND lower(d.value)=lower(",
@@ -131,7 +131,7 @@ pub fn tagged(sql: &mut QueryBuilder<Postgres>, genres: &[String]) {
     .push("::text[]) v))");
 }
 
-pub fn song_genre_filter(sql: &mut QueryBuilder<Postgres>, genres: &[String]) {
+pub(super) fn song_genre_filter(sql: &mut QueryBuilder<Postgres>, genres: &[String]) {
     // From the genre to its songs: asking each song reads the whole library. A
     // song has it itself, from its album or from the album's artist. The albums
     // are put together first, so that their songs are looked up once.
@@ -149,7 +149,7 @@ pub fn song_genre_filter(sql: &mut QueryBuilder<Postgres>, genres: &[String]) {
 
 /// The same question asked of each song, for a list that something else has
 /// made short already. With `each`, PostgreSQL may not read the genre as a whole.
-pub fn song_has_genre(sql: &mut QueryBuilder<Postgres>, genres: &[String], each: bool) {
+pub(super) fn song_has_genre(sql: &mut QueryBuilder<Postgres>, genres: &[String], each: bool) {
     for (at, owner) in [
         "entities_details d WHERE d.entity_id=b.id",
         "entities_details d WHERE d.entity_id=b.parent_id",
@@ -173,7 +173,7 @@ pub fn song_has_genre(sql: &mut QueryBuilder<Postgres>, genres: &[String], each:
     sql.push(")");
 }
 
-pub fn parent_filter(sql: &mut QueryBuilder<Postgres>, ids: Vec<Uuid>) {
+pub(super) fn parent_filter(sql: &mut QueryBuilder<Postgres>, ids: Vec<Uuid>) {
     sql.push(" AND b.parent_id IN (SELECT unnest(")
         .push_bind(ids.clone())
         .push(") UNION SELECT p.id FROM entities p WHERE p.available AND p.parent_id=ANY(")

@@ -18,13 +18,8 @@ const VERSION: &str = "12.4.0";
 /// Apps look for this text to know that they found a server for them.
 const PRODUCT: &str = "Jellyfin Server";
 
-/// Stays the same for this data directory. Apps keep their data under it.
 pub(super) fn id() -> Answer<String> {
-    let mac = crate::smb::secret::mac("heya.jellyfin.server", &[]).map_err(|error| {
-        tracing::error!(target: "heya::http::jellyfin::server", %error, "could not read the server key");
-        Refusal::Unavailable
-    })?;
-    Ok(hex::encode(&mac[..16]))
+    crate::account::jellyfin::id().ok_or(Refusal::Unavailable)
 }
 
 /// The address that the app itself used. What a proxy says about it counts only

@@ -1,8 +1,8 @@
-pub use ::server::http::*;
+use ::server::http::*;
 
 mod app_passwords;
-pub mod jellyfin;
-pub mod subsonic;
+mod jellyfin;
+mod subsonic;
 use aide::axum::{
     ApiRouter,
     routing::{get_with, post_with},

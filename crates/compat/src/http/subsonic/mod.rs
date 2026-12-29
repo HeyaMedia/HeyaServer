@@ -31,19 +31,6 @@ use answer::{Answer, Form, Node, Refusal};
 use params::Params;
 use session::Caller;
 
-/// The account that the values of a call name, or its key, before they are checked.
-pub fn asker(text: &str) -> (Option<String>, Option<Vec<u8>>) {
-    let params = Params::read(text);
-    let key = params.get("apiKey");
-    (
-        params
-            .get("u")
-            .filter(|name| !name.contains('\0'))
-            .map(str::to_owned),
-        key.map(|key| crate::account::App::Subsonic.digest(key)),
-    )
-}
-
 /// The calls below `/rest/` while the setting is on, and `others` for the rest.
 pub fn or(pool: PgPool, others: Router) -> Router {
     others.layer(middleware::from_fn_with_state(pool, gate))

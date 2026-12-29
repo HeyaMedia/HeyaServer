@@ -45,11 +45,6 @@ use super::{ApiError, Web};
 use ::server::http::jellyfin::SWITCH;
 use answer::Refusal;
 
-/// The ID that the apps know this server by.
-pub fn server_id() -> Option<String> {
-    server::id().ok()
-}
-
 /// First parts of the addresses that Jellyfin's apps ask for.
 const FAMILIES: [&str; 51] = [
     "albums",
@@ -284,17 +279,6 @@ fn routes() -> Router<PgPool> {
         .method_not_allowed_fallback(unsupported)
         .fallback(unsupported)
         .layer(middleware::from_fn(log::write))
-}
-
-/// What the server stores of the token in a request, before it is checked.
-pub fn asker(
-    method: &Method,
-    path: &str,
-    query: Option<&str>,
-    headers: &axum::http::HeaderMap,
-) -> Option<Vec<u8>> {
-    session::token(method, &path.to_ascii_lowercase(), query, headers)
-        .map(|token| crate::account::App::Jellyfin.digest(&token))
 }
 
 /// Asked only of someone who is signed in, so that a stranger learns nothing.

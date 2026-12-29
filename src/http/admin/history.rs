@@ -95,16 +95,16 @@ const VIRTUAL: [&str; 11] = [
 ];
 
 /// What one look at the host found.
-pub struct Look {
-    pub cpu_percent: f32,
-    pub memory_used_bytes: u64,
-    pub memory_total_bytes: u64,
-    pub streams: u32,
-    pub conversions: i32,
+pub(super) struct Look {
+    pub(super) cpu_percent: f32,
+    pub(super) memory_used_bytes: u64,
+    pub(super) memory_total_bytes: u64,
+    pub(super) streams: u32,
+    pub(super) conversions: i32,
 }
 
 /// Collects the looks of one minute and writes its row.
-pub struct Recorder {
+pub(super) struct Recorder {
     pool: PgPool,
     /// None where the host does not tell.
     networks: Option<Networks>,
@@ -115,7 +115,7 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn new(pool: PgPool) -> Self {
+    pub(super) fn new(pool: PgPool) -> Self {
         Self {
             pool,
             networks: Networks::new_with_refreshed_list().ok(),
@@ -126,7 +126,7 @@ impl Recorder {
         }
     }
 
-    pub async fn add(&mut self, look: Look) {
+    pub(super) async fn add(&mut self, look: Look) {
         let minute = chrono::Utc::now().timestamp().div_euclid(60);
         if minute != self.minute {
             if let Err(error) = self.write().await {

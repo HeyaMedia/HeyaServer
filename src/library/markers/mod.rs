@@ -3,7 +3,9 @@
 //! With online lookups on, a run asks public services first and makes only what
 //! they do not have. Their times also fill what is left when a file plays.
 mod cache;
-pub use cache::{sweep, sweep_cache};
+#[cfg(feature = "testing")]
+pub use cache::sweep;
+pub use cache::sweep_cache;
 pub mod online;
 mod segments;
 pub use segments::EVIDENCE_VERSION;

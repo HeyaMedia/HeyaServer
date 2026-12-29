@@ -4,7 +4,6 @@
 use std::convert::Infallible;
 
 use axum::{extract::FromRequestParts, http::request::Parts};
-use percent_encoding::percent_decode_str;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -20,21 +19,11 @@ impl<S: Sync> FromRequestParts<S> for Params {
     }
 }
 
-pub(super) fn decode(text: &str) -> String {
-    percent_decode_str(text).decode_utf8_lossy().into_owned()
-}
-
 impl Params {
     pub(super) fn read(query: &str) -> Self {
-        let decode = |text: &str| decode(&text.replace('+', " "));
         Self(
-            query
-                .split('&')
-                .filter(|pair| !pair.is_empty())
-                .map(|pair| {
-                    let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-                    (decode(name).to_ascii_lowercase(), decode(value))
-                })
+            crate::account::form(query)
+                .map(|(name, value)| (name.to_ascii_lowercase(), value))
                 .collect(),
         )
     }

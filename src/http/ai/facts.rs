@@ -69,8 +69,12 @@ type Row = (
 
 impl Song {
     /// With the rights of the account, as the tools show it.
-    pub(super) async fn read(pool: &PgPool, caller: &Caller, id: Uuid) -> Result<Self, ApiError> {
-        let row = tools::call(pool, caller, "get_title", json!({ "id": id }))
+    pub(super) async fn read<T: tools::Tools>(
+        pool: &PgPool,
+        caller: &Caller,
+        id: Uuid,
+    ) -> Result<Self, ApiError> {
+        let row = T::call(pool, caller, "get_title", json!({ "id": id }))
             .await
             .map_err(|_| hidden())?
             .value;

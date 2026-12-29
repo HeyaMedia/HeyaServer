@@ -138,14 +138,18 @@ pub fn routes() -> ApiRouter<PgPool> {
 }
 
 /// What `GET /v1/browse` answers to this question, for the tools.
-pub async fn page_of(session: &Session, pool: &PgPool, question: Value) -> Result<Value, ApiError> {
+pub(crate) async fn page_of(
+    session: &Session,
+    pool: &PgPool,
+    question: Value,
+) -> Result<Value, ApiError> {
     let question = serde_json::from_value(question).map_err(|_| invalid())?;
     let Json(page) = browse(session.clone(), State(pool.clone()), Query(question)).await?;
     serde_json::to_value(page).map_err(ApiError::unavailable)
 }
 
 /// What `GET /v1/profile/stats` answers to this question, for the tools.
-pub async fn stats_of(
+pub(crate) async fn stats_of(
     session: &Session,
     pool: &PgPool,
     question: Value,

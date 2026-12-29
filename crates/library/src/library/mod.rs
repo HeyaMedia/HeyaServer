@@ -62,7 +62,11 @@ async fn get(pool: &PgPool, name: &str) -> Result<Library> {
         .context("unknown library")
 }
 
-pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
+pub async fn command(
+    pool: &PgPool,
+    action: Command,
+    merged_artists: impl AsyncFn(&PgPool, bool) -> Result<()>,
+) -> Result<()> {
     use volume::paths;
 
     match action {
@@ -73,9 +77,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
         Command::PlaceEpisodes { apply, undo: _ } => {
             places::run(pool, std::io::stdin(), apply).await
         }
-        Command::MergedArtists { apply } => {
-            (crate::http::areas().merged_artists)(pool, apply).await
-        }
+        Command::MergedArtists { apply } => merged_artists(pool, apply).await,
         Command::AlbumArtists { apply } => mend_album_artists(pool, apply).await,
         Command::Covers {
             apply,

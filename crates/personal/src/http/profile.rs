@@ -13,7 +13,7 @@ use client::{Identity, Session, hidden, protected, signed_in};
 use openapi::text_media_type;
 use sqlx::PgPool;
 
-pub fn routes() -> ApiRouter<PgPool> {
+pub fn routes(devices: ApiRouter<PgPool>) -> ApiRouter<PgPool> {
     ApiRouter::new()
         .merge(dj::routes())
         .merge(sharing::routes())
@@ -38,7 +38,7 @@ pub fn routes() -> ApiRouter<PgPool> {
                     .response::<400, Json<Problem>>()
             }),
         )
-        .merge((super::areas().devices)())
+        .merge(devices)
         .api_route(
             "/v1/account/tokens",
             get_with(tokens::list, |op| {

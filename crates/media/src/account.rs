@@ -14,6 +14,24 @@ use uuid::Uuid;
 
 use crate::db::By;
 
+pub mod jellyfin;
+pub mod subsonic;
+
+/// Decode form values once for both sign-in and age checks.
+pub fn form(text: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    let decode = |text: &str| {
+        percent_encoding::percent_decode_str(&text.replace('+', " "))
+            .decode_utf8_lossy()
+            .into_owned()
+    };
+    text.split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(move |pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (decode(name), decode(value))
+        })
+}
+
 #[derive(Subcommand)]
 pub enum Command {
     /// Create an account with no library access. Read the password without echo.

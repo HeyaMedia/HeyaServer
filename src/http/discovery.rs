@@ -256,7 +256,7 @@ async fn answer(
 }
 
 async fn listen_for_apps() -> Result<(UdpSocket, String)> {
-    let id = (super::areas().jellyfin_id)().context("the server key cannot be read")?;
+    let id = crate::account::jellyfin::id().context("the server key cannot be read")?;
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, JELLYFIN_PORT)).await?;
     Ok((socket, id))
 }

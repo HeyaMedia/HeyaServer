@@ -21,6 +21,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
+use heya_browse::http::tools::Library;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -30,7 +31,7 @@ use uuid::Uuid;
 use super::{
     ApiError,
     client::{Session, SignedIn, protected, signed_in},
-    tools::{self, Caller, Change},
+    tools::{Caller, Change, Tool, Tools},
 };
 use ::server::http::mcp::{PATH, SWITCH};
 
@@ -519,7 +520,7 @@ async fn run(
         }
         "ping" => json!({}),
         "tools/list" => json!({
-            "tools": tools::list(caller).into_iter().map(shown).collect::<Vec<_>>(),
+            "tools": Library::list(caller).into_iter().map(shown).collect::<Vec<_>>(),
             "ttlMs": 300_000,
             "cacheScope": "private",
         }),
@@ -553,7 +554,7 @@ fn relaxed(mut input: Value) -> Value {
     input
 }
 
-fn shown(tool: tools::Tool) -> Value {
+fn shown(tool: Tool) -> Value {
     json!({
         "name": tool.name,
         "title": tool.title,
@@ -576,16 +577,16 @@ async fn called(pool: &PgPool, caller: &Caller, message: &Message) -> Result<Val
     let name = message.params.get("name").and_then(Value::as_str);
     let name = name.ok_or_else(|| invalid("The call names no tool."))?;
     let arguments = message.params.get("arguments").cloned();
-    let (value, failed) = match tools::call(pool, caller, name, arguments.unwrap_or_default()).await
-    {
-        Ok(answer) => (answer.value, false),
-        Err(refusal) if refusal.code == "unknown_tool" => return Err(invalid("Unknown tool")),
-        // The model reads this and can do better.
-        Err(refusal) => (
-            json!({"error": refusal.code, "message": refusal.message}),
-            true,
-        ),
-    };
+    let (value, failed) =
+        match Library::call(pool, caller, name, arguments.unwrap_or_default()).await {
+            Ok(answer) => (answer.value, false),
+            Err(refusal) if refusal.code == "unknown_tool" => return Err(invalid("Unknown tool")),
+            // The model reads this and can do better.
+            Err(refusal) => (
+                json!({"error": refusal.code, "message": refusal.message}),
+                true,
+            ),
+        };
     Ok(json!({
         "content": [{"type": "text", "text": value.to_string()}],
         "structuredContent": value,
@@ -691,7 +692,7 @@ mod tests {
             history: true,
         };
         let required = |name: &str| {
-            let tool = tools::list(&caller)
+            let tool = Library::list(&caller)
                 .into_iter()
                 .find(|tool| tool.name == name);
             shown(tool.unwrap())["inputSchema"]["required"].clone()
