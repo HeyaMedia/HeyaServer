@@ -159,7 +159,7 @@ def source(path):
 def unit_target(path):
     if path.startswith("crates/"):
         area = path.split("/")[1].replace("-", "_")
-        return ("heya_server_" if area in {"media", "names"} else "heya_") + area
+        return ("heya_server_" if area == "media" else "heya_") + area
     return "heya"
 
 

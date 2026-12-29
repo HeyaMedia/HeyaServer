@@ -71,11 +71,10 @@ The table lists the directories under `crates/` and their direct dependencies in
 | Crate | Owns | Can use |
 | --- | --- | --- |
 | `base` | Database pools, migrations, settings, logging and outbound clients | None |
-| `names` | File names, titles and credits from supplied text | None |
 | `media` | Accounts, permissions, sessions, file access, probes and hardware | base |
 | `analysis` | Faces, music analysis and video search models | base, media |
 | `imports` | Listening history and imports from other services | base, media |
-| `engine` | Shared handlers, storage, queues, schedules and the server lifecycle | base, names, media, analysis, imports |
+| `engine` | Shared handlers, storage, queues, schedules and the server lifecycle | base, media, analysis, imports |
 | `library` | Scans, file watchers, books, skip markers and deferred work | engine, media |
 | `matching` | Metadata matching and updates from the metadata service | engine, media |
 | `browse` | Library pages, search, collections and assistant tools | engine, base |
@@ -84,7 +83,7 @@ The table lists the directories under `crates/` and their direct dependencies in
 | `personal` | Profiles, listening, mixes and connected accounts | engine, browse |
 | `assistant` | Assistant routes and the Model Context Protocol (MCP) | engine, browse |
 | `compat` | Jellyfin and Subsonic routes | engine |
-| `heya` | Command dispatch in `src/main.rs` and route and worker registration in `src/areas.rs` | All except names |
+| `heya` | Command dispatch in `src/main.rs` and route and worker registration in `src/areas.rs` | All workspace libraries |
 
 The engine starts at `src/engine.rs`. Its modules live under `src/`. If two areas need the same rule, put it in the lowest crate that owns its data.
 
@@ -161,14 +160,16 @@ The hooks keep secrets and private files out of the repository.
 
 ## Shared crates
 
-[HeyaShared](https://github.com/HeyaMedia/HeyaShared) holds the code that the server shares with other parts of Heya. Change it there first, then run `scripts/pin-shared COMMIT` from the server with the full commit hash. Cargo requires a revision for each package. This command updates all six together. Refresh the lockfile and its checksum before committing.
+[HeyaShared](https://github.com/HeyaMedia/HeyaShared) holds the code that the server shares with other parts of Heya. Change it there first, then run `scripts/pin-shared COMMIT` from the server with the full commit hash. Cargo requires a revision for each package. This command updates all shared crates together. Refresh the lockfile and its checksum before committing.
 
 | Crate | Purpose |
 | --- | --- |
+| `heya-airplay` | Sends sound to AirPlay speakers |
 | `heya-audio` | Finds the beats of a song and mixes songs |
 | `heya-files` | Reads and moves files in local folders and SMB shares |
 | `heya-keys` | Seals saved passwords and tokens |
 | `heya-media` | Reads media files, tags, NFO files and the files beside them |
+| `heya-names` | Reads file names, titles and credits through `heya_names::library` |
 | `heya-watch` | Tells which files changed below some folders |
 
 ## Vendored code

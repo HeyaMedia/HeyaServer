@@ -22,7 +22,6 @@ resolver = "3"
 [workspace.dependencies]
 heya-matching = { path = "crates/matching" }
 heya-library = { path = "crates/library" }
-heya-server-names = { path = "crates/names" }
 heya-assistant = { path = "crates/assistant" }
 heya-personal = { path = "crates/personal" }
 heya-play = { path = "crates/play" }
@@ -51,6 +50,7 @@ heya-audio = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "2503246ab
 heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "2503246ab45e04af743316ef732ea9c490550c6c" }
 heya-keys = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "2503246ab45e04af743316ef732ea9c490550c6c" }
 heya-media = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "2503246ab45e04af743316ef732ea9c490550c6c" }
+heya-names = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "2503246ab45e04af743316ef732ea9c490550c6c" }
 heya-watch = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "2503246ab45e04af743316ef732ea9c490550c6c" }
 flate2 = "1"
 hex = "0.4"

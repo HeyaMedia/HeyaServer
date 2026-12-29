@@ -5,7 +5,7 @@ endif
 
 .PHONY: help backend backend-once backend-check check cleanup cli setup ready db image fmt hooks acceptance database-test
 
-LIBRARIES := heya-admin heya-analysis heya-assistant heya-base heya-browse heya-compat heya-engine heya-imports heya-personal heya-play heya-server-media heya-server-names heya-library heya-matching
+LIBRARIES := heya-admin heya-analysis heya-assistant heya-base heya-browse heya-compat heya-engine heya-imports heya-personal heya-play heya-server-media heya-library heya-matching
 LIBRARY_TARGETS := $(addprefix -p ,$(LIBRARIES))
 
 help:

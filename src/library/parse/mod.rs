@@ -2,7 +2,7 @@
 mod music;
 
 use super::{Kind, sidecar};
-use heya_server_names::{self as names, Hints, Song, equal_title, generic, stem};
+use heya_names::library::{self as names, Hints, Song, equal_title, generic, stem};
 use serde_json::Value;
 use std::path::Path;
 

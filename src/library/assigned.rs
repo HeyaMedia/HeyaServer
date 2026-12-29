@@ -28,7 +28,7 @@ const NAME_ERRORS: [&str; 5] = [
     "unmatched_air_date",
 ];
 
-pub use heya_server_names::Anchor;
+pub use heya_names::library::Anchor;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]

@@ -17,8 +17,8 @@ use super::plan::{Layout, Plan, artist_key};
 const ALBUM: &str = "joint_album_artist";
 const TRACK: &str = "joint_artist";
 
-pub(super) use heya_server_names::credit::SEPARATORS;
-use heya_server_names::credit::separators;
+pub(super) use heya_names::library::credit::SEPARATORS;
+use heya_names::library::credit::separators;
 
 /// One artist of a credit, as printed, and the text that follows the name.
 #[derive(Clone)]
@@ -69,7 +69,7 @@ pub(super) fn leads(credit: &str, name: &str) -> bool {
 }
 
 pub fn pieces(credit: &str) -> Vec<Credited> {
-    heya_server_names::credit::pieces(credit)
+    heya_names::library::credit::pieces(credit)
         .into_iter()
         .map(|(name, join)| Credited {
             name: name.to_owned(),

@@ -1966,8 +1966,8 @@ dependencies = [
  "heya-keys",
  "heya-media",
  "heya-metadata-client",
+ "heya-names",
  "heya-server-media",
- "heya-server-names",
  "hmac",
  "hyper",
  "hyper-util",
@@ -2197,6 +2197,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "heya-names"
+version = "0.1.0"
+source = "git+https://github.com/HeyaMedia/HeyaShared?rev=2503246ab45e04af743316ef732ea9c490550c6c#2503246ab45e04af743316ef732ea9c490550c6c"
+dependencies = [
+ "chrono",
+ "regex",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "heya-personal"
 version = "0.1.0"
 dependencies = [
@@ -2269,16 +2281,6 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
-]
-
-[[package]]
-name = "heya-server-names"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "regex",
- "serde",
- "serde_json",
 ]
 
 [[package]]
