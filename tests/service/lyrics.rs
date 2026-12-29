@@ -246,6 +246,50 @@ async fn lyrics_from_services_and_what_a_person_chooses() {
     assert_eq!(api.get(&sheet).await["shift_ms"], -300);
     let neighbour = Api::login(&service, &running, &other).await;
     assert_eq!(neighbour.get(&sheet).await["source"]["key"], "unison:1");
+    // A first play can commit while resetting a lyric choice.
+    neighbour
+        .request(Method::PUT, &choice, Some(&json!({"shift_ms":250})), 200)
+        .await;
+    let mut saving = db.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE account_items SET position_unit='ms',play_count=1
+         WHERE account_id=(SELECT id FROM accounts WHERE username='other')
+           AND entity_id=$1::text::uuid AND position_unit IS NULL AND shift_ms IS NOT NULL",
+    )
+    .bind(&id)
+    .execute(&mut *saving)
+    .await
+    .unwrap();
+    let finish = async {
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *saving)
+            .await
+            .unwrap();
+        eventually("reset waits for the song", async || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database()
+                     AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+            .then_some(())
+        })
+        .await;
+        saving.commit().await.unwrap();
+    };
+    let reset = json!({"reset":true});
+    let (shown, ()) = tokio::join!(
+        neighbour.request(Method::PUT, &choice, Some(&reset), 200),
+        finish
+    );
+    assert_eq!(shown["shift_ms"], 0);
+    let plays: i32 = sqlx::query_scalar(
+        "SELECT play_count FROM account_items WHERE account_id=(SELECT id FROM accounts WHERE username='other')
+           AND entity_id=$1::text::uuid AND position_unit IS NOT NULL AND shift_ms IS NULL",
+    ).bind(&id).fetch_one(&db).await.unwrap();
+    assert_eq!(plays, 1);
     let outside = Api::login(&service, &running, &stranger).await;
     outside.request(Method::GET, &sheet, None, 404).await;
     outside

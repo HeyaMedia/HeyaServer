@@ -593,11 +593,14 @@ pub async fn choose(
     }
     let mut tx = pool.begin().await?;
     if change.reset {
-        sqlx::query("WITH cleared AS (
-                UPDATE account_items SET chosen=NULL,hidden=NULL,shift_ms=NULL
-                WHERE account_id=$1 AND entity_id=$2 AND shift_ms IS NOT NULL AND position_unit IS NOT NULL
-            ) DELETE FROM account_items WHERE account_id=$1 AND entity_id=$2
-                AND shift_ms IS NOT NULL AND position_unit IS NULL")
+        // A first play may commit while we wait for this row. Decide what to
+        // keep on the locked version, even if it now has progress.
+        sqlx::query(
+            "MERGE INTO account_items p USING (VALUES ($1::uuid,$2::uuid)) AS item(account_id,entity_id)
+             ON p.account_id=item.account_id AND p.entity_id=item.entity_id AND p.shift_ms IS NOT NULL
+             WHEN MATCHED AND p.position_unit IS NOT NULL THEN UPDATE SET chosen=NULL,hidden=NULL,shift_ms=NULL
+             WHEN MATCHED THEN DELETE",
+        )
             .bind(account)
             .bind(id)
             .execute(&mut *tx)
