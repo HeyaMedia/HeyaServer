@@ -82,7 +82,7 @@ async fn start() -> Result<()> {
         return cli::json(&http::documented().1);
     }
     if let Command::Metadata(command) = cli.command {
-        return command.run().await;
+        return (http::areas().metadata_command)(command).await;
     }
     if let Command::Clock { listen, address } = cli.command {
         tracing::info!(%listen, "a clock for AirPlay speakers");
@@ -283,7 +283,7 @@ async fn run(
         tasks.spawn(async move {
             tokio::select! {
                 () = end.cancelled() => Ok(()),
-                read = metadata::read_performers(&own) => read,
+                read = (http::areas().read_performers)(&own) => read,
             }
         });
         let (own, end) = (pool.clone(), stop.clone());
@@ -300,7 +300,7 @@ async fn run(
         tasks.spawn(async move {
             tokio::select! {
                 () = end.cancelled() => Ok(()),
-                read = metadata::read_album_series(&own) => read,
+                read = (http::areas().read_album_series)(&own) => read,
             }
         });
     }

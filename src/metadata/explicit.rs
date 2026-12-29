@@ -13,7 +13,7 @@ use uuid::Uuid;
 const MARKER: &str = "explicit_round";
 const BATCH: i64 = 500;
 
-pub(super) async fn run(pool: &PgPool, client: &Client) {
+pub async fn run(pool: &PgPool, client: &Client) {
     let mut failed = 0;
     loop {
         let wait = match step(pool, client).await {

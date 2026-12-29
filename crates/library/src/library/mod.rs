@@ -73,7 +73,9 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
         Command::PlaceEpisodes { apply, undo: _ } => {
             places::run(pool, std::io::stdin(), apply).await
         }
-        Command::MergedArtists { apply } => crate::metadata::merged_artists(pool, apply).await,
+        Command::MergedArtists { apply } => {
+            (crate::http::areas().merged_artists)(pool, apply).await
+        }
         Command::AlbumArtists { apply } => mend_album_artists(pool, apply).await,
         Command::Covers {
             apply,

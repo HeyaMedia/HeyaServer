@@ -3,7 +3,6 @@
 pub mod libraries;
 pub mod undo;
 pub(crate) use system::measure_folders;
-pub(crate) use undo::remember_rule;
 pub mod operations;
 pub use libraries::latest_scans;
 pub(crate) use operations::queue_states;

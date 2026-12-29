@@ -29,7 +29,7 @@ fn text(value: &Value) -> Option<&str> {
     clean(value.as_str()?).filter(|value| value.len() <= 512)
 }
 
-pub(super) async fn apply(
+pub async fn apply(
     tx: &mut Tx<'_>,
     id: Uuid,
     record: &Record,

@@ -1697,6 +1697,7 @@ dependencies = [
  "heya-imports",
  "heya-keys",
  "heya-library",
+ "heya-matching",
  "heya-media",
  "heya-metadata-client",
  "heya-personal",
@@ -2130,6 +2131,31 @@ dependencies = [
  "uuid",
  "walkdir",
  "zip",
+]
+
+[[package]]
+name = "heya-matching"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "heya-base",
+ "heya-engine",
+ "heya-metadata-client",
+ "heya-server-media",
+ "rusty-chromaprint",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "unicode-normalization",
+ "uuid",
 ]
 
 [[package]]

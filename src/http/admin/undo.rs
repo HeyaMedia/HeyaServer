@@ -17,7 +17,7 @@ pub async fn remember(
 
 /// The same before a matching rule writes its choice. A rule's choice is kept
 /// apart from a person's: `rule:<id>`.
-pub(crate) async fn remember_rule(
+pub async fn remember_rule(
     conn: &mut PgConnection,
     batch: Uuid,
     item: Uuid,

@@ -83,7 +83,7 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
         result = guarded("steps of songs", || crate::background::job(crate::sonic::ends::maintain(&pool))) => result,
         result = guarded("media maintain", || media::maintain(&pool)) => result,
         result = guarded("media artwork maintain", || media::artwork::maintain(&pool)) => result,
-        result = guarded("metadata consume", || crate::metadata::consume(&pool)) => result,
+        result = guarded("metadata consume", || (crate::http::areas().metadata_consume)(&pool)) => result,
         result = guarded("metadata fill keywords", || crate::metadata::fill_keywords(&pool)) => result,
         result = (crate::http::areas().library_maintenance)(pool.clone()) => result,
         result = guarded("scrobble maintain", || crate::scrobble::maintain(&pool)) => result,

@@ -217,7 +217,7 @@ pub async fn settle(pool: &PgPool) -> Result<Connection> {
 
 /// The candidates for one version of a file. The answer is kept, so a second
 /// step for the same song asks nobody.
-pub(super) async fn ask(
+pub async fn ask(
     pool: &PgPool,
     file: Uuid,
     input: &super::items::Sound,

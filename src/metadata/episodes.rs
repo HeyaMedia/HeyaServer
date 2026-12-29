@@ -51,7 +51,7 @@ pub struct ListedEpisode {
 const JOB: &str = "episode_lists:1";
 
 #[derive(Default)]
-pub(super) struct Fill {
+pub struct Fill {
     next: Option<Instant>,
     after: Uuid,
     /// When each series was read, and the document that the read produced.
@@ -240,7 +240,7 @@ async fn save(pool: &PgPool, client: &Client, series: &Series) -> Result<(String
 }
 
 /// Keep the lists when a refresh replaces the document of the same series.
-pub(super) async fn keep(document: &mut Value, previous: &str) {
+pub async fn keep(document: &mut Value, previous: &str) {
     let Ok(mut old) = documents::document(previous).await else {
         return;
     };
@@ -250,7 +250,7 @@ pub(super) async fn keep(document: &mut Value, previous: &str) {
 }
 
 /// Fill or renew the lists of at most a few series.
-pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Result<()> {
+pub async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Result<()> {
     let now = Instant::now();
     if state.next.is_some_and(|next| next > now) {
         return Ok(());

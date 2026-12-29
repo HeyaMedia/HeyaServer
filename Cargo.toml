@@ -20,6 +20,7 @@ exclude = ["vendor/metadata/api", "vendor/metadata/client"]
 resolver = "3"
 
 [workspace.dependencies]
+heya-matching = { path = "crates/matching" }
 heya-library = { path = "crates/library" }
 heya-server-names = { path = "crates/names" }
 heya-assistant = { path = "crates/assistant" }
@@ -199,6 +200,7 @@ opt-level = 3
 opt-level = 3
 
 [dependencies]
+heya-matching.workspace = true
 heya-library.workspace = true
 heya-assistant.workspace = true
 heya-personal.workspace = true

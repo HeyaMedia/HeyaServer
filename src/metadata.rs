@@ -1,54 +1,34 @@
 //! Direct catalogue reads are stateless. Library operations persist locally.
-mod acoustic;
+pub mod acoustic;
 pub mod acoustid;
-mod ahead;
-mod album_editions;
-mod artist_names;
 mod artist_releases;
-mod barcode;
 pub mod checks;
-mod collections;
+pub mod collections;
 pub mod copies;
-mod credits;
-mod display_links;
-mod documents;
+pub mod credits;
+pub mod display_links;
+pub mod documents;
 mod edits;
-mod episodes;
-mod evidence;
-mod explicit;
-mod genres;
-mod hierarchy;
-mod items;
-mod joint_artists;
-mod kept;
+pub mod episodes;
+pub mod evidence;
+pub mod explicit;
+pub mod hierarchy;
+pub mod items;
 mod keywords;
-mod listed;
-mod music_credits;
-mod music_facts;
-mod music_series;
 pub mod other_names;
-mod performers;
-mod person_join;
-mod ratings;
+pub mod ratings;
 pub mod service;
 pub mod sure_album;
 pub use ratings::{RATED, RATED_IDS, RATING, SETTING as RATING_COUNTRY, country as rating_country};
-mod second_try;
-mod snapshots;
-mod song_version;
-mod storefront;
-mod sync;
-mod viewing_orders;
-mod work;
-mod writer;
-mod wrong_artists;
-use crate::cli::json;
+pub mod snapshots;
+pub mod storefront;
+pub mod work;
+pub mod writer;
 pub use acoustic::{
     FingerprintCandidate, FingerprintMatch, FingerprintSummary,
     candidates as fingerprint_candidates, matches as fingerprint_matches,
     summary as fingerprint_summary,
 };
-use anyhow::{Context, Result};
 pub use artist_releases::run as read_artist_releases;
 use clap::{Args, Subcommand};
 pub use display_links::display_links;
@@ -57,10 +37,7 @@ pub use edits::{EDIT_ORDINAL, apply_edits, record, record_date, restore_edits, s
 pub use episodes::{ListedEpisode, SeasonList};
 pub use evidence::load_local as local_evidence;
 pub use evidence::{everyone, name_key, performer, scope_series_ids, tag_mbid, usable_claim};
-use heya_metadata_client::{
-    Read, Uuid,
-    api::{LinkQuery, Search},
-};
+use heya_metadata_client::Uuid;
 pub use hierarchy::parts;
 pub use hierarchy::queue as queue_hierarchy;
 pub use items::enqueue_library;
@@ -71,21 +48,20 @@ pub use items::{
 pub use keywords::fill_keywords;
 pub use snapshots::{Recheck, clear_projection as clear_match, recheck, relanguage};
 pub use storefront::queue as queue_store_tags;
-pub use sync::{consume, merged_artists, read_album_series, read_performers};
 pub use writer::{NFO_ORDINAL, PROVIDER_ORDINAL, set_title};
 
 #[derive(Args)]
 pub struct Metadata {
     /// Address of the metadata service, instead of the one of this server.
     #[arg(long)]
-    url: Option<String>,
+    pub url: Option<String>,
     #[arg(long, default_value = "en-US", global = true)]
-    language: String,
+    pub language: String,
     #[command(subcommand)]
-    action: Action,
+    pub action: Action,
 }
 #[derive(Subcommand)]
-enum Action {
+pub enum Action {
     /// Save a lookup locally. Evidence is Discovery JSON or "-" for stdin.
     Enqueue {
         item: String,
@@ -167,167 +143,4 @@ enum Action {
     /// Compare a recording with other saved provider versions.
     RecordingMatches { id: Uuid },
 }
-impl Metadata {
-    pub async fn run(self) -> Result<()> {
-        let action = match self.action {
-            Action::Enqueue {
-                item,
-                evidence,
-                sections,
-                upstream: _,
-                retry,
-            } => {
-                let mut d: heya_metadata_client::api::Discovery = if evidence == "-" {
-                    serde_json::from_reader(std::io::stdin().lock())?
-                } else {
-                    serde_json::from_str(&evidence)?
-                };
-                d.language.get_or_insert(self.language);
-                let pool = local().await?;
-                items::enqueue(&pool, &item, d, sections, retry).await?;
-                return json(&items::cached(&pool, &item).await?);
-            }
-            Action::Reindex { library } => {
-                return (crate::http::areas().library_reindex)(&local().await?, &library).await;
-            }
-            Action::Refresh { library } => {
-                let pool = local().await?;
-                let mut tx = pool.begin().await?;
-                let id =
-                    sqlx::query_scalar("SELECT l.id FROM libraries l JOIN libraries_config c ON c.library_id=l.id
-                        AND c.library_path_id IS NULL AND c.key='metadata_lookups' AND c.value='true'
-                        WHERE l.name=$1 AND l.removed_at IS NULL FOR SHARE OF l")
-                        .bind(library)
-                        .fetch_one(&mut *tx)
-                        .await
-                        .context("expected a library with metadata lookups enabled")?;
-                let queued = recheck(&mut tx, Recheck::Library(id)).await?;
-                tx.commit().await?;
-                return json(&serde_json::json!({"queued":queued}));
-            }
-            Action::Backfill {
-                series: Some(id), ..
-            } => {
-                let client = service_at(self.url.as_deref())?;
-                let checked = hierarchy::reconcile_series(&local().await?, &client, id).await?;
-                return json(&serde_json::json!({"checked": checked}));
-            }
-            Action::Backfill {
-                series: None,
-                library,
-                limit,
-                retry_errors,
-            } => {
-                let queued =
-                    hierarchy::backfill(&local().await?, library.as_deref(), limit, retry_errors)
-                        .await?;
-                return json(&serde_json::json!({"queued": queued}));
-            }
-            Action::QueueDisplayLinks {
-                library,
-                item,
-                limit,
-                retry_errors,
-            } => {
-                let queued = display_links::queue(
-                    &local().await?,
-                    library.as_deref(),
-                    item,
-                    limit,
-                    retry_errors,
-                )
-                .await?;
-                return json(&serde_json::json!({"queued": queued}));
-            }
-            Action::Edit { item, fields } => {
-                let fields: serde_json::Value = serde_json::from_str(&fields)?;
-                let id = Uuid::parse_str(&item).context("expected a local entity UUID")?;
-                writer::replace_overrides(&local().await?, id, fields).await?;
-                return Ok(());
-            }
-            Action::Select { item, choice } => {
-                let pool = local().await?;
-                items::select(&pool, &item, choice).await?;
-                return json(&items::cached(&pool, &item).await?);
-            }
-            Action::Cached { item } => return json(&items::cached(&local().await?, &item).await?),
-            remote => remote,
-        };
-        let client = service_at(self.url.as_deref())?;
-        let lang = Some(self.language.as_str());
-        match action {
-            Action::Sync => json(
-                &sync::tick(
-                    &local().await?,
-                    &client,
-                    true,
-                    &mut sync::Consumer::default(),
-                )
-                .await?,
-            ),
-            Action::Enqueue { .. }
-            | Action::Edit { .. }
-            | Action::Select { .. }
-            | Action::Reindex { .. }
-            | Action::Refresh { .. }
-            | Action::Backfill { .. }
-            | Action::QueueDisplayLinks { .. }
-            | Action::Cached { .. } => {
-                unreachable!()
-            }
-            Action::Search { query, kind } => json(
-                &client
-                    .search(&Search {
-                        q: query,
-                        kind,
-                        language: Some(self.language),
-                        ..Default::default()
-                    })
-                    .await?,
-            ),
-            Action::Get { id } => match client.record(id, lang, None).await? {
-                Read::Found { value, .. } => json(&value),
-                Read::Pending(receipt) => json(&serde_json::json!({
-                    "state":"pending","request_id":receipt.id,"retry_after":receipt.retry_after.as_secs()
-                })),
-                Read::Redirect(target) => {
-                    json(&serde_json::json!({"state":"redirect","target":target}))
-                }
-                Read::Unchanged { .. } => anyhow::bail!("unexpected conditional response"),
-            },
-            Action::Sources { id } => json(&client.sources(id, lang).await?),
-            Action::Links {
-                id,
-                relation,
-                offset,
-            } => json(
-                &client
-                    .links(
-                        id,
-                        &LinkQuery {
-                            relation,
-                            offset,
-                            language: Some(self.language),
-                            ..Default::default()
-                        },
-                    )
-                    .await?,
-            ),
-            Action::Discography { artist } => json(&client.discography(artist).await?),
-            Action::AnimeTitles { title } => json(&client.anime_titles(&title).await?),
-            Action::RecordingMatches { id } => json(&client.recording_matches(id).await?),
-        }
-    }
-}
-
-fn service_at(address: Option<&str>) -> Result<heya_metadata_client::Client> {
-    address.map_or_else(service::required, service::client_at)
-}
-
-async fn local() -> Result<sqlx::PgPool> {
-    let pool = crate::db::connect().await?;
-    crate::db::ready(&pool).await?;
-    Ok(pool)
-}
-
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;

@@ -20,7 +20,7 @@ const AUDIO: &[&str] = &[
 
 /// What the library knows about one track file.
 #[derive(Default)]
-pub(super) struct Local {
+pub struct Local {
     pub title: Option<String>,
     /// File name without its directory and extension.
     pub stem: String,
@@ -32,7 +32,7 @@ pub(super) struct Local {
     pub bound: Option<(String, Option<Uuid>)>,
 }
 
-pub(super) struct Assessment {
+pub struct Assessment {
     pub score: f64,
     pub delta_ms: Option<u64>,
     pub agreed: Vec<&'static str>,
@@ -50,7 +50,7 @@ impl Assessment {
     }
 }
 
-pub(super) enum Verdict {
+pub enum Verdict {
     /// No candidate has both the score and the length.
     Miss,
     Review,
@@ -286,7 +286,7 @@ fn bound_group(local: &Local, recording: &FingerprintRecording) -> bool {
         .is_some_and(|id| recording.release_groups.iter().any(|g| g.id == id))
 }
 
-pub(super) fn assess(local: &Local, hit: &Hit, recording: &FingerprintRecording) -> Assessment {
+pub fn assess(local: &Local, hit: &Hit, recording: &FingerprintRecording) -> Assessment {
     let delta_ms = recording
         .duration_ms
         .map(|ms| ms.abs_diff(local.duration_ms));
@@ -366,7 +366,7 @@ fn album_rank(local: &Local, recording: &FingerprintRecording) -> u8 {
 
 /// Judge all candidates together. Several recordings of one song are usual.
 /// Two songs that both pass are not.
-pub(super) fn judge(local: &Local, hits: &[Hit]) -> Verdict {
+pub fn judge(local: &Local, hits: &[Hit]) -> Verdict {
     let assessed: Vec<_> = hits
         .iter()
         .enumerate()

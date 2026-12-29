@@ -59,7 +59,7 @@ type Name = (String, Option<String>, String);
 /// A name that may be shown, and its language.
 type Shown = (String, Option<String>);
 
-pub(super) async fn run(pool: &PgPool, client: &Client) {
+pub async fn run(pool: &PgPool, client: &Client) {
     let (mut failed, mut idle) = (0, 0);
     loop {
         let wait = match step(pool, client).await {

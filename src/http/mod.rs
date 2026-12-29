@@ -2,8 +2,8 @@ pub mod admin;
 pub mod ai;
 pub mod apps;
 pub use admin::latest_scans;
+pub(crate) use admin::measure_folders;
 pub(crate) use admin::queue_states;
-pub(crate) use admin::{measure_folders, remember_rule};
 pub(crate) use client::kana_spelled;
 #[cfg(unix)]
 pub use client::shown_pictures;
@@ -417,7 +417,7 @@ async fn access_log(request: Request, next: Next) -> Response {
     response
 }
 
-type LibraryJob<'a> = futures_util::future::BoxFuture<'a, anyhow::Result<()>>;
+type BackgroundJob<'a> = futures_util::future::BoxFuture<'a, anyhow::Result<()>>;
 type Routes = fn() -> ApiRouter<PgPool>;
 type ReviewWorker = fn(
     PgPool,
@@ -435,9 +435,14 @@ pub struct Areas {
     pub devices: Routes,
     pub admin: Routes,
     pub library_workers: fn(&mut riverqueue::Workers, &PgPool) -> anyhow::Result<()>,
-    pub library_maintenance: fn(PgPool) -> LibraryJob<'static>,
-    pub library_command: fn(&PgPool, crate::library::Command) -> LibraryJob<'_>,
-    pub library_reindex: for<'a> fn(&'a PgPool, &'a str) -> LibraryJob<'a>,
+    pub library_maintenance: fn(PgPool) -> BackgroundJob<'static>,
+    pub library_command: fn(&PgPool, crate::library::Command) -> BackgroundJob<'_>,
+    pub library_reindex: for<'a> fn(&'a PgPool, &'a str) -> BackgroundJob<'a>,
+    pub metadata_command: fn(crate::metadata::Metadata) -> BackgroundJob<'static>,
+    pub metadata_consume: fn(&PgPool) -> BackgroundJob<'_>,
+    pub read_album_series: fn(&PgPool) -> BackgroundJob<'_>,
+    pub read_performers: fn(&PgPool) -> BackgroundJob<'_>,
+    pub merged_artists: fn(&PgPool, bool) -> BackgroundJob<'_>,
     pub sort_reviews: ReviewWorker,
     pub accept_sure: ReviewWorker,
     pub profile: Routes,

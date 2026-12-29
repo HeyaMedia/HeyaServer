@@ -4,12 +4,7 @@ use serde_json::Value;
 use sqlx::Result;
 use uuid::Uuid;
 
-pub(super) async fn apply(
-    tx: &mut Tx<'_>,
-    item: Uuid,
-    display: &Value,
-    language: &str,
-) -> Result<()> {
+pub async fn apply(tx: &mut Tx<'_>, item: Uuid, display: &Value, language: &str) -> Result<()> {
     let desired = display.get("collection").and_then(|row| {
         let key = clean(row.get("id")?.as_str()?)?;
         let label = clean(row.get("label")?.as_str()?)?;

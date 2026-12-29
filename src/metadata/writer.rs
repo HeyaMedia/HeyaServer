@@ -16,7 +16,7 @@ pub const PROVIDER_ORDINAL: i32 = 10_000;
 pub const NFO_ORDINAL: i32 = 5_000;
 
 /// Call in the transaction that writes downloaded details.
-pub(super) async fn drop_superseded_nfo(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<()> {
+pub async fn drop_superseded_nfo(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<()> {
     sqlx::query(
         "DELETE FROM entities_details n WHERE n.entity_id=ANY($1) AND n.ordinal>=$2 AND n.ordinal<$3
            AND EXISTS (SELECT FROM entities_details d WHERE d.entity_id=n.entity_id AND d.key=n.key
@@ -30,7 +30,7 @@ pub(super) async fn drop_superseded_nfo(conn: &mut PgConnection, ids: &[Uuid]) -
     Ok(())
 }
 
-pub(super) fn clean(value: &str) -> Option<&str> {
+pub fn clean(value: &str) -> Option<&str> {
     let value = value.trim();
     (!value.is_empty() && !value.contains('\0')).then_some(value)
 }
@@ -201,13 +201,13 @@ pub(super) fn keywords<'a>(
 
 /// MusicBrainz marks names such as "[unknown]" with a label that stands among
 /// the genres.
-pub(super) fn is_genre(name: &str) -> bool {
+pub fn is_genre(name: &str) -> bool {
     !["special purpose", "special purpose artist"]
         .iter()
         .any(|label| name.trim().eq_ignore_ascii_case(label))
 }
 
-pub(super) async fn apply(
+pub async fn apply(
     tx: &mut Tx<'_>,
     id: Uuid,
     record: &Record,
@@ -445,7 +445,7 @@ async fn lock_entity(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<bool> {
     .map(|row| row.is_some())
 }
 
-pub(super) async fn replace_overrides(pool: &sqlx::PgPool, id: Uuid, fields: Value) -> Result<()> {
+pub async fn replace_overrides(pool: &sqlx::PgPool, id: Uuid, fields: Value) -> Result<()> {
     let fields = fields.as_object().context("expected a JSON object")?;
     let mut values = Vec::new();
     let mut title_value = None;

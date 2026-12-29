@@ -80,7 +80,7 @@ async fn share(conn: &mut PgConnection) -> sqlx::Result<()> {
 }
 
 /// The caller must commit the pointer using the same transaction.
-pub(super) async fn write(tx: &mut super::Tx<'_>, value: Value) -> Result<String> {
+pub async fn write(tx: &mut super::Tx<'_>, value: Value) -> Result<String> {
     crate::runtime::keeps_files()?;
     share(tx).await?;
     let key = Uuid::now_v7().simple().to_string();

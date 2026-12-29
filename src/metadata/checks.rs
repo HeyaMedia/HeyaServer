@@ -65,7 +65,7 @@ pub async fn load(pool: &PgPool, job: &str) -> sqlx::Result<HashMap<Uuid, (Strin
 }
 
 /// The item that a job checked last, for a pass that goes through all in order.
-pub(super) async fn last(pool: &PgPool, job: &str) -> sqlx::Result<Option<Uuid>> {
+pub async fn last(pool: &PgPool, job: &str) -> sqlx::Result<Option<Uuid>> {
     sqlx::query_scalar(
         "SELECT entity_id FROM background_checks WHERE job=$1
          ORDER BY due_at-make_interval(secs=>waited) DESC,entity_id DESC LIMIT 1",

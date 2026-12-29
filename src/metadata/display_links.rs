@@ -39,7 +39,7 @@ pub async fn display_links(pool: &PgPool, item: Uuid) -> sqlx::Result<(Value, Va
     Ok((links, fields.remove("record").unwrap_or_default()))
 }
 
-pub(super) async fn queue(
+pub async fn queue(
     pool: &PgPool,
     library: Option<&str>,
     item: Option<Uuid>,
@@ -50,7 +50,7 @@ pub(super) async fn queue(
     snapshots::queue_page(&mut conn, library, item, limit, retry_errors, true).await
 }
 
-pub(super) fn bundled(edition: &Edition, source: &[Link]) -> (Value, Vec<Link>) {
+pub fn bundled(edition: &Edition, source: &[Link]) -> (Value, Vec<Link>) {
     let mut links = Vec::new();
     for (relation, pages) in project::relations(&edition.record.detail) {
         if edition
@@ -73,7 +73,7 @@ pub(super) fn bundled(edition: &Edition, source: &[Link]) -> (Value, Vec<Link>) 
     (project::details(&edition.record, &links), links)
 }
 
-pub(super) async fn load(client: &Client, edition: &Edition) -> Result<(Value, Vec<Link>)> {
+pub async fn load(client: &Client, edition: &Edition) -> Result<(Value, Vec<Link>)> {
     let record = &edition.record;
     let mut links = Vec::new();
     for (relation, pages) in project::relations(&record.detail) {

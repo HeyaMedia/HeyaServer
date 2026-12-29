@@ -133,7 +133,7 @@ const PAUSE: Duration = Duration::from_secs(2);
 const DONE: Duration = Duration::from_secs(3600);
 const FOREVER: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 
-pub(super) async fn run(pool: &PgPool) {
+pub async fn run(pool: &PgPool) {
     loop {
         let wait = match pass(pool).await {
             Ok(true) => PAUSE,

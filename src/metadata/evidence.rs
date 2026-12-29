@@ -26,9 +26,9 @@ struct Local {
 }
 
 /// Kept in `last_error` while an item is looked up without its tagged store ID.
-pub(super) const STORE_ID_GONE: &str = "store_id_gone";
+pub const STORE_ID_GONE: &str = "store_id_gone";
 
-pub(super) fn detail_kind(detail: &Detail) -> &'static str {
+pub fn detail_kind(detail: &Detail) -> &'static str {
     match detail {
         Detail::Movie(_) => "movie",
         Detail::Tv(_) => "tv",
@@ -68,7 +68,7 @@ pub fn usable_claim(key: &str, value: &str) -> bool {
     !matches!(key, "musicbrainz" | "musicbrainz_release") || tag_mbid(value).is_some()
 }
 
-pub(super) async fn local_details(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Claims> {
+pub async fn local_details(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Claims> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT DISTINCT ON (key) key,value FROM entities_details
          WHERE entity_id=$1 AND ordinal<$2 ORDER BY key,ordinal",
@@ -107,7 +107,7 @@ fn store_number(value: &str, letter: char) -> Option<u64> {
 }
 
 /// The one barcode that an album's files name.
-pub(super) async fn barcode(conn: &mut PgConnection, album: Uuid) -> sqlx::Result<Option<String>> {
+pub async fn barcode(conn: &mut PgConnection, album: Uuid) -> sqlx::Result<Option<String>> {
     let tags: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT d.value FROM entities t JOIN entity_files f ON f.entity_id=t.id
          JOIN library_files_details d ON d.file_id=f.file_id AND d.key='probe_music_tag_barcode'
@@ -279,7 +279,7 @@ fn isrc(tag: &str) -> Option<String> {
 /// The names of MusicBrainz's special artist "Various Artists", one in each of
 /// its languages, and spellings that files have. Its other aliases also name
 /// series and stations, which must not mean every artist.
-pub(super) const EVERYONE: [&str; 38] = [
+pub const EVERYONE: [&str; 38] = [
     "Various",
     "VA",
     "Various Artist",
@@ -337,7 +337,7 @@ pub fn name_key(title: &str) -> String {
 /// An album title without its guest. Sources name guests in the credit.
 /// Whether two titles name the same volume of a series, as "Dance 20" and
 /// "Dance, Vol. 20" do. Its songs still have to prove it.
-pub(super) fn same_volume(a: &str, b: &str) -> bool {
+pub fn same_volume(a: &str, b: &str) -> bool {
     let words = |title: &str| -> Vec<String> {
         title
             .to_lowercase()
@@ -403,7 +403,7 @@ fn source_tag(tag: &str) -> bool {
 /// Other readings of an album title that ends in the source tag of a rip:
 /// "X EP WEB" reads "X EP" and then "X". A title can truly end in such a
 /// word, so a caller tries the untouched title first.
-pub(super) fn untagged(title: &str) -> Vec<&str> {
+pub fn untagged(title: &str) -> Vec<&str> {
     let Some(head) = cut_tag(title).filter(|head| !head.is_empty()) else {
         return Vec::new();
     };
@@ -416,7 +416,7 @@ pub(super) fn untagged(title: &str) -> Vec<&str> {
     readings
 }
 
-pub(super) fn year(date: Option<&str>) -> Option<i32> {
+pub fn year(date: Option<&str>) -> Option<i32> {
     date?.get(..4)?.parse().ok()
 }
 
@@ -450,7 +450,7 @@ fn credited(ours: &str, credit: &str) -> bool {
 }
 
 /// Whether our artist is one of the main names of a credit, not only a guest.
-pub(super) fn leads(ours: &str, credit: &str) -> bool {
+pub fn leads(ours: &str, credit: &str) -> bool {
     let lower = credit.to_lowercase();
     let guest = [" feat. ", " ft. ", " featuring ", "(feat", "(ft."]
         .iter()
@@ -462,7 +462,7 @@ pub(super) fn leads(ours: &str, credit: &str) -> bool {
 /// A song title without the notes that name no other recording: "(feat. …)" and
 /// "(Original Mix)". Returns the guests named in the notes too. None when the
 /// title has no such note. Every other note names a version and stays.
-pub(super) fn bare_song(title: &str) -> Option<(String, Vec<String>)> {
+pub fn bare_song(title: &str) -> Option<(String, Vec<String>)> {
     let mut text = title.trim().to_owned();
     let mut guests = Vec::new();
     loop {
@@ -496,7 +496,7 @@ pub(super) fn bare_song(title: &str) -> Option<(String, Vec<String>)> {
 /// Readings of an album title, each of which its songs still have to prove: as
 /// it is, without the source tag of a rip, without a catalog number and the
 /// album's artist in front, and without notes in brackets.
-pub(super) fn album_readings<'a>(title: &'a str, artist: &str) -> Vec<&'a str> {
+pub fn album_readings<'a>(title: &'a str, artist: &str) -> Vec<&'a str> {
     let mut readings = vec![title];
     readings.extend(untagged(title));
     readings.extend(after_number(title, artist));
@@ -555,7 +555,7 @@ fn unbracketed(title: &str) -> Option<&str> {
     Some(head.trim_end()).filter(|head| !head.is_empty())
 }
 
-pub(super) fn same_name(kind: &str, a: &str, b: &str) -> bool {
+pub fn same_name(kind: &str, a: &str, b: &str) -> bool {
     if matches!(kind, "release_group" | "release") {
         album_key(a) == album_key(b)
     } else {
@@ -565,7 +565,7 @@ pub(super) fn same_name(kind: &str, a: &str, b: &str) -> bool {
 
 /// The only candidate with our title and year, and for an album our artist.
 /// Two of them, or a missing year, need a person. Songs have their own rules.
-pub(super) fn same_title(wanted: &Discovery, candidates: &[Hit]) -> Option<Uuid> {
+pub fn same_title(wanted: &Discovery, candidates: &[Hit]) -> Option<Uuid> {
     let album = matches!(wanted.kind.as_str(), "release_group" | "release");
     if !album && !matches!(wanted.kind.as_str(), "movie" | "tv" | "anime") {
         return None;
@@ -616,7 +616,7 @@ pub async fn load_local(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Optio
     load(conn, id, None).await
 }
 
-pub(super) async fn load(
+pub async fn load(
     conn: &mut PgConnection,
     id: Uuid,
     language: Option<&str>,
@@ -626,7 +626,7 @@ pub(super) async fn load(
 
 /// The same, with the store IDs of the song already read by
 /// [`super::storefront::song_claims`].
-pub(super) async fn load_with(
+pub async fn load_with(
     conn: &mut PgConnection,
     id: Uuid,
     language: Option<&str>,
