@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Run a test command against one disposable PostgreSQL, even across nextest processes."""
+
+import os
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+
+def main(command):
+    if not command:
+        sys.exit("usage: scripts/test-postgres cargo nextest run --test service --run-ignored all")
+    run = uuid.uuid4().hex
+    password = uuid.uuid4().hex
+    name = "heya-rust-test-" + run
+    image = os.environ.get("HEYA_TEST_POSTGRES", "postgres:19-alpine")
+    # Keep stdin open only while the launcher lives. Even a killed launcher
+    # closes the pipe, so Docker removes the container without a cleanup job.
+    launch = [
+        "docker", "run", "--rm", "-i", "--name", name,
+        "--tmpfs", "/var/lib/postgresql:rw,size=6g", "--shm-size", "1g",
+        "-p", "127.0.0.1::5432", "-e", "POSTGRES_PASSWORD", "--entrypoint", "sh",
+        image, "-c", "docker-entrypoint.sh postgres -c fsync=off -c full_page_writes=off "
+        "-c wal_level=minimal -c max_wal_senders=0 -c max_connections=1000 "
+        "-c heya.test_run=" + run + " >/tmp/postgres.log 2>&1 & exec cat >/dev/null",
+    ]
+    db = subprocess.Popen(launch, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                          env=dict(os.environ, POSTGRES_PASSWORD=password))
+    try:
+        deadline = time.monotonic() + 120
+        while db.poll() is None and time.monotonic() < deadline:
+            ready = subprocess.run(
+                ["docker", "exec", name, "pg_isready", "-qh", "127.0.0.1", "-U", "postgres"],
+                stderr=subprocess.DEVNULL, timeout=10,
+            )
+            if ready.returncode == 0:
+                break
+            time.sleep(0.1)
+        else:
+            sys.exit("Disposable PostgreSQL did not start")
+        address = subprocess.check_output(["docker", "port", name, "5432/tcp"], text=True).strip()
+        host, port = address.rsplit(":", 1)
+        if host != "127.0.0.1" or not port.isdecimal():
+            sys.exit("Expected a loopback port")
+        env = dict(os.environ, HEYA_TEST_PG_PORT=port, HEYA_TEST_PG_RUN=run,
+                   HEYA_TEST_PG_PASSWORD=password)
+        return subprocess.call(command, env=env)
+    finally:
+        db.stdin.close()
+        db.wait(timeout=20)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    sys.exit(main(sys.argv[1:]))

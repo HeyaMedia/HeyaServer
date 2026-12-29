@@ -108,8 +108,17 @@ The other commands never migrate. They refuse a database that lacks a migration.
 | Service tests of one area | `cargo test --locked -p heya --test service -- --ignored rooms::` |
 | Clippy | `cargo clippy --locked -p heya --bin heya --test service` |
 
-A service test starts the compiled server and a disposable PostgreSQL container. Docker must run.
+Service tests start the compiled server. They share one disposable PostgreSQL container per test program. Docker must run.
 `HEYA_TEST_POSTGRES` selects another PostgreSQL image. The default is `postgres:19-alpine`.
+
+For a local run with [cargo-nextest](https://nexte.st/), share one container across the test processes.
+
+```sh
+scripts/test-postgres cargo nextest run --locked --test service --run-ignored all --test-threads 6 -E 'test(/^music_people::/)'
+```
+
+The first process migrates the template. Each test copies it to a separate database. Tests with special storage requirements still start their own container.
+Set `HEYA_TEST_TIMINGS=1` to print the time each test server takes to stop.
 
 Use invented names for people, films, albums and hosts in tests and examples.
 

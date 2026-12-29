@@ -78,12 +78,43 @@ const SCRIPT: &str = "docker-entrypoint.sh postgres \
 struct Server {
     name: String,
     base: String,
-    container: Child,
+    container: Option<Child>,
     /// A migration that fails is the reason for every test that follows.
     template: OnceCell<Result<(), String>>,
 }
 
 impl Server {
+    /// Nextest starts a process per test. Only use the loopback container
+    /// that scripts/test-postgres marked for this run, never a service URL.
+    async fn shared() -> Self {
+        let Some(port) = std::env::var_os("HEYA_TEST_PG_PORT") else {
+            return Self::start("6g").await;
+        };
+        let port: u16 = port.to_str().unwrap().parse().expect("test database port");
+        let run = std::env::var("HEYA_TEST_PG_RUN").expect("test run ID");
+        let run = Uuid::parse_str(&run).expect("test run ID").simple();
+        let password = std::env::var("HEYA_TEST_PG_PASSWORD").expect("test database password");
+        let password = Uuid::parse_str(&password)
+            .expect("test database password")
+            .simple();
+        let base = format!("postgres://postgres:{password}@127.0.0.1:{port}");
+        let mut admin = PgConnection::connect(&format!("{base}/postgres"))
+            .await
+            .expect("connect to shared test PostgreSQL");
+        let marker: String = sqlx::query_scalar("SHOW heya.test_run")
+            .fetch_one(&mut admin)
+            .await
+            .expect("missing test database marker");
+        assert_eq!(marker, run.to_string(), "wrong test database");
+        admin.close().await.expect("leave shared test PostgreSQL");
+        Self {
+            name: String::new(),
+            base,
+            container: None,
+            template: OnceCell::new(),
+        }
+    }
+
     async fn start(size: &str) -> Self {
         let password = Uuid::new_v4().simple().to_string();
         let name = format!("heya-rust-test-{}", Uuid::new_v4());
@@ -120,7 +151,7 @@ impl Server {
         let mut db = Self {
             name,
             base: String::new(),
-            container,
+            container: Some(container),
             template: OnceCell::new(),
         };
         // The first start may have to fetch the image.
@@ -129,7 +160,7 @@ impl Server {
             POLL,
             "PostgreSQL readiness",
             async || {
-                if let Some(status) = db.container.try_wait().unwrap() {
+                if let Some(status) = db.container.as_mut().unwrap().try_wait().unwrap() {
                     panic!("disposable PostgreSQL ended: {status}");
                 }
                 let mut ready = tokio::process::Command::new("docker");
@@ -187,17 +218,38 @@ impl Server {
         let made = self
             .template
             .get_or_init(|| async {
-                self.run(&[format!("CREATE DATABASE {TEMPLATE}")]).await;
+                // Keep one session lock across creation, migration and sealing.
+                // An interrupted migration leaves the database open, never ready to copy.
+                let mut admin = PgConnection::connect(&format!("{}/postgres", self.base))
+                    .await
+                    .expect("connect to prepare template");
+                sqlx::query("SELECT pg_advisory_lock(716953840)")
+                    .execute(&mut admin)
+                    .await
+                    .expect("lock test template");
+                let sealed: Option<bool> =
+                    sqlx::query_scalar("SELECT NOT datallowconn FROM pg_database WHERE datname=$1")
+                        .bind(TEMPLATE)
+                        .fetch_optional(&mut admin)
+                        .await
+                        .expect("check test template");
+                match sealed {
+                    Some(true) => return Ok(()),
+                    Some(false) => return Err("a previous migration did not finish".into()),
+                    None => self.run(&[format!("CREATE DATABASE {TEMPLATE}")]).await,
+                }
                 let mut db = PgConnection::connect(&format!("{}/{TEMPLATE}", self.base))
                     .await
                     .expect("connect to the template");
                 let migrated = sqlx::migrate!("./migrations").run(&mut db).await;
                 db.close().await.expect("leave the template");
+                migrated.map_err(|error| error.to_string())?;
                 self.run(&[format!(
                     "ALTER DATABASE {TEMPLATE} WITH ALLOW_CONNECTIONS false"
                 )])
                 .await;
-                migrated.map_err(|error| format!("{error}"))
+                admin.close().await.expect("unlock test template");
+                Ok(())
             })
             .await;
         if let Err(error) = made {
@@ -208,14 +260,17 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        drop(self.container.stdin.take());
+        let Some(container) = self.container.as_mut() else {
+            return;
+        };
+        drop(container.stdin.take());
         let deadline = Instant::now() + WAIT;
-        while matches!(self.container.try_wait(), Ok(None)) && Instant::now() < deadline {
+        while matches!(container.try_wait(), Ok(None)) && Instant::now() < deadline {
             std::thread::sleep(POLL);
         }
-        if matches!(self.container.try_wait(), Ok(None)) {
-            let _ = self.container.kill();
-            let _ = self.container.wait();
+        if matches!(container.try_wait(), Ok(None)) {
+            let _ = container.kill();
+            let _ = container.wait();
             eprintln!("Could not confirm removal of test container {}", self.name);
         }
     }
@@ -233,7 +288,7 @@ impl Postgres {
     /// or `pg_stat_activity` has to name its database.
     pub async fn start() -> Self {
         let server = SHARED
-            .get_or_init(|| async { Arc::new(Server::start("6g").await) })
+            .get_or_init(|| async { Arc::new(Server::shared().await) })
             .await;
         Self::on(server.clone())
     }
