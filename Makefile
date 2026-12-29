@@ -17,7 +17,9 @@ backend backend-once:
 backend-check check:
 	@cargo fmt --all --check
 	@cargo clippy --locked -p heya --bin heya --test service -- -D warnings
+	@cargo clippy --locked -p heya-base --lib --tests -- -D warnings
 	@cargo test --locked -p heya --bin heya
+	@cargo test --locked -p heya-base --lib
 
 cleanup:
 	@if [ -f ../dev/cleanup.rs ]; then \

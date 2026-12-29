@@ -79,7 +79,7 @@ def publish(database, cache, expected):
         # Registering HTTP routes touches almost every handler file, even
         # when only a handful of tests exercise the handler. Keep line ranges
         # for widely shared files so an edit within one function can be narrow.
-        common = {f for f, names in files.items() if f.startswith("src/") and len(names) >= 30}
+        common = {f for f, names in files.items() if source(f).startswith("src/") and len(names) >= 30}
         indices = {n: i for i, n in enumerate(sorted(expected))}
         regions = {}
         if common:
@@ -149,6 +149,17 @@ def recording(cache, paths=()):
         return {}, "invalid recording"
 
 
+def source(path):
+    """The module path stays the same when a file moves to a library."""
+    return re.sub(r"^crates/[^/]+/", "", path)
+
+
+def unit_target(path):
+    if path.startswith("crates/"):
+        return "heya_" + path.split("/")[1].replace("-", "_")
+    return "heya"
+
+
 def modules(path):
     parts = Path(path).with_suffix("").parts
     names = set(parts) - {"tests", "src", "mod", "rs"}
@@ -159,7 +170,8 @@ def modules(path):
 
 def select(paths, names, files):
     selected = set()
-    for path in paths:
+    for actual in paths:
+        path = source(actual)
         # The file and media crates are pinned together. Their code is outside
         # the server recording, including the moves needed to restore a file.
         if path in ("Cargo.toml", "Cargo.lock"):
@@ -179,7 +191,7 @@ def select(paths, names, files):
         # run the changed branch. Use the module checks for those files.
         if path not in {"src/main.rs", "tests/service.rs",
                                    "tests/service/postgres.rs", "tests/service/support.rs"}:
-            selected.update(set(files.get(path, ())) & names)
+            selected.update(set(files.get(actual, ())) & names)
         areas = modules(path)
         if path.startswith(("migrations/", ".sqlx/")):
             areas.update(("db", "song_join", "first_start"))
@@ -203,20 +215,22 @@ def unit_modules(paths):
     found = {}
     for value in paths:
         path = Path(value)
-        if not value.startswith("src/"):
+        relative = source(value)
+        if not relative.startswith("src/"):
             continue
         direct = path.with_suffix(".rs")
         module = path.parent if path.name == "mod.rs" else path.with_suffix("")
-        prefix = "::".join(module.parts[1:])
+        root = path.parents[len(Path(relative).parts) - 2]
+        prefix = "::".join(module.relative_to(root).parts)
         candidates = {direct: prefix}
-        if module.is_dir() and module != Path("src"):
+        if module.is_dir() and module != root:
             candidates.update((f, prefix) for f in module.rglob("*.rs"))
-        if path.name == "main.rs":
+        if path.name in ("main.rs", "lib.rs"):
             candidates[direct] = "tests"
         # A separate tests module may exercise a sibling without inline tests.
         parent = path.parent
         for tests in (parent / "tests.rs", parent / "tests" / "mod.rs"):
-            candidates[tests] = "::".join((*parent.parts[1:], "tests"))
+            candidates[tests] = "::".join((*parent.relative_to(root).parts, "tests"))
         for f, name in candidates.items():
             if f.is_file() and TEST.search(f.read_text()):
                 found.setdefault(value, set()).add(name + "::")
@@ -236,7 +250,7 @@ def local_plan(paths, service, unit, files, excluded, prefixes):
         available = unit_tests - private
         picked.update(local)
         units.update(available)
-        if path.startswith(("src/", "tests/", "migrations/", ".sqlx/")) and not (
+        if source(path).startswith(("src/", "tests/", "migrations/", ".sqlx/")) and not (
                 local - {GUARD} or available):
             uncovered.add(path)
     notes = [f"No local test covers {p}, GitHub checks it." for p in sorted(uncovered)]

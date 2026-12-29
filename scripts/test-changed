@@ -14,6 +14,7 @@ import sys
 import time
 import tempfile
 
+from test_selection import unit_target
 from test_selection import BASE, CACHE, changes, git, groups, local_checks, publish, recording, unit_modules
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,12 +37,16 @@ def run(*args, **kwargs):
 
 
 def artifacts(unit):
-    args = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics",
-            "--test", "service"]
-    if unit:
-        args += ["--bin", "heya"]
+    args = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics"]
+    targets = {unit_target(path) for path in unit}
+    server = ["--test", "service"]
+    if "heya" in targets:
+        server += ["--bin", "heya"]
     programs = {}
-    for line in run(*args).splitlines():
+    reports = [run(*args, *server)]
+    for target in sorted(targets - {"heya"}):
+        reports.append(run(*args, "-p", target.replace("_", "-"), "--lib"))
+    for line in "\n".join(reports).splitlines():
         if line.startswith("{"):
             item = json.loads(line)
             if item.get("executable"):
@@ -165,7 +170,7 @@ def main():
     if not args.list:
         guards(paths)
     build = time.monotonic()
-    progs = artifacts(bool(unit))
+    progs = artifacts(unit)
     elapsed = time.monotonic() - build
     service = names(progs["service"])
     alone, left, slow = groups()
@@ -179,8 +184,9 @@ def main():
         print(f"Recorded {len(eligible)} service tests in {MAP} ({MAP.stat().st_size} bytes)")
         return
     files, reason = recording(MAP, paths)
+    suites = {target: names(progs[target]) for target in {unit_target(path) for path in unit}}
     selected, units, notes = local_checks(
-        paths, service, names(progs["heya"]) if unit else set(), files, alone | (service - eligible),
+        paths, service, set().union(*suites.values()), files, alone | (service - eligible),
         unit, all_matches=args.all,
     )
     if notes:
@@ -195,8 +201,8 @@ def main():
         api = checks.submit(run, "scripts/check-client-types", client(),
                             env=dict(os.environ, HEYA=progs["server"], HEYA_FROM_CARGO="1"))
         testing = time.monotonic()
-        if units:
-            test(progs["heya"], units)
+        for target, tests in suites.items():
+            test(progs[target], units & tests)
         test(progs["service"], selected)
         duration = time.monotonic() - testing
         formatted.result()

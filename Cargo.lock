@@ -1686,6 +1686,7 @@ dependencies = [
  "hex",
  "heya-airplay",
  "heya-audio",
+ "heya-base",
  "heya-files",
  "heya-keys",
  "heya-media",
@@ -1769,6 +1770,10 @@ dependencies = [
  "crossbeam-channel",
  "realfft",
 ]
+
+[[package]]
+name = "heya-base"
+version = "0.1.0"
 
 [[package]]
 name = "heya-files"

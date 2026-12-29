@@ -1,6 +1,9 @@
 **
 !Cargo.toml
 !Cargo.lock
+!crates/*/Cargo.toml
+!crates/*/src/**/*.rs
+!crates/*/src/**/*.sql
 !build.rs
 !LICENSE
 !LICENSES.md

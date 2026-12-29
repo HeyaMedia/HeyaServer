@@ -4,7 +4,7 @@ use std::{fmt, net::IpAddr, str::FromStr};
 
 // Exclude local, special-use, and transition networks before opening a socket.
 // The IPv6 allowlist starts with assigned global unicast space.
-pub(crate) fn public_ip(ip: IpAddr) -> bool {
+pub fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => !matches!(
             ip.octets(),
@@ -31,7 +31,7 @@ pub(crate) fn public_ip(ip: IpAddr) -> bool {
 
 /// This computer or the network at home: loopback, the private ranges, the
 /// shared range that VPNs use and link-local addresses.
-pub(crate) fn private_ip(ip: IpAddr) -> bool {
+pub fn private_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(ip) => {
             ip.is_loopback()
@@ -45,7 +45,7 @@ pub(crate) fn private_ip(ip: IpAddr) -> bool {
 
 /// An address or a network, such as `192.168.1.0/24`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Range {
+pub struct Range {
     ip: IpAddr,
     bits: u8,
 }
@@ -64,17 +64,17 @@ fn mask(ip: IpAddr, bits: u8) -> IpAddr {
 }
 
 impl Range {
-    pub(crate) fn contains(&self, ip: IpAddr) -> bool {
+    pub fn contains(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
         ip.is_ipv4() == self.ip.is_ipv4() && mask(ip, self.bits) == self.ip
     }
 
     /// So much of the internet that it cannot be one home or one proxy.
-    pub(crate) fn too_wide(&self) -> bool {
+    pub fn too_wide(&self) -> bool {
         self.bits < if self.ip.is_ipv4() { 8 } else { 7 }
     }
 
-    pub(crate) fn new(ip: IpAddr, bits: u8) -> Option<Self> {
+    pub fn new(ip: IpAddr, bits: u8) -> Option<Self> {
         let most = if ip.is_ipv4() { 32 } else { 128 };
         (bits <= most).then(|| Self {
             ip: mask(ip, bits),
@@ -123,7 +123,7 @@ impl fmt::Display for Range {
 }
 
 /// What counts as home while an administrator has named nothing.
-pub(crate) const USUAL: [&str; 9] = [
+pub const USUAL: [&str; 9] = [
     "127.0.0.0/8",
     "10.0.0.0/8",
     "172.16.0.0/12",
@@ -136,15 +136,15 @@ pub(crate) const USUAL: [&str; 9] = [
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Networks {
+pub struct Networks {
     /// What an administrator named. Empty means the usual networks.
-    pub(crate) home: Vec<Range>,
+    pub home: Vec<Range>,
     /// Whose word about a client counts. Empty means nobody's.
-    pub(crate) proxies: Vec<Range>,
+    pub proxies: Vec<Range>,
     /// The networks of Cloudflare, when the server's own domain goes through it.
     /// Anybody can send requests from there, so only Cloudflare's own header counts.
-    pub(crate) edges: Vec<Range>,
-    pub(crate) usual: Vec<Range>,
+    pub edges: Vec<Range>,
+    pub usual: Vec<Range>,
 }
 
 impl Default for Networks {
@@ -155,32 +155,32 @@ impl Default for Networks {
 
 /// The forwarding headers of a request, each with all its lines joined by commas.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Forwarded<'a> {
-    pub(crate) addresses: Option<&'a str>,
-    pub(crate) scheme: Option<&'a str>,
-    pub(crate) host: Option<&'a str>,
+pub struct Forwarded<'a> {
+    pub addresses: Option<&'a str>,
+    pub scheme: Option<&'a str>,
+    pub host: Option<&'a str>,
     /// `CF-Connecting-IP`, which Cloudflare writes and nobody can choose.
-    pub(crate) visitor: Option<&'a str>,
+    pub visitor: Option<&'a str>,
     /// Another header that only a proxy adds, such as `Forwarded`.
-    pub(crate) other: bool,
+    pub other: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Client {
-    pub(crate) address: Option<IpAddr>,
-    pub(crate) home: bool,
+pub struct Client {
+    pub address: Option<IpAddr>,
+    pub home: bool,
     /// The trusted proxy that the request came through.
-    pub(crate) proxy: Option<IpAddr>,
+    pub proxy: Option<IpAddr>,
     /// Somebody who is not trusted sent forwarding headers.
-    pub(crate) ignored: bool,
-    pub(crate) https: bool,
-    pub(crate) host: Option<String>,
+    pub ignored: bool,
+    pub https: bool,
+    pub host: Option<String>,
 }
 
 impl Networks {
     /// `own` are the networks of this server. Only the IPv6 ones add to the
     /// usual list: a public IPv4 network is shared with strangers.
-    pub(crate) fn new(home: Vec<Range>, proxies: Vec<Range>, own: &[Range]) -> Self {
+    pub fn new(home: Vec<Range>, proxies: Vec<Range>, own: &[Range]) -> Self {
         let mut usual: Vec<Range> = USUAL.iter().filter_map(|r| r.parse().ok()).collect();
         for range in own {
             let home = range.ip.is_ipv6() && range.bits >= 64 && public_ip(range.ip);
@@ -196,11 +196,11 @@ impl Networks {
         }
     }
 
-    pub(crate) fn with_edges(self, edges: Vec<Range>) -> Self {
+    pub fn with_edges(self, edges: Vec<Range>) -> Self {
         Self { edges, ..self }
     }
 
-    pub(crate) fn at_home(&self, ip: IpAddr) -> bool {
+    pub fn at_home(&self, ip: IpAddr) -> bool {
         let named = if self.home.is_empty() {
             &self.usual
         } else {
@@ -219,7 +219,7 @@ impl Networks {
 
     /// Read from the right: each proxy adds the address it was asked from at
     /// the end, so what lies left of the first stranger is only a claim.
-    pub(crate) fn client(&self, peer: Option<IpAddr>, sent: Forwarded<'_>) -> Client {
+    pub fn client(&self, peer: Option<IpAddr>, sent: Forwarded<'_>) -> Client {
         let peer = peer.map(|ip| ip.to_canonical());
         let any =
             sent.other || sent.addresses.is_some() || sent.scheme.is_some() || sent.host.is_some();

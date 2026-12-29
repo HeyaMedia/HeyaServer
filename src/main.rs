@@ -1,6 +1,6 @@
 mod accelerator;
 mod account;
-mod addresses;
+use heya_base::addresses;
 mod background;
 mod cli;
 mod db;

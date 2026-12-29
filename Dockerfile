@@ -30,6 +30,7 @@ ENV CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_INCREMENTAL=0 ORT_CACHE_DIR=/src/t
 # Heya changes: its number, and the checksum of Cargo.lock.
 FROM base AS manifests
 COPY Cargo.toml Cargo.lock ./
+COPY crates/base/Cargo.toml crates/base/
 COPY vendor/ vendor/
 RUN sha256sum --check vendor/metadata/SHA256SUMS \
     && rm vendor/metadata/SHA256SUMS \
@@ -43,16 +44,18 @@ ARG TARGETARCH
 ARG HEYA_ORT
 COPY --from=manifests /src/ ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs \
+    && for crate in crates/*; do mkdir "$crate/src" && touch "$crate/src/lib.rs"; done \
     && if [ -n "$HEYA_ORT" ]; then export RUSTFLAGS="--cfg heya_ort=\"$HEYA_ORT\""; fi \
     && cargo build --locked --release --bin heya \
-    && cargo clean --locked --release -p heya \
-    && rm -rf src Cargo.toml Cargo.lock
+    && cargo clean --locked --release -p heya -p heya-base \
+    && rm -rf src crates Cargo.toml Cargo.lock
 
 FROM dependencies AS build
 ARG TARGETARCH
 ARG HEYA_ORT
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src/ src/
+COPY crates/ crates/
 COPY migrations/ migrations/
 # WebGPU's library is linked at start. ONNX Runtime looks for its CUDA and
 # OpenVINO providers beside the executable.

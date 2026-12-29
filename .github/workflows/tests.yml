@@ -44,6 +44,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked -p heya --bin heya --test service
+      - run: cargo clippy --locked -p heya-base --lib --tests
 
   build:
     name: Compile
@@ -62,6 +63,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p heya --bin heya --test service --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
+          cargo test --locked -p heya-base --lib --no-run --message-format=json-render-diagnostics >> "$RUNNER_TEMP/build.json"
           mkdir -p target/tests
           jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable) | "\(.target.name) \(.executable)"' \
             "$RUNNER_TEMP/build.json" | while read -r name program; do

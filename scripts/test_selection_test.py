@@ -70,6 +70,23 @@ class Selection(unittest.TestCase):
                     fetch()
                 self.assertEqual(cache.read_bytes(), first)
 
+    def test_moved_modules_keep_their_names_and_recorded_paths(self):
+        path = "crates/base/src/addresses.rs"
+        self.assertEqual(plan.unit_target(path), "heya_base")
+        self.assertEqual(plan.unit_target("src/main.rs"), "heya")
+        self.assertEqual(plan.select([path], self.names, {path: [self.network]}),
+                         {self.guard, self.network})
+        self.assertIn(self.trash, plan.select(["crates/media/src/library/trash.rs"], self.names, {}))
+        with tempfile.TemporaryDirectory() as folder:
+            previous = os.getcwd()
+            try:
+                os.chdir(folder)
+                Path(path).parent.mkdir(parents=True)
+                Path(path).write_text("#[test]")
+                self.assertEqual(plan.unit_modules({path}), {path: {"addresses::"}})
+            finally:
+                os.chdir(previous)
+
     def test_helpers_and_unmapped_paths_still_keep_guards(self):
         self.assertEqual(plan.select(["README.md"], self.names, {}), {self.guard})
         self.assertEqual(plan.select(["src/library/trash.rs"], self.names, {}),
