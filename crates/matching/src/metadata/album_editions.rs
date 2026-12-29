@@ -4,7 +4,7 @@
 //! the files' is exchanged for the one that is, and the songs follow. A release
 //! group stays bound, its edition is only noted.
 //!
-//! Only albums that are queued for the job in `background_checks` are looked at.
+//! Only albums that are queued for the job in the check rows in `steps` are looked at.
 //! A round queues those that were never compared and those whose songs changed.
 
 use super::{
@@ -362,7 +362,7 @@ async fn store(pool: &PgPool, album: Uuid, version: &str, row: Row<'_>) -> sqlx:
         "INSERT INTO album_editions(album_id,record_id,record_title,deezer,apple,barcode,
              songs,fitting,record_songs,tied,state,files_version,editions_hash)
          SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13
-         WHERE EXISTS (SELECT FROM music_albums WHERE id=$1)
+         WHERE EXISTS (SELECT FROM entity_specs WHERE kind='album' AND id=$1)
          ON CONFLICT(album_id) DO UPDATE SET record_id=excluded.record_id,
              record_title=excluded.record_title,deezer=excluded.deezer,apple=excluded.apple,
              barcode=excluded.barcode,songs=excluded.songs,fitting=excluded.fitting,
@@ -454,7 +454,7 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
     };
     enqueue(pool).await?;
     let due: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT entity_id FROM background_checks WHERE job=$1 AND due_at<=now() AND state=''
+        "SELECT entity_id FROM steps WHERE family='check' AND step=$1 AND due_at<=now() AND input_state=''
          ORDER BY due_at,entity_id LIMIT 500",
     )
     .bind(JOB)
@@ -553,14 +553,14 @@ async fn enqueue(pool: &PgPool) -> sqlx::Result<()> {
         None => "entity_metadata m JOIN entities e ON e.id=m.entity_id WHERE",
     };
     let sql = format!(
-        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-         SELECT $1,e.id,'',now()+make_interval(secs=>$2),$2 FROM {from}
+        "INSERT INTO steps(family,step,entity_id,input_state,due_at,waited)
+         SELECT 'check',$1,e.id,'',now()+make_interval(secs=>$2),$2 FROM {from}
              e.kind='album' AND e.available AND m.match_state='ready'
              AND m.provider_entity_key IS NOT NULL AND m.review_choice_key IS NULL
              AND m.dismissed_fingerprint IS NULL
              AND NOT EXISTS (SELECT FROM album_editions a WHERE a.album_id=e.id)
-             AND NOT EXISTS (SELECT FROM background_checks c
-                 WHERE c.job=$1 AND c.entity_id=e.id)
+             AND NOT EXISTS (SELECT FROM steps c
+                 WHERE c.family='check' AND c.step=$1 AND c.entity_id=e.id)
          ON CONFLICT DO NOTHING"
     );
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -630,10 +630,10 @@ async fn requeue(pool: &PgPool, albums: &[Uuid]) -> sqlx::Result<()> {
         })
         .collect();
     sqlx::query(
-        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-         SELECT $1,id,'',now()+make_interval(secs=>$3),$3 FROM unnest($2::uuid[]) id
-         ON CONFLICT(job,entity_id) DO UPDATE
-         SET state='',due_at=excluded.due_at,waited=excluded.waited",
+        "INSERT INTO steps(family,step,entity_id,input_state,due_at,waited)
+         SELECT 'check',$1,id,'',now()+make_interval(secs=>$3),$3 FROM unnest($2::uuid[]) id
+         ON CONFLICT(step,entity_id) WHERE family='check' DO UPDATE
+         SET input_state='',due_at=excluded.due_at,waited=excluded.waited",
     )
     .bind(JOB)
     .bind(changed)
@@ -646,8 +646,8 @@ async fn requeue(pool: &PgPool, albums: &[Uuid]) -> sqlx::Result<()> {
 /// Ask how the searches stand that albums wait for. True when more are due.
 async fn look(pool: &PgPool, client: &Client) -> Result<bool> {
     let waiting: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT entity_id,state FROM background_checks
-         WHERE job=$1 AND due_at<=now() AND state<>'' ORDER BY due_at,entity_id LIMIT 500",
+        "SELECT entity_id,input_state FROM steps
+         WHERE family='check' AND step=$1 AND due_at<=now() AND input_state<>'' ORDER BY due_at,entity_id LIMIT 500",
     )
     .bind(JOB)
     .fetch_all(pool)
@@ -705,7 +705,7 @@ async fn prepare(pool: &PgPool, album: Uuid) -> Result<Option<Album>> {
         return Ok(None);
     };
     let edited: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM entity_overrides o JOIN entities e ON e.id=o.entity_id
+        "SELECT EXISTS (SELECT FROM entity_fields o JOIN entities e ON o.field_type='edit' AND e.id=o.entity_id
              WHERE e.id=$1 OR e.parent_id=$1)
            OR EXISTS (SELECT FROM album_editions WHERE album_id=$1 AND state='kept')",
     )
@@ -718,7 +718,7 @@ async fn prepare(pool: &PgPool, album: Uuid) -> Result<Option<Album>> {
     let ours: Vec<Song> = sqlx::query_as(
         "SELECT e.id,e.title,e.duration_ms::bigint AS duration_ms,
                 t.disc_number::int4 AS disc,t.track_number::int4 AS position
-         FROM entities e LEFT JOIN music_tracks t ON t.id=e.id
+         FROM entities e LEFT JOIN entity_specs t ON t.kind='track' AND t.id=e.id
          WHERE e.parent_id=$1 AND e.kind='track' AND e.available ORDER BY e.id",
     )
     .bind(album)
@@ -734,12 +734,12 @@ async fn prepare(pool: &PgPool, album: Uuid) -> Result<Option<Album>> {
     let group = matches!(record.record.detail, Detail::ReleaseGroup(_));
     let tags = Tags(
         sqlx::query_as(
-            "SELECT key,value FROM entities_details
-             WHERE entity_id=$1 AND ordinal<$2 AND key='musicbrainz_release'
+            "SELECT key,value FROM entity_fields
+             WHERE field_type='detail' AND entity_id=$1 AND ordinal<$2 AND key='musicbrainz_release'
              UNION
              SELECT d.key,d.value FROM entities e
              JOIN entity_files ef ON ef.entity_id=e.id
-             JOIN library_files_details d ON d.file_id=ef.file_id
+             JOIN file_details d ON d.file_id=ef.file_id
              WHERE e.parent_id=$1 AND d.key IN ('probe_music_tag_barcode',
                  'probe_music_tag_catalognumber','probe_music_tag_label',
                  'probe_music_tag_releasecountry','probe_music_tag_media',

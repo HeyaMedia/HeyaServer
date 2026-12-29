@@ -172,10 +172,10 @@ impl Song {
             "SELECT t.id,t.parent_id AS album,t.title,al.title AS album_title,
                     t.duration_ms::bigint AS duration_ms,
                     tr.disc_number AS disc,tr.track_number AS number
-             FROM entities t JOIN music_tracks tr ON tr.id=t.id
+             FROM entities t JOIN entity_specs tr ON tr.kind='track' AND tr.id=t.id
              JOIN entities al ON al.id=t.parent_id
              WHERE t.parent_id=$1 AND t.available AND NOT EXISTS (SELECT FROM entity_files x
-                 JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
+                 JOIN file_details d ON d.file_id=x.file_id AND d.key='assigned'
                  WHERE x.entity_id=t.id)
              ORDER BY t.id",
         )
@@ -190,10 +190,10 @@ impl Song {
             "SELECT t.id,t.parent_id AS album,t.title,al.title AS album_title,
                     t.duration_ms::bigint AS duration_ms,
                     tr.disc_number AS disc,tr.track_number AS number
-             FROM entities t JOIN music_tracks tr ON tr.id=t.id
+             FROM entities t JOIN entity_specs tr ON tr.kind='track' AND tr.id=t.id
              JOIN entities al ON al.id=t.parent_id
              WHERE t.id=$1 AND t.available AND NOT EXISTS (SELECT FROM entity_files x
-                 JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
+                 JOIN file_details d ON d.file_id=x.file_id AND d.key='assigned'
                  WHERE x.entity_id=t.id)",
         )
         .bind(id)
@@ -485,7 +485,7 @@ async fn advisory(pool: &PgPool, song: &Song) -> sqlx::Result<Option<bool>> {
     let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT f.path,d.key,d.value FROM entity_files x
          JOIN library_files f ON f.id=x.file_id
-         LEFT JOIN library_files_details d ON d.file_id=f.id AND d.key IN
+         LEFT JOIN file_details d ON d.file_id=f.id AND d.key IN
              ('probe_music_tag_itunesadvisory','probe_music_tag_advisory','probe_music_tag_rating')
          WHERE x.entity_id=$1",
     )
@@ -594,10 +594,10 @@ fn chosen(
 /// the record to be published.
 pub(super) async fn mark(pool: &PgPool, song: Uuid, id: Uuid, rule: &str) -> sqlx::Result<()> {
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT entity_id,$3,0,$4 FROM entity_metadata
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',entity_id,$3,0,$4 FROM entity_metadata
          WHERE entity_id=$1 AND (provider_entity_key=$2 OR refresh_request_key IS NOT NULL)
-         ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value",
+         ON CONFLICT(entity_id,key,ordinal) WHERE field_type='detail' DO UPDATE SET value=excluded.value",
     )
     .bind(song)
     .bind(id)
@@ -635,7 +635,7 @@ async fn borne_out(
     editions: &[Vec<Link>],
 ) -> sqlx::Result<bool> {
     let tagged: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM entities_details WHERE entity_id=$1 AND ordinal<$2
+        "SELECT EXISTS (SELECT FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND ordinal<$2
              AND key IN ('musicbrainz','musicbrainz_release','apple','deezer')
              -- A store's number in the form of an ID says nothing.
              AND value !~ '^(.)\\1{7}-')",
@@ -684,7 +684,7 @@ async fn borne_out(
 /// second file of the same title and length is a copy, and can be it too.
 async fn taken(pool: &PgPool, song: &Song, id: Uuid) -> sqlx::Result<bool> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM entities t JOIN music_tracks tr ON tr.id=t.id
+        "SELECT EXISTS (SELECT FROM entities t JOIN entity_specs tr ON tr.kind='track' AND tr.id=t.id
              JOIN entity_metadata m ON m.entity_id=t.id AND m.provider_entity_key=$3
              WHERE t.parent_id=$1 AND t.id<>$2 AND t.available
                AND (tr.disc_number,tr.track_number) IS DISTINCT FROM ($4,$5)
@@ -783,8 +783,8 @@ async fn alone(
         return Ok(None);
     };
     let refused: Vec<String> = sqlx::query_scalar(
-        "SELECT lower(value) FROM entities_details
-         WHERE entity_id=$1 AND key='musicbrainz_rejected'",
+        "SELECT lower(value) FROM entity_fields
+         WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz_rejected'",
     )
     .bind(song.id)
     .fetch_all(pool)
@@ -1035,16 +1035,18 @@ async fn settle(
 /// Keep why the album's list did not settle a song, for the review screen.
 async fn keep_reason(pool: &PgPool, song: Uuid, reason: &str) -> sqlx::Result<()> {
     if matches!(reason, "matched" | "changed" | "gone or placed by hand") {
-        sqlx::query("DELETE FROM entities_details WHERE entity_id=$1 AND key=$2")
-            .bind(song)
-            .bind(REASON)
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "DELETE FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND key=$2",
+        )
+        .bind(song)
+        .bind(REASON)
+        .execute(pool)
+        .await?;
         return Ok(());
     }
     sqlx::query(
-        "INSERT INTO entities_details AS d(entity_id,key,ordinal,value) VALUES($1,$2,0,$3)
-         ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value
+        "INSERT INTO entity_fields AS d(field_type,entity_id,key,ordinal,value) VALUES('detail',$1,$2,0,$3)
+         ON CONFLICT(entity_id,key,ordinal) WHERE field_type='detail' DO UPDATE SET value=excluded.value
          WHERE d.value<>excluded.value",
     )
     .bind(song)
@@ -1093,7 +1095,7 @@ async fn pass(pool: &PgPool, client: &Client, state: &mut Pass) -> Result<bool> 
         "SELECT t.id AS song,m.xmin::text AS version,m.match_state AS state,
                 m.lookup_request_key AS receipt,t.parent_id AS album,
                 am.provider_entity_key AS record,am.document_key AS document,
-                (SELECT d.value FROM entities_details d WHERE d.entity_id=t.parent_id
+                (SELECT d.value FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=t.parent_id
                      AND d.key='musicbrainz_release' AND d.ordinal<$1
                      ORDER BY d.ordinal LIMIT 1) AS release
          FROM {ACTIVE_LIBRARIES}

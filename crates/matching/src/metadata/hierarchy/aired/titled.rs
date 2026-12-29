@@ -133,7 +133,7 @@ pub async fn keep_apart(pool: &PgPool, bindings: &mut Vec<Binding>, links: &[Lin
          JOIN entities e ON e.id=x.id AND e.kind='episode'
          JOIN entity_files a ON a.entity_id=e.id
          JOIN library_files n ON n.primary_file_id=a.file_id AND n.class='sidecar'
-         JOIN library_files_details d ON d.file_id=n.id AND d.ordinal=0 AND d.key='nfo_tvdb'
+         JOIN file_details d ON d.file_id=n.id AND d.ordinal=0 AND d.key='nfo_tvdb'
          WHERE EXISTS (SELECT FROM entity_metadata m
              JOIN entities o ON o.id=m.entity_id AND o.available AND o.library_id=e.library_id
              WHERE m.provider_entity_key=x.record AND m.entity_id<>e.id)",
@@ -196,7 +196,7 @@ pub(super) async fn extend(
                 pm.season_order IS NULL AND pm.review_choice_key IS NULL
                   AND pm.dismissed_fingerprint IS NULL
                   AND pm.last_error IS DISTINCT FROM 'binding_conflict'
-                  AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=e.id)
+                  AND NOT EXISTS (SELECT FROM entity_fields o WHERE o.field_type='edit' AND o.entity_id=e.id)
                   AND (SELECT count(*)=1 AND bool_and(f.status='ok' AND NOT f.rescan_needed
                              AND NOT f.inspection_pending
                              AND NOT EXISTS (SELECT FROM entity_files o WHERE o.file_id=f.id
@@ -205,7 +205,7 @@ pub(super) async fn extend(
                          AND f.class='primary' WHERE a.entity_id=e.id) AS free,
                 (SELECT d.value FROM entity_files a
                    JOIN library_files n ON n.primary_file_id=a.file_id AND n.class='sidecar'
-                   JOIN library_files_details d ON d.file_id=n.id AND d.ordinal=0
+                   JOIN file_details d ON d.file_id=n.id AND d.ordinal=0
                      AND d.key='nfo_tvdb'
                    WHERE a.entity_id=e.id LIMIT 1) AS stated
 

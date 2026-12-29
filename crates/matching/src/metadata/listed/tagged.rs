@@ -145,8 +145,8 @@ async fn album_list<'a>(
 ) -> Result<&'a [Link]> {
     if let Entry::Vacant(place) = lists.entry(album) {
         let row: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT m.document_key,(SELECT d.value FROM entities_details d
-                 WHERE d.entity_id=m.entity_id AND d.key='musicbrainz_release' AND d.ordinal<$2
+            "SELECT m.document_key,(SELECT d.value FROM entity_fields d
+                 WHERE d.field_type='detail' AND d.entity_id=m.entity_id AND d.key='musicbrainz_release' AND d.ordinal<$2
                  ORDER BY d.ordinal LIMIT 1)
              FROM entity_metadata m
              WHERE m.entity_id=$1 AND m.match_state='ready' AND m.document_key IS NOT NULL",
@@ -186,11 +186,11 @@ async fn refusal(
         return Ok(None);
     };
     let (tag, again, edited): (Option<String>, bool, bool) = sqlx::query_as(
-        "SELECT (SELECT lower(value) FROM entities_details
-                     WHERE entity_id=$1 AND key='musicbrainz' AND ordinal=0),
-                EXISTS (SELECT FROM entities_details
-                    WHERE entity_id=$1 AND key='musicbrainz_rejected' AND value=$2),
-                EXISTS (SELECT FROM entity_overrides WHERE entity_id=$1)",
+        "SELECT (SELECT lower(value) FROM entity_fields
+                     WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz' AND ordinal=0),
+                EXISTS (SELECT FROM entity_fields
+                    WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz_rejected' AND value=$2),
+                EXISTS (SELECT FROM entity_fields WHERE field_type='edit' AND entity_id=$1)",
     )
     .bind(job.id)
     .bind(mbid)
@@ -267,21 +267,21 @@ async fn apply(pool: &PgPool, job: &Job, record: &Record, refusal: Refusal) -> R
         wrong.extend(record.ids.get("musicbrainz").cloned());
         wrong.dedup();
         sqlx::query(
-            "INSERT INTO entities_details(entity_id,key,ordinal,value)
-             SELECT $1,'musicbrainz_rejected',
-                    coalesce((SELECT max(ordinal)+1 FROM entities_details
-                        WHERE entity_id=$1 AND key='musicbrainz_rejected'),0)
+            "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+             SELECT 'detail',$1,'musicbrainz_rejected',
+                    coalesce((SELECT max(ordinal)+1 FROM entity_fields
+                        WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz_rejected'),0)
                         +(row_number() OVER (ORDER BY value))::integer-1,value
-             FROM unnest($2::text[]) wrong(value) WHERE NOT EXISTS (SELECT FROM entities_details r
-                 WHERE r.entity_id=$1 AND r.key='musicbrainz_rejected' AND r.value=wrong.value)",
+             FROM unnest($2::text[]) wrong(value) WHERE NOT EXISTS (SELECT FROM entity_fields r
+                 WHERE r.field_type='detail' AND r.entity_id=$1 AND r.key='musicbrainz_rejected' AND r.value=wrong.value)",
         )
         .bind(job.id)
         .bind(&wrong)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "DELETE FROM entities_details
-             WHERE entity_id=$1 AND key='musicbrainz' AND ordinal=0 AND lower(value)=ANY($2)",
+            "DELETE FROM entity_fields
+             WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz' AND ordinal=0 AND lower(value)=ANY($2)",
         )
         .bind(job.id)
         .bind(&wrong)
@@ -338,8 +338,8 @@ pub(in crate::metadata) async fn rejected(
     links: &[Link],
 ) -> sqlx::Result<HashMap<Uuid, HashSet<Uuid>>> {
     let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT entity_id,value FROM entities_details
-         WHERE entity_id=ANY($1) AND key='musicbrainz_rejected'",
+        "SELECT entity_id,value FROM entity_fields
+         WHERE field_type='detail' AND entity_id=ANY($1) AND key='musicbrainz_rejected'",
     )
     .bind(songs)
     .fetch_all(pool)
@@ -388,10 +388,10 @@ async fn renamed(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<Vec<Match
            AND lower(t.title)<>lower(t.display_title)
          JOIN entity_metadata m ON m.entity_id=t.id AND m.match_state='ready'
            AND m.document_key IS NOT NULL AND m.review_choice_key IS NULL
-         JOIN entities_details tag ON tag.entity_id=t.id AND tag.key='musicbrainz' AND tag.ordinal=0
+         JOIN entity_fields tag ON tag.field_type='detail' AND tag.entity_id=t.id AND tag.key='musicbrainz' AND tag.ordinal=0
          LEFT JOIN entity_metadata am ON am.entity_id=t.parent_id AND am.match_state='ready'
          WHERE l.kind='music'
-           AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=t.id){narrow}
+           AND NOT EXISTS (SELECT FROM entity_fields o WHERE o.field_type='edit' AND o.entity_id=t.id){narrow}
          ORDER BY t.parent_id,t.id"
     );
     let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));

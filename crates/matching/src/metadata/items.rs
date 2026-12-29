@@ -241,8 +241,8 @@ impl TrackLists {
         ids: &heya_metadata_client::api::Claims,
     ) -> Result<Option<Uuid>> {
         let album: Option<(Uuid, String, Option<String>)> = sqlx::query_as(
-            "SELECT t.parent_id,m.document_key,(SELECT d.value FROM entities_details d
-                 WHERE d.entity_id=t.parent_id AND d.key='musicbrainz_release' AND d.ordinal<$2
+            "SELECT t.parent_id,m.document_key,(SELECT d.value FROM entity_fields d
+                 WHERE d.field_type='detail' AND d.entity_id=t.parent_id AND d.key='musicbrainz_release' AND d.ordinal<$2
                  ORDER BY d.ordinal LIMIT 1)
              FROM entities t JOIN entity_metadata m ON m.entity_id=t.parent_id
              WHERE t.id=$1 AND t.kind='track' AND m.match_state='ready'
@@ -743,7 +743,7 @@ async fn submit_one(
     {
         let edition: Option<String> = sqlx::query_scalar(
             "SELECT min(d.value) FROM entities track
-                 JOIN entities_details d ON d.entity_id=track.parent_id
+                 JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=track.parent_id
                  WHERE track.id=$1 AND d.key='musicbrainz_release' AND d.ordinal<$2
                  HAVING count(DISTINCT d.value)=1",
         )

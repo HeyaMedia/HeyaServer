@@ -9,7 +9,7 @@
 //! the same.
 //!
 //! The mark is in `background_rounds`, and the groups that still wait for
-//! their check are in `background_checks`. A start reads those and what
+//! their check are in the check rows in `steps`. A start reads those and what
 //! changed, not everything.
 
 use crate::{Timestamp, rounds};
@@ -70,14 +70,12 @@ impl<T: Clone> Kept<T> {
         let now = rounds::horizon(pool).await?;
         let mark = match (self.since, self.full) {
             (Some(since), Some(full)) => Some((since, full)),
-            _ => {
-                sqlx::query_as(
-                    "SELECT marked_at,sweep_started_at FROM background_rounds WHERE job=$1",
-                )
-                .bind(job)
-                .fetch_optional(pool)
-                .await?
-            }
+            _ => sqlx::query_as(
+                "SELECT marked_at,sweep_started_at FROM passes WHERE pass_type='round' AND job=$1",
+            )
+            .bind(job)
+            .fetch_optional(pool)
+            .await?,
         };
         let fresh = |full: Timestamp| (now - full).to_std().is_ok_and(|age| age < FULL);
         let Some((last, full)) = mark.filter(|(_, full)| fresh(*full)) else {
@@ -94,7 +92,7 @@ impl<T: Clone> Kept<T> {
         // After a start nothing is kept yet, so read what still waits too.
         if self.since.is_none() {
             let open: Vec<Uuid> =
-                sqlx::query_scalar("SELECT entity_id FROM background_checks WHERE job=$1")
+                sqlx::query_scalar("SELECT entity_id FROM steps WHERE family='check' AND step=$1")
                     .bind(job)
                     .fetch_all(pool)
                     .await?;
@@ -114,26 +112,26 @@ impl<T: Clone> Kept<T> {
     pub(super) async fn keep(&self, pool: &PgPool, job: &str, open: &[Uuid]) -> sqlx::Result<()> {
         let mut tx = crate::db::begin_unsynced(pool).await?;
         sqlx::query(
-            "DELETE FROM background_checks
-             WHERE job=$1 AND entity_id NOT IN (SELECT unnest($2::uuid[]))",
+            "DELETE FROM steps
+             WHERE family='check' AND step=$1 AND entity_id NOT IN (SELECT unnest($2::uuid[]))",
         )
         .bind(job)
         .bind(open)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-             SELECT $1,e.id,'','epoch',0 FROM entities e
+            "INSERT INTO steps(family,step,entity_id,input_state,due_at,waited)
+             SELECT 'check',$1,e.id,'','epoch',0 FROM entities e
              WHERE e.id IN (SELECT unnest($2::uuid[]))
-             ON CONFLICT(job,entity_id) DO NOTHING",
+             ON CONFLICT(step,entity_id) WHERE family='check' DO NOTHING",
         )
         .bind(job)
         .bind(open)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO background_rounds(job,marked_at,sweep_started_at)
-             VALUES($1,$2,$3) ON CONFLICT(job) DO UPDATE
+            "INSERT INTO passes(pass_type,changes,job,marked_at,sweep_started_at)
+             VALUES('round',0,$1,$2,$3) ON CONFLICT(job) WHERE pass_type='round' DO UPDATE
              SET marked_at=excluded.marked_at,sweep_started_at=excluded.sweep_started_at",
         )
         .bind(job)

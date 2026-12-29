@@ -162,7 +162,7 @@ pub(super) async fn extend(
          ), local AS MATERIALIZED (
             SELECT e.id,e.title,e.display_title AS shown,e.library_id,m.provider_entity_key AS current,
                    v.season,v.number,v.tvdb,v.target,root.anime FROM entities p
-            JOIN tv_series root ON root.id=p.parent_id
+            JOIN entity_specs root ON root.kind='series' AND root.id=p.parent_id
             JOIN entities e ON e.parent_id=p.id AND e.available
             JOIN tvdb_episodes ep ON ep.id=e.id
             JOIN slots v ON v.season=ep.season AND v.number=ep.number
@@ -179,7 +179,7 @@ pub(super) async fn extend(
                 OR (m.match_state='no_match' AND m.provider_entity_key IS NULL AND m.last_error IS NULL))
               -- A record that states the same ID is that episode already.
               AND (m.provider_entity_key IS NULL OR m.provider_entity_key=v.target
-                OR NOT EXISTS (SELECT FROM entities_details own WHERE own.entity_id=e.id
+                OR NOT EXISTS (SELECT FROM entity_fields own WHERE own.field_type='detail' AND own.entity_id=e.id
                     AND own.key='tvdb' AND own.ordinal>=10000 AND own.value=v.tvdb))
          ), evidence AS (
             SELECT l.id,l.title,l.shown,l.tvdb,l.target,l.current FROM local l JOIN entity_files ef ON ef.entity_id=l.id
@@ -193,13 +193,13 @@ pub(super) async fn extend(
               AND n.path=left(f.path,length(f.path)-strpos(reverse(f.path),'.'))||'.nfo'
               AND n.class='sidecar' AND n.status='ok' AND n.last_error IS NULL
               AND NOT n.rescan_needed AND NOT n.inspection_pending
-            JOIN library_files_details d ON d.file_id=n.id AND d.ordinal=0
+            JOIN file_details d ON d.file_id=n.id AND d.ordinal=0
               AND d.key IN ('nfo_tvdb','nfo_kind','nfo_episode','nfo_season')
             WHERE NOT EXISTS (SELECT FROM entity_files a JOIN entities other ON other.id=a.entity_id
                  WHERE a.file_id=f.id AND a.entity_id<>l.id AND other.available AND other.kind='episode')
               AND NOT EXISTS (SELECT FROM entity_files a JOIN library_files other ON other.id=a.file_id
                  WHERE a.entity_id=l.id AND a.file_id<>f.id AND other.class='primary' AND other.status='ok')
-              AND NOT EXISTS (SELECT FROM entities_details claim WHERE claim.entity_id=l.id
+              AND NOT EXISTS (SELECT FROM entity_fields claim WHERE claim.field_type='detail' AND claim.entity_id=l.id
                  AND claim.key='tvdb' AND claim.ordinal<10000 AND claim.value<>l.tvdb)
             GROUP BY l.id,l.title,l.shown,l.current,l.target,l.tvdb,l.number,l.season,l.anime,n.id
             HAVING count(*) FILTER (WHERE d.key<>'nfo_episode')=3 AND (l.anime OR count(*)=4) AND bool_and(d.value=CASE d.key WHEN 'nfo_tvdb' THEN l.tvdb
@@ -252,7 +252,7 @@ pub(super) async fn extend(
                     WHERE a.entity_id=h.entity_id),
                 ARRAY(SELECT d.value FROM entity_files a
                     JOIN library_files n ON n.primary_file_id=a.file_id AND n.class='sidecar'
-                    JOIN library_files_details d ON d.file_id=n.id AND d.ordinal=0 AND d.key='nfo_tvdb'
+                    JOIN file_details d ON d.file_id=n.id AND d.ordinal=0 AND d.key='nfo_tvdb'
                     WHERE a.entity_id=h.entity_id)
          FROM held h CROSS JOIN LATERAL (
             SELECT e.title,e.display_title FROM entities e WHERE e.id=h.entity_id AND e.available

@@ -65,8 +65,8 @@ async fn unbound(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<Vec<Album
              JOIN entities t ON t.parent_id=a.id AND t.kind='track' AND t.available
              WHERE a.parent_id=e.id AND a.kind='album' AND a.available
              UNION
-             SELECT t.id,false FROM music_credits c
-             JOIN entities t ON t.id=c.entity_id AND t.kind='track' AND t.available
+             SELECT t.id,false FROM item_credits c
+             JOIN entities t ON c.credit_type='artist' AND t.id=c.entity_id AND t.kind='track' AND t.available
              WHERE c.artist_id=e.id
          ) i
          LEFT JOIN entity_metadata am ON am.entity_id=i.id

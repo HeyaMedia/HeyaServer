@@ -91,16 +91,16 @@ async fn join(tx: &mut Tx<'_>, old: Uuid, new: Uuid) -> sqlx::Result<()> {
 async fn merge(tx: &mut Tx<'_>, keep: Uuid, gone: Uuid) -> sqlx::Result<()> {
     // Where both have one credit, the earlier place in the cast order stays.
     for sql in [
-        "DELETE FROM credits k USING credits g WHERE k.person_id=$1 AND g.person_id=$2
+        "DELETE FROM item_credits k USING item_credits g WHERE k.credit_type='person' AND g.credit_type='person' AND k.person_id=$1 AND g.person_id=$2
          AND k.entity_id=g.entity_id AND k.role=g.role AND k.character IS NOT DISTINCT FROM g.character
          AND k.job IS NOT DISTINCT FROM g.job AND g.ordinal<k.ordinal",
-        "UPDATE credits g SET person_id=$1 WHERE g.person_id=$2 AND NOT EXISTS (
-             SELECT FROM credits k WHERE k.person_id=$1 AND k.entity_id=g.entity_id AND k.role=g.role
+        "UPDATE item_credits g SET person_id=$1 WHERE g.credit_type='person' AND g.person_id=$2 AND NOT EXISTS (
+             SELECT FROM item_credits k WHERE k.credit_type='person' AND k.person_id=$1 AND k.entity_id=g.entity_id AND k.role=g.role
              AND k.character IS NOT DISTINCT FROM g.character AND k.job IS NOT DISTINCT FROM g.job)",
-        "INSERT INTO on_screen_times(file_id,person_id,from_ms,to_ms,x)
-         SELECT file_id,$1,from_ms,to_ms,x FROM on_screen_times WHERE person_id=$2
+        "INSERT INTO face_intervals(interval_type,file_id,person_id,from_ms,to_ms,x)
+         SELECT 'display',file_id,$1,from_ms,to_ms,x FROM face_intervals WHERE interval_type='display' AND person_id=$2
          ON CONFLICT DO NOTHING",
-        "UPDATE known_faces SET person_id=$1 WHERE person_id=$2",
+        "UPDATE face_examples SET person_id=$1 WHERE example_type='automatic' AND person_id=$2",
         "UPDATE people k SET photo=coalesce(k.photo,g.photo),details=g.details||k.details,
              external_keys=k.external_keys||ARRAY(
                  SELECT key FROM unnest(g.external_keys||('local:'||g.id)) key
@@ -108,7 +108,7 @@ async fn merge(tx: &mut Tx<'_>, keep: Uuid, gone: Uuid) -> sqlx::Result<()> {
          FROM people g WHERE k.id=$1 AND g.id=$2",
         // Smart lists and saved filters name people by their local ID.
         "UPDATE lists SET rules=replace(rules::text,$2::uuid::text,$1::uuid::text)::jsonb
-         WHERE rules IS NOT NULL AND strpos(rules::text,$2::uuid::text)>0",
+         WHERE origin='saved' AND rules IS NOT NULL AND strpos(rules::text,$2::uuid::text)>0",
         "UPDATE config SET value=replace(value,$2::uuid::text,$1::uuid::text)
          WHERE account_id IS NOT NULL AND strpos(value,$2::uuid::text)>0",
     ] {

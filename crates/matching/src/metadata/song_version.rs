@@ -13,7 +13,7 @@
 //! version than the file, or a Deezer ID stands beside the recording ID (those
 //! tools searched by title), or the length is far off.
 //!
-//! Only songs that are queued for the job in `background_checks` are looked at.
+//! Only songs that are queued for the job in the check rows in `steps` are looked at.
 //! The queued state names the proposed recording, or is empty.
 
 pub(super) mod crossed;
@@ -69,7 +69,7 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
 
 async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
     let due: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT entity_id,state FROM background_checks WHERE job=$1 AND due_at<=now()
+        "SELECT entity_id,input_state FROM steps WHERE family='check' AND step=$1 AND due_at<=now()
          ORDER BY due_at,entity_id LIMIT 50",
     )
     .bind(JOB)
@@ -104,15 +104,15 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
 pub(super) async fn enqueue(pool: &PgPool, album: Uuid) -> sqlx::Result<()> {
     let mut tx = crate::db::begin_unsynced(pool).await?;
     sqlx::query(
-        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-         SELECT $1,t.id,'',now(),0 FROM album_editions a
+        "INSERT INTO steps(family,step,entity_id,input_state,due_at,waited)
+         SELECT 'check',$1,t.id,'',now(),0 FROM album_editions a
          JOIN entities t ON t.parent_id=a.album_id AND t.kind='track' AND t.available
              AND t.duration_ms>0
          JOIN entity_metadata m ON m.entity_id=t.id AND m.match_state='ready'
-         JOIN entities_details l ON l.entity_id=t.id AND l.key='record_length_ms'
+         JOIN entity_fields l ON l.field_type='detail' AND l.entity_id=t.id AND l.key='record_length_ms'
          WHERE a.album_id=$2 AND a.state IN ('all','most')
            AND abs(t.duration_ms-l.value::bigint)>greatest(t.duration_ms/50,3000)
-         ON CONFLICT(job,entity_id) DO NOTHING",
+         ON CONFLICT(step,entity_id) WHERE family='check' DO NOTHING",
     )
     .bind(JOB)
     .bind(album)
@@ -142,14 +142,14 @@ async fn enqueue_far(pool: &PgPool) -> sqlx::Result<()> {
         None => ("", "25 hours"),
     };
     let sql = format!(
-        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-         SELECT $1,t.id,'',now(),0 FROM entity_metadata m {changed}
+        "INSERT INTO steps(family,step,entity_id,input_state,due_at,waited)
+         SELECT 'check',$1,t.id,'',now(),0 FROM entity_metadata m {changed}
          JOIN entities t ON t.id=m.entity_id AND t.kind='track' AND t.available
              AND t.duration_ms>0 AND t.duration_ms NOT BETWEEN $2 AND $3
-         JOIN entities_details l ON l.entity_id=t.id AND l.key='record_length_ms'
+         JOIN entity_fields l ON l.field_type='detail' AND l.entity_id=t.id AND l.key='record_length_ms'
          WHERE m.refreshed_at>now()-interval '{window}' AND m.match_state='ready'
            AND abs(t.duration_ms-l.value::bigint)>greatest(t.duration_ms/50,3000)
-         ON CONFLICT(job,entity_id) DO NOTHING"
+         ON CONFLICT(step,entity_id) WHERE family='check' DO NOTHING"
     );
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(JOB)
@@ -191,7 +191,7 @@ impl Song {
         sqlx::query_as(
             "WITH tags AS (
                 SELECT k.key,k.value FROM entity_files x
-                JOIN library_files_details k ON k.file_id=x.file_id AND k.ordinal=0
+                JOIN file_details k ON k.file_id=x.file_id AND k.ordinal=0
                 WHERE x.entity_id=$1
              )
              SELECT al.title AS album_title,
@@ -201,8 +201,8 @@ impl Song {
                     AS album_matched,t.title,
                 t.duration_ms::bigint AS duration_ms,l.value::bigint AS record_ms,
                 coalesce(t.display_title,t.title) AS record_title,
-                coalesce((SELECT v.value FROM entities_details v
-                    WHERE v.entity_id=t.id AND v.key='record_version' LIMIT 1),'') AS record_note,
+                coalesce((SELECT v.value FROM entity_fields v
+                    WHERE v.field_type='detail' AND v.entity_id=t.id AND v.key='record_version' LIMIT 1),'') AS record_note,
                 a.record_id AS edition,coalesce(a.state IN ('all','most'),false) AS judged,
                 (SELECT value FROM tags WHERE key='probe_music_tag_discnumber' LIMIT 1) AS disc,
                 (SELECT value FROM tags WHERE key='probe_music_tag_tracknumber' LIMIT 1) AS track,
@@ -211,25 +211,25 @@ impl Song {
                 EXISTS (SELECT FROM tags WHERE key IN ('probe_music_tag_musicbrainz_trackid',
                     'probe_format_tag_musicbrainz_trackid')) AS tagged,
                 al.title ~* '\\mlive\\M' OR (SELECT count(*) FILTER (WHERE EXISTS (
-                        SELECT FROM entities_details v WHERE v.entity_id=o.id
+                        SELECT FROM entity_fields v WHERE v.field_type='detail' AND v.entity_id=o.id
                             AND v.key='record_version' AND v.value ~* '^live'))*2>count(*)
                     FROM entities o WHERE o.parent_id=t.parent_id AND o.kind='track'
                         AND o.available) AS concert,
                 (SELECT count(*)>=4 AND count(*) FILTER (WHERE (v.value::bigint-o.duration_ms)
                         *CASE WHEN l.value::bigint>t.duration_ms THEN 1 ELSE -1 END
                         BETWEEN 1501 AND 10000)*2>count(*)
-                    FROM entities o JOIN entities_details v ON v.entity_id=o.id
+                    FROM entities o JOIN entity_fields v ON v.field_type='detail' AND v.entity_id=o.id
                         AND v.key='record_length_ms'
                     WHERE o.parent_id=t.parent_id AND o.kind='track' AND o.available
                         AND o.duration_ms>0) AS shifted
              FROM entities t JOIN entity_metadata m ON m.entity_id=t.id
              JOIN entities al ON al.id=t.parent_id
              LEFT JOIN album_editions a ON a.album_id=t.parent_id
-             JOIN entities_details l ON l.entity_id=t.id AND l.key='record_length_ms'
+             JOIN entity_fields l ON l.field_type='detail' AND l.entity_id=t.id AND l.key='record_length_ms'
              WHERE t.id=$1 AND t.available AND t.duration_ms>0 AND m.match_state='ready'
                AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
                AND NOT EXISTS (SELECT FROM entity_files x
-                   JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
+                   JOIN file_details d ON d.file_id=x.file_id AND d.key='assigned'
                    WHERE x.entity_id=t.id)",
         )
         .bind(id)
@@ -294,8 +294,8 @@ async fn settle(
     };
     let Some(target) = found else {
         sqlx::query(
-            "INSERT INTO entities_details(entity_id,key,ordinal,value)
-             VALUES($1,'match_note',0,'version_differs') ON CONFLICT DO NOTHING",
+            "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+             VALUES('detail',$1,'match_note',0,'version_differs') ON CONFLICT DO NOTHING",
         )
         .bind(id)
         .execute(pool)

@@ -73,7 +73,7 @@ pub(super) async fn refusal(
     let codes: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT upper(translate(d.value,'- ','')) FROM entity_files ef
          JOIN library_files f ON f.id=ef.file_id AND f.status='ok' AND f.class='primary'
-         JOIN library_files_details d ON d.file_id=f.id AND d.key='probe_music_tag_isrc'
+         JOIN file_details d ON d.file_id=f.id AND d.key='probe_music_tag_isrc'
          WHERE ef.entity_id=$1 AND NOT f.rescan_needed AND NOT f.inspection_pending
            AND upper(translate(d.value,'- ','')) ~ '^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$'",
     )
@@ -129,7 +129,7 @@ pub(super) async fn needs_tracks(
         return Ok(None);
     }
     let Some((title, tagged)) = sqlx::query_as::<_, (String, bool)>(
-        "SELECT e.title,EXISTS(SELECT FROM entities_details d WHERE d.entity_id=e.id
+        "SELECT e.title,EXISTS(SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id
              AND d.key='musicbrainz_release' AND lower(d.value)=lower($2))
          FROM entities e WHERE e.id=$1 AND e.kind='album'",
     )

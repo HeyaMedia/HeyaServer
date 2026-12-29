@@ -162,8 +162,8 @@ async fn identities(pool: &PgPool, albums: &[Uuid]) -> Result<HashMap<Uuid, Iden
          ) i
          JOIN entities e ON e.id=i.id
          CROSS JOIN LATERAL (
-             SELECT value FROM entities_details
-             WHERE entity_id=e.id
+             SELECT value FROM entity_fields
+             WHERE field_type='detail' AND entity_id=e.id
                AND key=CASE e.kind WHEN 'album' THEN 'musicbrainz_release' ELSE 'musicbrainz' END
              ORDER BY ordinal DESC LIMIT 1
          ) d",
@@ -211,11 +211,11 @@ async fn save(
         // Find the few IDs first, then each artist by its key: the planner
         // would otherwise read every artist of the library.
         "WITH found AS MATERIALIZED (
-             SELECT entity_id,lower(value) AS mbid FROM entities_details
-             WHERE key='musicbrainz' AND lower(value)=ANY($2)
+             SELECT entity_id,lower(value) AS mbid FROM entity_fields
+             WHERE field_type='detail' AND key='musicbrainz' AND lower(value)=ANY($2)
          )
          SELECT f.mbid,a.id FROM found f CROSS JOIN LATERAL (
-             SELECT a.id FROM entities e JOIN music_artists a ON a.id=e.id
+             SELECT a.id FROM entities e JOIN entity_specs a ON a.kind='artist' AND a.id=e.id
              WHERE e.id=f.entity_id AND e.library_id=$1 AND e.kind='artist' AND e.available
              OFFSET 0
          ) a",
@@ -344,7 +344,7 @@ async fn save_works(
     for (ordinal, work) in works.iter().enumerate() {
         sqlx::query(
             "INSERT INTO music_works(entity_id,source,ordinal,musicbrainz_key,title)
-             SELECT id,'provider',$2,$3,$4 FROM music_tracks WHERE id=$1",
+             SELECT id,'provider',$2,$3,$4 FROM entity_specs WHERE kind='track' AND id=$1",
         )
         .bind(track)
         .bind(ordinal as i32)

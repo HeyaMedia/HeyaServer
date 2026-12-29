@@ -57,12 +57,12 @@ async fn right(pool: &PgPool, client: &Client, entry: &Entry, wrong: Uuid) -> Re
     }
     let tagged: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT lower(btrim(d.value)) FROM (
-             SELECT t.id FROM music_albums a JOIN entities t ON t.parent_id=a.id
+             SELECT t.id FROM entity_specs a JOIN entities t ON a.kind='album' AND t.parent_id=a.id
              WHERE a.primary_artist_id=$1
-             UNION SELECT entity_id FROM music_credits WHERE artist_id=$1
+             UNION SELECT entity_id FROM item_credits WHERE credit_type='artist' AND artist_id=$1
          ) songs
          JOIN entity_files x ON x.entity_id=songs.id
-         JOIN library_files_details d ON d.file_id=x.file_id
+         JOIN file_details d ON d.file_id=x.file_id
            AND d.key IN ('probe_music_tag_musicbrainz_artistid',
                          'probe_music_tag_musicbrainz_albumartistid')
          ORDER BY 1 LIMIT $2",
@@ -104,13 +104,13 @@ async fn supported(
     // Whether it is an album still being matched, its title and its record.
     let items: Vec<(bool, String, Option<Uuid>)> = sqlx::query_as(
         "WITH songs AS (
-             SELECT t.id FROM music_albums a JOIN entities t ON t.parent_id=a.id
+             SELECT t.id FROM entity_specs a JOIN entities t ON a.kind='album' AND t.parent_id=a.id
              WHERE a.primary_artist_id=$1
-             UNION SELECT entity_id FROM music_credits WHERE artist_id=$1
+             UNION SELECT entity_id FROM item_credits WHERE credit_type='artist' AND artist_id=$1
          ), items AS (
              SELECT id FROM songs
              UNION SELECT t.parent_id FROM songs JOIN entities t ON t.id=songs.id
-             UNION SELECT id FROM music_albums WHERE primary_artist_id=$1
+             UNION SELECT id FROM entity_specs WHERE kind='album' AND primary_artist_id=$1
          )
          SELECT e.kind='album' AND m.match_state IN ('queued','pending'),e.title,
              CASE WHEN m.match_state='ready' THEN m.provider_entity_key END
@@ -159,7 +159,7 @@ async fn supported(
 async fn held(pool: &PgPool, entry: &Entry, id: Uuid) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM entities e
-             JOIN entities_details d ON d.entity_id=e.id AND d.key='musicbrainz'
+             JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=e.id AND d.key='musicbrainz'
                AND lower(d.value)=$3
              WHERE e.library_id=$1 AND e.kind='artist' AND e.available AND e.id<>$2
                AND lower(btrim(e.title))=lower(btrim($4)))",
@@ -196,13 +196,13 @@ async fn unbind(
     // The entry that keeps the name remembers it too: a second entry can lose
     // all its albums and be removed.
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT e.id,'musicbrainz_rejected',
-                coalesce((SELECT max(ordinal)+1 FROM entities_details
-                    WHERE entity_id=e.id AND key='musicbrainz_rejected'),0),$3
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',e.id,'musicbrainz_rejected',
+                coalesce((SELECT max(ordinal)+1 FROM entity_fields
+                    WHERE field_type='detail' AND entity_id=e.id AND key='musicbrainz_rejected'),0),$3
          FROM entities e WHERE e.library_id=$1 AND e.kind='artist'
            AND (e.id=$2 OR e.entity_key=$4)
-           AND NOT EXISTS (SELECT FROM entities_details r WHERE r.entity_id=e.id
+           AND NOT EXISTS (SELECT FROM entity_fields r WHERE r.field_type='detail' AND r.entity_id=e.id
                AND r.key='musicbrainz_rejected' AND r.value=$3)",
     )
     .bind(entry.library)
@@ -212,8 +212,8 @@ async fn unbind(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "DELETE FROM entities_details
-         WHERE entity_id=$1 AND key='musicbrainz' AND lower(value)=$2",
+        "DELETE FROM entity_fields
+         WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz' AND lower(value)=$2",
     )
     .bind(entry.artist)
     .bind(wrong.to_string())
@@ -236,7 +236,7 @@ async fn unbind(
     // An artist's year comes from its record.
     sqlx::query(
         "UPDATE entities SET year=NULL WHERE id=$1 AND NOT EXISTS (
-             SELECT FROM entity_overrides WHERE entity_id=$1 AND key='year')",
+             SELECT FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND key='year')",
     )
     .bind(entry.artist)
     .execute(&mut *tx)
@@ -251,9 +251,9 @@ async fn unbind(
         && !moving.is_empty()
     {
         sqlx::query(
-            "INSERT INTO entities_details(entity_id,key,ordinal,value)
-             SELECT id,'namesake_artist',0,$2 FROM entities WHERE id=ANY($1)
-             ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value",
+            "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+             SELECT 'detail',id,'namesake_artist',0,$2 FROM entities WHERE id=ANY($1)
+             ON CONFLICT(entity_id,key,ordinal) WHERE field_type='detail' DO UPDATE SET value=excluded.value",
         )
         .bind(moving)
         .bind(right.to_string())
@@ -261,9 +261,9 @@ async fn unbind(
         .await?;
     } else if let Some(right) = right {
         sqlx::query(
-            "INSERT INTO entities_details(entity_id,key,ordinal,value)
-             VALUES($1,'musicbrainz',0,$2)
-             ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value",
+            "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+             VALUES('detail',$1,'musicbrainz',0,$2)
+             ON CONFLICT(entity_id,key,ordinal) WHERE field_type='detail' DO UPDATE SET value=excluded.value",
         )
         .bind(entry.artist)
         .bind(right.to_string())
@@ -290,17 +290,17 @@ pub(super) async fn pass(
          JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
            AND m.provider_entity_key IS NOT NULL
            AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
-         JOIN entities_details o ON o.entity_id=e.id AND o.key='musicbrainz' AND o.ordinal=0
+         JOIN entity_fields o ON o.field_type='detail' AND o.entity_id=e.id AND o.key='musicbrainz' AND o.ordinal=0
          WHERE l.kind='music'
-           AND EXISTS (SELECT FROM entities_details p WHERE p.entity_id=e.id
+           AND EXISTS (SELECT FROM entity_fields p WHERE p.field_type='detail' AND p.entity_id=e.id
                AND p.key='musicbrainz' AND p.ordinal>=$1 AND lower(p.value)=lower(o.value))
-           AND NOT EXISTS (SELECT FROM entity_overrides v
-               WHERE v.entity_id=e.id AND v.key='title')
+           AND NOT EXISTS (SELECT FROM entity_fields v
+               WHERE v.field_type='edit' AND v.entity_id=e.id AND v.key='title')
            -- A choice made by hand for a file wins over this check.
-           AND NOT EXISTS (SELECT FROM music_albums a
-               JOIN entities t ON t.parent_id=a.id
+           AND NOT EXISTS (SELECT FROM entity_specs a
+               JOIN entities t ON a.kind='album' AND t.parent_id=a.id
                JOIN entity_files x ON x.entity_id=t.id
-               JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
+               JOIN file_details d ON d.file_id=x.file_id AND d.key='assigned'
                WHERE a.primary_artist_id=e.id)
          ORDER BY e.id"
     );
@@ -369,10 +369,12 @@ pub(super) async fn pass(
         let right = right(pool, client, &entry, wrong).await?;
         let moving: Vec<Uuid> = match right {
             Some(right) if held(pool, &entry, right).await? => {
-                sqlx::query_scalar("SELECT id FROM music_albums WHERE primary_artist_id=$1")
-                    .bind(entry.artist)
-                    .fetch_all(pool)
-                    .await?
+                sqlx::query_scalar(
+                    "SELECT id FROM entity_specs WHERE kind='album' AND primary_artist_id=$1",
+                )
+                .bind(entry.artist)
+                .fetch_all(pool)
+                .await?
             }
             _ => Vec::new(),
         };

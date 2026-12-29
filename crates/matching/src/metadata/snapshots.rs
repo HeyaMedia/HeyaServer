@@ -830,16 +830,16 @@ pub(super) async fn bind_credited(
     }
     // IDs on the artist, and album artist IDs in the files of its albums.
     let tagged: Vec<(String, String)> = sqlx::query_as(
-        "SELECT key,lower(value) FROM entities_details
-         WHERE entity_id=$1 AND key IN ('musicbrainz','apple','deezer','musicbrainz_rejected')
+        "SELECT key,lower(value) FROM entity_fields
+         WHERE field_type='detail' AND entity_id=$1 AND key IN ('musicbrainz','apple','deezer','musicbrainz_rejected')
          UNION
          SELECT 'musicbrainz',lower(btrim(d.value)) FROM entities a
          JOIN entities t ON t.parent_id=a.id
          JOIN entity_files x ON x.entity_id=t.id
-         JOIN library_files_details d ON d.file_id=x.file_id
+         JOIN file_details d ON d.file_id=x.file_id
            AND d.key='probe_music_tag_musicbrainz_albumartistid'
-         WHERE a.parent_id=$1 AND NOT EXISTS (SELECT FROM entities_details r
-             WHERE r.entity_id=$1 AND r.key='musicbrainz_rejected'
+         WHERE a.parent_id=$1 AND NOT EXISTS (SELECT FROM entity_fields r
+             WHERE r.field_type='detail' AND r.entity_id=$1 AND r.key='musicbrainz_rejected'
                AND r.value=lower(btrim(d.value)))",
     )
     .bind(job.id)
@@ -926,19 +926,19 @@ pub(super) async fn rebind_artist(
     }
     sqlx::query(
         "WITH wrong AS (
-             SELECT DISTINCT lower(value) AS value FROM entities_details
-             WHERE entity_id=$1 AND key='musicbrainz' AND lower(value)<>$2
+             SELECT DISTINCT lower(value) AS value FROM entity_fields
+             WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz' AND lower(value)<>$2
          ), dropped AS (
-             DELETE FROM entities_details
-             WHERE entity_id=$1 AND key='musicbrainz' AND ordinal=0 AND lower(value)<>$2
+             DELETE FROM entity_fields
+             WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz' AND ordinal=0 AND lower(value)<>$2
          )
-         INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT $1,'musicbrainz_rejected',
-                coalesce((SELECT max(ordinal)+1 FROM entities_details
-                    WHERE entity_id=$1 AND key='musicbrainz_rejected'),0)
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',$1,'musicbrainz_rejected',
+                coalesce((SELECT max(ordinal)+1 FROM entity_fields
+                    WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz_rejected'),0)
                     +(row_number() OVER (ORDER BY value))::integer-1,value
-         FROM wrong WHERE NOT EXISTS (SELECT FROM entities_details r
-             WHERE r.entity_id=$1 AND r.key='musicbrainz_rejected' AND r.value=wrong.value)",
+         FROM wrong WHERE NOT EXISTS (SELECT FROM entity_fields r
+             WHERE r.field_type='detail' AND r.entity_id=$1 AND r.key='musicbrainz_rejected' AND r.value=wrong.value)",
     )
     .bind(job.id)
     .bind(mbid.to_string())
@@ -947,7 +947,7 @@ pub(super) async fn rebind_artist(
     // An artist's year comes from its record.
     sqlx::query(
         "UPDATE entities SET year=NULL WHERE id=$1 AND NOT EXISTS (
-             SELECT FROM entity_overrides WHERE entity_id=$1 AND key='year')",
+             SELECT FROM entity_fields WHERE field_type='edit' AND entity_id=$1 AND key='year')",
     )
     .bind(job.id)
     .execute(&mut *tx)

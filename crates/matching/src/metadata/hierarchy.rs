@@ -47,7 +47,7 @@ pub(super) async fn same_series_episode(
         return Ok(false);
     }
     let title: Option<String> = sqlx::query_scalar(
-        "SELECT e.title FROM entities e JOIN tv_seasons p ON p.id=e.parent_id
+        "SELECT e.title FROM entities e JOIN entity_specs p ON p.kind='season' AND p.id=e.parent_id
          JOIN entity_metadata m ON m.entity_id=p.id AND m.season_order IS NULL
          WHERE e.id=$1 AND e.available AND e.kind='episode'",
     )
@@ -241,7 +241,7 @@ pub(super) async fn prepare(
     }
     let Some(local) = sqlx::query_as::<_,Scope>("SELECT e.kind,e.title,e.year,s.season_number AS number,
         m.season_order AS order_choice,p.document_key AS parent_key,m.document_key IS NULL AS first
-        FROM entities e LEFT JOIN tv_seasons s ON s.id=e.id
+        FROM entities e LEFT JOIN entity_specs s ON s.kind='season' AND s.id=e.id
         LEFT JOIN entity_metadata m ON m.entity_id=e.id LEFT JOIN entity_metadata p ON p.entity_id=e.parent_id
         WHERE e.id=$1 AND e.available").bind(scope).fetch_optional(pool).await? else { return Ok(Prepared::default()); };
     let absolute = local.kind == "season" && local.order_choice.as_deref() == Some("absolute");
@@ -249,12 +249,12 @@ pub(super) async fn prepare(
         "SELECT e.id,e.kind,e.title,e.year,e.duration_ms,t.disc_number AS disc,s.absolute_number AS absolute,
                 CASE WHEN $2 THEN s.absolute_number ELSE coalesce(t.track_number,s.episode_number,n.season_number) END AS number,
                 CASE e.kind WHEN 'album' THEN p.title WHEN 'track' THEN coalesce(
-                    (SELECT string_agg(a.title,' & ' ORDER BY a.title,a.id) FROM music_credits c
-                     JOIN entities a ON a.id=c.artist_id WHERE c.entity_id=e.id AND c.role='performer'
+                    (SELECT string_agg(a.title,' & ' ORDER BY a.title,a.id) FROM item_credits c
+                     JOIN entities a ON c.credit_type='artist' AND a.id=c.artist_id WHERE c.entity_id=e.id AND c.role='performer'
                        AND c.record IS NULL),gp.title) END AS creator
          FROM entities e JOIN entities p ON p.id=e.parent_id LEFT JOIN entities gp ON gp.id=p.parent_id
-         LEFT JOIN tv_episodes s ON s.id=e.id LEFT JOIN tv_seasons n ON n.id=e.id
-         LEFT JOIN music_tracks t ON t.id=e.id LEFT JOIN entity_metadata m ON m.entity_id=e.id
+         LEFT JOIN entity_specs s ON s.kind='episode' AND s.id=e.id LEFT JOIN entity_specs n ON n.kind='season' AND n.id=e.id
+         LEFT JOIN entity_specs t ON t.kind='track' AND t.id=e.id LEFT JOIN entity_metadata m ON m.entity_id=e.id
          WHERE p.id=$1 AND e.available AND (m.entity_id IS NULL OR ((m.match_state='no_match'
              OR (m.match_state='needs_review' AND m.lookup_request_key=m.acoustid_receipt))
            AND m.provider_entity_key IS NULL AND m.dismissed_fingerprint IS NULL
@@ -267,7 +267,7 @@ pub(super) async fn prepare(
         sqlx::query_as(
             "SELECT m.provider_entity_key,d.value,e.title,e.year FROM entities e
              JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
-             JOIN entities_details d ON d.entity_id=e.id AND d.key='musicbrainz' AND d.ordinal=0
+             JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=e.id AND d.key='musicbrainz' AND d.ordinal=0
              WHERE e.parent_id=$1 AND e.available AND e.kind='album' AND e.year IS NOT NULL
                AND m.provider_entity_key IS NOT NULL AND m.dismissed_fingerprint IS NULL
                AND NOT EXISTS (SELECT FROM entity_metadata a WHERE a.entity_id=$1
@@ -372,7 +372,7 @@ pub(super) async fn prepare(
         };
     if links.iter().any(|link| link.relation == "source_season")
         && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT FROM tv_series WHERE id=$1 AND order_choice='files')",
+            "SELECT EXISTS (SELECT FROM entity_specs WHERE kind='series' AND id=$1 AND order_choice='files')",
         )
         .bind(scope)
         .fetch_one(pool)
@@ -410,7 +410,7 @@ pub(super) async fn prepare(
     let ids: Vec<_> = children.iter().map(|child| child.id).collect();
     let facts: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT DISTINCT ON (entity_id,key) entity_id,key,value
-        FROM entities_details d WHERE entity_id=ANY($1) AND ordinal<$2
+        FROM entity_fields d WHERE d.field_type='detail' AND entity_id=ANY($1) AND ordinal<$2
           AND key IN ('musicbrainz','musicbrainz_release','apple')
           -- Nobody knows this ID any more, so it rules nothing out.
           AND NOT (key='musicbrainz' AND EXISTS (SELECT FROM entity_metadata m
@@ -436,7 +436,7 @@ pub(super) async fn prepare(
                 SELECT ef.entity_id, upper(translate(d.value,'- ','')) AS code
                 FROM entities e JOIN entity_files ef ON ef.entity_id=e.id
                 JOIN library_files f ON f.id=ef.file_id AND f.status='ok' AND NOT f.rescan_needed
-                JOIN library_files_details d ON d.file_id=f.id AND d.key='probe_music_tag_isrc'
+                JOIN file_details d ON d.file_id=f.id AND d.key='probe_music_tag_isrc'
                 WHERE e.parent_id=$1 AND e.available AND e.kind='track'
             ) SELECT entity_id,min(code) FROM codes GROUP BY entity_id
               HAVING min(code)=max(code) AND min(code) ~ '^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$'",
@@ -799,10 +799,10 @@ async fn local_single(pool: &PgPool, album: Uuid, artist: &str) -> sqlx::Result<
     sqlx::query_as(
         "SELECT t.id,t.kind,t.title,t.year,t.duration_ms,tr.disc_number AS disc,
                 tr.track_number AS number,NULL::integer AS absolute,NULL::text AS creator
-         FROM entities t JOIN music_tracks tr ON tr.id=t.id
+         FROM entities t JOIN entity_specs tr ON tr.kind='track' AND tr.id=t.id
          JOIN entity_files x ON x.entity_id=t.id AND x.library_id=t.library_id
          JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
-         JOIN library_files_details d ON d.file_id=f.id
+         JOIN file_details d ON d.file_id=f.id
             AND d.key IN ('probe_music_tag_musicbrainz_artistid','probe_music_tag_tracktotal',
                           'probe_music_tag_releasetype','probe_music_tag_disctotal')
          WHERE t.parent_id=$1 AND t.available AND t.kind='track' AND NOT f.rescan_needed
@@ -812,7 +812,7 @@ async fn local_single(pool: &PgPool, album: Uuid, artist: &str) -> sqlx::Result<
                    AND m.lookup_request_key=m.acoustid_receipt,false))
            AND NOT EXISTS (SELECT FROM entities o WHERE o.parent_id=$1 AND o.id<>t.id AND o.available)
            AND NOT EXISTS (SELECT FROM entity_files y WHERE y.entity_id=t.id AND y.file_id<>f.id)
-           AND NOT EXISTS (SELECT FROM library_files_details code WHERE code.file_id=f.id
+           AND NOT EXISTS (SELECT FROM file_details code WHERE code.file_id=f.id
                AND (code.key='probe_music_tag_musicbrainz_trackid' OR (code.key='probe_music_tag_isrc'
                    AND translate(code.value,'- ','') ~* '^[a-z]{2}[a-z0-9]{3}[0-9]{7}$')))
          GROUP BY t.id,tr.id
@@ -1038,11 +1038,11 @@ pub(super) async fn apply(tx: &mut Tx<'_>, read: Uuid, prepared: Prepared) -> Re
         // A season can supply stills long after the library walk passed these
         // episodes. Publish their change with the preview, before a full read.
         sqlx::query("WITH added AS (
-            INSERT INTO entities_details(entity_id,key,ordinal,value)
-            SELECT p.id,p.key,$4,p.value FROM unnest($1::uuid[],$2::text[],$3::text[]) p(id,key,value)
-            WHERE p.id=ANY($5) AND NOT EXISTS (SELECT FROM entities_details d
-                WHERE d.entity_id=p.id AND d.key=p.key AND (d.ordinal<$6 OR d.ordinal>=$4))
-              AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=p.id AND o.key=p.key)
+            INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+            SELECT 'detail',p.id,p.key,$4,p.value FROM unnest($1::uuid[],$2::text[],$3::text[]) p(id,key,value)
+            WHERE p.id=ANY($5) AND NOT EXISTS (SELECT FROM entity_fields d
+                WHERE d.field_type='detail' AND d.entity_id=p.id AND d.key=p.key AND (d.ordinal<$6 OR d.ordinal>=$4))
+              AND NOT EXISTS (SELECT FROM entity_fields o WHERE o.field_type='edit' AND o.entity_id=p.id AND o.key=p.key)
             ON CONFLICT DO NOTHING RETURNING entity_id)
             UPDATE entities SET changed_at=clock_timestamp() WHERE id IN (SELECT entity_id FROM added)")
             .bind(preview_ids).bind(keys).bind(values).bind(PROVIDER_ORDINAL).bind(&bound).bind(NFO_ORDINAL)

@@ -79,8 +79,8 @@ async fn at_its_place(
     ours_ms: i64,
 ) -> Result<bool> {
     let place: Option<(Option<i32>, i32)> = sqlx::query_as(
-        "SELECT disc_number,track_number FROM music_tracks
-         WHERE id=$1 AND track_number IS NOT NULL",
+        "SELECT disc_number,track_number FROM entity_specs
+         WHERE kind='track' AND id=$1 AND track_number IS NOT NULL",
     )
     .bind(song)
     .fetch_optional(pool)
@@ -172,7 +172,7 @@ fn listed_as_live(editions: &[Vec<Link>], title: &str, recording: Uuid) -> bool 
 async fn editions(pool: &PgPool, client: &Client, album: Uuid) -> Result<Vec<Vec<Link>>> {
     let list: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT am.document_key,
-                (SELECT d.value FROM entities_details d WHERE d.entity_id=am.entity_id
+                (SELECT d.value FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=am.entity_id
                      AND d.key='musicbrainz_release' ORDER BY d.ordinal LIMIT 1)
          FROM entity_metadata am
          WHERE am.entity_id=$1 AND am.match_state='ready' AND am.document_key IS NOT NULL",
@@ -218,7 +218,7 @@ pub(super) async fn found(pool: &PgPool, client: &Client, recording: Uuid) -> Re
         "SELECT t.id,t.title,t.duration_ms::bigint,t.parent_id,al.title,
                 m.review_choice_key IS NOT NULL OR m.dismissed_fingerprint IS NOT NULL
                     OR EXISTS (SELECT FROM entity_files x
-                        JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
+                        JOIN file_details d ON d.file_id=x.file_id AND d.key='assigned'
                         WHERE x.entity_id=t.id)
          FROM entity_metadata m JOIN entities t ON t.id=m.entity_id
          JOIN entities al ON al.id=t.parent_id
@@ -249,7 +249,7 @@ pub(super) async fn found(pool: &PgPool, client: &Client, recording: Uuid) -> Re
                 .fetch_all(pool)
                 .await?;
         let release_type: String = sqlx::query_scalar(
-            "SELECT coalesce((SELECT release_type FROM music_albums WHERE id=$1),'')",
+            "SELECT coalesce((SELECT release_type FROM entity_specs WHERE kind='album' AND id=$1),'')",
         )
         .bind(album)
         .fetch_one(pool)
@@ -411,8 +411,8 @@ pub async fn pass(
         for one in apart {
             let Some(new) = one.new else {
                 sqlx::query(
-                    "INSERT INTO entities_details(entity_id,key,ordinal,value)
-                     VALUES($1,'match_note',0,'version_differs') ON CONFLICT DO NOTHING",
+                    "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+                     VALUES('detail',$1,'match_note',0,'version_differs') ON CONFLICT DO NOTHING",
                 )
                 .bind(one.song)
                 .execute(pool)

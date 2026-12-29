@@ -46,8 +46,8 @@ async fn enqueue(pool: &PgPool) -> sqlx::Result<()> {
     let mut tx = crate::db::begin_unsynced(pool).await?;
     // What is deleted here is looked at below, in the same transaction.
     let mut albums: Vec<Uuid> = sqlx::query_scalar(
-        "DELETE FROM barcode_due WHERE entity_id IN (
-             SELECT entity_id FROM barcode_due ORDER BY entity_id LIMIT $1 FOR UPDATE)
+        "DELETE FROM work WHERE queue='barcode' AND entity_id IN (
+             SELECT entity_id FROM work WHERE queue='barcode' ORDER BY entity_id LIMIT $1 FOR UPDATE)
          RETURNING entity_id",
     )
     .bind(TAKEN)
@@ -75,13 +75,13 @@ async fn enqueue(pool: &PgPool) -> sqlx::Result<()> {
         None => "",
     };
     let sql = format!(
-        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-         SELECT $1,e.id,'',now(),0 FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
+        "INSERT INTO steps(family,step,entity_id,input_state,due_at,waited)
+         SELECT 'check',$1,e.id,'',now(),0 FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
          WHERE e.kind='album' AND e.available AND m.provider_entity_key IS NULL
            AND m.match_state IN ('needs_review','no_match') AND m.review_choice_key IS NULL
            AND m.dismissed_fingerprint IS NULL {only}
            AND EXISTS (SELECT FROM entities t JOIN entity_files f ON f.entity_id=t.id
-               JOIN library_files_details d ON d.file_id=f.file_id
+               JOIN file_details d ON d.file_id=f.file_id
                  AND d.key='probe_music_tag_barcode'
                WHERE t.parent_id=e.id AND t.available)
          ON CONFLICT DO NOTHING"
@@ -98,7 +98,7 @@ async fn enqueue(pool: &PgPool) -> sqlx::Result<()> {
 async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
     enqueue(pool).await?;
     let due: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT entity_id FROM background_checks WHERE job=$1 AND due_at<=now()
+        "SELECT entity_id FROM steps WHERE family='check' AND step=$1 AND due_at<=now()
          ORDER BY due_at,entity_id LIMIT 50",
     )
     .bind(JOB)

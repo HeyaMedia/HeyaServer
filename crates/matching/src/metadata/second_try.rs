@@ -53,7 +53,7 @@ async fn pass(pool: &PgPool) -> Result<()> {
              JOIN entities e ON e.library_id=l.id AND e.available
              JOIN entity_metadata m ON m.entity_id=e.id
                AND m.match_state IN ('no_match','needs_review','failed')
-             LEFT JOIN background_checks c ON c.entity_id=m.entity_id AND c.job='{JOB}'
+             LEFT JOIN steps c ON c.family='check' AND c.entity_id=m.entity_id AND c.step='{JOB}'
              WHERE l.kind='music' AND m.kind IN ('artist','album','track')
                AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
                AND (c.due_at IS NULL OR c.due_at<=now())

@@ -65,7 +65,7 @@ impl Feed {
     async fn load(pool: &PgPool, key: &'static str) -> sqlx::Result<Self> {
         let saved: Option<(Option<Uuid>, i64, bool)> = sqlx::query_as(
             "SELECT stream_key,cursor,last_sync_at IS NULL OR last_sync_at<=now()-interval '1 minute'
-             FROM metadata_sync WHERE feed_key=$1",
+             FROM passes WHERE pass_type='feed' AND feed_key=$1",
         ).bind(key).fetch_optional(pool).await?;
         let (stream, position, due) = saved.unwrap_or((None, 0, true));
         Ok(Self {
@@ -115,8 +115,8 @@ impl Feed {
             !stream.is_nil() && next >= 0 && next <= head,
             "invalid metadata stream"
         );
-        sqlx::query("INSERT INTO metadata_sync(feed_key,stream_key,cursor,last_sync_at)
-            VALUES($1,$2,$3,CASE WHEN $4 THEN now() END) ON CONFLICT(feed_key) DO UPDATE SET
+        sqlx::query("INSERT INTO passes(pass_type,feed_key,stream_key,cursor,last_sync_at)
+            VALUES('feed',$1,$2,$3,CASE WHEN $4 THEN now() END) ON CONFLICT(feed_key) WHERE pass_type='feed' DO UPDATE SET
             stream_key=excluded.stream_key,cursor=excluded.cursor,last_sync_at=excluded.last_sync_at")
             .bind(self.key).bind(stream).bind(next).bind(next == head).execute(&mut **tx).await?;
         self.stream = Some(stream);

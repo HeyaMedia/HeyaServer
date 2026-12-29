@@ -469,7 +469,7 @@ struct Accepted<'a> {
 /// The ISRCs in the file tags.
 async fn codes(pool: &PgPool, file: Uuid) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar(
-        "SELECT DISTINCT upper(translate(value,'- ','')) FROM library_files_details
+        "SELECT DISTINCT upper(translate(value,'- ','')) FROM file_details
          WHERE file_id=$1 AND key='probe_music_tag_isrc'
            AND upper(translate(value,'- ','')) ~ '^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$'",
     )

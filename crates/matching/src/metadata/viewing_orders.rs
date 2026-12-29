@@ -48,7 +48,7 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
 pub(super) async fn changed(pool: &PgPool, records: &[Uuid]) -> sqlx::Result<()> {
     let keys: Vec<_> = records.iter().map(key).collect();
     let ours: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM lists WHERE type='collection' AND collection_key=ANY($1))",
+        "SELECT EXISTS(SELECT FROM lists WHERE origin='saved' AND type='collection' AND collection_key=ANY($1))",
     )
     .bind(keys)
     .fetch_one(pool)
@@ -88,7 +88,7 @@ async fn store(pool: &PgPool, value: &ViewingOrders) -> Result<()> {
     if !value.collections.is_empty() {
         let keys: Vec<_> = value.collections.iter().map(|c| key(&c.id)).collect();
         sqlx::query(
-            "DELETE FROM lists WHERE type='collection' AND starts_with(collection_key,$1)
+            "DELETE FROM lists WHERE origin='saved' AND type='collection' AND starts_with(collection_key,$1)
              AND collection_key<>ALL($2)",
         )
         .bind(KEY)
@@ -117,8 +117,8 @@ async fn stored(pool: &PgPool, key: &str) -> sqlx::Result<Option<(String, Vec<Vi
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT coalesce(l.name,'') AS collection,o.name,o.description,i.record,i.kind,i.title,
                 i.year,i.first_episode,i.last_episode
-         FROM lists l JOIN list_orders o ON o.list_id=l.id
-         LEFT JOIN list_order_items i ON i.order_id=o.id
+         FROM lists l JOIN collection_orders o ON l.origin='saved' AND o.category='viewing' AND o.list_id=l.id
+         LEFT JOIN collection_slots i ON i.category='viewing' AND i.view_order_id=o.id
          WHERE l.type='collection' AND l.collection_key=$1 ORDER BY o.position,i.position",
     )
     .bind(key)
@@ -160,8 +160,8 @@ async fn stored(pool: &PgPool, key: &str) -> sqlx::Result<Option<(String, Vec<Vi
 async fn write(pool: &PgPool, collection: &OrderedCollection) -> Result<()> {
     let mut tx = pool.begin().await?;
     let list: Uuid = sqlx::query_scalar(
-        "INSERT INTO lists(id,type,name,collection_key) VALUES($1,'collection',$2,$3)
-         ON CONFLICT (collection_key) WHERE type='collection' DO UPDATE SET name=excluded.name
+        "INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,id,type,name,collection_key) VALUES('saved',false,'off',false,now(),ARRAY[]::text[],false,$1,'collection',$2,$3)
+         ON CONFLICT (collection_key) WHERE origin='saved' AND type='collection' DO UPDATE SET name=excluded.name
          RETURNING id",
     )
     .bind(Uuid::now_v7())
@@ -171,14 +171,16 @@ async fn write(pool: &PgPool, collection: &OrderedCollection) -> Result<()> {
     .await?;
     // An order keeps its ID: playback names it.
     let names: Vec<_> = collection.orders.iter().map(|order| &order.name).collect();
-    sqlx::query("DELETE FROM list_orders WHERE list_id=$1 AND name<>ALL($2)")
-        .bind(list)
-        .bind(names)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "DELETE FROM collection_orders WHERE category='viewing' AND list_id=$1 AND name<>ALL($2)",
+    )
+    .bind(list)
+    .bind(names)
+    .execute(&mut *tx)
+    .await?;
     for (position, order) in collection.orders.iter().enumerate() {
         let id: Uuid = sqlx::query_scalar(
-            "INSERT INTO list_orders(list_id,position,name,description) VALUES($1,$2,$3,$4)
+            "INSERT INTO collection_orders(category,list_id,position,name,description) VALUES('viewing',$1,$2,$3,$4)
              ON CONFLICT (list_id,name) DO UPDATE
                 SET position=excluded.position,description=excluded.description
              RETURNING id",
@@ -189,7 +191,7 @@ async fn write(pool: &PgPool, collection: &OrderedCollection) -> Result<()> {
         .bind(&order.description)
         .fetch_one(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM list_order_items WHERE order_id=$1")
+        sqlx::query("DELETE FROM collection_slots WHERE category='viewing' AND view_order_id=$1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -203,8 +205,8 @@ async fn write(pool: &PgPool, collection: &OrderedCollection) -> Result<()> {
             })
             .collect();
         sqlx::query(
-            "INSERT INTO list_order_items(order_id,position,record,kind,title,year,first_episode,last_episode)
-             SELECT $1,n-1,r,k,t,y,f,z FROM unnest($2::uuid[],$3::text[],$4::text[],$5::int[],$6::int[],$7::int[])
+            "INSERT INTO collection_slots(category,view_order_id,position,record,kind,title,year,first_episode,last_episode)
+             SELECT 'viewing',$1,n-1,r,k,t,y,f,z FROM unnest($2::uuid[],$3::text[],$4::text[],$5::int[],$6::int[],$7::int[])
              WITH ORDINALITY x(r,k,t,y,f,z,n)",
         )
         .bind(id)
@@ -228,7 +230,7 @@ async fn follow(pool: &PgPool) -> sqlx::Result<()> {
         "WITH held AS (
             SELECT o.list_id,o.position AS chosen,i.position,
                    CASE e.kind WHEN 'season' THEN e.parent_id ELSE e.id END AS entity
-            FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
+            FROM collection_orders o JOIN collection_slots i ON o.category='viewing' AND i.category='viewing' AND i.view_order_id=o.id
             JOIN entity_metadata m ON m.provider_entity_key=i.record AND m.match_state='ready'
             JOIN entities e ON e.id=m.entity_id AND e.available
               AND e.kind=CASE i.kind WHEN 'show' THEN 'series' ELSE i.kind END
@@ -240,23 +242,23 @@ async fn follow(pool: &PgPool) -> sqlx::Result<()> {
             SELECT list_id,array_agg(entity ORDER BY chosen,position,entity) AS entities
             FROM first GROUP BY list_id
          )
-         SELECT l.id,coalesce(w.entities,'{}') FROM lists l LEFT JOIN wanted w ON w.list_id=l.id
-         WHERE EXISTS(SELECT FROM list_orders o WHERE o.list_id=l.id)
-           AND ARRAY(SELECT i.entity_id FROM list_items i WHERE i.list_id=l.id ORDER BY i.position)
+         SELECT l.id,coalesce(w.entities,'{}') FROM (SELECT * FROM lists WHERE origin='saved') l LEFT JOIN wanted w ON w.list_id=l.id
+         WHERE EXISTS(SELECT FROM collection_orders o WHERE o.category='viewing' AND o.list_id=l.id)
+           AND ARRAY(SELECT i.entity_id FROM list_items i WHERE i.origin='saved' AND i.list_id=l.id ORDER BY i.position)
                IS DISTINCT FROM coalesce(w.entities,'{}')",
     )
     .fetch_all(pool)
     .await?;
     for (list, entities) in lists {
         let mut tx = pool.begin().await?;
-        sqlx::query("DELETE FROM list_items WHERE list_id=$1")
+        sqlx::query("DELETE FROM list_items WHERE origin='saved' AND list_id=$1")
             .bind(list)
             .execute(&mut *tx)
             .await?;
         // An item can go while its collection is written.
         sqlx::query(
-            "INSERT INTO list_items(list_id,entity_id,position)
-             SELECT $1,e.id,x.n-1 FROM unnest($2::uuid[]) WITH ORDINALITY x(id,n)
+            "INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,list_id,entity_id,position)
+             SELECT 'saved',uuidv7(),false,false,false,$1,e.id,x.n-1 FROM unnest($2::uuid[]) WITH ORDINALITY x(id,n)
              JOIN entities e ON e.id=x.id",
         )
         .bind(list)

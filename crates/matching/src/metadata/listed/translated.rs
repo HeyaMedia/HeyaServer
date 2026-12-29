@@ -296,8 +296,8 @@ pub(super) async fn pass(
         // hold one in their list alone, so none is left out.
         let sql = format!(
             "SELECT t.id,am.document_key,
-                    (SELECT d.value FROM entities_details d
-                         WHERE d.entity_id=t.id AND d.key='musicbrainz_release' AND d.ordinal<$1
+                    (SELECT d.value FROM entity_fields d
+                         WHERE d.field_type='detail' AND d.entity_id=t.id AND d.key='musicbrainz_release' AND d.ordinal<$1
                          ORDER BY d.ordinal LIMIT 1),
                     (SELECT coalesce(string_agg(m.xmin::text,',' ORDER BY s.id),'')
                          FROM entities s JOIN entity_metadata m ON m.entity_id=s.id
@@ -309,7 +309,7 @@ pub(super) async fn pass(
              WHERE l.kind='music' AND {MOVABLE}
              ORDER BY (t.title ~ {FOREIGN}
                  OR EXISTS (SELECT FROM entities s WHERE s.parent_id=t.id AND s.title ~ {FOREIGN})
-                 OR EXISTS (SELECT FROM music_albums ma JOIN entities a ON a.id=ma.primary_artist_id
+                 OR EXISTS (SELECT FROM entity_specs ma JOIN entities a ON ma.kind='album' AND a.id=ma.primary_artist_id
                      WHERE ma.id=t.id AND a.title ~ {FOREIGN})) DESC,t.id"
         );
         let albums: Vec<(Uuid, String, Option<String>, Option<String>)> =

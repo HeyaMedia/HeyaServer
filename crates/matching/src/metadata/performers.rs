@@ -112,7 +112,7 @@ async fn round(pool: &PgPool, client: &Client) -> Result<(usize, usize)> {
                AND c.label IN ('artist','artists')
          ) tag
          WHERE a.kind='artist' AND a.available AND lower(btrim(a.title))=ANY($1)
-           AND NOT EXISTS (SELECT FROM music_credits c WHERE c.entity_id=t.id
+           AND NOT EXISTS (SELECT FROM item_credits c WHERE c.credit_type='artist' AND c.entity_id=t.id
                AND c.role='performer' AND (c.record IS NULL OR c.record=m.record))
          ORDER BY t.library_id,b.id,t.id",
     )

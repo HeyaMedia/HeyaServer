@@ -78,10 +78,10 @@ async fn step(pool: &PgPool, client: &Client, marker: &str, kind: Option<&str>) 
     let items: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT m.entity_id,m.provider_entity_key FROM entity_metadata m
          WHERE m.entity_id>$1 AND m.match_state='ready' AND m.provider_entity_key IS NOT NULL
-           AND EXISTS (SELECT FROM entities_details d WHERE d.entity_id=m.entity_id
+           AND EXISTS (SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=m.entity_id
                AND d.key='genre' AND d.ordinal>=$2)
-           AND NOT EXISTS (SELECT FROM entity_overrides o
-               WHERE o.entity_id=m.entity_id AND o.key='genre')
+           AND NOT EXISTS (SELECT FROM entity_fields o
+               WHERE o.field_type='edit' AND o.entity_id=m.entity_id AND o.key='genre')
            AND ($4::text IS NULL OR EXISTS (SELECT FROM entities e
                WHERE e.id=m.entity_id AND e.kind=$4))
          ORDER BY m.entity_id LIMIT $3",
@@ -138,8 +138,8 @@ async fn store(
         "SELECT m.entity_id FROM entity_metadata m
          JOIN unnest($1::uuid[],$2::uuid[]) w(id,provider) ON w.id=m.entity_id
            AND w.provider=m.provider_entity_key
-         WHERE m.match_state='ready' AND NOT EXISTS (SELECT FROM entity_overrides o
-             WHERE o.entity_id=m.entity_id AND o.key='genre')
+         WHERE m.match_state='ready' AND NOT EXISTS (SELECT FROM entity_fields o
+             WHERE o.field_type='edit' AND o.entity_id=m.entity_id AND o.key='genre')
          ORDER BY m.entity_id FOR UPDATE OF m",
     )
     .bind(known.iter().map(|item| item.0).collect::<Vec<_>>())
@@ -160,21 +160,21 @@ async fn store(
     // spelling can differ from the one of the service in its case.
     const WANT: &str = "SELECT w.id,w.ordinal,w.value
         FROM unnest($2::uuid[],$3::int[],$4::text[]) w(id,ordinal,value)
-        WHERE NOT EXISTS (SELECT FROM entities_details l WHERE l.entity_id=w.id
+        WHERE NOT EXISTS (SELECT FROM entity_fields l WHERE l.field_type='detail' AND l.entity_id=w.id
             AND l.key='genre' AND l.ordinal<$5 AND lower(l.value)=lower(w.value))";
     let mut changed: Vec<Uuid> = Vec::new();
     for sql in [
         format!(
-            "DELETE FROM entities_details s WHERE s.entity_id=ANY($1) AND s.key='genre'
+            "DELETE FROM entity_fields s WHERE s.field_type='detail' AND s.entity_id=ANY($1) AND s.key='genre'
              AND s.ordinal>=$6 AND NOT EXISTS (SELECT FROM ({WANT}) w WHERE w.id=s.entity_id
                  AND w.ordinal=s.ordinal AND lower(w.value)=lower(s.value))
              RETURNING s.entity_id"
         ),
         format!(
-            "INSERT INTO entities_details(entity_id,key,ordinal,value)
-             SELECT w.id,'genre',w.ordinal,w.value FROM ({WANT}) w
-             WHERE w.id=ANY($1) AND w.ordinal>=$6 AND NOT EXISTS (SELECT FROM entities_details s
-                 WHERE s.entity_id=w.id AND s.key='genre' AND s.ordinal=w.ordinal)
+            "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+             SELECT 'detail',w.id,'genre',w.ordinal,w.value FROM ({WANT}) w
+             WHERE w.id=ANY($1) AND w.ordinal>=$6 AND NOT EXISTS (SELECT FROM entity_fields s
+                 WHERE s.field_type='detail' AND s.entity_id=w.id AND s.key='genre' AND s.ordinal=w.ordinal)
              RETURNING entity_id"
         ),
     ] {

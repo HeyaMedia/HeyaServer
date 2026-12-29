@@ -42,7 +42,7 @@ async fn round(pool: &PgPool, client: &Client) -> Result<usize> {
     let rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT e.id,d.value FROM {ACTIVE_LIBRARIES}
          JOIN entities e ON e.library_id=l.id AND e.kind='album' AND e.available
-         JOIN entities_details d ON d.entity_id=e.id AND d.key IN ('musicbrainz','musicbrainz_release')
+         JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=e.id AND d.key IN ('musicbrainz','musicbrainz_release')
          WHERE l.kind='music'
          ORDER BY EXISTS(SELECT FROM music_collection_albums a WHERE a.album_id=e.id) DESC,e.id"
     )))

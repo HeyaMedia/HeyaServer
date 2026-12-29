@@ -28,9 +28,9 @@ pub(super) async fn extend(
     let neighbors: Vec<(i32, Uuid)> = sqlx::query_as(
         "SELECT CASE WHEN s.id=$1 AND n.season_number BETWEEN 1900 AND 2100 THEN $2::int
                      ELSE n.season_number END,m.provider_entity_key FROM entities current_season
-         JOIN tv_series tv ON tv.id=current_season.parent_id AND tv.episode_order IS NULL
+         JOIN entity_specs tv ON tv.kind='series' AND tv.id=current_season.parent_id AND tv.episode_order IS NULL
          JOIN entities s ON s.parent_id=tv.id AND s.available AND s.kind='season'
-         JOIN tv_seasons n ON n.id=s.id JOIN entity_metadata m ON m.entity_id=s.id
+         JOIN entity_specs n ON n.kind='season' AND n.id=s.id JOIN entity_metadata m ON m.entity_id=s.id
          WHERE current_season.id=$1 AND (n.season_number BETWEEN greatest(1,$2-1) AND $2+1
            OR (s.id=$1 AND n.season_number BETWEEN 1900 AND 2100))
            AND m.match_state='ready' AND m.provider_entity_key IS NOT NULL AND m.season_order IS NULL

@@ -746,7 +746,7 @@ pub(super) async fn borne_out(
     let tagged: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM entities t
              JOIN entity_files x ON x.entity_id=t.id
-             JOIN library_files_details d ON d.file_id=x.file_id
+             JOIN file_details d ON d.file_id=x.file_id
                  AND d.key IN ('probe_music_tag_musicbrainz_albumid',
                      'probe_music_tag_musicbrainz_releasegroupid')
              WHERE t.parent_id=$1 AND tag_mbid(d.value)=$2)",
@@ -770,7 +770,7 @@ pub(super) async fn borne_out(
     let codes: Vec<String> = sqlx::query_scalar(
         "SELECT ltrim(d.value,'0') FROM entities t
          JOIN entity_files x ON x.entity_id=t.id
-         JOIN library_files_details d ON d.file_id=x.file_id
+         JOIN file_details d ON d.file_id=x.file_id
              AND d.key='probe_music_tag_barcode'
          WHERE t.parent_id=$1 AND ltrim(d.value,'0')<>''",
     )
@@ -787,7 +787,7 @@ pub(super) async fn borne_out(
     let year: Option<String> = sqlx::query_scalar(
         "SELECT min(left(d.value,4)) FROM entities t
          JOIN entity_files x ON x.entity_id=t.id
-         JOIN library_files_details d ON d.file_id=x.file_id
+         JOIN file_details d ON d.file_id=x.file_id
              AND d.key='probe_music_tag_date'
          WHERE t.parent_id=$1",
     )
@@ -838,7 +838,7 @@ fn artists(columns: &str, joins: &str) -> String {
          JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
            AND m.provider_entity_key IS NOT NULL
            AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
-         JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id=e.id
+         JOIN LATERAL (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=e.id
              AND key='musicbrainz' AND ordinal>={PROVIDER_ORDINAL}
              ORDER BY ordinal LIMIT 1) b ON true
          {joins}"
@@ -884,7 +884,7 @@ async fn matched(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<Vec<Held>
     let narrow = only.map_or("", |_| " AND e.id=ANY($1)");
     let sql = artists(
         "a.id AS album,a.title,a.display_title AS shown,am.provider_entity_key AS record,
-         a.id IN (SELECT t.parent_id FROM library_files_details d
+         a.id IN (SELECT t.parent_id FROM file_details d
              JOIN entity_files x ON x.file_id=d.file_id JOIN entities t ON t.id=x.entity_id
              WHERE d.key='assigned' AND t.parent_id IS NOT NULL) AS chosen",
         &format!(
@@ -938,8 +938,8 @@ async fn without_credits(pool: &PgPool) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
              JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
                  AND m.provider_entity_key IS NOT NULL AND m.review_choice_key IS NULL
                  AND m.dismissed_fingerprint IS NULL
-             WHERE a.id=u.entity_id AND a.available AND EXISTS (SELECT FROM entities_details b
-                 WHERE b.entity_id=e.id AND b.key='musicbrainz' AND b.ordinal>=$1)
+             WHERE a.id=u.entity_id AND a.available AND EXISTS (SELECT FROM entity_fields b
+                 WHERE b.field_type='detail' AND b.entity_id=e.id AND b.key='musicbrainz' AND b.ordinal>=$1)
              OFFSET 0) a",
     )
     .bind(PROVIDER_ORDINAL)
@@ -959,8 +959,8 @@ async fn titles_held(pool: &PgPool, library: Uuid, artist: Uuid) -> sqlx::Result
          JOIN entity_metadata am ON am.entity_id=a.id AND am.match_state='ready'
              AND am.provider_entity_key IS NOT NULL AND am.review_choice_key IS NULL
              AND am.dismissed_fingerprint IS NULL
-         WHERE c.artist_record=$2 AND NOT c.featured AND EXISTS (SELECT FROM entities_details b
-             WHERE b.entity_id=a.id AND b.key='musicbrainz' AND b.ordinal>=$3)",
+         WHERE c.artist_record=$2 AND NOT c.featured AND EXISTS (SELECT FROM entity_fields b
+             WHERE b.field_type='detail' AND b.entity_id=a.id AND b.key='musicbrainz' AND b.ordinal>=$3)",
     )
     .bind(library)
     .bind(artist)
@@ -1073,12 +1073,13 @@ async fn albums(
     let clear: HashSet<Uuid> = clear.into_iter().map(|(artist, _)| artist).collect();
     entries.retain(|entry| !clear.contains(&entry[0].artist));
     // Kept in the database: a restart goes on where it was.
-    let tried: HashMap<Uuid, Timestamp> =
-        sqlx::query_as("SELECT entity_id,due_at FROM background_checks WHERE job='kept_split'")
-            .fetch_all(pool)
-            .await?
-            .into_iter()
-            .collect();
+    let tried: HashMap<Uuid, Timestamp> = sqlx::query_as(
+        "SELECT entity_id,due_at FROM steps WHERE family='check' AND step='kept_split'",
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
     entries.retain(|entry| {
         state
             .tried
@@ -1119,7 +1120,7 @@ async fn albums(
         state.tried.insert(artist.artist, Instant::now() + PAUSE);
         // Last in line, whether it ends with an answer or without one.
         sqlx::query(
-            "UPDATE background_checks SET due_at=now() WHERE job='kept_split' AND entity_id=$1",
+            "UPDATE steps SET due_at=now() WHERE family='check' AND step='kept_split' AND entity_id=$1",
         )
         .bind(artist.artist)
         .execute(pool)
@@ -1248,8 +1249,8 @@ async fn albums(
             // It goes on where it stopped, with what it read, and so it stays
             // first in line.
             sqlx::query(
-                "UPDATE background_checks SET due_at='epoch'
-                 WHERE job='kept_split' AND entity_id=$1",
+                "UPDATE steps SET due_at='epoch'
+                 WHERE family='check' AND step='kept_split' AND entity_id=$1",
             )
             .bind(artist.artist)
             .execute(pool)
@@ -1343,7 +1344,7 @@ const FROM: &str = "namesake_from";
 /// The albums that no check moves again, each with the record that it keeps.
 async fn taken_back(pool: &PgPool) -> sqlx::Result<HashSet<(Uuid, String)>> {
     let rows: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT entity_id,state FROM background_checks WHERE job=$1")
+        sqlx::query_as("SELECT entity_id,input_state FROM steps WHERE family='check' AND step=$1")
             .bind(UNDO)
             .fetch_all(pool)
             .await?;
@@ -1356,7 +1357,7 @@ async fn taken_back(pool: &PgPool) -> sqlx::Result<HashSet<(Uuid, String)>> {
 pub(super) async fn holds_albums(pool: &PgPool, artist: Uuid) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM entities a
-             JOIN background_checks c ON c.job=$2 AND c.entity_id=a.id
+             JOIN steps c ON c.family='check' AND c.step=$2 AND c.entity_id=a.id
              WHERE a.parent_id=$1 AND a.kind='album')",
     )
     .bind(artist)
@@ -1368,11 +1369,11 @@ pub(super) async fn holds_albums(pool: &PgPool, artist: Uuid) -> sqlx::Result<bo
 /// Name the artist that moved albums belong to.
 async fn mark(pool: &PgPool, albums: &[Uuid], to: Uuid, from: Option<&str>) -> sqlx::Result<()> {
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT a.id,m.key,0,m.value FROM entities a
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',a.id,m.key,0,m.value FROM entities a
          CROSS JOIN (VALUES ('namesake_artist',$2),($4,$3)) m(key,value)
          WHERE a.id=ANY($1) AND m.value IS NOT NULL
-         ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value",
+         ON CONFLICT(entity_id,key,ordinal) WHERE field_type='detail' DO UPDATE SET value=excluded.value",
     )
     .bind(albums)
     .bind(to.to_string())
@@ -1385,7 +1386,7 @@ async fn mark(pool: &PgPool, albums: &[Uuid], to: Uuid, from: Option<&str>) -> s
 
 async fn unmark(pool: &PgPool, albums: &[Uuid]) -> sqlx::Result<()> {
     sqlx::query(
-        "DELETE FROM entities_details WHERE entity_id=ANY($1) AND key IN ('namesake_artist',$2)",
+        "DELETE FROM entity_fields WHERE field_type='detail' AND entity_id=ANY($1) AND key IN ('namesake_artist',$2)",
     )
     .bind(albums)
     .bind(FROM)
@@ -1398,9 +1399,9 @@ async fn unmark(pool: &PgPool, albums: &[Uuid]) -> sqlx::Result<()> {
 /// keeps, or why nothing was done.
 async fn answered(pool: &PgPool, album: Uuid, state: &str) -> sqlx::Result<()> {
     sqlx::query(
-        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-         VALUES ($1,$2,$3,now(),0)
-         ON CONFLICT(job,entity_id) DO UPDATE SET state=excluded.state",
+        "INSERT INTO steps(family,step,entity_id,input_state,due_at,waited)
+         VALUES ('check',$1,$2,$3,now(),0)
+         ON CONFLICT(step,entity_id) WHERE family='check' DO UPDATE SET input_state=excluded.input_state",
     )
     .bind(UNDO)
     .bind(album)
@@ -1421,7 +1422,7 @@ async fn give_back(
 ) -> Result<()> {
     let albums: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT a.id,m.provider_entity_key FROM entities a
-         JOIN entities_details d ON d.entity_id=a.id AND d.key=$2
+         JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=a.id AND d.key=$2
          LEFT JOIN entity_metadata m ON m.entity_id=a.id
          WHERE a.parent_id=$1",
     )
@@ -1440,8 +1441,8 @@ async fn give_back(
         Some(job) => {
             // The entry set this ID aside when it left it.
             sqlx::query(
-                "DELETE FROM entities_details
-                 WHERE entity_id=$1 AND key='musicbrainz_rejected' AND lower(value)=$2",
+                "DELETE FROM entity_fields
+                 WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz_rejected' AND lower(value)=$2",
             )
             .bind(artist)
             .bind(mbid.to_string())
@@ -1481,11 +1482,11 @@ async fn take_back(
     type Asked = (Uuid, Uuid, Uuid, Option<Uuid>, Option<String>);
     let asked: Vec<Asked> = sqlx::query_as(
         "SELECT a.id,a.library_id,a.parent_id,m.provider_entity_key,
-           (SELECT value FROM entities_details WHERE entity_id=a.id AND key=$2 AND ordinal=0)
-         FROM background_checks c
-         JOIN entities a ON a.id=c.entity_id AND a.kind='album' AND a.available
+           (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=a.id AND key=$2 AND ordinal=0)
+         FROM steps c
+         JOIN entities a ON c.family='check' AND a.id=c.entity_id AND a.kind='album' AND a.available
          LEFT JOIN entity_metadata m ON m.entity_id=a.id
-         WHERE c.job=$1 AND c.state=''",
+         WHERE c.step=$1 AND c.input_state=''",
     )
     .bind(UNDO)
     .bind(FROM)

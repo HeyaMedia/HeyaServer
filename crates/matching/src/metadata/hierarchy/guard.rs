@@ -51,7 +51,7 @@ pub(in crate::metadata) async fn names(
              JOIN library_files x ON x.primary_file_id=f.id AND x.library_path_id=f.library_path_id
                AND x.path=left(f.path,length(f.path)-strpos(reverse(f.path),'.'))||'.nfo'
                AND x.class='sidecar' AND x.status='ok'
-             JOIN library_files_details d ON d.file_id=x.id AND d.key='nfo_tvdb' AND d.value=$2
+             JOIN file_details d ON d.file_id=x.id AND d.key='nfo_tvdb' AND d.value=$2
              WHERE ef.entity_id=$1
                -- The NFO keeps one ID, so it cannot speak for two episodes.
                AND (NOT $3 OR NOT EXISTS (SELECT FROM entity_files o
@@ -79,7 +79,7 @@ async fn titled_another(
          JOIN library_files x ON x.primary_file_id=f.id AND x.library_path_id=f.library_path_id
            AND x.path=left(f.path,length(f.path)-strpos(reverse(f.path),'.'))||'.nfo'
            AND x.class='sidecar' AND x.status='ok'
-         JOIN library_files_details d ON d.file_id=x.id AND d.key='nfo_title'
+         JOIN file_details d ON d.file_id=x.id AND d.key='nfo_title'
          WHERE ef.entity_id=$1",
     )
     .bind(episode)
@@ -331,19 +331,19 @@ impl Guard {
     pub(super) async fn count_on(&self, tx: &mut Tx<'_>) -> Result<Vec<Binding>> {
         let rows: Vec<(Uuid, Uuid, String, i32, i32, String)> = sqlx::query_as(
             "SELECT f.id,e.id,e.title,s.season_number,t.episode_number,d.value
-             FROM entities n JOIN tv_seasons s ON s.id=n.id AND s.season_number>0
+             FROM entities n JOIN entity_specs s ON s.kind='season' AND s.id=n.id AND s.season_number>0
              JOIN entities e ON e.parent_id=n.id AND e.kind='episode' AND e.available
-             JOIN tv_episodes t ON t.id=e.id
+             JOIN entity_specs t ON t.kind='episode' AND t.id=e.id
              JOIN entity_files ef ON ef.entity_id=e.id
              JOIN library_files f ON f.id=ef.file_id AND f.class='primary' AND f.status='ok'
                AND NOT f.rescan_needed AND NOT f.inspection_pending
              JOIN library_files x ON x.primary_file_id=f.id AND x.library_path_id=f.library_path_id
                AND x.path=left(f.path,length(f.path)-strpos(reverse(f.path),'.'))||'.nfo'
                AND x.class='sidecar' AND x.status='ok' AND x.last_error IS NULL
-             JOIN library_files_details d ON d.file_id=x.id AND d.key='nfo_tvdb' AND d.ordinal=0
-             JOIN library_files_details k ON k.file_id=x.id AND k.key='nfo_kind' AND k.ordinal=0
+             JOIN file_details d ON d.file_id=x.id AND d.key='nfo_tvdb' AND d.ordinal=0
+             JOIN file_details k ON k.file_id=x.id AND k.key='nfo_kind' AND k.ordinal=0
                AND k.value='episodedetails'
-             JOIN library_files_details ns ON ns.file_id=x.id AND ns.key='nfo_season'
+             JOIN file_details ns ON ns.file_id=x.id AND ns.key='nfo_season'
                AND ns.ordinal=0 AND ns.value=s.season_number::text
              WHERE n.parent_id=$1
              ORDER BY f.id,t.episode_number",
@@ -407,7 +407,7 @@ impl Guard {
         let rows: Vec<(Uuid, String, Option<Uuid>, Vec<Uuid>)> = sqlx::query_as(
             "SELECT n.id,n.title,m.provider_entity_key,
                     array_agg(em.provider_entity_key) FILTER (WHERE em.provider_entity_key IS NOT NULL)
-             FROM entities n JOIN tv_seasons s ON s.id=n.id AND s.season_number>0
+             FROM entities n JOIN entity_specs s ON s.kind='season' AND s.id=n.id AND s.season_number>0
              JOIN entities e ON e.parent_id=n.id AND e.kind='episode' AND e.available
              JOIN entity_metadata em ON em.entity_id=e.id
              LEFT JOIN entity_metadata m ON m.entity_id=n.id
@@ -500,7 +500,7 @@ impl Guard {
              JOIN library_files x ON x.primary_file_id=f.id AND x.library_path_id=f.library_path_id
                AND x.path=left(f.path,length(f.path)-strpos(reverse(f.path),'.'))||'.nfo'
                AND x.class='sidecar' AND x.status='ok'
-             JOIN library_files_details d ON d.file_id=x.id AND d.key='nfo_tvdb'
+             JOIN file_details d ON d.file_id=x.id AND d.key='nfo_tvdb'
              WHERE n.parent_id=$1 AND n.kind='season'",
         )
         .bind(self.series)

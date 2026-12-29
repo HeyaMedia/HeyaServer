@@ -227,7 +227,7 @@ impl Job {
     pub async fn mapped_children(pool: &PgPool, series: Uuid) -> sqlx::Result<Vec<Self>> {
         let sql = format!("SELECT {} FROM entity_metadata m {ACTIVE}
             JOIN entities p ON p.id=e.parent_id
-            JOIN tv_series s ON s.id=CASE e.kind WHEN 'episode' THEN p.parent_id ELSE p.id END
+            JOIN entity_specs s ON s.kind='series' AND s.id=CASE e.kind WHEN 'episode' THEN p.parent_id ELSE p.id END
             WHERE s.id=$1 AND (s.episode_order='thexem' OR (s.anime AND m.last_error='binding_conflict'))
               AND e.available
               AND e.kind IN ('season','episode') AND m.match_state='ready'

@@ -141,8 +141,8 @@ async fn search_ahead(client: &Client, credits: impl Iterator<Item = &str>) {
 async fn in_library(pool: &PgPool, library: Uuid, name: &str) -> Result<Option<Option<Uuid>>> {
     let found: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(
         "SELECT DISTINCT m.provider_entity_key,
-                (SELECT lower(d.value) FROM entities_details d
-                 WHERE d.entity_id=e.id AND d.key='musicbrainz' ORDER BY d.ordinal DESC LIMIT 1),
+                (SELECT lower(d.value) FROM entity_fields d
+                 WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key='musicbrainz' ORDER BY d.ordinal DESC LIMIT 1),
                 e.entity_key=$3
          FROM entities e JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
          WHERE e.library_id=$1 AND e.kind='artist' AND lower(btrim(e.title))=$2",
@@ -172,7 +172,7 @@ async fn tagged(
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT d.file_id,substr(d.key,17),btrim(d.value) FROM entity_files x
          JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
-         JOIN library_files_details d ON d.file_id=f.id
+         JOIN file_details d ON d.file_id=f.id
          WHERE x.entity_id=ANY($1) AND d.key=ANY($2) ORDER BY d.file_id,d.key,d.ordinal",
     )
     .bind(tracks)
@@ -509,7 +509,7 @@ async fn led(
     credit: &str,
 ) -> Result<Option<Vec<Credited>>> {
     let owners: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT p.title FROM entities t JOIN music_albums a ON a.id=t.parent_id
+        "SELECT DISTINCT p.title FROM entities t JOIN entity_specs a ON a.kind='album' AND a.id=t.parent_id
          JOIN entities p ON p.id=a.primary_artist_id WHERE t.id=ANY($1)",
     )
     .bind(tracks)
@@ -691,15 +691,15 @@ async fn decide(
         return Ok(None);
     }
     let tracks: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT t.id FROM music_albums a JOIN entities t ON t.parent_id=a.id
+        "SELECT t.id FROM entity_specs a JOIN entities t ON a.kind='album' AND t.parent_id=a.id
          WHERE a.primary_artist_id=$1
-         UNION SELECT entity_id FROM music_credits WHERE artist_id=$1",
+         UNION SELECT entity_id FROM item_credits WHERE credit_type='artist' AND artist_id=$1",
     )
     .bind(artist.id)
     .fetch_all(pool)
     .await?;
     let entities: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM music_albums WHERE primary_artist_id=$1 UNION SELECT unnest($2::uuid[])",
+        "SELECT id FROM entity_specs WHERE kind='album' AND primary_artist_id=$1 UNION SELECT unnest($2::uuid[])",
     )
     .bind(artist.id)
     .bind(&tracks)
@@ -772,10 +772,10 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
     let sql = format!(
         "SELECT e.id,e.library_id,e.title,NOT EXISTS (
                SELECT FROM (
-                   SELECT a.id FROM music_albums a WHERE a.primary_artist_id=e.id
-                   UNION ALL SELECT t.id FROM music_albums a JOIN entities t ON t.parent_id=a.id
+                   SELECT a.id FROM entity_specs a WHERE a.kind='album' AND a.primary_artist_id=e.id
+                   UNION ALL SELECT t.id FROM entity_specs a JOIN entities t ON a.kind='album' AND t.parent_id=a.id
                        WHERE a.primary_artist_id=e.id
-                   UNION ALL SELECT c.entity_id FROM music_credits c WHERE c.artist_id=e.id
+                   UNION ALL SELECT c.entity_id FROM item_credits c WHERE c.credit_type='artist' AND c.artist_id=e.id
                ) own JOIN entity_metadata o ON o.entity_id=own.id
                WHERE o.match_state IN ('queued','pending')) AS settled,
                m.match_state='needs_review' AS review,
@@ -785,7 +785,7 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
          JOIN entity_metadata m ON m.entity_id=e.id
            AND m.match_state IN ('no_match','needs_review') AND m.provider_entity_key IS NULL
            AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
-         LEFT JOIN background_checks c ON c.entity_id=e.id AND c.job='{JOB}'
+         LEFT JOIN steps c ON c.family='check' AND c.entity_id=e.id AND c.step='{JOB}'
          WHERE l.kind='music'
            AND (c.due_at IS NULL OR c.due_at<=now())
            AND e.title ~* '( & | / |, | feat\\.? | ft\\.? | featuring | x | vs\\.? | and | with | presents | pres\\.? )'

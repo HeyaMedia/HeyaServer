@@ -213,13 +213,13 @@ pub(super) async fn unsettle(conn: &mut PgConnection, records: &[Uuid]) -> sqlx:
              LEFT JOIN entities album ON album.id=e.parent_id AND e.kind='track'
              WHERE m.provider_entity_key=ANY($1)
          ), taken AS (
-             DELETE FROM background_checks
-             WHERE job=ANY($2) AND entity_id IN (SELECT id FROM artists)
+             DELETE FROM steps
+             WHERE family='check' AND step=ANY($2) AND entity_id IN (SELECT id FROM artists)
              RETURNING entity_id
          ), queued AS (
              -- Something new is known: first in line again.
-             UPDATE background_checks SET due_at='epoch'
-             WHERE job='kept_split' AND due_at>'epoch' AND entity_id IN (SELECT id FROM artists)
+             UPDATE steps SET due_at='epoch'
+             WHERE family='check' AND step='kept_split' AND due_at>'epoch' AND entity_id IN (SELECT id FROM artists)
              RETURNING entity_id
          ), held AS (
              SELECT id FROM entities
@@ -298,7 +298,7 @@ enum Check {
 impl Check {
     const ALL: [Self; 4] = [Self::Whole, Self::Albums, Self::Foreign, Self::Unmatched];
 
-    /// The name in `background_checks`.
+    /// The name in the check rows in `steps`.
     fn job(self) -> &'static str {
         match self {
             Self::Whole => "artist_entry:1",
@@ -505,11 +505,11 @@ fn instead<'a>(
 /// Those of these artists that a file tag already speaks against.
 async fn doubted(pool: &PgPool, artists: &[Uuid]) -> sqlx::Result<HashSet<Uuid>> {
     let found: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT a.parent_id FROM library_files_details d
+        "SELECT DISTINCT a.parent_id FROM file_details d
          JOIN entity_files x ON x.file_id=d.file_id
          JOIN entities t ON t.id=x.entity_id AND t.kind='track'
          JOIN entities a ON a.id=t.parent_id
-         JOIN entities_details b ON b.entity_id=a.parent_id AND b.key='musicbrainz'
+         JOIN entity_fields b ON b.field_type='detail' AND b.entity_id=a.parent_id AND b.key='musicbrainz'
            AND b.ordinal>=$1
          WHERE d.key='probe_music_tag_musicbrainz_albumartistid' AND lower(d.value)<>lower(b.value)
            AND a.parent_id=ANY($2) AND b.entity_id=ANY($2)",
@@ -623,8 +623,8 @@ async fn credited_albums(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<V
     let sql = format!(
         "SELECT e.id AS artist,e.title,b.value AS bound,
                 CASE WHEN am.match_state='ready' THEN am.provider_entity_key END AS record,
-                EXISTS (SELECT FROM entities_details t JOIN entities_details p
-                        ON p.entity_id=t.entity_id AND p.key='musicbrainz' AND p.ordinal>=$1
+                EXISTS (SELECT FROM (SELECT * FROM entity_fields WHERE field_type='detail') t JOIN entity_fields p
+                        ON p.field_type='detail' AND p.entity_id=t.entity_id AND p.key='musicbrainz' AND p.ordinal>=$1
                           AND lower(p.value)=lower(t.value)
                     WHERE t.entity_id=a.id AND t.ordinal=0
                       AND t.key IN ('musicbrainz','musicbrainz_release')) AS tagged
@@ -632,7 +632,7 @@ async fn credited_albums(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<V
          JOIN entities e ON e.library_id=l.id AND e.kind='artist' AND e.available
          JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
            AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
-         JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id=e.id
+         JOIN LATERAL (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=e.id
              AND key='musicbrainz' AND ordinal>=$1 ORDER BY ordinal LIMIT 1) b ON true
          JOIN entities a ON a.parent_id=e.id AND a.kind='album' AND a.available
          JOIN entity_metadata am ON am.entity_id=a.id
