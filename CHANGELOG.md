@@ -5,6 +5,9 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.49 (2026-12-29)
+
+- The browser client has the dashboards for libraries, films and streaming of the app 0.1.33.
 - Music Analysis shows the last 24 hours faster after a large import.
 - When music analysis switches to the CPU after an error, the log names the model and gives the input dimensions.
 
