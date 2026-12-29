@@ -1,4 +1,9 @@
 #!/bin/sh
 set -eu
 common=$(git -C "$(dirname "$0")/.." rev-parse --path-format=absolute --git-common-dir)
-exec python3 "$common/../../dev/worktree.py" "$common/.." "$@"
+helper="$common/../../dev/worktree.py"
+if [ ! -f "$helper" ]; then
+    echo 'scripts/worktree needs the Heya workspace. Use your regular checkout here.' >&2
+    exit 1
+fi
+exec python3 "$helper" "$common/.." "$@"
