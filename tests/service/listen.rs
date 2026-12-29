@@ -816,8 +816,16 @@ async fn arrivals(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool) {
     let browse = bob.get("/v1/podcasts?browse=true").await;
     assert_eq!(browse["podcasts"]["new"], 2);
 
-    // The audio file does not answer here, so the notes give the chapters.
+    // A loopback URL is refused by the podcast reader. Only the notes can
+    // supply chapters, without trying to download audio from the public feed.
     let episode = text(&page["items"][0]["id"]);
+    sqlx::query(
+        "UPDATE podcast_episodes SET audio_url='http://127.0.0.1:1/test.mp3' WHERE id=$1::uuid",
+    )
+    .bind(episode)
+    .execute(db)
+    .await
+    .unwrap();
     let path = format!("{route}/episodes/{episode}/chapters");
     assert_eq!(bob.get(&path).await, json!({"items":[]}));
     sqlx::query("UPDATE podcast_episodes SET summary='0:00 Intro 1:05 News' WHERE id=$1::uuid")
