@@ -1004,18 +1004,18 @@ pub async fn undo(pool: &PgPool, account: Uuid) -> anyhow::Result<Undone> {
     const UNCHANGED: &str = "i.account_id=$1 AND p.account_id=$1 AND p.entity_id=i.entity_id
         AND p.position=i.after_position AND p.position_unit=i.after_unit
         AND p.finished=i.after_finished AND p.play_count=i.after_count";
-    let removed: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "WITH cleared AS (
-            UPDATE account_items p SET position_unit=NULL FROM play_import_items i
-            WHERE p.position_unit IS NOT NULL AND NOT i.had_row AND p.shift_ms IS NOT NULL AND {UNCHANGED} RETURNING 1
-         ), removed AS (
-            DELETE FROM account_items p USING play_import_items i
-            WHERE p.position_unit IS NOT NULL AND NOT i.had_row AND p.shift_ms IS NULL AND {UNCHANGED} RETURNING 1
-         ) SELECT (SELECT count(*) FROM cleared)+(SELECT count(*) FROM removed)"
+    // A lyric edit may commit while undo waits for the mark. Choose the
+    // action on the locked version so the edit cannot make undo skip it.
+    let removed = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "MERGE INTO account_items p USING play_import_items i
+         ON p.position_unit IS NOT NULL AND NOT i.had_row AND {UNCHANGED}
+         WHEN MATCHED AND p.shift_ms IS NOT NULL THEN UPDATE SET position_unit=NULL
+         WHEN MATCHED THEN DELETE"
     )))
     .bind(account)
-    .fetch_one(&mut *tx)
-    .await?;
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as i64;
     let restored = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE account_items p SET position=i.before_position,position_unit=i.before_unit,
             finished=i.before_finished,play_count=i.before_count,last_played_at=i.before_last,

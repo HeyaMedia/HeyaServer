@@ -2432,6 +2432,56 @@ async fn plex_play_state() {
     assert_eq!(state().await, left);
     assert_eq!(plays().await.len(), 1);
 
+    // A lyric choice arriving during undo is independent of the imported play.
+    shared.lock().unwrap().catalog.push(there(4, 1));
+    let (job, _) = preview().await;
+    import(&job).await;
+    shared.lock().unwrap().catalog.pop();
+    let mut saving = db.begin().await.unwrap();
+    let track: Uuid = sqlx::query_scalar(
+        "UPDATE account_items p SET hidden='{}',shift_ms=250 FROM entities e
+         WHERE p.account_id=$1 AND p.entity_id=e.id AND e.display_title='Song 4'
+           AND p.position_unit IS NOT NULL AND p.shift_ms IS NULL RETURNING p.entity_id",
+    )
+    .bind(account)
+    .fetch_one(&mut *saving)
+    .await
+    .unwrap();
+    let finish = async {
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *saving)
+            .await
+            .unwrap();
+        eventually("undo waits for the song", async || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database()
+                     AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+            .then_some(())
+        })
+        .await;
+        saving.commit().await.unwrap();
+    };
+    let (undone, ()) = tokio::join!(
+        api.request(Method::DELETE, "/v1/services/plex/plays", None, 200),
+        finish
+    );
+    assert_eq!(undone["changed_since"], 0);
+    let shift: i32 = sqlx::query_scalar(
+        "SELECT shift_ms FROM account_items WHERE account_id=$1 AND entity_id=$2
+           AND position_unit IS NULL AND shift_ms IS NOT NULL",
+    )
+    .bind(account)
+    .bind(track)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(shift, 250);
+
     // A server that ignores the filter is not read through.
     shared.lock().unwrap().unfiltered = true;
     shared.lock().unwrap().catalog.push(entry(0, 4, None, 0));
