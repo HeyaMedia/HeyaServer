@@ -171,6 +171,9 @@ impl Service {
         let mut command = self.command(data.path());
         command
             .args(["--log-json", role])
+            // Child owns the writer until the test stops it or exits.
+            .env("HEYA_TEST_PARENT_PIPE", "1")
+            .stdin(Stdio::piped())
             .stderr(log)
             .stdout(Stdio::null());
         if role == "serve" {

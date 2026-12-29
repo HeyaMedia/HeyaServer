@@ -422,6 +422,23 @@ async fn run(
     result
 }
 
+/// Only the test harness holds a pipe open on stdin. Even SIGKILL closes its
+/// writer. Use a cancellable read so a normal shutdown never waits for stdin.
+#[cfg(unix)]
+async fn test_parent_gone() {
+    use std::os::fd::AsFd;
+    use tokio::io::AsyncReadExt;
+
+    if std::env::var("HEYA_TEST_PARENT_PIPE").as_deref() != Ok("1") {
+        return std::future::pending().await;
+    }
+    let input = std::io::stdin().as_fd().try_clone_to_owned();
+    let Ok(mut pipe) = input.and_then(tokio::net::unix::pipe::Receiver::from_owned_fd) else {
+        return;
+    };
+    let _ = pipe.read(&mut [0]).await;
+}
+
 async fn shutdown() {
     #[cfg(unix)]
     {
@@ -429,6 +446,7 @@ async fn shutdown() {
         let mut term = signal(SignalKind::terminate()).expect("install SIGTERM listener");
         tokio::select! {
             _ = term.recv() => {},
+            () = test_parent_gone() => {},
             _ = tokio::signal::ctrl_c() => {},
         }
     }
