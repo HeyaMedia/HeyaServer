@@ -87,9 +87,15 @@ async fn only_a_trusted_proxy_tells_who_asks() {
         let ask = ask.header("x-forwarded-for", "8.8.8.8");
         ask.send().await.unwrap().status().as_u16()
     };
-    let refused = async || {
-        let traffic = owner.get("/v1/admin/traffic").await;
-        traffic["sign_ins"]["recent"][0]["address"].clone()
+    let refused = async |expected: usize| {
+        // The 401 can arrive before the background task records the refusal.
+        // Wait for this attempt, then check its address exactly once.
+        super::support::eventually("the new refused sign-in", async || {
+            let traffic = owner.get("/v1/admin/traffic").await;
+            let recent = traffic["sign_ins"]["recent"].as_array().unwrap();
+            (recent.len() >= expected).then(|| recent[0]["address"].clone())
+        })
+        .await
     };
 
     viewer.request(Method::GET, NETWORK, None, 403).await;
@@ -110,7 +116,7 @@ async fn only_a_trusted_proxy_tells_who_asks() {
     assert_eq!(claimed["you"]["home"], false);
     assert_eq!(claimed["ignored_proxy"]["address"], "127.0.0.1");
     assert_eq!(guess("nobody").await, 401);
-    assert_eq!(refused().await, "127.0.0.1");
+    assert_eq!(refused(1).await, "127.0.0.1");
 
     let set = |home: &[&str], proxies: &[&str], revision: &Value| json!({"home":home,"proxies":proxies,"revision":revision});
     let start = &first["revision"];
@@ -153,7 +159,7 @@ async fn only_a_trusted_proxy_tells_who_asks() {
     let forged = behind(Some("192.168.1.5, 8.8.8.8")).await;
     assert_eq!(forged["you"], you("8.8.8.8", false));
     assert_eq!(guess("nobody").await, 401);
-    assert_eq!(refused().await, "8.8.8.8");
+    assert_eq!(refused(2).await, "8.8.8.8");
 
     let body = set(&[], &[], &saved["revision"]);
     let cleared = owner.request(Method::PUT, NETWORK, Some(&body), 200).await;
