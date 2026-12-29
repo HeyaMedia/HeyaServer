@@ -5,12 +5,13 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.45 (2026-12-29)
+
 ### Added
 
 - Music analysis reports how many songs are in progress and how many finished a step each hour in the last day.
 - **Which movie was it?** finds films and series in your library even without a language model. Tonight, the assistant and connected AI apps can search by story too.
 - Story search gives keywords room alongside a long plot. **More like this** uses the same descriptions when the catalog has no recommendations.
-
 - Ask Heya about the scene you are watching, with local cast and book answers and optional dialogue sharing that stops at your place.
 
 ## 0.1.44 (2026-12-29)
