@@ -5,41 +5,41 @@ edition = "2024"
 publish = false
 
 [dependencies]
-riverqueue = { version = "=0.6.0", default-features = false, features = ["postgres"] }
-aes-gcm = "0.11"
-aide = { version = "=0.16.0-alpha.4", features = ["axum", "axum-json", "axum-query", "axum-ws"] }
-anyhow = "1"
-argon2 = "0.5"
-axum = { version = "0.8", features = ["ws"] }
-base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
-clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
-futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
-hex = "0.4"
-heya-base = { path = "../base" }
-heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
-heya-keys = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
-heya-media = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
-hmac = "0.13"
-percent-encoding = "2"
-rand_core = { version = "0.6", features = ["getrandom"] }
-reqwest = { version = "0.13", default-features = false, features = ["form", "rustls"] }
-ring = "0.17"
-rpassword = "7"
-schemars = { version = "1", features = ["uuid1", "chrono04"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.11"
-sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring", "migrate", "macros", "uuid", "json", "chrono"] }
-tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "process", "fs", "io-util"] }
-tokio-util = { version = "0.7", features = ["rt", "io"] }
-tracing = "0.1"
-uuid = { version = "1", features = ["v4", "v7", "serde"] }
-zeroize = "1"
+riverqueue.workspace = true
+aes-gcm.workspace = true
+aide.workspace = true
+anyhow.workspace = true
+argon2.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+heya-base.workspace = true
+heya-files.workspace = true
+heya-keys.workspace = true
+heya-media.workspace = true
+hmac.workspace = true
+percent-encoding.workspace = true
+rand_core.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rpassword.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [features]
 testing = ["heya-files/testing", "tokio/test-util"]

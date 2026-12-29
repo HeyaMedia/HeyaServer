@@ -14,7 +14,12 @@ filterset = "all()"
 globs = ["src/library/catalog/song_join.rs"]
 filterset = "test(/^song_join::/)"
 
-[dependencies]
+[workspace]
+members = ["crates/*"]
+exclude = ["vendor/metadata/api", "vendor/metadata/client"]
+resolver = "3"
+
+[workspace.dependencies]
 heya-assistant = { path = "crates/assistant" }
 heya-personal = { path = "crates/personal" }
 heya-play = { path = "crates/play" }
@@ -37,8 +42,7 @@ clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 crossbeam-channel = "0.5"
 ebur128 = "0.1.11"
-# Shared with the client and HeyArr, see docs/develop.md. Push there first, then
-# move the revision of all six.
+# Cargo pins each package separately. Update them together with scripts/pin-shared.
 heya-airplay = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
 heya-audio = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
 heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
@@ -100,39 +104,213 @@ webp = { version = "0.3.1", default-features = false }
 zeroize = "1"
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
 resvg = { version = "0.51.0", default-features = false, features = ["raster-images"] }
+libc = "0.2"
+ort = "=2.0.0-rc.15"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Match standalone builds and keep dependency objects small.
+[profile.dev.package."*"]
+debug = 0
+
+# A poster asked for the first time is decoded, resized and encoded while the
+# client waits. Unoptimised, that takes about a second each.
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.zune-core]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.image-webp]
+opt-level = 3
+
+[profile.dev.package.webp]
+opt-level = 3
+
+[profile.dev.package.libwebp-sys]
+opt-level = 3
+
+[profile.dev.package.gif]
+opt-level = 3
+
+[profile.dev.package.resvg]
+opt-level = 3
+
+[profile.dev.package.usvg]
+opt-level = 3
+
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.rustfft]
+opt-level = 3
+
+[profile.dev.package.ebur128]
+opt-level = 3
+
+[profile.dev.package.heya-audio]
+opt-level = 3
+
+# The server packs and unpacks its answers and stored metadata documents, and
+# reads every row of the database, all day long.
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.memchr]
+opt-level = 3
+
+[profile.dev.package.sqlx-core]
+opt-level = 3
+
+[profile.dev.package.sqlx-postgres]
+opt-level = 3
+
+[dependencies]
+heya-assistant.workspace = true
+heya-personal.workspace = true
+heya-play.workspace = true
+heya-browse.workspace = true
+heya-admin.workspace = true
+heya-compat.workspace = true
+server.workspace = true
+heya-analysis.workspace = true
+heya-imports.workspace = true
+heya-server-media.workspace = true
+heya-base.workspace = true
+heya-metadata-client.workspace = true
+aes-gcm.workspace = true
+aide.workspace = true
+anyhow.workspace = true
+argon2.workspace = true
+base64.workspace = true
+axum.workspace = true
+clap.workspace = true
+chrono.workspace = true
+crossbeam-channel.workspace = true
+ebur128.workspace = true
+heya-airplay.workspace = true
+heya-audio.workspace = true
+heya-files.workspace = true
+heya-keys.workspace = true
+heya-media.workspace = true
+heya-watch.workspace = true
+flate2.workspace = true
+hex.workspace = true
+hmac.workspace = true
+futures-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+image.workspace = true
+imagesize.workspace = true
+instant-acme.workspace = true
+whatlang.workspace = true
+lindera.workspace = true
+lofty.workspace = true
+lopdf.workspace = true
+md-5.workspace = true
+percent-encoding.workspace = true
+plist.workspace = true
+rand_core.workspace = true
+rcgen.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rustfft.workspace = true
+rustls.workspace = true
+rusty-chromaprint.workspace = true
+ring.workspace = true
+riverqueue.workspace = true
+roxmltree.workspace = true
+rpassword.workspace = true
+scalar_api_reference.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+mdns-sd.workspace = true
+sysinfo.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+unicode-normalization.workspace = true
+uuid.workspace = true
+x509-parser.workspace = true
+walkdir.workspace = true
+webp.workspace = true
+zeroize.workspace = true
+zip.workspace = true
+resvg.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-ort = { version = "=2.0.0-rc.15", features = ["coreml"] }
+ort = { workspace = true, features = ["coreml"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-ort = { version = "=2.0.0-rc.15", features = ["directml"] }
+ort = { workspace = true, features = ["directml"] }
 
 # ONNX Runtime ships no single Linux x86-64 build with every provider. The
 # CUDA and OpenVINO images compile with `RUSTFLAGS='--cfg heya_ort="cuda"'` or
 # `"openvino"`; other builds use WebGPU.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64", heya_ort = "cuda"))'.dependencies]
-ort = { version = "=2.0.0-rc.15", features = ["cuda"] }
+ort = { workspace = true, features = ["cuda"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64", heya_ort = "openvino"))'.dependencies]
-ort = { version = "=2.0.0-rc.15", features = ["openvino"] }
+ort = { workspace = true, features = ["openvino"] }
 
 [target.'cfg(all(target_os = "linux",target_arch = "aarch64"))'.dependencies]
-ort = { version = "=2.0.0-rc.15", features = ["cuda"] }
+ort = { workspace = true, features = ["cuda"] }
 
 [target.'cfg(not(any(target_os = "macos",target_os = "windows",all(target_os = "linux",target_arch = "aarch64"),heya_ort = "cuda",heya_ort = "openvino")))'.dependencies]
-ort = { version = "=2.0.0-rc.15", features = ["webgpu"] }
+ort = { workspace = true, features = ["webgpu"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(heya_ort, values("cuda", "openvino"))'] }
 
 [dev-dependencies]
-heya-browse = { path = "crates/browse", features = ["testing"] }
-server = { package = "heya-engine", path = "crates/engine", features = ["testing"] }
-heya-server-media = { path = "crates/media", features = ["testing"] }
-heya-airplay = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7", features = ["testing"] }
-heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7", features = ["testing"] }
-tokio = { version = "1", features = ["test-util"] }
-rcgen = { version = "0.14", features = ["x509-parser"] }
+heya-browse = { workspace = true, features = ["testing"] }
+server = { workspace = true, features = ["testing"] }
+heya-server-media = { workspace = true, features = ["testing"] }
+heya-airplay = { workspace = true, features = ["testing"] }
+heya-files = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
+rcgen = { workspace = true, features = ["default", "x509-parser"] }

@@ -44,13 +44,15 @@ def capture():
     if output != SERVER and output.exists():
         raise SystemExit("Choose a new candidate directory.")
     workspace = tomllib.loads((METADATA / "Cargo.toml").read_text())["workspace"]
-    # The combined workspace resolves optional features of its member crates.
-    # The container builds the standalone package with its own dependency graph.
     lock = (SERVER / "Cargo.lock").read_bytes()
     packages = tomllib.loads(lock.decode())["package"]
     local = {pkg["name"]: pkg["version"] for pkg in packages if "source" not in pkg}
     version = workspace["package"]["version"]
-    if set(local) != {"heya", "heya-metadata-client", "heya-metadata-api"} or any(
+    members = {
+        tomllib.loads(path.read_text())["package"]["name"]
+        for path in (SERVER / "crates").glob("*/Cargo.toml")
+    }
+    if set(local) != members | {"heya", "heya-metadata-client", "heya-metadata-api"} or any(
         local[f"heya-metadata-{name}"] != version for name in ("client", "api")
     ):
         raise SystemExit("The server lock and metadata package versions differ. Review backend/Cargo.lock.")

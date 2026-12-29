@@ -12,6 +12,20 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 port=5471
 
+# Test the committed server without opening a connection or reading the NAS settings.
+if [ "${BUILD_ONLY:-}" = 1 ]; then
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    revision=$(git -C backend rev-parse HEAD)
+    git -C backend archive "$revision" > "$tmp/source.tar"
+    mkdir "$tmp/backend"
+    tar -xf "$tmp/source.tar" -C "$tmp/backend"
+    git -C backend log -1 --format='[dev] Commit %h: %s' "$revision"
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/.data-dev/target}"
+    cargo build --locked --manifest-path "$tmp/backend/Cargo.toml" -p heya --bin heya
+    exit 0
+fi
+
 # Where the servers are. This belongs to the person who runs them, not here.
 home=$HOME/.config/heya-dev/production.env
 if [ ! -r "$home" ]; then
@@ -74,13 +88,6 @@ renew() {
         git -C "$name" archive HEAD | tar -C "$data/source.next" -xf -
         rsync -rlpc --delete "$data/source.next/" "$source/$name/"
     done
-    rsync -c "$root/Cargo.toml" "$source/"
-    # Cargo refuses a lock file that it would write in another order.
-    if ! cmp -s "$source/backend/Cargo.lock" "$source/Cargo.lock.taken"; then
-        cp "$source/backend/Cargo.lock" "$source/Cargo.lock"
-        cargo metadata --offline --format-version 1 --manifest-path "$source/Cargo.toml" >/dev/null
-        cp "$source/backend/Cargo.lock" "$source/Cargo.lock.taken"
-    fi
     git -C backend log -1 --format='[dev] Commit %h: %s'
 }
 seen=$(commits)

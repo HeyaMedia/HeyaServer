@@ -1,4 +1,8 @@
 # Standalone checkout. The parent workspace keeps its own watcher and database.
+ifneq ($(wildcard ../dev/watch.rs),)
+export CARGO_TARGET_DIR ?= $(abspath ../target)
+endif
+
 .PHONY: help backend backend-once backend-check check cleanup cli setup ready db image fmt hooks acceptance database-test
 
 LIBRARIES := heya-admin heya-analysis heya-assistant heya-base heya-browse heya-compat heya-engine heya-imports heya-personal heya-play heya-server-media

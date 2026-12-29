@@ -156,7 +156,7 @@ The hooks keep secrets and private files out of the repository.
 
 ## Shared crates
 
-[HeyaShared](https://github.com/HeyaMedia/HeyaShared) holds the code that the server shares with other parts of Heya. Change it there first, then move the revision of all crates in `Cargo.toml`.
+[HeyaShared](https://github.com/HeyaMedia/HeyaShared) holds the code that the server shares with other parts of Heya. Change it there first, then run `scripts/pin-shared COMMIT` from the server with the full commit hash. Cargo requires a revision for each package. This command updates all six together. Refresh the lockfile and its checksum before committing.
 
 | Crate | Purpose |
 | --- | --- |

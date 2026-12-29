@@ -5,17 +5,17 @@ edition = "2024"
 publish = false
 
 [dependencies]
-heya-browse = { path = "../browse" }
-reqwest = { version = "0.13", default-features = false, features = ["form", "rustls"] }
-aide = { version = "=0.16.0-alpha.4", features = ["axum", "axum-json", "axum-query", "axum-ws"] }
-anyhow = "1"
-axum = { version = "0.8", features = ["ws"] }
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
-schemars = { version = "1", features = ["uuid1", "chrono04"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring", "migrate", "macros", "uuid", "json", "chrono"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "process", "fs", "io-util"] }
-tracing = "0.1"
-uuid = { version = "1", features = ["v4", "v7", "serde"] }
-server = { package = "heya-engine", path = "../engine" }
+heya-browse.workspace = true
+reqwest.workspace = true
+aide.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+server.workspace = true

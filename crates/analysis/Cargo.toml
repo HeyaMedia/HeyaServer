@@ -8,58 +8,58 @@ publish = false
 testing = []
 
 [dependencies]
-sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk", "network"] }
-heya-audio = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
-anyhow = "1"
-base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
-clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
-ebur128 = "0.1.11"
-futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
-hex = "0.4"
-heya-base = { path = "../base" }
-heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
-heya-media = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7" }
-image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
-md-5 = "0.11"
-rand_core = { version = "0.6", features = ["getrandom"] }
-reqwest = { version = "0.13", default-features = false, features = ["form", "rustls"] }
-riverqueue = { version = "=0.6.0", default-features = false, features = ["postgres"] }
-rustfft = "6.4"
-rusty-chromaprint = "0.3"
-schemars = { version = "1", features = ["uuid1", "chrono04"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.11"
-sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring", "migrate", "macros", "uuid", "json", "chrono"] }
-tempfile = "3"
-tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "process", "fs", "io-util"] }
-tokio-util = { version = "0.7", features = ["rt", "io"] }
-tracing = "0.1"
-uuid = { version = "1", features = ["v4", "v7", "serde"] }
-heya-server-media = { path = "../media" }
+sysinfo.workspace = true
+heya-audio.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+ebur128.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+heya-base.workspace = true
+heya-files.workspace = true
+heya-media.workspace = true
+image.workspace = true
+md-5.workspace = true
+rand_core.workspace = true
+reqwest.workspace = true
+riverqueue.workspace = true
+rustfft.workspace = true
+rusty-chromaprint.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+heya-server-media.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-ort = { version = "=2.0.0-rc.15", features = ["coreml"] }
+ort = { workspace = true, features = ["coreml"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-ort = { version = "=2.0.0-rc.15", features = ["directml"] }
+ort = { workspace = true, features = ["directml"] }
 
 # ONNX Runtime ships no single Linux x86-64 build with every provider. The
 # CUDA and OpenVINO images compile with `RUSTFLAGS='--cfg heya_ort="cuda"'` or
 # `"openvino"`; other builds use WebGPU.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64", heya_ort = "cuda"))'.dependencies]
-ort = { version = "=2.0.0-rc.15", features = ["cuda"] }
+ort = { workspace = true, features = ["cuda"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64", heya_ort = "openvino"))'.dependencies]
-ort = { version = "=2.0.0-rc.15", features = ["openvino"] }
+ort = { workspace = true, features = ["openvino"] }
 
 [target.'cfg(all(target_os = "linux",target_arch = "aarch64"))'.dependencies]
-ort = { version = "=2.0.0-rc.15", features = ["cuda"] }
+ort = { workspace = true, features = ["cuda"] }
 
 [target.'cfg(not(any(target_os = "macos",target_os = "windows",all(target_os = "linux",target_arch = "aarch64"),heya_ort = "cuda",heya_ort = "openvino")))'.dependencies]
-ort = { version = "=2.0.0-rc.15", features = ["webgpu"] }
+ort = { workspace = true, features = ["webgpu"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(heya_ort, values("cuda", "openvino"))'] }
