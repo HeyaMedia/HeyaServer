@@ -181,7 +181,6 @@ export HEYA_DEVELOPMENT_COMMITTED=true
 # The server on the NAS holds up to 80 of 200 connections, and two run while it
 # is updated.
 export HEYA_DB_MAX_CONNS=4 HEYA_DB_PAGE_CONNS=4
-export CARGO_BUILD_JOBS=4
 if [ -f "$root/dev/watch.rs" ]; then
     env -u CARGO_TARGET_DIR make -s --no-print-directory -C "$root" target/heya-watch
     nice -n 10 "$root/target/heya-watch" --workspace "$source" \
