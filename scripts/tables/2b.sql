@@ -158,6 +158,21 @@ BEGIN
     RETURN NULL;
 END $$;
 
+-- Moving or replacing a MusicBrainz detail also changes the artist that lost it.
+CREATE FUNCTION heya_next.music_credits_artist_changed() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_next, pg_temp AS $$
+BEGIN
+    INSERT INTO work(queue, entity_id)
+    SELECT 'credits', e.id FROM (
+        SELECT entity_id FROM previous WHERE field_type = 'detail' AND key = 'musicbrainz'
+        UNION
+        SELECT entity_id FROM changed WHERE field_type = 'detail' AND key = 'musicbrainz'
+    ) c JOIN entities e ON e.id = c.entity_id AND e.kind = 'artist'
+    ORDER BY e.id
+    ON CONFLICT (entity_id) WHERE queue = 'credits' DO UPDATE SET entity_id = excluded.entity_id;
+    RETURN NULL;
+END $$;
+
 CREATE FUNCTION heya_next.music_person_credits_gone() RETURNS trigger LANGUAGE plpgsql
 SET search_path = heya_next, pg_temp AS $$
 BEGIN
@@ -525,8 +540,8 @@ CREATE TRIGGER entities_details_credits_added AFTER INSERT ON heya_next.entity_f
     FOR EACH STATEMENT EXECUTE FUNCTION music_credits_artist_id();
 
 CREATE TRIGGER entities_details_credits_changed AFTER UPDATE ON heya_next.entity_fields
-    REFERENCING NEW TABLE AS changed
-    FOR EACH STATEMENT EXECUTE FUNCTION music_credits_artist_id();
+    REFERENCING OLD TABLE AS previous NEW TABLE AS changed
+    FOR EACH STATEMENT EXECUTE FUNCTION music_credits_artist_changed();
 
 CREATE TRIGGER entities_details_credits_removed AFTER DELETE ON heya_next.entity_fields
     REFERENCING OLD TABLE AS changed

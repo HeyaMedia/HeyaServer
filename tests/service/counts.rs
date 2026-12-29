@@ -492,3 +492,42 @@ async fn mixed_catalog_changes_count_only_their_own_rows() {
         .unwrap();
     assert_eq!(people, ["river"]);
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn artist_credits_follow_the_previous_and_current_identifiers() {
+    let postgres = Postgres::start().await;
+    let (_, db) = postgres.database("backend").await;
+    sqlx::raw_sql(
+        "INSERT INTO libraries(name,kind) VALUES ('Records','music');
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
+         SELECT md5(k)::uuid,l.id,k,k,k,k,'artist' FROM libraries l
+         CROSS JOIN (VALUES ('one'),('two')) s(k);
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         VALUES ('detail',md5('one')::uuid,'musicbrainz',0,uuidv7()::text);
+         DELETE FROM work WHERE queue='credits';
+         UPDATE entity_fields SET entity_id=md5('two')::uuid
+         WHERE field_type='detail' AND key='musicbrainz'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let due = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT e.title FROM work w JOIN entities e ON e.id=w.entity_id
+             WHERE w.queue='credits' ORDER BY e.title",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(due().await, ["one", "two"]);
+    sqlx::raw_sql(
+        "DELETE FROM work WHERE queue='credits';
+         UPDATE entity_fields SET field_type='edit' WHERE field_type='detail' AND key='musicbrainz'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(due().await, ["two"]);
+}
