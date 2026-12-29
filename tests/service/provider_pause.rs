@@ -21,7 +21,7 @@ use super::support::{Postgres, Service};
 #[derive(Default)]
 struct Stub {
     paused: bool,
-    polled: Vec<usize>,
+    polled: Vec<Vec<Uuid>>,
     selected: Vec<String>,
     /// The titles asked for since the last look.
     asked: Vec<String>,
@@ -76,7 +76,9 @@ async fn exchange(State(stub): State<Shared>, Json(input): Json<Value>) -> Json<
         })
         .collect();
     if !receipts.is_empty() {
-        stub.polled.push(receipts.len());
+        let mut ids: Vec<Uuid> = serde_json::from_value(input["receipts"].clone()).unwrap();
+        ids.sort_unstable();
+        stub.polled.push(ids);
     }
     Json(json!({"lookups":answers, "receipts":receipts}))
 }
@@ -187,7 +189,13 @@ async fn an_item_waits_while_its_provider_is_paused() {
 
     // A restart finds two receipts from the old feed. One is still
     // readable, the other needs its original lookup again.
-    stub.lock().unwrap().asked.clear();
+    // Submitting and polling run together. An earlier pass can poll a
+    // completed lookup between saving its receipt and applying the answer.
+    {
+        let mut seen = stub.lock().unwrap();
+        seen.asked.clear();
+        seen.polled.clear();
+    }
     sqlx::query(
         "UPDATE entity_metadata SET match_state='pending',next_retry_at=now()+interval '1 hour',
         lookup_request_key=CASE WHEN entity_id=md5('Other')::uuid THEN $1 ELSE $2 END",
@@ -203,7 +211,7 @@ async fn an_item_waits_while_its_provider_is_paused() {
     assert_eq!(state(&db, "Waiting").await.0, "no_match");
     {
         let seen = stub.lock().unwrap();
-        assert_eq!(seen.polled, [2]);
+        assert_eq!(seen.polled, [vec![Uuid::from_u128(1), Uuid::from_u128(2)]]);
         assert_eq!(seen.asked, ["Waiting"]);
     }
     // A verified choice should be replayed by item ID, not replaced by a name search.
