@@ -1182,7 +1182,13 @@ impl Driver {
 
     /// Songs that were only prepared.
     async fn forget_ahead(&mut self) {
-        self.coming = None;
+        if let Some(coming) = self.coming.take() {
+            coming.task.abort();
+            // The preload may have finished between the last look and the abort.
+            if let Ok(Ok(title)) = coming.task.await {
+                self.end_playback(title.playback).await;
+            }
+        }
         for title in std::mem::take(&mut self.ahead) {
             self.end_playback(title.playback).await;
         }
@@ -1367,10 +1373,11 @@ impl Driver {
             && let Some(next) = self.next_of(last.item).await
             && next != Some(coming.song)
         {
-            self.coming = None;
-            if let Some(stream) = &self.stream {
-                stream.drop_next();
-            }
+            // The mixer can already be sending this song before prepare_next
+            // collects the task. Clearing the waiting deck then leaves a song
+            // playing whose key the driver no longer knows.
+            let at = self.title.as_ref().map_or(0, Title::now_ms);
+            return self.restart(at).await;
         }
         if let Some(stream) = &self.stream {
             stream.settle(None);

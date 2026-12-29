@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+- Changing the queue right before the next song on a Chromecast no longer plays the song that you replaced.
+
 ## 0.1.50 (2026-12-29)
 
 - Subsonic and Jellyfin apps count and name only the songs and genres that the account may open.

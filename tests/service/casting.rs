@@ -959,6 +959,13 @@ async fn songs_reach_a_chromecast_as_one_stream() {
     api.request(Method::POST, "/v1/profile/queue/ops", Some(&next), 200)
         .await;
     player(&api, sounds(songs[2])).await;
+    let removed: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM playback_sessions WHERE entity_id=$1)")
+            .bind(songs[1])
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(!removed, "the discarded preload still has a playback");
     let flac = eventually("the mixed songs were sent", async || {
         device.with(|state| {
             let (flac, end) = state.streams.last().unwrap();
