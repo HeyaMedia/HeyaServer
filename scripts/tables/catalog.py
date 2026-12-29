@@ -38,17 +38,45 @@ SELECT json_build_object(
          i.indcollation[k]::regcollation::text,op.opcname,
          (i.indoption[k]&1)<>0,(i.indoption[k]&2)<>0,k>=i.indnkeyatts) ORDER BY k)
      FROM generate_series(0,i.indnatts-1) k LEFT JOIN pg_opclass op ON op.oid=i.indclass[k])))
-   FROM rel JOIN pg_index i ON i.indrelid=rel.oid JOIN pg_class idx ON idx.oid=i.indexrelid
+   FROM (SELECT * FROM rel
+         UNION ALL SELECT to_regclass('pg_temp.old_audio'), 'old_audio', 'sonic_analysis'
+         UNION ALL SELECT to_regclass('pg_temp.new_audio'), 'new_audio', 'sonic_analysis'
+   ) src JOIN pg_index i ON i.indrelid=src.oid JOIN pg_class idx ON idx.oid=i.indexrelid
    JOIN pg_am am ON am.oid=idx.relam)
 );
 ROLLBACK;
 """
 
 
+def distance_sql():
+    """Rehearsals omit both large indexes. Let PostgreSQL compare the original
+    definitions from migration 11 and the sound worker with the new layout
+    on empty tables when pgvector is available.
+    """
+    layout = (HERE / 'schema.sql').read_text()
+    commands = [
+        "CREATE TEMP TABLE old_audio (LIKE public.sonic_analysis)",
+        "CREATE TEMP TABLE new_audio (LIKE heya_next.sonic_analysis)",
+        "CREATE INDEX old_sonic_analysis_neighbors ON old_audio USING hnsw "
+        "((embedding::halfvec(1280)) halfvec_cosine_ops) "
+        "WHERE embedding IS NOT NULL AND cardinality(embedding)=1280",
+        "CREATE INDEX old_sonic_analysis_sound ON old_audio USING hnsw "
+        "((clap_embedding::halfvec(512)) halfvec_cosine_ops) WHERE clap_embedding IS NOT NULL",
+    ]
+    for name in DISTANCE:
+        definition = re.search(rf'CREATE INDEX {name} ON sonic_analysis (.*?);', layout, re.S)
+        if not definition:
+            raise SystemExit(f'Missing index in schema.sql: {name}')
+        commands.append(f'CREATE INDEX new_{name} ON new_audio {definition[1]}')
+    return ("DO $$ BEGIN IF to_regtype('public.halfvec') IS NOT NULL THEN\n"
+            + ";\n".join(commands) + ";\nEND IF; END $$;\n")
+
+
 def catalog(mapping):
     views = mapping.replace("CREATE SCHEMA check_0217;", "").replace(
         "CREATE VIEW check_0217.", "CREATE TEMP VIEW verify_")
-    sql = "BEGIN; SET LOCAL search_path=pg_catalog,public,heya_next;\n" + views + CATALOG
+    sql = "BEGIN; SET LOCAL search_path=pg_catalog,public,heya_next;\n"
+    sql += views + distance_sql() + CATALOG
     result = subprocess.run(["psql", "-XAtqw", "-v", "ON_ERROR_STOP=1"], input=sql,
                             text=True, capture_output=True)
     if result.returncode:
@@ -127,9 +155,15 @@ def audit(data, mapping):
         for n, t, name, *_ in data[key]:
             if n == 'public' and t not in tables:
                 yield 'retired' if t == 'playlist_links' else 'unmapped', f'{t}.{name}', key
+    by_name = {(n, name): spec for n, _, name, *spec in data['indexes']}
     for name in DISTANCE:
-        if not any(n == 'public' and idx == name for n, t, idx, *_ in data['indexes']):
-            yield 'distance', 'sonic_analysis.' + name, 'absent from rehearsal source'
+        old = by_name.get(('public', name), by_name.get(('old_audio', 'old_' + name)))
+        new = by_name.get(('heya_next', name), by_name.get(('new_audio', 'new_' + name)))
+        if old != new:
+            yield 'index', 'sonic_analysis.' + name, (old, new)
+        elif ('public', name) not in by_name or ('heya_next', name) not in by_name:
+            note = 'compared on empty tables' if old else 'pgvector unavailable'
+            yield 'distance', 'sonic_analysis.' + name, note
 
     # The last view is a UNION. Check the physical arms that turn old keys
     # into columns in addition to the direct projection from file_details.
@@ -214,6 +248,8 @@ def audit(data, mapping):
     for n, s, name, *spec in sorted(data['indexes']):
         if n != 'public' or s not in tables:
             continue
+        if s == 'sonic_analysis' and name in DISTANCE:
+            continue
         method, unique, nulls, valid, predicate, keys = spec
         scope = normalize(scopes[s])
         where = renamed(s, predicate)
@@ -261,10 +297,6 @@ def audit(data, mapping):
                                   [['done_at', '-', 'timestamptz_minmax_ops', False, False, False]]]
                         for _, entry in indexes['file_steps']):
                     yield 'measured', label, 'file_steps.done_at'
-                    continue
-            if s == 'sonic_analysis' and name in DISTANCE and method == 'hnsw' and not candidates:
-                if not any(idx == name for idx, _ in indexes[tables[s]]):
-                    yield 'distance', label, 'deferred'
                     continue
             yield 'unique' if unique else 'index', label, (method, where, cols, candidates)
 
