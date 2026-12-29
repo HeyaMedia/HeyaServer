@@ -238,7 +238,7 @@ macro_rules! tracks_with {
          AND (named.names IS NULL OR lower(btrim(r.title)) = ANY(named.names)
               OR coalesce(first.artist_id = r.id, false)
               OR coalesce(first.mbid = owner.id, false)) AS own_album) by
-     LEFT JOIN entity_progress p ON p.account_id = $1 AND p.entity_id = i.id AND p.position_unit = 'ms'
+     LEFT JOIN account_items p ON p.account_id = $1 AND p.entity_id = i.id AND p.position_unit = 'ms'
      CROSS JOIN LATERAL (
          SELECT f.id AS file_id, f.content_stamp AS stamp FROM entity_files s
          JOIN library_files f ON f.id = s.file_id
@@ -251,7 +251,7 @@ macro_rules! tracks_with {
      CROSS JOIN LATERAL (
          SELECT bool_or(l.type = 'loved') AS loved, bool_or(l.type = 'liked') AS liked,
                 bool_or(l.type = 'disliked') AS disliked
-         FROM lists l JOIN list_items li ON li.list_id = l.id AND li.entity_id = i.id
+         FROM lists l JOIN list_items li ON l.origin='saved' AND li.origin='saved' AND li.list_id = l.id AND li.entity_id = i.id
          WHERE l.account_id = $1 AND l.type IN ('loved', 'liked', 'disliked')
      ) reaction
      LEFT JOIN sonic_analysis sp ON sp.file_id = active.file_id AND sp.embedding IS NOT NULL
@@ -273,7 +273,7 @@ fn known(mut tracks: Vec<Track>) -> Vec<Track> {
 async fn evidence(conn: &mut PgConnection, user: Uuid, mix: Mix) -> Result<Vec<Track>, ApiError> {
     let query = tracks_with!(
         concat!("WITH played AS MATERIALIZED (
-             SELECT p.entity_id AS id FROM entity_progress p
+             SELECT p.entity_id AS id FROM account_items p
              JOIN entities i ON i.id = p.entity_id AND i.available AND i.kind = 'track'
              JOIN library_access g ON g.library_id = i.library_id AND g.account_id = p.account_id
              WHERE p.account_id = $1 AND p.position_unit = 'ms' AND p.last_played_at IS NOT NULL
@@ -285,7 +285,7 @@ async fn evidence(conn: &mut PgConnection, user: Uuid, mix: Mix) -> Result<Vec<T
          ), positive AS MATERIALIZED (
              SELECT e.entity_id AS id FROM (VALUES ('loved'), ('liked')) f(kind)
              CROSS JOIN LATERAL (
-                 SELECT li.entity_id FROM lists l JOIN list_items li ON li.list_id = l.id
+                 SELECT li.entity_id FROM lists l JOIN list_items li ON l.origin='saved' AND li.origin='saved' AND li.list_id = l.id
                  JOIN entities i ON i.id = li.entity_id AND i.available AND i.kind = 'track'
                  JOIN library_access g ON g.library_id = i.library_id AND g.account_id = l.account_id
                  WHERE l.account_id = $1 AND l.type = f.kind AND $2 <> 'rediscover'
@@ -1184,9 +1184,9 @@ pub(super) async fn blocked_recordings(
     let rows: Vec<Blocked> = sqlx::query_as(concat!(
         "WITH wanted AS (
             SELECT unnest($2::uuid[]) AS id, true AS whole
-            UNION ALL SELECT li.entity_id, false FROM lists l JOIN list_items li ON li.list_id = l.id
+            UNION ALL SELECT li.entity_id, false FROM lists l JOIN list_items li ON l.origin='saved' AND li.origin='saved' AND li.list_id = l.id
                 WHERE l.account_id = $1 AND l.type = 'disliked'
-            UNION ALL SELECT entity_id, true FROM entity_progress WHERE account_id = $1 AND $3
+            UNION ALL SELECT entity_id, true FROM account_items WHERE position_unit IS NOT NULL AND account_id = $1 AND $3
                 AND position_unit = 'ms' AND last_played_at > now() - interval '1 day'
          ), blocked AS (SELECT id, bool_or(whole) AS whole FROM wanted GROUP BY id)
            SELECT f.content_stamp AS stamp,

@@ -66,12 +66,12 @@ pub(super) fn ranked_ids() -> Vec<String> {
 macro_rules! read {
     ($filter:literal) => {
         concat!(
-            "SELECT l.mix,l.kind,l.title,l.description,l.about,l.personal,l.made_at,l.expires_at,l.renew_at,
+            "SELECT l.mix_key AS mix,l.kind,l.title,l.mix_description AS description,l.about,l.personal,l.made_at,l.expires_at,l.renew_at,
                     l.revision,l.turn,l.libraries,
-                    ARRAY(SELECT s.song_id FROM music_mix_songs s
-                          WHERE s.account_id=l.account_id AND s.mix=l.mix
-                          ORDER BY s.position) AS songs
-             FROM music_mix_lists l WHERE l.account_id=$1 ",
+                    ARRAY(SELECT s.entity_id FROM list_items s
+                          WHERE s.origin='mix' AND s.account_id=l.account_id AND s.mix_key=l.mix_key
+                          ORDER BY s.mix_position) AS songs
+             FROM lists l WHERE l.origin='mix' AND l.account_id=$1 ",
             $filter
         )
     };
@@ -80,7 +80,7 @@ macro_rules! read {
 /// The account's made mixes, in the order of the list.
 pub(super) async fn made(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<List>> {
     sqlx::query_as(read!(
-        "AND l.kind<>'blend' AND l.mix NOT IN (SELECT unnest($2::text[])) ORDER BY l.place"
+        "AND l.kind<>'blend' AND l.mix_key NOT IN (SELECT unnest($2::text[])) ORDER BY l.place"
     ))
     .bind(user)
     .bind(ranked_ids())
@@ -93,7 +93,7 @@ pub(super) async fn one(
     user: Uuid,
     id: &str,
 ) -> sqlx::Result<Option<List>> {
-    sqlx::query_as(read!("AND l.mix=$2"))
+    sqlx::query_as(read!("AND l.mix_key=$2"))
         .bind(user)
         .bind(id)
         .fetch_optional(conn)
@@ -110,16 +110,15 @@ pub(super) async fn save(
     place: i32,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        "INSERT INTO music_mix_lists
-             (account_id,mix,kind,title,description,made_at,expires_at,renew_at,turn,libraries,place,
+        "INSERT INTO lists(origin,revision,account_id,mix_key,kind,title,mix_description,made_at,expires_at,renew_at,turn,libraries,place,
               about,personal)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-         ON CONFLICT(account_id,mix) DO UPDATE SET kind=excluded.kind,title=excluded.title,
-             description=excluded.description,made_at=excluded.made_at,
+         VALUES('mix',1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         ON CONFLICT(account_id,mix_key) DO UPDATE SET kind=excluded.kind,title=excluded.title,
+             mix_description=excluded.mix_description,made_at=excluded.made_at,
              expires_at=excluded.expires_at,renew_at=excluded.renew_at,turn=excluded.turn,
              libraries=excluded.libraries,place=excluded.place,
              about=excluded.about,personal=excluded.personal,
-             revision=music_mix_lists.revision+1",
+             revision=lists.revision+1 WHERE lists.origin='mix'",
     )
     .bind(user)
     .bind(&list.mix)
@@ -136,15 +135,15 @@ pub(super) async fn save(
     .bind(list.personal)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("DELETE FROM music_mix_songs WHERE account_id=$1 AND mix=$2")
+    sqlx::query("DELETE FROM list_items WHERE origin='mix' AND account_id=$1 AND mix_key=$2")
         .bind(user)
         .bind(&list.mix)
         .execute(&mut *conn)
         .await?;
     // A song that was removed while the list was drawn is left out.
     sqlx::query(
-        "INSERT INTO music_mix_songs(account_id,mix,position,song_id,reason,reason_values)
-         SELECT $1,$2,u.position,e.id,u.reason,
+        "INSERT INTO list_items(origin,account_id,mix_key,mix_position,entity_id,reason,reason_values)
+         SELECT 'mix',$1,$2,u.position,e.id,u.reason,
                 CASE WHEN u.reason IS NOT NULL THEN array_remove(ARRAY[u.one,u.two],NULL) END
          FROM unnest($3::uuid[],$4::text[],$5::text[],$6::text[]) WITH ORDINALITY u(id,reason,one,two,position)
          JOIN entities e ON e.id=u.id",
@@ -317,8 +316,8 @@ pub async fn page(
         .collect();
     let artist = mixes::artist_of(&mut tx, session.user, kind, seeds).await?;
     let kept: Vec<(Uuid, String, Vec<String>)> = sqlx::query_as(
-        "SELECT song_id,reason,coalesce(reason_values,'{}') FROM music_mix_songs
-         WHERE account_id=$1 AND mix=$2 AND reason IS NOT NULL",
+        "SELECT entity_id,reason,coalesce(reason_values,'{}') FROM list_items
+         WHERE origin='mix' AND account_id=$1 AND mix_key=$2 AND reason IS NOT NULL",
     )
     .bind(session.user)
     .bind(&list.mix)

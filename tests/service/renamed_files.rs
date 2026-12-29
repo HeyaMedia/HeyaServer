@@ -13,7 +13,7 @@ async fn shown(db: &PgPool) -> Vec<String> {
          FROM library_files f JOIN entity_files x ON x.file_id=f.id
          JOIN entities e ON e.id=x.entity_id
          LEFT JOIN entity_metadata m ON m.entity_id=e.id
-         LEFT JOIN entity_progress p ON p.entity_id=e.id
+         LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.entity_id=e.id
          WHERE f.class='primary' AND f.status<>'missing' ORDER BY 1",
     )
     .fetch_all(db)
@@ -78,7 +78,7 @@ async fn a_new_name_with_the_same_number_keeps_marks_and_titles() {
              FROM entities WHERE kind IN ('episode','movie')
              ON CONFLICT(entity_id) DO UPDATE SET match_state='ready',
                provider_entity_key=excluded.provider_entity_key;
-         INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,play_count)
+         INSERT INTO account_items(account_id,entity_id,position,position_unit,finished,play_count)
              SELECT a.id,e.id,0,'ms',true,1 FROM accounts a,entities e
              WHERE e.kind IN ('episode','movie')",
     )
@@ -183,7 +183,7 @@ async fn an_episode_that_loses_one_of_two_copies_keeps_its_marks() {
     // The first is watched, the second half watched. Both were played from
     // the copy that goes.
     sqlx::raw_sql(
-        "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,play_count,preferred_file_id)
+        "INSERT INTO account_items(account_id,entity_id,position,position_unit,finished,play_count,preferred_file_id)
              SELECT a.id,t.id,CASE t.episode_number WHEN 1 THEN 0 ELSE 754000 END,'ms',
                     t.episode_number=1,1,f.id
              FROM accounts a,entity_specs t JOIN entity_files x ON t.kind='episode' AND x.entity_id=t.id
@@ -197,7 +197,7 @@ async fn an_episode_that_loses_one_of_two_copies_keeps_its_marks() {
             "SELECT t.episode_number||' finished '||p.finished||' at '||p.position||', copies '
                ||(SELECT count(*) FROM entity_files x JOIN library_files f ON f.id=x.file_id
                   WHERE x.entity_id=t.id AND f.status<>'missing')||', shown '||e.available
-             FROM entity_progress p JOIN entity_specs t ON t.kind='episode' AND t.id=p.entity_id
+             FROM account_items p JOIN entity_specs t ON p.position_unit IS NOT NULL AND t.kind='episode' AND t.id=p.entity_id
              JOIN entities e ON e.id=t.id ORDER BY 1",
         )
         .fetch_all(&db)

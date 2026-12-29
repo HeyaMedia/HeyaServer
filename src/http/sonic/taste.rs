@@ -14,7 +14,7 @@ macro_rules! marked {
     ($type:literal) => {
         concat!(
             "(WITH named AS (
-                SELECT e.id,e.kind FROM lists l JOIN list_items li ON li.list_id=l.id
+                SELECT e.id,e.kind FROM lists l JOIN list_items li ON l.origin='saved' AND li.origin='saved' AND li.list_id=l.id
                 JOIN entities e ON e.id=li.entity_id AND e.kind IN ('artist','album')
                 WHERE l.account_id=$1 AND l.type='",
             $type,

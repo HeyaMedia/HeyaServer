@@ -59,7 +59,7 @@ async fn wanted(pool: &PgPool) -> sqlx::Result<Vec<Uuid>> {
         "WITH songs AS MATERIALIZED (
              SELECT entity_id,sum(rank) AS rank FROM (
                  SELECT li.entity_id,1000000 AS rank FROM lists l
-                     JOIN list_items li ON li.list_id=l.id WHERE l.type IN ('loved','liked')
+                     JOIN list_items li ON l.origin='saved' AND li.origin='saved' AND li.list_id=l.id WHERE l.type IN ('loved','liked')
                  UNION ALL
                  SELECT entity_id,count(*) FROM play_events WHERE kind='track' GROUP BY entity_id
              ) x GROUP BY entity_id

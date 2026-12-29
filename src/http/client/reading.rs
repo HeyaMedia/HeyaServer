@@ -324,7 +324,7 @@ pub(super) async fn decorate(
         }
         for row in sqlx::query_as::<_, Row>(
             "SELECT entity_id,position,position_unit,finished,reading_file_id,reading_spine_item,
-                reading_page,reading_progression,audiobook_chapter_id FROM entity_progress
+                reading_page,reading_progression,audiobook_chapter_id FROM account_items
              WHERE account_id=$1 AND entity_id=ANY($2) AND position_unit='ms'",
         )
         .bind(account)

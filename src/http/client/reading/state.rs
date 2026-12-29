@@ -35,7 +35,7 @@ pub(super) async fn prior(
             reading_progression,audiobook_chapter_id,undo_expires_at,undo_token,
             previous_position IS NOT NULL AS can_restore,
             continue_hidden AND shelf_changed_at IS DISTINCT FROM undo_expires_at-interval '10 minutes' AS preserve_hidden
-         FROM entity_progress WHERE account_id=$1 AND entity_id=$2",
+         FROM account_items WHERE position_unit IS NOT NULL AND account_id=$1 AND entity_id=$2",
     );
     if lock {
         sql.push(" FOR UPDATE");
@@ -57,7 +57,7 @@ impl Cursor {
         undo: Option<Uuid>,
     ) -> sqlx::Result<Option<Uuid>> {
         sqlx::query_scalar(
-            "INSERT INTO entity_progress AS p(account_id,entity_id,position,position_unit,finished,
+            "INSERT INTO account_items AS p(account_id,entity_id,position,position_unit,finished,
                 last_played_at,reading_file_id,reading_spine_item,reading_page,reading_progression,
                 audiobook_chapter_id,undo_expires_at,undo_token,updated_at,last_observed_at,shelf_changed_at)
              VALUES($1,$2,$3,$4,$5,CASE WHEN $12::uuid IS NULL THEN $6 END,$7,$8,$9,$10,$11,
@@ -85,7 +85,7 @@ impl Cursor {
                 previous_reading_page=CASE WHEN $12 IS NOT NULL THEN p.reading_page END,
                 previous_reading_progression=CASE WHEN $12 IS NOT NULL THEN p.reading_progression END,
                 previous_audiobook_chapter_id=CASE WHEN $12 IS NOT NULL THEN p.audiobook_chapter_id END
-             WHERE $12 IS NOT NULL OR greatest(p.updated_at,p.last_observed_at)<excluded.last_observed_at
+             WHERE p.position_unit IS NULL OR $12 IS NOT NULL OR greatest(p.updated_at,p.last_observed_at)<excluded.last_observed_at
              RETURNING undo_token",
         )
         .bind(account)
@@ -113,7 +113,7 @@ pub(super) async fn touch(
     observed: DateTime<Utc>,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        "UPDATE entity_progress SET last_observed_at=$3 WHERE account_id=$1 AND entity_id=$2
+        "UPDATE account_items SET last_observed_at=$3 WHERE position_unit IS NOT NULL AND account_id=$1 AND entity_id=$2
          AND greatest(updated_at,last_observed_at)<$3",
     )
     .bind(account)
@@ -138,7 +138,7 @@ pub(super) async fn restore(
         return Ok(false);
     }
     let sql = if prior.can_restore {
-        "UPDATE entity_progress SET position=previous_position,position_unit=previous_position_unit,
+        "UPDATE account_items SET position=previous_position,position_unit=previous_position_unit,
             finished=previous_finished,play_count=previous_play_count,last_played_at=previous_last_played_at,
             preferred_file_id=previous_preferred_file_id,
             continue_hidden=CASE WHEN shelf_changed_at=undo_expires_at-interval '10 minutes'
@@ -152,15 +152,22 @@ pub(super) async fn restore(
             previous_reading_file_id=NULL,previous_reading_spine_item=NULL,previous_reading_page=NULL,
             previous_reading_progression=NULL,previous_audiobook_chapter_id=NULL,
             position_unknown=coalesce(previous_position_unknown,false),previous_position_unknown=NULL
-         WHERE account_id=$1 AND entity_id=$2"
+         WHERE position_unit IS NOT NULL AND account_id=$1 AND entity_id=$2"
     } else if prior.preserve_hidden {
-        "UPDATE entity_progress SET position=0,finished=false,last_played_at=NULL,
+        "UPDATE account_items SET position=0,finished=false,last_played_at=NULL,
             reading_file_id=NULL,reading_spine_item=NULL,reading_page=NULL,reading_progression=NULL,
             audiobook_chapter_id=NULL,undo_expires_at=NULL,undo_token=NULL,
             shelf_changed_at=clock_timestamp(),updated_at=clock_timestamp()
-         WHERE account_id=$1 AND entity_id=$2"
+         WHERE position_unit IS NOT NULL AND account_id=$1 AND entity_id=$2"
     } else {
-        "DELETE FROM entity_progress WHERE account_id=$1 AND entity_id=$2"
+        let cleared = sqlx::query("UPDATE account_items SET position_unit=NULL
+            WHERE position_unit IS NOT NULL AND shift_ms IS NOT NULL AND account_id=$1 AND entity_id=$2")
+            .bind(account).bind(id).execute(&mut *tx).await?;
+        if cleared.rows_affected() != 0 {
+            crate::http::events::notify_watch(tx, account, id).await?;
+            return Ok(true);
+        }
+        "DELETE FROM account_items WHERE position_unit IS NOT NULL AND shift_ms IS NULL AND account_id=$1 AND entity_id=$2"
     };
     let result = sqlx::query(sql)
         .bind(account)

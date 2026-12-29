@@ -193,7 +193,7 @@ async fn audiobook(
     assert_eq!(second_file["id"], second_file["file_id"]);
     assert_eq!(second_file["start_ms"], 0);
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,updated_at,last_played_at)
+        "INSERT INTO account_items(account_id,entity_id,position,position_unit,finished,updated_at,last_played_at)
         SELECT id,$1,1200,'ms',false,'2020-01-01','2020-01-01' FROM accounts WHERE username='reader'",
     )
     .bind(Uuid::parse_str(standalone).unwrap())

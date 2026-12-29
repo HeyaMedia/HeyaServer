@@ -417,10 +417,10 @@ async fn wanted(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Vec<(Uui
     const WANTED: &str = concat!(
         "WITH wanted AS MATERIALIZED (
              SELECT m.file_id,max(w.at) AS at FROM (
-                 SELECT entity_id,last_played_at AS at FROM entity_progress WHERE play_count>0
+                 SELECT entity_id,last_played_at AS at FROM account_items WHERE position_unit IS NOT NULL AND play_count>0
                  UNION ALL
                  SELECT i.entity_id,uuid_extract_timestamp(i.id) FROM lists l
-                 JOIN list_items i ON i.list_id=l.id WHERE l.type='loved'
+                 JOIN list_items i ON l.origin='saved' AND i.origin='saved' AND i.list_id=l.id WHERE l.type='loved'
              ) w JOIN entity_files m ON m.entity_id=w.entity_id GROUP BY 1
          ), open AS MATERIALIZED (
              SELECT w.* FROM wanted w JOIN library_files x ON x.id=w.file_id WHERE ",

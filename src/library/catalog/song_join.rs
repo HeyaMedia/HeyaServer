@@ -326,8 +326,8 @@ async fn songs(conn: &mut PgConnection, album: Uuid) -> Result<Vec<Song>> {
                 (m.review_choice_key IS NOT NULL OR EXISTS (SELECT FROM entity_fields o
                     WHERE o.field_type='edit' AND o.entity_id=t.id) OR EXISTS (SELECT FROM song_joins j
                     WHERE j.undone_at IS NOT NULL AND t.id IN (j.gone_id,j.into_id))) AS by_hand,
-                coalesce((SELECT sum(p.play_count) FROM entity_progress p WHERE p.entity_id=t.id),0)
-                    +(SELECT count(*) FROM list_items i JOIN lists l ON l.id=i.list_id
+                coalesce((SELECT sum(p.play_count) FROM account_items p WHERE p.position_unit IS NOT NULL AND p.entity_id=t.id),0)
+                    +(SELECT count(*) FROM list_items i JOIN lists l ON i.origin='saved' AND l.origin='saved' AND l.id=i.list_id
                       WHERE i.entity_id=t.id AND l.type<>'queue') AS uses
          FROM entities t
          JOIN entity_specs n ON n.kind='track' AND n.id=t.id
@@ -419,43 +419,56 @@ const MOVES: &[&str] = &[
          SELECT FROM entity_files k WHERE k.entity_id=$1 AND k.file_id=f.file_id)",
     "UPDATE entity_fields d SET entity_id=$1 WHERE d.field_type='detail' AND d.entity_id=$2 AND NOT EXISTS (
          SELECT FROM entity_fields k WHERE k.field_type='detail' AND k.entity_id=$1 AND k.key=d.key)",
-    "UPDATE entity_progress k SET play_count=k.play_count+g.play_count,
+    "UPDATE account_items k SET play_count=k.play_count+g.play_count,
          last_played_at=greatest(k.last_played_at,g.last_played_at),
          finished=k.finished OR g.finished,updated_at=now()
-     FROM entity_progress g WHERE k.entity_id=$1 AND g.entity_id=$2
+     FROM account_items g WHERE k.position_unit IS NOT NULL AND g.position_unit IS NOT NULL
+         AND k.entity_id=$1 AND g.entity_id=$2
          AND g.account_id=k.account_id",
-    "UPDATE entity_progress p SET entity_id=$1 WHERE p.entity_id=$2 AND NOT EXISTS (
-         SELECT FROM entity_progress k WHERE k.entity_id=$1 AND k.account_id=p.account_id)",
+    // When the kept row only has lyrics, carry that choice onto the
+    // progress row before moving it. The choice on the kept song wins.
+    "UPDATE account_items g SET chosen=k.chosen,hidden=k.hidden,shift_ms=k.shift_ms
+     FROM account_items k WHERE k.entity_id=$1 AND g.entity_id=$2 AND k.account_id=g.account_id
+     AND k.position_unit IS NULL AND k.shift_ms IS NOT NULL AND g.position_unit IS NOT NULL",
+    "DELETE FROM account_items k USING account_items g
+     WHERE k.entity_id=$1 AND g.entity_id=$2 AND k.account_id=g.account_id
+     AND k.position_unit IS NULL AND k.shift_ms IS NOT NULL AND g.position_unit IS NOT NULL",
+    "UPDATE account_items p SET entity_id=$1 WHERE p.position_unit IS NOT NULL AND p.entity_id=$2
+     AND NOT EXISTS (SELECT FROM account_items k WHERE k.entity_id=$1 AND k.account_id=p.account_id)",
     "UPDATE lists l SET current_item_id=k.id FROM list_items i JOIN list_items k
-         ON k.list_id=i.list_id AND k.entity_id=$1
-     WHERE l.current_item_id=i.id AND i.entity_id=$2",
-    "DELETE FROM list_items i USING lists l WHERE l.id=i.list_id AND l.type<>'queue'
+         ON k.origin='saved' AND i.origin='saved' AND k.list_id=i.list_id AND k.entity_id=$1
+     WHERE l.origin='saved' AND l.current_item_id=i.id AND i.entity_id=$2",
+    "DELETE FROM list_items i USING lists l WHERE l.origin='saved' AND i.origin='saved' AND l.id=i.list_id AND l.type<>'queue'
          AND i.entity_id=$2 AND EXISTS (
-         SELECT FROM list_items k WHERE k.list_id=i.list_id AND k.entity_id=$1)",
-    "UPDATE list_items SET entity_id=$1 WHERE entity_id=$2",
+         SELECT FROM list_items k WHERE k.origin='saved' AND k.list_id=i.list_id AND k.entity_id=$1)",
+    "UPDATE list_items SET entity_id=$1 WHERE origin='saved' AND entity_id=$2",
     "UPDATE list_link_items SET entity_id=$1 WHERE entity_id=$2",
     "UPDATE play_events SET entity_id=$1 WHERE entity_id=$2",
-    "UPDATE playback_sessions SET entity_id=$1 WHERE entity_id=$2",
-    "UPDATE playback_sessions SET next_entity_id=$1 WHERE next_entity_id=$2",
+    "UPDATE playbacks SET entity_id=$1 WHERE entity_id=$2",
+    "UPDATE playbacks SET next_entity_id=$1 WHERE next_entity_id=$2",
     "UPDATE cast_playbacks SET entity_id=$1 WHERE entity_id=$2",
-    "UPDATE lists SET queue_page_entity_id=$1 WHERE queue_page_entity_id=$2",
-    "UPDATE lists SET queue_music_seed_id=$1 WHERE queue_music_seed_id=$2",
+    "UPDATE lists SET queue_page_entity_id=$1 WHERE origin='saved' AND queue_page_entity_id=$2",
+    "UPDATE lists SET queue_music_seed_id=$1 WHERE origin='saved' AND queue_music_seed_id=$2",
     // A mix that held both holds the song once.
-    "DELETE FROM music_mix_songs m WHERE m.song_id=$2 AND EXISTS (SELECT FROM music_mix_songs k
-         WHERE k.account_id=m.account_id AND k.mix=m.mix AND k.song_id=$1)",
-    "UPDATE music_mix_songs m SET song_id=$1 WHERE m.song_id=$2",
+    "DELETE FROM list_items m WHERE m.origin='mix' AND m.entity_id=$2 AND EXISTS (SELECT FROM list_items k
+         WHERE k.origin='mix' AND k.account_id=m.account_id AND k.mix_key=m.mix_key AND k.entity_id=$1)",
+    "UPDATE list_items m SET entity_id=$1 WHERE m.origin='mix' AND m.entity_id=$2",
     // The same for the rounds of a playlist that changes on chosen days.
-    "DELETE FROM smart_round_songs s WHERE s.song_id=$2 AND EXISTS (SELECT FROM smart_round_songs k
-         WHERE k.list_id=s.list_id AND k.round=s.round AND k.song_id=$1)",
-    "UPDATE smart_round_songs s SET song_id=$1 WHERE s.song_id=$2",
+    "DELETE FROM list_items s WHERE s.origin='round' AND s.entity_id=$2 AND EXISTS (SELECT FROM list_items k
+         WHERE k.origin='round' AND k.round_list_id=s.round_list_id AND k.round=s.round AND k.entity_id=$1)",
+    "UPDATE list_items s SET entity_id=$1 WHERE s.origin='round' AND s.entity_id=$2",
     // Who added a song to a shared playlist.
     "UPDATE list_additions a SET entity_id=$1 WHERE a.entity_id=$2 AND NOT EXISTS (
          SELECT FROM list_additions k WHERE k.list_id=a.list_id AND k.entity_id=$1)",
     "UPDATE room_items SET entity_id=$1 WHERE entity_id=$2",
     "UPDATE song_lyrics l SET entity_id=$1 WHERE l.entity_id=$2 AND NOT EXISTS (
          SELECT FROM song_lyrics k WHERE k.entity_id=$1)",
-    "UPDATE song_lyrics_choices c SET entity_id=$1 WHERE c.entity_id=$2 AND NOT EXISTS (
-         SELECT FROM song_lyrics_choices k WHERE k.entity_id=$1 AND k.account_id=c.account_id)",
+    "INSERT INTO account_items AS k(account_id,entity_id,chosen,hidden,shift_ms)
+     SELECT account_id,$1,chosen,hidden,shift_ms FROM account_items
+     WHERE entity_id=$2 AND shift_ms IS NOT NULL
+     ON CONFLICT(account_id,entity_id) DO UPDATE SET
+         chosen=excluded.chosen,hidden=excluded.hidden,shift_ms=excluded.shift_ms
+     WHERE k.shift_ms IS NULL",
     // A child must not see the song because its other copy was the marked one.
     "UPDATE explicit_songs x SET entity_id=$1 WHERE x.entity_id=$2 AND NOT EXISTS (
          SELECT FROM explicit_songs k WHERE k.entity_id=$1 AND k.source=x.source)",
@@ -518,9 +531,9 @@ async fn apply(
                      'metadata',(SELECT to_jsonb(m) FROM entity_metadata m WHERE entity_id=$1),
                      'details',(SELECT jsonb_agg(to_jsonb(d)) FROM entity_fields d WHERE d.field_type='detail' AND entity_id=$1),
                      'files',(SELECT jsonb_agg(to_jsonb(f)) FROM entity_files f WHERE entity_id=$1),
-                     'progress',(SELECT jsonb_agg(to_jsonb(p)) FROM entity_progress p
-                         WHERE entity_id IN ($1,$4)),
-                     'lists',(SELECT jsonb_agg(to_jsonb(i)) FROM list_items i WHERE entity_id=$1),
+                     'progress',(SELECT jsonb_agg(to_jsonb(p)) FROM account_items p
+                         WHERE p.position_unit IS NOT NULL AND entity_id IN ($1,$4)),
+                     'lists',(SELECT jsonb_agg(to_jsonb(i)) FROM list_items i WHERE i.origin='saved' AND entity_id=$1),
                      'plays',(SELECT jsonb_agg(p.id) FROM play_events p WHERE entity_id=$1)))",
             )
             .bind(old.id)

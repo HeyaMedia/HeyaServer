@@ -10,7 +10,7 @@ macro_rules! last_used {
     ($season:literal) => {
         concat!(
             "SELECT max(greatest(item.added_at, progress.last_played_at)) AS at
-             FROM entities item LEFT JOIN entity_progress progress ON progress.entity_id = item.id
+             FROM entities item LEFT JOIN account_items progress ON progress.position_unit IS NOT NULL AND progress.entity_id = item.id
              WHERE item.parent_id = ",
             $season
         )

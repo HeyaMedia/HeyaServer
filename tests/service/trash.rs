@@ -109,11 +109,11 @@ async fn unwanted_files_go_to_the_trash_and_come_back() {
             .unwrap();
     let (alpha, beta) = (ids[0], ids[1]);
     sqlx::query(
-        "WITH play AS (INSERT INTO entity_progress(account_id,entity_id,position,position_unit,play_count)
+        "WITH play AS (INSERT INTO account_items(account_id,entity_id,position,position_unit,play_count)
              SELECT id,$1,500,'ms',3 FROM accounts WHERE username='viewer'),
-         list AS (INSERT INTO lists(account_id,type,name)
-             SELECT id,'playlist','kept' FROM accounts WHERE username='viewer' RETURNING id)
-         INSERT INTO list_items(list_id,entity_id,position) SELECT id,$1,0 FROM list",
+         list AS (INSERT INTO lists(origin,id,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,account_id,type,name)
+             SELECT 'saved',uuidv7(),false,'off',false,now(),'{}',false,id,'playlist','kept' FROM accounts WHERE username='viewer' RETURNING id)
+         INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,list_id,entity_id,position) SELECT 'saved',uuidv7(),false,false,false,id,$1,0 FROM list",
     )
     .bind(alpha)
     .execute(&db)
@@ -210,8 +210,8 @@ async fn unwanted_files_go_to_the_trash_and_come_back() {
     until(&db, SHOWN, 3).await;
     let kept: Value = sqlx::query_scalar(
         "SELECT jsonb_build_array(e.available,p.play_count,
-             (SELECT count(*) FROM list_items i WHERE i.entity_id=e.id))
-         FROM entities e JOIN entity_progress p ON p.entity_id=e.id WHERE e.id=$1",
+             (SELECT count(*) FROM list_items i WHERE i.origin='saved' AND i.entity_id=e.id))
+         FROM entities e JOIN account_items p ON p.position_unit IS NOT NULL AND p.entity_id=e.id WHERE e.id=$1",
     )
     .bind(alpha)
     .fetch_one(&db)
@@ -272,6 +272,7 @@ async fn unwanted_files_go_to_the_trash_and_come_back() {
         .collect();
     assert_eq!(files(&root), left);
     assert_eq!(api.get(TRASH).await[0]["files"], 1);
-    let plays = "SELECT count(*) FROM entity_progress WHERE play_count=3";
+    let plays =
+        "SELECT count(*) FROM account_items WHERE position_unit IS NOT NULL AND play_count=3";
     assert_eq!(number(&db, plays).await, 1);
 }

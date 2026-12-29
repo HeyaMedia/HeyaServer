@@ -265,7 +265,7 @@ async fn end(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(hidden)?;
-    sqlx::query("DELETE FROM music_mix_lists WHERE mix=$1")
+    sqlx::query("DELETE FROM lists WHERE origin='mix' AND mix_key=$1")
         .bind(format!("{PREFIX}{id}"))
         .execute(&mut *tx)
         .await?;
@@ -413,12 +413,12 @@ async fn strongest(
         "WITH marked AS (
              SELECT i.entity_id AS id,
                     max(CASE l.type WHEN 'loved' THEN 1.5 WHEN 'liked' THEN 1.0 END) AS mark
-             FROM lists l JOIN list_items i ON i.list_id=l.id
+             FROM lists l JOIN list_items i ON l.origin='saved' AND i.origin='saved' AND i.list_id=l.id
              WHERE l.account_id=$1 AND l.type IN ('loved','liked') GROUP BY i.entity_id
          ), played AS (
              SELECT p.entity_id AS id, ln(1+p.play_count)
                  / (1+extract(epoch FROM greatest(now()-p.last_played_at,interval '0'))/86400/60) AS plays
-             FROM entity_progress p WHERE p.account_id=$1 AND p.position_unit='ms'
+             FROM account_items p WHERE p.account_id=$1 AND p.position_unit='ms'
                  AND p.play_count>0 AND p.last_played_at IS NOT NULL
                  AND p.entity_id NOT IN (
                      SELECT entity_id FROM unlearned_songs WHERE account_id=$1)
@@ -428,7 +428,7 @@ async fn strongest(
          JOIN entities e ON e.id=coalesce(marked.id,played.id)
          JOIN library_access g ON g.library_id=e.library_id AND g.account_id=$2
          WHERE e.kind='track' AND e.available AND NOT EXISTS (
-             SELECT FROM lists l JOIN list_items i ON i.list_id=l.id
+             SELECT FROM lists l JOIN list_items i ON l.origin='saved' AND i.origin='saved' AND i.list_id=l.id
              WHERE l.account_id=$1 AND l.type='disliked' AND i.entity_id=e.id)",
         crate::rights::age_open!("e", "$2"),
         "ORDER BY score DESC,e.id LIMIT $3"

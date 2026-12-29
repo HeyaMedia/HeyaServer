@@ -436,9 +436,9 @@ pub(super) async fn finish(
            AND NOT EXISTS (SELECT FROM entities c WHERE c.parent_id=e.id)
            AND NOT EXISTS (SELECT FROM item_credits c WHERE c.credit_type='artist' AND c.artist_id=e.id)
            AND NOT EXISTS (SELECT FROM music_contributors c WHERE c.artist_id=e.id)
-           AND NOT EXISTS (SELECT FROM list_items i WHERE i.entity_id=e.id)
+           AND NOT EXISTS (SELECT FROM list_items i WHERE i.origin='saved' AND i.entity_id=e.id)
            AND NOT EXISTS (SELECT FROM entity_fields o WHERE o.field_type='edit' AND o.entity_id=e.id)
-           AND NOT EXISTS (SELECT FROM entity_progress p WHERE p.entity_id=e.id)
+           AND NOT EXISTS (SELECT FROM account_items p WHERE p.position_unit IS NOT NULL AND p.entity_id=e.id)
            AND NOT EXISTS (SELECT FROM play_events p WHERE p.entity_id=e.id)",
     )
     .bind(combined)

@@ -461,8 +461,8 @@ async fn remove_empty(conn: &mut PgConnection, titles: Vec<Uuid>) -> Result<(u64
             "DELETE FROM entities e WHERE e.id=ANY($1)
                AND NOT EXISTS (SELECT FROM entities c WHERE c.parent_id=e.id)
                AND NOT EXISTS (SELECT FROM entity_files m WHERE m.entity_id=e.id)
-               AND NOT EXISTS (SELECT FROM entity_progress p WHERE p.entity_id=e.id)
-               AND NOT EXISTS (SELECT FROM list_items i WHERE i.entity_id=e.id)
+               AND NOT EXISTS (SELECT FROM account_items p WHERE p.position_unit IS NOT NULL AND p.entity_id=e.id)
+               AND NOT EXISTS (SELECT FROM list_items i WHERE i.origin='saved' AND i.entity_id=e.id)
                AND NOT EXISTS (SELECT FROM entity_fields o WHERE o.field_type='edit' AND o.entity_id=e.id)
                AND NOT EXISTS (SELECT FROM item_credits m WHERE m.credit_type='artist' AND m.artist_id=e.id)
              RETURNING e.kind,e.parent_id",
@@ -993,7 +993,7 @@ mod tests {
         async fn play(&self, title: Uuid) -> Result<()> {
             sqlx::query(
                 "WITH a AS (INSERT INTO accounts(username,password_hash) VALUES($1,'x') RETURNING id)
-                 INSERT INTO entity_progress(account_id,entity_id,position,position_unit) SELECT id,$2,500,'ms' FROM a",
+                 INSERT INTO account_items(account_id,entity_id,position,position_unit) SELECT id,$2,500,'ms' FROM a",
             )
             .bind(title.simple().to_string())
             .bind(title)
@@ -1079,11 +1079,12 @@ mod tests {
             assert_eq!(removed.files, files, "{since} days");
         }
         // The title was played, so it stays, hidden, and has its file again.
-        let position: i64 =
-            sqlx::query_scalar("SELECT position FROM entity_progress WHERE entity_id=$1")
-                .bind(beta)
-                .fetch_one(&shelf.pool)
-                .await?;
+        let position: i64 = sqlx::query_scalar(
+            "SELECT position FROM account_items WHERE position_unit IS NOT NULL AND entity_id=$1",
+        )
+        .bind(beta)
+        .fetch_one(&shelf.pool)
+        .await?;
         assert_eq!(position, 500);
         Ok(())
     }

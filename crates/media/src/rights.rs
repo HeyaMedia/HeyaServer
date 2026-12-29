@@ -508,7 +508,7 @@ pub async fn set_age(conn: &mut PgConnection, account: Uuid, new: Age) -> sqlx::
         crate::http::note_below_18();
     }
     if new.stricter_than(&old) {
-        sqlx::query("DELETE FROM playback_sessions WHERE account_id=$1")
+        sqlx::query("DELETE FROM playbacks WHERE account_id=$1")
             .bind(account)
             .execute(conn)
             .await?;
@@ -845,7 +845,7 @@ pub const QUIET_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 /// anew. A route asks this only for such a ticket.
 pub async fn resume_stream(pool: &PgPool, playback: Uuid) -> sqlx::Result<bool> {
     let quiet: Option<(Uuid, Uuid, Uuid, bool)> = sqlx::query_as(
-        "SELECT account_id,account_session_id,file_id,outside FROM playback_sessions
+        "SELECT account_id,account_session_id,file_id,outside FROM playbacks
          WHERE id=$1 AND coalesce(last_read_at,created_at)<=clock_timestamp()-$2::interval",
     )
     .bind(playback)
@@ -863,7 +863,7 @@ pub async fn resume_stream(pool: &PgPool, playback: Uuid) -> sqlx::Result<bool> 
     if !stream_free(&mut tx, &rights, session, file).await? {
         return Ok(false);
     }
-    sqlx::query("UPDATE playback_sessions SET last_read_at=clock_timestamp() WHERE id=$1")
+    sqlx::query("UPDATE playbacks SET last_read_at=clock_timestamp() WHERE id=$1")
         .bind(playback)
         .execute(&mut *tx)
         .await?;
@@ -902,7 +902,7 @@ pub async fn stream_free(
                  ELSE app||':'||device_name END AS device
              FROM account_sessions WHERE account_id=$1
          ) SELECT count(DISTINCT own.device),count(DISTINCT own.device) FILTER (WHERE p.outside)
-         FROM playback_sessions p
+         FROM playbacks p
          JOIN account_sessions s ON s.id=p.account_session_id
          JOIN signed_in own ON own.id=s.id
          JOIN library_files f ON f.id=p.file_id
@@ -994,7 +994,7 @@ pub async fn set_outside(conn: &mut PgConnection, account: Uuid, new: Outside) -
     .execute(&mut *conn)
     .await?;
     if outside_of(conn, account).await?.stricter_than(&old) {
-        sqlx::query("DELETE FROM playback_sessions WHERE account_id=$1 AND outside")
+        sqlx::query("DELETE FROM playbacks WHERE account_id=$1 AND outside")
             .bind(account)
             .execute(conn)
             .await?;
@@ -1059,7 +1059,7 @@ pub async fn set_server_limits(conn: &mut PgConnection, new: ServerLimits) -> sq
     let lower =
         |new: Option<i32>, old: Option<i32>| new.is_some_and(|new| old.is_none_or(|old| new < old));
     sqlx::query(
-        "DELETE FROM playback_sessions p USING accounts a
+        "DELETE FROM playbacks p USING accounts a
          WHERE a.id=p.account_id AND p.outside AND NOT a.is_admin AND (
              ($1 AND a.outside_max_streams IS NULL) OR ($2 AND a.outside_max_video_height IS NULL)
              OR ($3 AND a.outside_max_video_kbps IS NULL)
@@ -1167,7 +1167,7 @@ pub async fn set_streaming(
     .execute(&mut *conn)
     .await?;
     if new.stricter_than(&old) {
-        sqlx::query("DELETE FROM playback_sessions WHERE account_id=$1")
+        sqlx::query("DELETE FROM playbacks WHERE account_id=$1")
             .bind(account)
             .execute(conn)
             .await?;

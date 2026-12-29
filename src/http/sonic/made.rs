@@ -415,8 +415,8 @@ pub(super) async fn refresh(pool: &PgPool, user: Uuid) -> Result<Vec<Made>, ApiE
     let libraries = granted(pool, user).await?;
     // The ranked lists are drawn anew when they are next opened.
     sqlx::query(
-        "UPDATE music_mix_lists SET renew_at=now()
-         WHERE account_id=$1 AND mix IN (SELECT unnest($2::text[]))",
+        "UPDATE lists SET renew_at=now()
+         WHERE origin='mix' AND account_id=$1 AND mix_key IN (SELECT unnest($2::text[]))",
     )
     .bind(user)
     .bind(lists::ranked_ids())
@@ -450,8 +450,8 @@ pub(super) async fn keep(pool: PgPool, stop: CancellationToken) {
         }
         let listeners: sqlx::Result<Vec<Uuid>> = sqlx::query_scalar(
             "SELECT a.id FROM accounts a
-             WHERE EXISTS (SELECT FROM music_mix_lists l WHERE l.account_id=a.id)
-               AND EXISTS (SELECT FROM entity_progress p WHERE p.account_id=a.id
+             WHERE EXISTS (SELECT FROM lists l WHERE l.origin='mix' AND l.account_id=a.id)
+               AND EXISTS (SELECT FROM account_items p WHERE p.position_unit IS NOT NULL AND p.account_id=a.id
                            AND p.last_played_at>now()-interval '3 days')",
         )
         .fetch_all(&pool)
@@ -510,8 +510,8 @@ async fn make(
     let ids: Vec<String> = made.iter().map(|mix| mix.id.clone()).collect();
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "DELETE FROM music_mix_lists WHERE account_id=$1
-         AND kind<>'blend' AND mix NOT IN (SELECT unnest($2::text[]))",
+        "DELETE FROM lists WHERE origin='mix' AND account_id=$1
+         AND kind<>'blend' AND mix_key NOT IN (SELECT unnest($2::text[]))",
     )
     .bind(user)
     .bind([ids, lists::ranked_ids()].concat())
@@ -521,8 +521,8 @@ async fn make(
         // A weekly mix that stays keeps its date and its revision.
         if unchanged.contains(&mix.id) && made_at.contains_key(&mix.id) {
             sqlx::query(
-                "UPDATE music_mix_lists SET renew_at=$3,turn=$4,libraries=$5,place=$6
-                 WHERE account_id=$1 AND mix=$2",
+                "UPDATE lists SET renew_at=$3,turn=$4,libraries=$5,place=$6
+                 WHERE origin='mix' AND account_id=$1 AND mix_key=$2",
             )
             .bind(user)
             .bind(&mix.id)
@@ -657,7 +657,7 @@ async fn load(
          ), reaction AS MATERIALIZED (
              SELECT li.entity_id AS id, bool_or(l.type = 'loved') AS loved,
                     bool_or(l.type = 'liked') AS liked, bool_or(l.type = 'disliked') AS disliked
-             FROM lists l JOIN list_items li ON li.list_id = l.id
+             FROM lists l JOIN list_items li ON l.origin='saved' AND li.origin='saved' AND li.list_id = l.id
              WHERE l.account_id = $1 AND l.type IN ('loved', 'liked', 'disliked')
              GROUP BY li.entity_id
          )
@@ -694,7 +694,7 @@ async fn load(
              WHERE va.id IS NOT NULL AND e.id NOT IN (SELECT id FROM nobody)
              ORDER BY c.source, c.n, e.id LIMIT 1
          ) own ON true
-         LEFT JOIN entity_progress p ON p.account_id = $1 AND p.entity_id = i.id
+         LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.account_id = $1 AND p.entity_id = i.id
              AND p.position_unit = 'ms'
          LEFT JOIN reaction x ON x.id = i.id
          WHERE i.library_id = ANY($2) AND i.kind = 'track' AND i.available

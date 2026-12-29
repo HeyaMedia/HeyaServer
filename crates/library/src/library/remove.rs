@@ -153,8 +153,8 @@ async fn purge_entities(
     }
     let lists = sqlx::query(
         "WITH batch AS (
-            SELECT id FROM list_items WHERE entity_id=ANY($1) LIMIT $2
-         ) DELETE FROM list_items i USING batch WHERE i.id=batch.id",
+            SELECT id FROM list_items WHERE origin='saved' AND entity_id=ANY($1) LIMIT $2
+         ) DELETE FROM list_items i USING batch WHERE i.origin='saved' AND i.id=batch.id",
     )
     .bind(&ids)
     .bind(BATCH)
@@ -163,8 +163,8 @@ async fn purge_entities(
     .rows_affected();
     let progress = sqlx::query(
         "WITH batch AS (
-            SELECT account_id,entity_id FROM entity_progress WHERE entity_id=ANY($1) LIMIT $2
-         ) DELETE FROM entity_progress p USING batch WHERE (p.account_id,p.entity_id)=(batch.account_id,batch.entity_id)",
+            SELECT account_id,entity_id FROM account_items WHERE position_unit IS NOT NULL AND shift_ms IS NULL AND entity_id=ANY($1) LIMIT $2
+         ) DELETE FROM account_items p USING batch WHERE p.position_unit IS NOT NULL AND p.shift_ms IS NULL AND (p.account_id,p.entity_id)=(batch.account_id,batch.entity_id)",
     ).bind(&ids).bind(BATCH).execute(&mut *conn).await?.rows_affected();
     if lists == 0 && progress == 0 {
         sqlx::query("DELETE FROM entities WHERE id=ANY($1)")

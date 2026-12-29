@@ -261,7 +261,7 @@ async fn played_first(check: &Check<'_>) {
     .unwrap();
     for (days, (song, _)) in songs.iter().enumerate() {
         sqlx::query(
-            "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,
+            "INSERT INTO account_items(account_id,entity_id,position,position_unit,finished,
                  play_count,last_played_at,updated_at)
              SELECT id,$1,0,'ms',true,1,now()-make_interval(days=>$2),now() FROM accounts
              WHERE username='viewer'",
@@ -308,7 +308,7 @@ async fn whole_folders(check: &Check<'_>, music: &Path) {
     }
     for sql in [
         "DELETE FROM river_job WHERE queue='sonic'",
-        "DELETE FROM entity_progress WHERE play_count>0",
+        "DELETE FROM account_items WHERE position_unit IS NOT NULL AND shift_ms IS NULL AND play_count>0",
     ] {
         sqlx::query(sql).execute(check.db).await.unwrap();
     }

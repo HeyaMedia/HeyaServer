@@ -31,7 +31,7 @@ pub async fn remove(pool: &PgPool, id: Uuid, actor: Option<Uuid>) -> Result<Remo
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "DELETE FROM playback_sessions s WHERE EXISTS (
+            "DELETE FROM playbacks s WHERE EXISTS (
                 SELECT FROM library_files f JOIN library_paths p ON p.id=f.library_path_id
                 WHERE f.id=s.file_id AND p.library_id=$1
              )",

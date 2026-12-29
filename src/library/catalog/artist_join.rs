@@ -272,8 +272,8 @@ async fn join(
                  WHERE c.entry_type='person' AND artist_id=ANY($2)),
              'albums',(SELECT jsonb_agg(jsonb_build_object('album',id,'artist',parent_id))
                  FROM entities WHERE parent_id=ANY($1)),
-             'progress',(SELECT jsonb_agg(to_jsonb(p)) FROM entity_progress p WHERE entity_id=ANY($1)),
-             'lists',(SELECT jsonb_agg(to_jsonb(i)) FROM list_items i WHERE entity_id=ANY($1)),
+             'progress',(SELECT jsonb_agg(to_jsonb(p)) FROM account_items p WHERE p.position_unit IS NOT NULL AND entity_id=ANY($1)),
+             'lists',(SELECT jsonb_agg(to_jsonb(i)) FROM list_items i WHERE i.origin='saved' AND entity_id=ANY($1)),
              'plays',(SELECT jsonb_agg(to_jsonb(p)) FROM play_events p WHERE entity_id=ANY($1))
          )::text",
     )
@@ -315,19 +315,25 @@ async fn join(
                  SELECT FROM entity_fields k WHERE k.field_type='detail' AND k.entity_id=$1 AND k.key=d.key)",
             "UPDATE entity_fields o SET entity_id=$1 WHERE o.field_type='edit' AND o.entity_id=$2 AND NOT EXISTS (
                  SELECT FROM entity_fields k WHERE k.field_type='edit' AND k.entity_id=$1 AND k.key=o.key)",
-            "UPDATE entity_progress p SET entity_id=$1 WHERE p.entity_id=$2 AND NOT EXISTS (
-                 SELECT FROM entity_progress k WHERE k.entity_id=$1 AND k.account_id=p.account_id)",
+            "UPDATE account_items g SET chosen=k.chosen,hidden=k.hidden,shift_ms=k.shift_ms
+             FROM account_items k WHERE k.entity_id=$1 AND g.entity_id=$2 AND k.account_id=g.account_id
+             AND k.position_unit IS NULL AND k.shift_ms IS NOT NULL AND g.position_unit IS NOT NULL",
+            "DELETE FROM account_items k USING account_items g
+             WHERE k.entity_id=$1 AND g.entity_id=$2 AND k.account_id=g.account_id
+             AND k.position_unit IS NULL AND k.shift_ms IS NOT NULL AND g.position_unit IS NOT NULL",
+            "UPDATE account_items p SET entity_id=$1 WHERE p.position_unit IS NOT NULL AND p.entity_id=$2
+             AND NOT EXISTS (SELECT FROM account_items k WHERE k.entity_id=$1 AND k.account_id=p.account_id)",
             "UPDATE lists l SET current_item_id=k.id FROM list_items i JOIN list_items k
-                 ON k.list_id=i.list_id AND k.entity_id=$1
-             WHERE l.current_item_id=i.id AND i.entity_id=$2",
-            "DELETE FROM list_items i WHERE i.entity_id=$2 AND EXISTS (
-                 SELECT FROM list_items k WHERE k.list_id=i.list_id AND k.entity_id=$1)",
-            "UPDATE list_items SET entity_id=$1 WHERE entity_id=$2",
+                 ON k.origin='saved' AND i.origin='saved' AND k.list_id=i.list_id AND k.entity_id=$1
+             WHERE l.origin='saved' AND l.current_item_id=i.id AND i.entity_id=$2",
+            "DELETE FROM list_items i WHERE i.origin='saved' AND i.entity_id=$2 AND EXISTS (
+                 SELECT FROM list_items k WHERE k.origin='saved' AND k.list_id=i.list_id AND k.entity_id=$1)",
+            "UPDATE list_items SET entity_id=$1 WHERE origin='saved' AND entity_id=$2",
             "UPDATE play_events SET entity_id=$1 WHERE entity_id=$2",
-            "UPDATE playback_sessions SET entity_id=$1 WHERE entity_id=$2",
-            "UPDATE playback_sessions SET next_entity_id=$1 WHERE next_entity_id=$2",
-            "UPDATE lists SET queue_page_entity_id=$1 WHERE queue_page_entity_id=$2",
-            "UPDATE lists SET queue_music_seed_id=$1 WHERE queue_music_seed_id=$2",
+            "UPDATE playbacks SET entity_id=$1 WHERE entity_id=$2",
+            "UPDATE playbacks SET next_entity_id=$1 WHERE next_entity_id=$2",
+            "UPDATE lists SET queue_page_entity_id=$1 WHERE origin='saved' AND queue_page_entity_id=$2",
+            "UPDATE lists SET queue_music_seed_id=$1 WHERE origin='saved' AND queue_music_seed_id=$2",
             "UPDATE entities k SET added_at=least(k.added_at,g.added_at) FROM entities g
              WHERE k.id=$1 AND g.id=$2",
         ] {

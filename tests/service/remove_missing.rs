@@ -134,7 +134,7 @@ async fn removing_missing_files_deletes_only_what_is_known_to_be_gone() {
 
     // One title of each kind that must stay: progress, a list entry, an edit.
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position,position_unit)
+        "INSERT INTO account_items(account_id,entity_id,position,position_unit)
          SELECT id,$1,500,'ms' FROM accounts WHERE username='owner'",
     )
     .bind(title(&db, "Alpha").await)
@@ -142,9 +142,9 @@ async fn removing_missing_files_deletes_only_what_is_known_to_be_gone() {
     .await
     .unwrap();
     sqlx::query(
-        "WITH list AS (INSERT INTO lists(account_id,type,name)
-             SELECT id,'playlist','kept' FROM accounts WHERE username='owner' RETURNING id)
-         INSERT INTO list_items(list_id,entity_id,position) SELECT id,$1,0 FROM list",
+        "WITH list AS (INSERT INTO lists(origin,id,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,account_id,type,name)
+             SELECT 'saved',uuidv7(),false,'off',false,now(),'{}',false,id,'playlist','kept' FROM accounts WHERE username='owner' RETURNING id)
+         INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,list_id,entity_id,position) SELECT 'saved',uuidv7(),false,false,false,id,$1,0 FROM list",
     )
     .bind(title(&db, "Delta").await)
     .execute(&db)

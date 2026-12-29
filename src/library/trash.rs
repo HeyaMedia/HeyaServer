@@ -125,11 +125,11 @@ pub async fn titles(pool: &PgPool, files: &[Planned]) -> Result<Vec<Title>> {
          played AS MATERIALIZED (
              SELECT DISTINCT m.entity_id AS id FROM files JOIN entity_files m ON m.file_id=files.id)
          SELECT e.id,e.kind,e.display_title AS title,
-             (SELECT coalesce(sum(p.play_count),0)::bigint FROM entity_progress p
-              WHERE p.entity_id=e.id) AS plays,
-             (SELECT count(DISTINCT l.account_id) FROM list_items i JOIN lists l ON l.id=i.list_id
+             (SELECT coalesce(sum(p.play_count),0)::bigint FROM account_items p
+              WHERE p.position_unit IS NOT NULL AND p.entity_id=e.id) AS plays,
+             (SELECT count(DISTINCT l.account_id) FROM list_items i JOIN lists l ON i.origin='saved' AND l.origin='saved' AND l.id=i.list_id
               WHERE i.entity_id=e.id AND l.type IN ('loved','liked')) AS loved,
-             (SELECT count(DISTINCT l.id) FROM list_items i JOIN lists l ON l.id=i.list_id
+             (SELECT count(DISTINCT l.id) FROM list_items i JOIN lists l ON i.origin='saved' AND l.origin='saved' AND l.id=i.list_id
               WHERE i.entity_id=e.id AND l.type IN ('playlist','list','saved')) AS playlists,
              EXISTS (SELECT FROM entity_files m JOIN library_files f ON f.id=m.file_id
                  WHERE m.entity_id=e.id AND f.status<>'missing'

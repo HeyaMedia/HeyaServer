@@ -25,7 +25,7 @@ const FILES: &str = "
     SELECT * FROM (SELECT DISTINCT ON (file.id) file.id, file.content_stamp, file.path,
            file.library_path_id, file.duration_ms, 0 AS number, item.title,
            greatest(item.added_at, (SELECT max(progress.last_played_at)
-               FROM entity_progress progress WHERE progress.entity_id = item.id)) AS used
+               FROM account_items progress WHERE progress.position_unit IS NOT NULL AND progress.entity_id = item.id)) AS used
     FROM entities item
     JOIN libraries library ON library.id = item.library_id AND library.removed_at IS NULL
     JOIN entity_files link ON link.entity_id = item.id AND link.library_id = library.id

@@ -261,7 +261,7 @@ fn verify(before: &[Placement], after: &[Placement], wanted: &[(Uuid, Slot)]) ->
 }
 
 async fn progress_rows(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<Vec<Value>> {
-    sqlx::query_scalar("SELECT to_jsonb(p) FROM entity_progress p WHERE entity_id=ANY($1)")
+    sqlx::query_scalar("SELECT to_jsonb(p)-'chosen'-'hidden'-'shift_ms' FROM account_items p WHERE p.position_unit IS NOT NULL AND entity_id=ANY($1)")
         .bind(ids)
         .fetch_all(conn)
         .await
@@ -299,7 +299,14 @@ async fn write_progress(
     ids: &[Uuid],
     rows: impl IntoIterator<Item = Value>,
 ) -> sqlx::Result<()> {
-    sqlx::query("DELETE FROM entity_progress WHERE entity_id=ANY($1)")
+    sqlx::query(
+        "UPDATE account_items SET position_unit=NULL WHERE position_unit IS NOT NULL
+                 AND shift_ms IS NOT NULL AND entity_id=ANY($1)",
+    )
+    .bind(ids)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM account_items WHERE position_unit IS NOT NULL AND shift_ms IS NULL AND entity_id=ANY($1)")
         .bind(ids)
         .execute(&mut *conn)
         .await?;
@@ -340,7 +347,41 @@ async fn write_progress(
         })
         .collect();
     sqlx::query(
-        "INSERT INTO entity_progress SELECT * FROM jsonb_populate_recordset(NULL::entity_progress,$1)",
+        "INSERT INTO account_items AS p(account_id,entity_id,position,position_unit,finished,
+             play_count,last_played_at,preferred_file_id,continue_hidden,reading_file_id,
+             reading_spine_item,reading_page,reading_progression,audiobook_chapter_id,undo_expires_at,
+             previous_position,previous_position_unit,previous_finished,previous_play_count,previous_last_played_at,
+             previous_preferred_file_id,previous_continue_hidden,previous_reading_file_id,previous_reading_spine_item,previous_reading_page,
+             previous_reading_progression,previous_audiobook_chapter_id,updated_at,last_observed_at,shelf_changed_at,
+             position_unknown,previous_position_unknown,undo_token,undo_root_id,undo_total,
+             of_song,season_id)
+         SELECT account_id,entity_id,position,position_unit,finished,
+             play_count,last_played_at,preferred_file_id,continue_hidden,reading_file_id,
+             reading_spine_item,reading_page,reading_progression,audiobook_chapter_id,undo_expires_at,
+             previous_position,previous_position_unit,previous_finished,previous_play_count,previous_last_played_at,
+             previous_preferred_file_id,previous_continue_hidden,previous_reading_file_id,previous_reading_spine_item,previous_reading_page,
+             previous_reading_progression,previous_audiobook_chapter_id,updated_at,last_observed_at,shelf_changed_at,
+             position_unknown,previous_position_unknown,undo_token,undo_root_id,undo_total,
+             of_song,season_id
+         FROM jsonb_populate_recordset(NULL::account_items,$1) WHERE position_unit IS NOT NULL
+         ON CONFLICT(account_id,entity_id) DO UPDATE SET
+             (position,position_unit,finished,play_count,last_played_at,
+             preferred_file_id,continue_hidden,reading_file_id,reading_spine_item,reading_page,
+             reading_progression,audiobook_chapter_id,undo_expires_at,previous_position,previous_position_unit,
+             previous_finished,previous_play_count,previous_last_played_at,previous_preferred_file_id,previous_continue_hidden,
+             previous_reading_file_id,previous_reading_spine_item,previous_reading_page,previous_reading_progression,previous_audiobook_chapter_id,
+             updated_at,last_observed_at,shelf_changed_at,position_unknown,previous_position_unknown,
+             undo_token,undo_root_id,undo_total,of_song,season_id) =
+             (excluded.position,excluded.position_unit,excluded.finished,excluded.play_count,
+             excluded.last_played_at,excluded.preferred_file_id,excluded.continue_hidden,excluded.reading_file_id,
+             excluded.reading_spine_item,excluded.reading_page,excluded.reading_progression,excluded.audiobook_chapter_id,
+             excluded.undo_expires_at,excluded.previous_position,excluded.previous_position_unit,excluded.previous_finished,
+             excluded.previous_play_count,excluded.previous_last_played_at,excluded.previous_preferred_file_id,excluded.previous_continue_hidden,
+             excluded.previous_reading_file_id,excluded.previous_reading_spine_item,excluded.previous_reading_page,excluded.previous_reading_progression,
+             excluded.previous_audiobook_chapter_id,excluded.updated_at,excluded.last_observed_at,excluded.shelf_changed_at,
+             excluded.position_unknown,excluded.previous_position_unknown,excluded.undo_token,excluded.undo_root_id,
+             excluded.undo_total,excluded.of_song,excluded.season_id)
+         WHERE p.position_unit IS NULL",
     )
     .bind(Value::Array(rows))
     .execute(conn)
@@ -359,6 +400,11 @@ async fn repoint(
 ) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
     let (from, to): (Vec<_>, Vec<_>) = whole.iter().copied().unzip();
     let (rows, targets): (Vec<_>, Vec<_>) = named.iter().copied().unzip();
+    let scope = if table == "list_items" {
+        "t.origin='saved' AND "
+    } else {
+        ""
+    };
     let sql = format!(
         "WITH named AS (SELECT * FROM unnest($3::uuid[],$4::uuid[]) v(id,target)),
          moves AS MATERIALIZED (
@@ -366,10 +412,10 @@ async fn repoint(
              FROM {table} t
              LEFT JOIN named n ON n.id=t.id
              LEFT JOIN unnest($1::uuid[],$2::uuid[]) w(source,target) ON w.source=t.entity_id
-             WHERE t.entity_id=ANY($1) OR t.id=ANY($3)
+             WHERE {scope}(t.entity_id=ANY($1) OR t.id=ANY($3))
          )
          UPDATE {table} t SET entity_id=m.target FROM moves m
-         WHERE t.id=m.id AND m.target IS NOT NULL RETURNING t.id,m.source"
+         WHERE {scope}t.id=m.id AND m.target IS NOT NULL RETURNING t.id,m.source"
     );
     sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(from)
@@ -630,7 +676,7 @@ async fn carry(
         .collect();
     // A bookmark or a chosen song file follows its file.
     let bookmarks: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
-        "SELECT id,entity_id,bookmark_file_id FROM list_items WHERE bookmark_file_id=ANY($1)",
+        "SELECT id,entity_id,bookmark_file_id FROM list_items WHERE origin='saved' AND bookmark_file_id=ANY($1)",
     )
     .bind(files)
     .fetch_all(&mut *conn)

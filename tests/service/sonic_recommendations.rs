@@ -235,9 +235,9 @@ async fn mix_pages(
     // A made mix, with a song of a library that the account may not see.
     let songs = ["seed", "secret", "nearest"].map(|name| tracks[name].item);
     sqlx::query(
-        "INSERT INTO music_mix_lists(account_id,mix,kind,title,description,made_at,expires_at,
+        "INSERT INTO lists(origin,revision,turn,place,account_id,mix_key,kind,title,mix_description,made_at,expires_at,
                                      renew_at,about,personal,libraries)
-         SELECT g.account_id,'genre-test','genre','Test','Made for the test',now(),
+         SELECT 'mix',1,0,0,g.account_id,'genre-test','genre','Test','Made for the test',now(),
                 now()+interval '1 day',now()+interval '1 day','{Trance}',true,array_agg(g.library_id ORDER BY g.library_id)
          FROM library_access g JOIN accounts a ON a.id=g.account_id
          WHERE a.username='viewer' GROUP BY g.account_id",
@@ -246,8 +246,8 @@ async fn mix_pages(
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO music_mix_songs(account_id,mix,position,song_id)
-         SELECT a.id,'genre-test',u.position,u.id FROM accounts a,
+        "INSERT INTO list_items(origin,account_id,mix_key,mix_position,entity_id)
+         SELECT 'mix',a.id,'genre-test',u.position,u.id FROM accounts a,
                 unnest($1::uuid[]) WITH ORDINALITY u(id,position)
          WHERE a.username='viewer'",
     )
@@ -351,7 +351,7 @@ async fn mix_artists(
     let credentials = service.account("pictures", "music").await;
     for (track, plays) in [(a, 3), (b, 9), (e, 2), (secret, 9)] {
         sqlx::query(
-            "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,play_count,
+            "INSERT INTO account_items(account_id,entity_id,position,position_unit,play_count,
                                          last_played_at)
              SELECT id,$1,0,'ms',$2,now()-interval '40 days' FROM accounts
              WHERE username='pictures'",
@@ -629,7 +629,7 @@ async fn run(pg: Postgres, count: i64) {
     mix_pages(&db, &viewer, &cold, &tracks).await;
     let shown = viewer.get("/v1/music/mixes/daily").await;
     mix_artists(&db, &service, &server, &tracks).await;
-    sqlx::query("UPDATE entity_progress SET last_played_at=now(),play_count=1 WHERE entity_id=$1")
+    sqlx::query("UPDATE account_items SET last_played_at=now(),play_count=1 WHERE position_unit IS NOT NULL AND entity_id=$1")
         .bind(seed.item)
         .execute(&db)
         .await
@@ -1275,7 +1275,7 @@ async fn mixes_and_feedback(
     progress(viewer, old, 800, true).await;
     progress(viewer, next, 0, false).await;
     sqlx::query(
-        "UPDATE entity_progress SET updated_at=now()-interval '45 days',last_played_at=now()-interval '45 days' WHERE entity_id=$1",
+        "UPDATE account_items SET updated_at=now()-interval '45 days',last_played_at=now()-interval '45 days' WHERE position_unit IS NOT NULL AND entity_id=$1",
     )
     .bind(old)
     .execute(db)
@@ -1297,7 +1297,7 @@ async fn mixes_and_feedback(
     };
     // A mix keeps its songs for the day. The mark counts at the next drawing.
     let rediscover = async || {
-        sqlx::query("UPDATE music_mix_lists SET renew_at=now() WHERE mix='rediscover'")
+        sqlx::query("UPDATE lists SET renew_at=now() WHERE origin='mix' AND mix_key='rediscover'")
             .execute(db)
             .await
             .unwrap();
