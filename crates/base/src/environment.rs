@@ -27,3 +27,26 @@ pub fn me() -> String {
     }
     "the user that runs Heya".into()
 }
+
+static DEVELOPMENT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    matches!(
+        std::env::var("HEYA_DEVELOPMENT").as_deref(),
+        Ok("true" | "1")
+    )
+});
+
+/// Whether this is a second server on the database of a running one. It answers
+/// requests, but starts no work of its own, writes to no other service and
+/// stores no file that a row would name: the running server has another disk.
+pub fn development() -> bool {
+    *DEVELOPMENT
+}
+
+/// Refuse to store a file that only this computer would have.
+pub fn keeps_files() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !development(),
+        "a development server stores no files for the database of another server"
+    );
+    Ok(())
+}

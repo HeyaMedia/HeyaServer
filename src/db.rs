@@ -90,7 +90,11 @@ fn limit(variable: &str, default: u32) -> Result<u32> {
         return Ok(default);
     };
     // A development server has no background work.
-    let least = if crate::runtime::development() { 2 } else { 8 };
+    let least = if heya_base::environment::development() {
+        2
+    } else {
+        8
+    };
     text.trim()
         .parse()
         .ok()
@@ -324,7 +328,7 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
     } else {
         HashMap::new()
     };
-    if crate::runtime::development() {
+    if heya_base::environment::development() {
         // One that is still being written would become final.
         let last: i64 = env::var("HEYA_DEVELOPMENT_MIGRATIONS")
             .ok()
