@@ -285,7 +285,7 @@ pub(super) async fn sidecars(
     Ok(facts::load(conn, &asset_ids)
         .await?
         .into_iter()
-        .filter_map(|(id, facts)| Some((assets.get(&id)?.clone(), facts.hints?)))
+        .filter_map(|(id, facts)| Some((assets.get(&id)?.clone(), parse::hints(facts.hints?))))
         .collect())
 }
 

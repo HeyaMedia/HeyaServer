@@ -12,6 +12,7 @@ path = "../../src/engine.rs"
 testing = ["heya-analysis/testing", "heya-files/testing", "heya-airplay/testing", "heya-server-media/testing", "tokio/test-util", "rcgen/x509-parser"]
 
 [dependencies]
+heya-server-names.workspace = true
 heya-analysis.workspace = true
 heya-imports.workspace = true
 heya-server-media.workspace = true

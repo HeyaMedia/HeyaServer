@@ -17,24 +17,8 @@ use super::plan::{Layout, Plan, artist_key};
 const ALBUM: &str = "joint_album_artist";
 const TRACK: &str = "joint_artist";
 
-/// Text that can stand between two artists. "AC/DC" and "W&W" have no spaces.
-pub(super) const SEPARATORS: [&str; 11] = [
-    " & ",
-    " / ",
-    ", ",
-    " feat. ",
-    " feat ",
-    " ft. ",
-    " ft ",
-    " featuring ",
-    " x ",
-    " vs. ",
-    " vs ",
-];
-
-/// Words that join artists but also stand inside many names, so the text alone
-/// never cuts at them. Tags or a matched credit must name both sides.
-const WORDS: [&str; 5] = [" and ", " with ", " presents ", " pres. ", " pres "];
+pub(super) use heya_server_names::credit::SEPARATORS;
+use heya_server_names::credit::separators;
 
 /// One artist of a credit, as printed, and the text that follows the name.
 #[derive(Clone)]
@@ -84,45 +68,15 @@ pub(super) fn leads(credit: &str, name: &str) -> bool {
         })
 }
 
-/// The separators of a credit as byte ranges.
-fn separators(credit: &str, words: bool) -> Vec<(usize, usize)> {
-    let words = if words { &WORDS[..] } else { &[] };
-    let lower = credit.to_ascii_lowercase();
-    let mut found = Vec::new();
-    let mut at = 0;
-    while at < lower.len() {
-        let here = SEPARATORS.iter().chain(words).find(|s| {
-            lower.as_bytes()[at..].starts_with(s.as_bytes()) && credit.is_char_boundary(at)
-        });
-        match here {
-            Some(separator) => {
-                found.push((at, at + separator.len()));
-                at += separator.len();
-            }
-            None => at += 1,
-        }
-    }
-    found
-}
-
-/// The credit cut at every separator that is not a word of its own.
 pub fn pieces(credit: &str) -> Vec<Credited> {
-    let mut result = Vec::new();
-    let mut start = 0;
-    let cuts = separators(credit, false);
-    for (from, to) in cuts.into_iter().chain([(credit.len(), credit.len())]) {
-        let name = credit[start..from].trim();
-        if name.is_empty() {
-            return Vec::new();
-        }
-        result.push(Credited {
+    heya_server_names::credit::pieces(credit)
+        .into_iter()
+        .map(|(name, join)| Credited {
             name: name.to_owned(),
-            join: credit[from..to].to_owned(),
+            join: join.to_owned(),
             mbid: None,
-        });
-        start = to;
-    }
-    result
+        })
+        .collect()
 }
 
 /// The credit as these artists and nothing else, in the printed order. A name

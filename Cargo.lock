@@ -1965,6 +1965,7 @@ dependencies = [
  "heya-media",
  "heya-metadata-client",
  "heya-server-media",
+ "heya-server-names",
  "heya-watch",
  "hmac",
  "hyper",
@@ -2207,6 +2208,16 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "heya-server-names"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

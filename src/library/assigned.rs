@@ -28,16 +28,7 @@ const NAME_ERRORS: [&str; 5] = [
     "unmatched_air_date",
 ];
 
-/// Keys of existing catalog items that a choice puts its file in.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Anchor {
-    pub artist: Option<String>,
-    /// The movie, series or album.
-    pub top: Option<String>,
-    pub season: Option<String>,
-    /// The episode or track.
-    pub leaf: Option<String>,
-}
+pub use heya_server_names::Anchor;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
