@@ -253,9 +253,9 @@ pub(super) async fn mix(
         found = sqlx::query_scalar(
             "SELECT e.id FROM entities e WHERE e.kind='track' AND e.available
                AND e.library_id=ANY($2) AND e.id<>$1 AND EXISTS (
-                 SELECT FROM entities_details d WHERE d.entity_id=e.id AND d.key='genre'
+                 SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key='genre'
                    AND octet_length(d.value)<=2500 AND d.value=ANY(ARRAY(
-                     SELECT value FROM entities_details WHERE entity_id=$1 AND key='genre')))
+                     SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND key='genre')))
              ORDER BY random() LIMIT $3",
         )
         .bind(own)

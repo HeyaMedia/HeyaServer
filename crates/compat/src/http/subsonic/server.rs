@@ -42,8 +42,8 @@ pub(super) async fn scan(pool: &PgPool, caller: &Caller) -> Answer<Node> {
     let (scanning, songs): (bool, i64) = sqlx::query_as(
         "SELECT EXISTS(SELECT FROM river_job WHERE kind='library_scan' AND state='running'
                 AND args->>'id'=ANY($1::uuid[]::text[])),
-            (SELECT coalesce(sum(items),0)::bigint FROM library_counts
-             WHERE library_id=ANY($1) AND kind='track')",
+            (SELECT coalesce(sum(items),0)::bigint FROM library_deltas
+             WHERE measure='titles' AND library_id=ANY($1) AND kind='track')",
     )
     .bind(&libraries)
     .fetch_one(pool)

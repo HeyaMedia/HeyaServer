@@ -203,8 +203,8 @@ impl Marks {
     async fn changed(&mut self, pool: &PgPool, caller: &Caller) -> Answer<HashSet<Uuid>> {
         let now: Timestamp = sqlx::query_scalar("SELECT now()").fetch_one(pool).await?;
         let rows: Vec<(Uuid, Timestamp, bool, i32)> = sqlx::query_as(
-            "SELECT entity_id,updated_at,finished,play_count FROM entity_progress
-             WHERE account_id=$1 AND updated_at>$2",
+            "SELECT entity_id,updated_at,finished,play_count FROM account_items
+             WHERE position_unit IS NOT NULL AND account_id=$1 AND updated_at>$2",
         )
         .bind(caller.rights.account)
         .bind(self.since - OVERLAP)

@@ -52,8 +52,8 @@ async fn libraries(pool: &PgPool, caller: &Caller) -> Answer<Vec<Library>> {
     // The kept numbers are right only for an account without an age limit.
     Ok(sqlx::query_as(concat!(
         "SELECT l.id,l.name,l.kind,CASE WHEN (SELECT age_ceiling($2))=32767 THEN
-                 coalesce((SELECT sum(c.items)::bigint FROM library_counts c
-                     WHERE c.library_id=l.id AND c.kind IN ('movie','series','album')),0)
+                 coalesce((SELECT sum(c.items)::bigint FROM library_deltas c
+                     WHERE c.measure='titles' AND c.library_id=l.id AND c.kind IN ('movie','series','album')),0)
              ELSE (SELECT count(*) FROM entities e WHERE e.library_id=l.id
                  AND e.kind IN ('movie','series','album') AND e.available",
         age_open!("e", "$2"),
@@ -204,20 +204,20 @@ impl Sort {
             Self::Critics => ("e.critic_rating", true),
             Self::Length => ("e.duration_ms", true),
             Self::Played => (
-                "(SELECT w.last_played_at FROM entity_progress w
-                  WHERE w.entity_id=e.id AND w.account_id=viewer.id)",
+                "(SELECT w.last_played_at FROM account_items w
+                  WHERE w.position_unit IS NOT NULL AND w.entity_id=e.id AND w.account_id=viewer.id)",
                 true,
             ),
             Self::Plays => (
-                "(SELECT w.play_count FROM entity_progress w
-                  WHERE w.entity_id=e.id AND w.account_id=viewer.id)",
+                "(SELECT w.play_count FROM account_items w
+                  WHERE w.position_unit IS NOT NULL AND w.entity_id=e.id AND w.account_id=viewer.id)",
                 true,
             ),
             // `Filter::page` has the order of these.
             Self::Album | Self::Artist => ("e.sort_title", false),
             Self::Number => (
-                "(SELECT coalesce(ts.season_number,0)*100000+te.episode_number FROM tv_episodes te
-                  LEFT JOIN tv_seasons ts ON ts.id=e.parent_id WHERE te.id=e.id)",
+                "(SELECT coalesce(ts.season_number,0)*100000+te.episode_number FROM entity_specs te
+                  LEFT JOIN entity_specs ts ON ts.kind='season' AND ts.id=e.parent_id WHERE te.kind='episode' AND te.id=e.id)",
                 false,
             ),
             Self::Random => ("random()", false),
@@ -263,7 +263,7 @@ fn source(sort: Sort, kind: &str) -> Option<(&'static str, &'static [&'static st
     Some(match (sort, kind) {
         (Sort::Album, "track") => (
             "entities b JOIN entities e ON e.parent_id=b.id AND e.kind='track'
-             LEFT JOIN music_tracks n ON n.id=e.id",
+             LEFT JOIN entity_specs n ON n.kind='track' AND n.id=e.id",
             &[
                 "b.sort_title",
                 "b.id",
@@ -276,7 +276,7 @@ fn source(sort: Sort, kind: &str) -> Option<(&'static str, &'static [&'static st
         (Sort::Artist, "track") => (
             "entities a JOIN entities b ON b.parent_id=a.id AND b.kind='album' AND b.available
              JOIN entities e ON e.parent_id=b.id AND e.kind='track'
-             LEFT JOIN music_tracks n ON n.id=e.id",
+             LEFT JOIN entity_specs n ON n.kind='track' AND n.id=e.id",
             &[
                 "a.sort_title",
                 "a.id",
@@ -398,22 +398,22 @@ impl Filter {
             sql.push(if played { " AND " } else { " AND NOT " }).push(
                 "CASE WHEN e.kind IN ('series','season') THEN NOT EXISTS (
                      SELECT FROM entities x
-                     LEFT JOIN entity_progress w ON w.entity_id=x.id AND w.account_id=viewer.id
+                     LEFT JOIN account_items w ON w.position_unit IS NOT NULL AND w.entity_id=x.id AND w.account_id=viewer.id
                      WHERE x.kind='episode' AND x.available AND NOT coalesce(w.finished,false)
                        AND x.parent_id IN (SELECT e.id WHERE e.kind='season' UNION ALL
                            SELECT t.id FROM entities t WHERE t.parent_id=e.id AND t.kind='season'))
-                 WHEN e.kind='track' THEN EXISTS (SELECT FROM entity_progress w
-                     WHERE w.entity_id=e.id AND w.account_id=viewer.id AND w.play_count>0)
+                 WHEN e.kind='track' THEN EXISTS (SELECT FROM account_items w
+                     WHERE w.position_unit IS NOT NULL AND w.entity_id=e.id AND w.account_id=viewer.id AND w.play_count>0)
                  WHEN e.kind='album' THEN EXISTS (SELECT FROM entities x
-                     JOIN entity_progress w ON w.entity_id=x.id AND w.account_id=viewer.id
+                     JOIN account_items w ON w.position_unit IS NOT NULL AND w.entity_id=x.id AND w.account_id=viewer.id
                      WHERE x.parent_id=e.id AND x.kind='track' AND x.available AND w.play_count>0)
-                 ELSE EXISTS (SELECT FROM entity_progress w
-                     WHERE w.entity_id=e.id AND w.account_id=viewer.id AND w.finished) END",
+                 ELSE EXISTS (SELECT FROM account_items w
+                     WHERE w.position_unit IS NOT NULL AND w.entity_id=e.id AND w.account_id=viewer.id AND w.finished) END",
             );
         }
         if self.resumable {
             sql.push(
-                " AND EXISTS (SELECT FROM entity_progress w WHERE w.entity_id=e.id
+                " AND EXISTS (SELECT FROM account_items w WHERE w.position_unit IS NOT NULL AND w.entity_id=e.id
                     AND w.account_id=viewer.id AND NOT w.finished
                     AND w.position>=CASE WHEN e.kind IN ('movie','episode') THEN ",
             );
@@ -429,7 +429,7 @@ impl Filter {
                 continue;
             }
             sql.push(
-                " AND EXISTS (SELECT FROM entities_details d WHERE d.entity_id=e.id AND d.key IN (",
+                " AND EXISTS (SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key IN (",
             )
             .push(keys)
             .push(") AND substring(sha256(convert_to('")
@@ -451,7 +451,7 @@ impl Filter {
             ),
         ] {
             if !values.is_empty() {
-                sql.push(" AND EXISTS (SELECT FROM entities_details d WHERE d.entity_id=e.id AND ")
+                sql.push(" AND EXISTS (SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id AND ")
                     .push(test)
                     .push_bind(values.clone())
                     .push(") v)))");
@@ -459,7 +459,7 @@ impl Filter {
         }
         if !self.people.is_empty() {
             sql.push(
-                " AND EXISTS (SELECT FROM credits c WHERE c.entity_id=e.id AND c.person_id=ANY(",
+                " AND EXISTS (SELECT FROM item_credits c WHERE c.credit_type='person' AND c.entity_id=e.id AND c.person_id=ANY(",
             )
             .push_bind(self.people.clone())
             .push("))");
@@ -583,7 +583,7 @@ impl Filter {
         })
         .push(
             " AS id,sum(w.play_count) AS plays,max(w.last_played_at) AS played
-                 FROM entity_progress w JOIN entities t ON t.id=w.entity_id AND t.kind='track'
+                 FROM account_items w JOIN entities t ON w.position_unit IS NOT NULL AND t.id=w.entity_id AND t.kind='track'
                  WHERE w.play_count>0 AND w.account_id=",
         )
         .push_bind(account)
@@ -629,8 +629,8 @@ impl Filter {
         let kinds: Vec<String> = self.kinds.iter().map(|kind| (*kind).to_owned()).collect();
         if self.whole() {
             return Ok(sqlx::query_scalar(
-                "SELECT coalesce(sum(items),0)::bigint FROM library_counts
-                 WHERE library_id=ANY($1) AND kind=ANY($2)",
+                "SELECT coalesce(sum(items),0)::bigint FROM library_deltas
+                 WHERE measure='titles' AND library_id=ANY($1) AND kind=ANY($2)",
             )
             .bind(&self.libraries)
             .bind(kinds)
@@ -685,7 +685,7 @@ pub(super) fn parts(params: &Params) -> Parts {
 /// favourites.
 pub(super) async fn saved(pool: &PgPool, account: Uuid) -> Answer<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
-        "SELECT m.entity_id FROM lists l JOIN list_items m ON m.list_id=l.id
+        "SELECT m.entity_id FROM lists l JOIN list_items m ON l.origin='saved' AND m.origin='saved' AND m.list_id=l.id
          WHERE l.account_id=$1 AND l.type IN ('saved','loved')",
     )
     .bind(account)
@@ -739,11 +739,12 @@ async fn genre_names(pool: &PgPool, libraries: &[Uuid], wanted: &[Vec<u8>]) -> A
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
-    let names: Vec<String> =
-        sqlx::query_scalar("SELECT DISTINCT genre FROM genre_counts WHERE library_id=ANY($1)")
-            .bind(libraries)
-            .fetch_all(pool)
-            .await?;
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT genre FROM library_deltas WHERE measure='genre' AND library_id=ANY($1)",
+    )
+    .bind(libraries)
+    .fetch_all(pool)
+    .await?;
     Ok(names
         .into_iter()
         .filter(|name| {
@@ -765,7 +766,7 @@ async fn by_artists(
         "WITH own AS MATERIALIZED (
              SELECT id FROM entities WHERE $3 AND parent_id=ANY($1) AND kind='album'
          ), guest AS MATERIALIZED (
-             SELECT e.id,e.parent_id FROM music_credits c JOIN entities e ON e.id=c.entity_id
+             SELECT e.id,e.parent_id FROM item_credits c JOIN entities e ON c.credit_type='artist' AND e.id=c.entity_id
              JOIN entities b ON b.id=e.parent_id
              WHERE $4 AND c.artist_id=ANY($1) AND c.role='performer' AND e.kind='track'
                AND e.available AND e.library_id=ANY($2) AND ($3 OR b.parent_id<>ALL($1))
@@ -1054,8 +1055,8 @@ pub(super) async fn latest(
              SELECT x.id,x.added_at FROM unnest($1::uuid[]) l(id) CROSS JOIN LATERAL (
                  SELECT e.id,e.added_at FROM entities e
                  WHERE $4 AND e.library_id=l.id AND e.kind='movie' AND e.available
-                   AND coalesce((SELECT w.finished FROM entity_progress w
-                       WHERE w.entity_id=e.id AND w.account_id=$2),false)=coalesce($6,false)",
+                   AND coalesce((SELECT w.finished FROM account_items w
+                       WHERE w.position_unit IS NOT NULL AND w.entity_id=e.id AND w.account_id=$2),false)=coalesce($6,false)",
         age_open!("e", "$2"),
         " ORDER BY e.added_at DESC,e.id LIMIT $3) x
          ), arrivals AS (
@@ -1064,8 +1065,8 @@ pub(super) async fn latest(
                  WHERE $5 AND e.library_id=l.id AND e.kind='episode' AND e.available",
         age_open!("e", "$2"),
         " ORDER BY e.added_at DESC,e.id LIMIT 5000) x
-             WHERE coalesce((SELECT w.finished FROM entity_progress w
-                 WHERE w.entity_id=x.id AND w.account_id=$2),false)=coalesce($6,false)
+             WHERE coalesce((SELECT w.finished FROM account_items w
+                 WHERE w.position_unit IS NOT NULL AND w.entity_id=x.id AND w.account_id=$2),false)=coalesce($6,false)
          ), shows AS (
              SELECT s.parent_id AS id,max(a.added_at) AS added_at
              FROM arrivals a JOIN entities s ON s.id=a.parent_id GROUP BY s.parent_id
@@ -1105,7 +1106,7 @@ pub(super) async fn resume(
         }
     }
     let found: Vec<(Uuid, i64)> = sqlx::query_as(concat!(
-        "SELECT e.id,count(*) OVER () FROM entity_progress w JOIN entities e ON e.id=w.entity_id
+        "SELECT e.id,count(*) OVER () FROM account_items w JOIN entities e ON w.position_unit IS NOT NULL AND e.id=w.entity_id
          WHERE w.account_id=$1 AND NOT w.continue_hidden AND NOT w.finished
            AND w.last_played_at IS NOT NULL AND w.position_unit='ms' AND w.position>=",
         resume_floor!("e.duration_ms"),
@@ -1160,7 +1161,7 @@ pub(super) async fn next_up(
         client::next_episodes(&pool, caller.rights.account, &libraries, offset, take).await?;
     if unbegun {
         let begun: Vec<Uuid> = sqlx::query_scalar(concat!(
-            "SELECT w.entity_id FROM entity_progress w JOIN entities e ON e.id=w.entity_id
+            "SELECT w.entity_id FROM account_items w JOIN entities e ON w.position_unit IS NOT NULL AND e.id=w.entity_id
              WHERE w.account_id=$1 AND w.entity_id=ANY($2) AND NOT w.finished
                AND w.position_unit='ms' AND w.position>=",
             resume_floor!("e.duration_ms"),
@@ -1211,7 +1212,7 @@ pub(super) async fn seasons(
         return Err(Refusal::Missing);
     };
     let found: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT e.id FROM entities e JOIN tv_seasons t ON t.id=e.id
+        "SELECT e.id FROM entities e JOIN entity_specs t ON t.kind='season' AND t.id=e.id
          WHERE e.parent_id=$1 AND e.kind='season' AND e.available
            AND ($2::boolean IS NULL OR (t.season_number=0)=$2)
          ORDER BY t.season_number,e.id",
@@ -1241,9 +1242,9 @@ pub(super) async fn episodes(
         return Err(Refusal::Missing);
     };
     let mut found: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT e.id FROM entities s JOIN tv_seasons t ON t.id=s.id
+        "SELECT e.id FROM entities s JOIN entity_specs t ON t.kind='season' AND t.id=s.id
          JOIN entities e ON e.parent_id=s.id AND e.kind='episode' AND e.available
-         JOIN tv_episodes n ON n.id=e.id
+         JOIN entity_specs n ON n.kind='episode' AND n.id=e.id
          WHERE s.parent_id=$1 AND s.kind='season' AND s.available
            AND ($2::uuid IS NULL OR s.id=$2) AND ($3::bigint IS NULL OR t.season_number=$3)
          ORDER BY t.season_number=0,t.season_number,n.episode_number,e.id",
@@ -1307,7 +1308,7 @@ pub(super) async fn persons(
             "WITH hits AS MATERIALIZED (SELECT id,name,photo FROM people
                  WHERE search_name LIKE '%'||heya_search_title($1)||'%')
              SELECT p.id,p.name,p.photo FROM hits p CROSS JOIN LATERAL (
-                 SELECT FROM credits c JOIN entities e ON e.id=c.entity_id
+                 SELECT FROM item_credits c JOIN entities e ON c.credit_type='person' AND e.id=c.entity_id
                  WHERE c.person_id=p.id AND e.available AND e.kind IN ('movie','series')
                    AND e.library_id=ANY($2)",
             age_open!("e", "$5"),
@@ -1317,7 +1318,7 @@ pub(super) async fn persons(
         None => concat!(
             "SELECT p.id,p.name,p.photo FROM people p
              WHERE $1::text IS NULL AND EXISTS (
-                 SELECT FROM credits c JOIN entities e ON e.id=c.entity_id
+                 SELECT FROM item_credits c JOIN entities e ON c.credit_type='person' AND e.id=c.entity_id
                  WHERE c.person_id=p.id AND e.available AND e.kind IN ('movie','series')
                    AND e.library_id=ANY($2)",
             age_open!("e", "$5"),
@@ -1363,7 +1364,7 @@ pub(super) async fn one(
     }
     let found: Option<(String, Option<String>)> = sqlx::query_as(concat!(
         "SELECT p.name,p.photo FROM people p WHERE p.id=$1
-           AND EXISTS (SELECT FROM credits c JOIN entities e ON e.id=c.entity_id
+           AND EXISTS (SELECT FROM item_credits c JOIN entities e ON c.credit_type='person' AND e.id=c.entity_id
                WHERE c.person_id=p.id AND e.available AND e.library_id=ANY($2)",
         age_open!("e", "$3"),
         ")"
@@ -1457,8 +1458,8 @@ pub(super) async fn segments(
         Err(error) => return Err(error),
     };
     let found: Vec<(Uuid, String, i64, i64)> = sqlx::query_as(
-        "SELECT s.id,s.kind,s.start_ms,s.end_ms FROM file_segments s
-         WHERE s.kind IN ('intro','credits','recap','preview') AND s.end_ms>s.start_ms
+        "SELECT s.id,s.kind,s.start_ms,s.end_ms FROM segments s
+         WHERE s.owner='file' AND s.kind IN ('intro','credits','recap','preview') AND s.end_ms>s.start_ms
            AND s.file_id=$1
          ORDER BY s.start_ms",
     )

@@ -53,7 +53,7 @@ async fn music_genres(
     let libraries = within(pool, caller, params).await?;
     Ok(sqlx::query_scalar(
         "SELECT min(c.genre) FROM (
-             SELECT g.genre FROM genre_counts g JOIN libraries l ON l.id=g.library_id
+             SELECT g.genre FROM library_deltas g JOIN libraries l ON g.measure='genre' AND l.id=g.library_id
              WHERE g.library_id=ANY($1) AND l.kind='music' AND g.kind=ANY($2)
              GROUP BY g.genre HAVING sum(g.items)>0) c
          WHERE $3::text IS NULL OR strpos(lower(c.genre),lower($3))>0
@@ -123,7 +123,7 @@ async fn values(
 ) -> Answer<Vec<String>> {
     let libraries = within(pool, caller, params).await?;
     Ok(sqlx::query_scalar(concat!(
-        "SELECT min(d.value) FROM entities e JOIN entities_details d ON d.entity_id=e.id
+        "SELECT min(d.value) FROM entities e JOIN entity_fields d ON d.field_type='detail' AND d.entity_id=e.id
          WHERE e.library_id=ANY($1) AND e.kind=ANY($2) AND e.available AND d.key=ANY($3)
            AND ($4::text IS NULL OR strpos(lower(d.value),lower($4))>0)",
         age_open!("e", "$5"),
@@ -269,13 +269,13 @@ pub(super) async fn similar(
     let (_, limit) = window(&params)?;
     let found: Vec<Uuid> = sqlx::query_scalar(concat!(
         "WITH own AS MATERIALIZED (SELECT e.kind,e.year,
-                 ARRAY(SELECT value FROM entities_details WHERE entity_id=$1 AND key='genre') AS genres,
-                 ARRAY(SELECT value FROM entities_details WHERE entity_id=$1 AND key='keyword') AS words
+                 ARRAY(SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND key='genre') AS genres,
+                 ARRAY(SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND key='keyword') AS words
              FROM entities e WHERE e.id=$1 AND e.kind IN ('movie','series'))
          SELECT e.id FROM own CROSS JOIN entities e CROSS JOIN LATERAL (
              SELECT count(*) FILTER (WHERE d.key='genre' AND d.value=ANY(own.genres)) AS genres,
                  count(*) FILTER (WHERE d.key='keyword' AND d.value=ANY(own.words)) AS words
-             FROM entities_details d WHERE d.entity_id=e.id AND d.key IN ('genre','keyword')) near
+             FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key IN ('genre','keyword')) near
          WHERE e.kind=own.kind AND e.library_id=ANY($2) AND e.available AND e.id<>$1
            AND near.genres>0",
         age_open!("e", "$3"),

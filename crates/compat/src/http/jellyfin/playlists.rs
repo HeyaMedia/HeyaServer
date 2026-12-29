@@ -254,10 +254,12 @@ async fn edit(pool: &PgPool, caller: &Caller, list: &Playlist, edit: PlaylistEdi
     // The songs that the account cannot open now would be lost.
     if edit.clear {
         let open = playlists::songs_of(pool, &caller.heya(), list).await?;
-        let all: i64 = sqlx::query_scalar("SELECT count(*) FROM list_items WHERE list_id=$1")
-            .bind(list.id)
-            .fetch_one(pool)
-            .await?;
+        let all: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM list_items WHERE origin='saved' AND list_id=$1",
+        )
+        .bind(list.id)
+        .fetch_one(pool)
+        .await?;
         if all != open.len() as i64 {
             return Err(Refusal::Unsupported);
         }

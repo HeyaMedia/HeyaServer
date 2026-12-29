@@ -242,7 +242,7 @@ async fn photo(
 ) -> Answer<Option<String>> {
     Ok(sqlx::query_scalar(concat!(
         "SELECT p.photo FROM people p WHERE p.id=$1 AND p.photo IS NOT NULL
-           AND EXISTS (SELECT FROM credits c JOIN entities e ON e.id=c.entity_id
+           AND EXISTS (SELECT FROM item_credits c JOIN entities e ON c.credit_type='person' AND e.id=c.entity_id
                WHERE c.person_id=p.id AND e.available AND e.library_id=ANY($2)
                  AND (NOT $4 OR coalesce(e.min_age,0)<$5)",
         age_open!("e", "$3"),

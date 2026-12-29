@@ -219,7 +219,7 @@ const ROWS: &str = concat!(
         tv.status,CASE WHEN g.position_unit='ms' AND NOT g.finished AND e.kind<>'track'
             THEN g.position ELSE 0 END AS position,
         coalesce(g.finished,false) AS finished,coalesce(g.play_count,0) AS play_count,g.last_played_at,
-        EXISTS (SELECT FROM list_items m JOIN lists own ON own.id=m.list_id
+        EXISTS (SELECT FROM list_items m JOIN lists own ON m.origin='saved' AND own.origin='saved' AND own.id=m.list_id
             WHERE m.entity_id=e.id AND own.account_id=$3 AND own.type='saved') AS saved,
         c.seasons,c.episodes,c.watched
     FROM unnest($1::uuid[]) WITH ORDINALITY o(id,n)
@@ -228,15 +228,15 @@ const ROWS: &str = concat!(
     "
     LEFT JOIN entities p ON p.id=e.parent_id
     LEFT JOIN entities s ON e.kind='episode' AND s.id=p.parent_id
-    LEFT JOIN tv_series tv ON tv.id=e.id
-    LEFT JOIN tv_seasons se ON se.id=e.id
-    LEFT JOIN tv_episodes ep ON ep.id=e.id
-    LEFT JOIN tv_seasons ps ON e.kind='episode' AND ps.id=e.parent_id
-    LEFT JOIN entity_progress g ON g.entity_id=e.id AND g.account_id=$3
+    LEFT JOIN entity_specs tv ON tv.kind='series' AND tv.id=e.id
+    LEFT JOIN entity_specs se ON se.kind='season' AND se.id=e.id
+    LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id=e.id
+    LEFT JOIN entity_specs ps ON ps.kind='season' AND e.kind='episode' AND ps.id=e.parent_id
+    LEFT JOIN account_items g ON g.position_unit IS NOT NULL AND g.entity_id=e.id AND g.account_id=$3
     LEFT JOIN LATERAL (
         SELECT count(DISTINCT x.parent_id) AS seasons,count(*) AS episodes,
                count(*) FILTER (WHERE w.finished) AS watched
-        FROM entities x LEFT JOIN entity_progress w ON w.entity_id=x.id AND w.account_id=$3
+        FROM entities x LEFT JOIN account_items w ON w.position_unit IS NOT NULL AND w.entity_id=x.id AND w.account_id=$3
         WHERE x.kind='episode' AND x.available AND x.parent_id IN (
             SELECT e.id WHERE e.kind='season'
             UNION ALL SELECT t.id FROM entities t
@@ -291,7 +291,7 @@ pub(super) async fn read(
     };
     let details = async {
         sqlx::query_as::<_, (Uuid, String, String)>(
-            "SELECT entity_id,key,value FROM entities_details WHERE entity_id=ANY($1)
+            "SELECT entity_id,key,value FROM entity_fields WHERE field_type='detail' AND entity_id=ANY($1)
              AND key IN ('genre','content_rating','overview','tagline','studio','network','country',
                          'original_title','tmdb','imdb','tvdb') ORDER BY entity_id,key,ordinal",
         )
@@ -597,7 +597,7 @@ async fn people(pool: &PgPool, codes: &address::Pictures, item: &mut Item) -> An
         .and_then(|id| Uuid::parse_str(id).ok());
     for title in [Some(own), series].into_iter().flatten() {
         let found: Vec<Credit> = sqlx::query_as(
-            "SELECT p.id,p.name,c.role,c.character,c.job,p.photo FROM credits c JOIN people p ON p.id=c.person_id
+            "SELECT p.id,p.name,c.role,c.character,c.job,p.photo FROM item_credits c JOIN people p ON c.credit_type='person' AND p.id=c.person_id
              WHERE c.entity_id=$1 AND (c.role='cast'
                  OR c.job IN ('Director','Writer','Screenplay','Producer','Creator'))
              ORDER BY c.role,c.ordinal,p.id LIMIT 60",

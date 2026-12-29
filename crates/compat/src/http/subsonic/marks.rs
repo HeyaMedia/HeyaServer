@@ -30,7 +30,7 @@ pub(super) async fn starred(
 ) -> Answer<Node> {
     let libraries = lists::chosen(pool, caller, params).await?;
     let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT e.id,e.kind FROM lists l JOIN list_items i ON i.list_id=l.id
+        "SELECT e.id,e.kind FROM lists l JOIN list_items i ON l.origin='saved' AND i.origin='saved' AND i.list_id=l.id
          JOIN entities e ON e.id=i.entity_id AND e.available AND e.library_id=ANY($2)
          WHERE l.account_id=$1 AND l.type='loved' ORDER BY i.position DESC",
     )

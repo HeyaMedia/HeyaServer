@@ -60,8 +60,8 @@ pub struct Details {
 
 async fn details(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uuid, Details>> {
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT entity_id,key,value FROM entities_details
-         WHERE entity_id=ANY($1) AND key IN ('genre','musicbrainz') ORDER BY entity_id,key,ordinal",
+        "SELECT entity_id,key,value FROM entity_fields
+         WHERE field_type='detail' AND entity_id=ANY($1) AND key IN ('genre','musicbrainz') ORDER BY entity_id,key,ordinal",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -85,8 +85,8 @@ async fn performers(
     ids: &[Uuid],
 ) -> sqlx::Result<HashMap<Uuid, Vec<(Uuid, String)>>> {
     let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
-        "SELECT c.entity_id,a.id,a.display_title FROM music_credits c
-         JOIN entities a ON a.id=c.artist_id AND a.available AND a.library_id=ANY($2)
+        "SELECT c.entity_id,a.id,a.display_title FROM item_credits c
+         JOIN entities a ON c.credit_type='artist' AND a.id=c.artist_id AND a.available AND a.library_id=ANY($2)
          WHERE c.entity_id=ANY($1) AND c.role='performer'
          ORDER BY c.entity_id,a.sort_title,a.id",
     )
@@ -109,7 +109,7 @@ async fn loved(
 ) -> sqlx::Result<HashMap<Uuid, crate::Timestamp>> {
     let rows: Vec<(Uuid, crate::Timestamp)> = sqlx::query_as(
         "SELECT i.entity_id,coalesce(uuid_extract_timestamp(i.id),l.updated_at)
-         FROM lists l JOIN list_items i ON i.list_id=l.id
+         FROM lists l JOIN list_items i ON l.origin='saved' AND i.origin='saved' AND i.list_id=l.id
          WHERE l.account_id=$1 AND l.type='loved' AND i.entity_id=ANY($2)",
     )
     .bind(rights.account)
@@ -134,7 +134,7 @@ pub async fn songs(pool: &PgPool, rights: &Rights, ids: &[Uuid]) -> sqlx::Result
          FROM unnest($1::uuid[]) WITH ORDINALITY w(id,place) JOIN entities e ON e.id=w.id
          JOIN libraries l ON l.id=e.library_id AND l.kind::text='music'
          JOIN entities b ON b.id=e.parent_id JOIN entities a ON a.id=b.parent_id
-         LEFT JOIN music_tracks t ON t.id=e.id
+         LEFT JOIN entity_specs t ON t.kind='track' AND t.id=e.id
          JOIN LATERAL (SELECT f.* FROM entity_files m JOIN library_files f ON f.id=m.file_id
              WHERE m.entity_id=e.id AND f.class='primary' AND f.status='ok'
              ORDER BY ",
@@ -142,7 +142,7 @@ pub async fn songs(pool: &PgPool, rights: &Rights, ids: &[Uuid]) -> sqlx::Result
         " LIMIT 1) f ON true
          LEFT JOIN LATERAL (SELECT s.* FROM file_streams s WHERE s.file_id=f.id AND s.kind='audio'
              ORDER BY s.is_default DESC,s.stream_index LIMIT 1) s ON true
-         LEFT JOIN entity_progress p ON p.entity_id=e.id AND p.account_id=$3
+         LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.entity_id=e.id AND p.account_id=$3
          WHERE e.kind='track' AND e.available AND e.library_id=ANY($2) ORDER BY w.place"
     ))
     .bind(ids)
@@ -198,11 +198,11 @@ pub async fn albums(pool: &PgPool, rights: &Rights, ids: &[Uuid]) -> sqlx::Resul
             t.songs,t.duration_ms,t.plays,t.last_played_at
          FROM unnest($1::uuid[]) WITH ORDINALITY w(id,place) JOIN entities e ON e.id=w.id
          JOIN libraries l ON l.id=e.library_id AND l.kind::text='music'
-         JOIN entities a ON a.id=e.parent_id JOIN music_albums m ON m.id=e.id
+         JOIN entities a ON a.id=e.parent_id JOIN entity_specs m ON m.kind='album' AND m.id=e.id
          CROSS JOIN LATERAL (SELECT count(*) AS songs,
                  coalesce(sum(t.duration_ms),0)::bigint AS duration_ms,
                  coalesce(sum(p.play_count),0)::bigint AS plays,max(p.last_played_at) AS last_played_at
-             FROM entities t LEFT JOIN entity_progress p ON p.entity_id=t.id AND p.account_id=$3
+             FROM entities t LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.entity_id=t.id AND p.account_id=$3
              WHERE t.parent_id=e.id AND t.kind='track' AND t.available) t
          WHERE e.kind='album' AND e.available AND e.library_id=ANY($2) ORDER BY w.place",
     )
@@ -240,7 +240,7 @@ pub async fn artists(pool: &PgPool, rights: &Rights, ids: &[Uuid]) -> sqlx::Resu
             (SELECT count(*) FROM entities b
              WHERE b.parent_id=e.id AND b.kind='album' AND b.available) AS albums,
             (SELECT coalesce(uuid_extract_timestamp(i.id),s.updated_at)
-             FROM list_items i JOIN lists s ON s.id=i.list_id
+             FROM list_items i JOIN lists s ON i.origin='saved' AND s.origin='saved' AND s.id=i.list_id
              WHERE i.entity_id=e.id AND s.account_id=$3 AND s.type='loved' LIMIT 1) AS starred
          FROM unnest($1::uuid[]) WITH ORDINALITY w(id,place) JOIN entities e ON e.id=w.id
          JOIN libraries l ON l.id=e.library_id AND l.kind::text='music'
@@ -267,7 +267,7 @@ pub async fn albums_of(pool: &PgPool, rights: &Rights, artist: Uuid) -> sqlx::Re
     }
     sqlx::query_scalar(
         "SELECT b.id FROM entities b WHERE b.id IN (
-             SELECT coalesce(t.parent_id,t.id) FROM music_credits c JOIN entities t ON t.id=c.entity_id
+             SELECT coalesce(t.parent_id,t.id) FROM item_credits c JOIN entities t ON c.credit_type='artist' AND t.id=c.entity_id
              WHERE c.artist_id=$1 AND t.available AND t.library_id=ANY($2) AND t.kind='track')
            AND b.available AND b.kind='album' ORDER BY b.sort_title,b.id",
     )
@@ -280,7 +280,7 @@ pub async fn albums_of(pool: &PgPool, rights: &Rights, artist: Uuid) -> sqlx::Re
 /// The songs of an album, in its order.
 pub async fn songs_of(pool: &PgPool, album: Uuid) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
-        "SELECT e.id FROM entities e LEFT JOIN music_tracks t ON t.id=e.id
+        "SELECT e.id FROM entities e LEFT JOIN entity_specs t ON t.kind='track' AND t.id=e.id
          WHERE e.parent_id=$1 AND e.kind='track' AND e.available
          ORDER BY t.disc_number,t.track_number NULLS LAST,e.sort_title,e.id",
     )

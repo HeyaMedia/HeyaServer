@@ -86,7 +86,7 @@ async fn index(
                WHERE library_id=ANY($1) AND kind='album' AND available GROUP BY parent_id) x
          JOIN entities a ON a.id=x.parent_id AND a.available
          LEFT JOIN (SELECT i.entity_id,i.id,l.updated_at FROM lists l
-                    JOIN list_items i ON i.list_id=l.id
+                    JOIN list_items i ON l.origin='saved' AND i.origin='saved' AND i.list_id=l.id
                     WHERE l.account_id=$2 AND l.type='loved') s ON s.entity_id=a.id
          ORDER BY a.sort_title,a.id",
     )
@@ -231,14 +231,14 @@ pub(super) async fn genres(pool: &PgPool, caller: &Caller, params: &Params) -> A
         "SELECT genre,
                 coalesce(sum(items) FILTER (WHERE kind='track'),0)::bigint,
                 coalesce(sum(items) FILTER (WHERE kind='album'),0)::bigint
-         FROM genre_counts WHERE library_id=ANY($1) AND kind IN ('album','track')
+         FROM library_deltas WHERE measure='genre' AND library_id=ANY($1) AND kind IN ('album','track')
          GROUP BY genre HAVING sum(items)>0 ORDER BY genre COLLATE \"C\""
             .to_owned()
     } else {
         format!(
             "SELECT d.value,count(*) FILTER (WHERE e.kind='track'),
                     count(*) FILTER (WHERE e.kind='album')
-             FROM entities_details d JOIN entities e ON e.id=d.entity_id
+             FROM entity_fields d JOIN entities e ON d.field_type='detail' AND e.id=d.entity_id
              WHERE d.key='genre' AND octet_length(d.value)<=2500 AND e.library_id=ANY($1)
                AND e.kind IN ('album','track') AND e.available{}
              GROUP BY d.value ORDER BY d.value COLLATE \"C\"",
@@ -278,7 +278,7 @@ macro_rules! albums {
 macro_rules! played {
     ($order:literal) => {
         concat!(
-            "SELECT t.parent_id FROM entity_progress p JOIN entities t ON t.id=p.entity_id
+            "SELECT t.parent_id FROM account_items p JOIN entities t ON p.position_unit IS NOT NULL AND t.id=p.entity_id
              WHERE p.account_id=$4 AND p.play_count>0 AND t.kind='track' AND t.available
                AND t.library_id=ANY($1) GROUP BY t.parent_id ORDER BY ",
             $order,
@@ -315,8 +315,8 @@ pub(super) async fn album_list(
         "highest" => page(albums!("", "AND e.rating IS NOT NULL", "e.rating DESC")),
         "random" => page(albums!("", "", "random()")),
         "starred" => page(albums!(
-            "JOIN list_items i ON i.entity_id=e.id
-             JOIN lists s ON s.id=i.list_id AND s.account_id=$4 AND s.type='loved'",
+            "JOIN list_items i ON i.origin='saved' AND i.entity_id=e.id
+             JOIN lists s ON s.origin='saved' AND s.id=i.list_id AND s.account_id=$4 AND s.type='loved'",
             "",
             "i.id DESC"
         ))
@@ -325,7 +325,7 @@ pub(super) async fn album_list(
         "recent" => page(played!("max(p.last_played_at)")).bind(account),
         "byGenre" => page(albums!(
             "",
-            "AND EXISTS(SELECT FROM entities_details d WHERE d.entity_id=e.id AND d.key='genre'
+            "AND EXISTS(SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key='genre'
                 AND octet_length(d.value)<=2500 AND d.value=heya_genre($4))",
             "e.sort_title"
         ))
@@ -393,7 +393,7 @@ pub(super) async fn random_songs(pool: &PgPool, caller: &Caller, params: &Params
 
 fn of_genre(sql: &mut QueryBuilder<Postgres>, genre: &str) {
     sql.push(
-        " AND EXISTS(SELECT FROM entities_details d WHERE d.entity_id=e.id AND d.key='genre'
+        " AND EXISTS(SELECT FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key='genre'
            AND octet_length(d.value)<=2500 AND d.value=heya_genre(",
     )
     .push_bind(genre)
