@@ -50,7 +50,9 @@ AREAS = {
     "support": {"first_start", "network", "work"},
     "postgres": {"first_start", "counts"},
     "service": {"first_start", "receipts"},
-    "openapi": {"admin"},
+    "areas": {"routes"},
+    "engine": {"first_start", "admin", "scanner"},
+    "openapi": {"admin", "routes"},
 }
 
 
@@ -156,7 +158,8 @@ def source(path):
 
 def unit_target(path):
     if path.startswith("crates/"):
-        return "heya_" + path.split("/")[1].replace("-", "_")
+        area = path.split("/")[1].replace("-", "_")
+        return "heya_server_media" if area == "media" else "heya_" + area
     return "heya"
 
 
@@ -189,7 +192,7 @@ def select(paths, names, files):
                 continue
         # Test harness and crate-root sentinels occur even in tests that never
         # run the changed branch. Use the module checks for those files.
-        if path not in {"src/main.rs", "tests/service.rs",
+        if path not in {"src/main.rs", "src/engine.rs", "tests/service.rs",
                                    "tests/service/postgres.rs", "tests/service/support.rs"}:
             selected.update(set(files.get(actual, ())) & names)
         areas = modules(path)
@@ -225,7 +228,7 @@ def unit_modules(paths):
         candidates = {direct: prefix}
         if module.is_dir() and module != root:
             candidates.update((f, prefix) for f in module.rglob("*.rs"))
-        if path.name in ("main.rs", "lib.rs"):
+        if path.name in ("main.rs", "engine.rs", "lib.rs"):
             candidates[direct] = "tests"
         # A separate tests module may exercise a sibling without inline tests.
         parent = path.parent

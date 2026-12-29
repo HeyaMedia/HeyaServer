@@ -23,7 +23,7 @@ macro_rules! parts {
 }
 
 mod queue;
-pub(crate) use queue::{Saver, look_again, look_again_at_file, maintain};
+pub use queue::{Saver, look_again, look_again_at_file, maintain};
 
 use super::{
     nfo::{self, Nfo},

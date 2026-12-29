@@ -1,7 +1,7 @@
 use super::*;
 
 /// Resolve the same album and recording IDs for playback as for browsing.
-pub(in crate::http) async fn album_copies(
+pub async fn album_copies(
     pool: &PgPool,
     user: Uuid,
     album: Uuid,
@@ -26,7 +26,7 @@ pub(in crate::http) async fn album_copies(
 /// Do not persist a general browse request, a library grant, or resolved IDs.
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(in crate::http) struct SongPage {
+pub struct SongPage {
     pub(super) view: String,
     pub(super) group: String,
     pub(super) library_id: Option<Uuid>,
@@ -56,14 +56,14 @@ pub(super) fn shuffle_seed(sort: &str) -> Option<i64> {
 }
 
 impl SongPage {
-    pub(in crate::http) fn bounded(&self, remaining: u32) -> Self {
+    pub fn bounded(&self, remaining: u32) -> Self {
         Self {
             limit: self.limit.min(remaining),
             ..self.clone()
         }
     }
 
-    pub(in crate::http) fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         self.group == "songs"
             && (1..=100).contains(&self.limit)
             && (1..=10_000_000).contains(&self.offset)
@@ -157,7 +157,7 @@ mod song_tests {
     }
 }
 
-pub(in crate::http) async fn queue_page(
+pub async fn queue_page(
     pool: &PgPool,
     user: Uuid,
     cursor: &SongPage,

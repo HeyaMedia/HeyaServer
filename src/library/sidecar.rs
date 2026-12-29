@@ -1,4 +1,4 @@
-pub(crate) use heya_media::sidecar::{Hints, Ids, parse, read};
+pub use heya_media::sidecar::{Hints, Ids, parse, read};
 
 /// Whether a file with this content is as Heya wrote it, and if so, the hash
 /// of the file of another program that Heya added to.

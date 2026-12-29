@@ -28,7 +28,7 @@ pub(super) async fn refresh(
 
 /// Refresh the artists whose marks are not those of their songs, such as one
 /// whose last credit went to somebody else. Gives how many there were.
-pub(crate) async fn tidy_artists(conn: &mut PgConnection) -> Result<usize> {
+pub async fn tidy_artists(conn: &mut PgConnection) -> Result<usize> {
     let wrong: Vec<(Uuid, Vec<Uuid>)> = sqlx::query_as(
         "WITH held AS (
              SELECT parent_id AS artist,lossless FROM entities WHERE kind='album' AND available

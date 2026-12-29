@@ -1,18 +1,15 @@
 //! The scheduler publishes jobs to River. Workers can run in another process.
-pub(crate) mod clean_up;
+pub mod clean_up;
 mod reindex;
-pub(crate) use reindex::{INDEXES, Reindex, Reindexer};
+pub use reindex::{INDEXES, Reindex, Reindexer};
 mod tasks;
-pub(crate) mod window;
+pub use heya_base::window;
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::Subcommand;
-use riverqueue::{
-    Client, CronSchedule, CronTimeZone, InsertOpts, JobArgs, PeriodicSchedule,
-    database::begin_postgres, jiff::Timestamp,
-};
+use riverqueue::{Client, InsertOpts, JobArgs, database::begin_postgres};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
@@ -21,7 +18,7 @@ pub use tasks::Maintenance;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
 #[river(kind = "maintenance")]
-pub(crate) struct Task {
+pub struct Task {
     name: String,
 }
 
@@ -123,11 +120,11 @@ async fn load(conn: &mut sqlx::PgConnection) -> sqlx::Result<Vec<Schedule>> {
     Ok(rows)
 }
 
-pub(crate) fn known(name: &str) -> bool {
+pub fn known(name: &str) -> bool {
     TASKS.iter().any(|t| t.0 == name)
 }
 
-pub(crate) async fn configure(
+pub async fn configure(
     conn: &mut sqlx::PgConnection,
     name: &str,
     expression: Option<&str>,
@@ -156,17 +153,7 @@ pub(crate) async fn configure(
     Ok(())
 }
 
-pub(crate) fn next(expression: &str, now: i64) -> Result<i64> {
-    ensure!(
-        expression.len() <= 128 && expression.split_whitespace().count() == 5,
-        "expected five UTC cron fields"
-    );
-    let cron = CronSchedule::parse(expression)?.with_time_zone(CronTimeZone::Utc);
-    Ok(cron
-        .next(Timestamp::from_second(now)?)
-        .context("no future occurrence")?
-        .as_second())
-}
+pub use heya_base::schedule::next;
 
 pub async fn command(pool: &PgPool, command: Command) -> Result<()> {
     match command {
@@ -247,7 +234,7 @@ async fn tick(pool: &PgPool, jobs: &Client, manual: Option<&str>) -> Result<Vec<
     Ok(ids)
 }
 
-pub(crate) async fn tick_in(
+pub async fn tick_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     jobs: &Client,
     manual: Option<&str>,
@@ -353,7 +340,7 @@ async fn lock_dispatch(conn: &mut sqlx::PgConnection) -> sqlx::Result<bool> {
 }
 
 /// Queue one database vacuum. `None` while another one waits or runs.
-pub(crate) async fn request_vacuum(
+pub async fn request_vacuum(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     jobs: &Client,
 ) -> Result<Option<i64>> {

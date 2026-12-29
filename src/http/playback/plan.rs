@@ -169,7 +169,7 @@ fn subtitle_revision<S: serde::Serializer>(stamp: &str, out: S) -> Result<S::Ok,
 /// What a player of a compatible API takes of one file. Tracks have the numbers
 /// of FFprobe.
 #[derive(Clone, Debug, Default)]
-pub(in crate::http) struct AppPlayer {
+pub struct AppPlayer {
     /// The file as it is. The rest then counts only for the account's limits.
     pub direct: bool,
     /// The picture can stay as it is in a stream.

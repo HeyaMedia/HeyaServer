@@ -26,7 +26,7 @@ use super::{
 };
 
 /// The server setting. `true` announces.
-pub(super) const SETTING: &str = "lan_announcement";
+pub const SETTING: &str = "lan_announcement";
 const SERVICE: &str = "_heya._tcp.local.";
 
 /// Where the apps of Jellyfin ask, and what they ask.
@@ -37,7 +37,7 @@ const ANSWERS: u32 = 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum HomeSearch {
+pub enum HomeSearch {
     #[default]
     Off,
     On,
@@ -50,9 +50,9 @@ pub(super) enum HomeSearch {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct State {
-    pub(super) heya: HomeSearch,
-    pub(super) jellyfin: HomeSearch,
+pub struct State {
+    pub heya: HomeSearch,
+    pub jellyfin: HomeSearch,
 }
 
 static STATE: RwLock<State> = RwLock::new(State {
@@ -61,14 +61,14 @@ static STATE: RwLock<State> = RwLock::new(State {
 });
 
 /// What the server does now. A new choice counts after a few seconds.
-pub(super) fn state() -> State {
+pub fn state() -> State {
     *STATE
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The name that clients see.
-pub(super) fn name() -> String {
+pub fn name() -> String {
     let given = std::env::var("HEYA_SERVER_NAME").unwrap_or_default();
     let host = match given.trim() {
         "" => sysinfo::System::host_name().unwrap_or_default(),
@@ -86,7 +86,7 @@ pub(super) fn name() -> String {
     if name.is_empty() { "heya".into() } else { name }
 }
 
-pub(super) async fn enabled(pool: &PgPool) -> sqlx::Result<bool> {
+pub async fn enabled(pool: &PgPool) -> sqlx::Result<bool> {
     // An offline server is not announced, whatever the setting says.
     if crate::outbound::offline() {
         return Ok(false);
@@ -101,18 +101,14 @@ pub(super) async fn enabled(pool: &PgPool) -> sqlx::Result<bool> {
 
 /// What to announce: a port, and an address when it is not all of this computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Target {
-    pub(super) ip: Option<IpAddr>,
-    pub(super) port: u16,
+pub struct Target {
+    pub ip: Option<IpAddr>,
+    pub port: u16,
 }
 
 /// A container sees addresses that nobody else reaches. There only one that an
 /// administrator added for home counts.
-pub(super) fn target(
-    listen: SocketAddr,
-    own: &[Address],
-    contained: bool,
-) -> Result<Target, HomeSearch> {
+pub fn target(listen: SocketAddr, own: &[Address], contained: bool) -> Result<Target, HomeSearch> {
     if listen.ip().is_loopback() {
         return Err(HomeSearch::OnlyHere);
     }
@@ -260,7 +256,7 @@ async fn answer(
 }
 
 async fn listen_for_apps() -> Result<(UdpSocket, String)> {
-    let id = jellyfin::server_id().context("the server key cannot be read")?;
+    let id = (super::areas().jellyfin_id)().context("the server key cannot be read")?;
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, JELLYFIN_PORT)).await?;
     Ok((socket, id))
 }

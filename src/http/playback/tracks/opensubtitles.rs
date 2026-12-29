@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::{http::listen, smb};
 
 pub(super) const NAME: &str = "opensubtitles";
-pub(in crate::http) const DAY_SETTING: &str = "subtitle_downloads_day";
+pub const DAY_SETTING: &str = "subtitle_downloads_day";
 /// The downloads of each account in a day, until an administrator says more.
 const DAY: i32 = 5;
 const HOST: &str = "api.opensubtitles.com";
@@ -39,7 +39,7 @@ const PARTS: [(&str, &[u8]); 3] = [
 
 static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
     crate::outbound::builder()
-        .user_agent(concat!("Heya v", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Heya v", env!("HEYA_SERVER_VERSION")))
         .referer(false)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -91,9 +91,9 @@ pub(super) enum Refusal {
 /// The state of the OpenSubtitles sign-in. It never has a user name, an account
 /// ID or a token.
 #[derive(Clone, Default, Serialize, JsonSchema)]
-pub(in crate::http) struct SubtitleAccount {
+pub struct SubtitleAccount {
     /// An account is stored.
-    pub(in crate::http) configured: bool,
+    pub configured: bool,
     /// OpenSubtitles accepted the sign-in and answered.
     working: bool,
     /// Null when unknown.
@@ -105,7 +105,7 @@ pub(in crate::http) struct SubtitleAccount {
 }
 
 /// Part of an account. It is never shown, logged or part of an address.
-pub(in crate::http) struct Secret(Zeroizing<String>);
+pub struct Secret(Zeroizing<String>);
 
 impl<'de> serde::Deserialize<'de> for Secret {
     fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
@@ -113,14 +113,14 @@ impl<'de> serde::Deserialize<'de> for Secret {
     }
 }
 
-pub(in crate::http) struct Account {
-    pub(in crate::http) key: Secret,
-    pub(in crate::http) username: Secret,
-    pub(in crate::http) password: Secret,
+pub struct Account {
+    pub key: Secret,
+    pub username: Secret,
+    pub password: Secret,
 }
 
 impl Account {
-    pub(in crate::http) fn sound(&self) -> bool {
+    pub fn sound(&self) -> bool {
         let key = &self.key.0;
         let text = |secret: &Secret| {
             (1..=200).contains(&secret.0.len()) && !secret.0.chars().any(char::is_control)
@@ -145,7 +145,7 @@ impl Account {
         hash.finalize().to_vec()
     }
 
-    pub(in crate::http) async fn read(pool: &PgPool) -> sqlx::Result<Option<Self>> {
+    pub async fn read(pool: &PgPool) -> sqlx::Result<Option<Self>> {
         let rows: Vec<(String, String)> =
             sqlx::query_as("SELECT key,value FROM config WHERE account_id IS NULL AND key=ANY($1)")
                 .bind(PARTS.map(|(name, _)| name))
@@ -175,10 +175,7 @@ impl Account {
 }
 
 /// Store or forget the account. The caller commits and audits.
-pub(in crate::http) async fn set_account(
-    conn: &mut PgConnection,
-    account: Option<&Account>,
-) -> anyhow::Result<()> {
+pub async fn set_account(conn: &mut PgConnection, account: Option<&Account>) -> anyhow::Result<()> {
     sqlx::query("DELETE FROM config WHERE account_id IS NULL AND key=ANY($1)")
         .bind(PARTS.map(|(name, _)| name))
         .execute(&mut *conn)
@@ -197,7 +194,7 @@ pub(in crate::http) async fn set_account(
     Ok(())
 }
 
-pub(in crate::http) async fn daily(pool: &PgPool) -> sqlx::Result<i32> {
+pub async fn daily(pool: &PgPool) -> sqlx::Result<i32> {
     let stored: Option<String> =
         sqlx::query_scalar("SELECT value FROM config WHERE account_id IS NULL AND key=$1")
             .bind(DAY_SETTING)
@@ -306,7 +303,7 @@ fn provider(account: &Account) -> Result<tokio::sync::MutexGuard<'static, Provid
 }
 
 /// A stored account gets a new chance, also when it is the same one.
-pub(in crate::http) fn wake() {
+pub fn wake() {
     if let Ok(mut provider) = PROVIDER.try_lock() {
         *provider = Provider::default();
     }
@@ -338,7 +335,7 @@ pub(super) async fn fetch(
 }
 
 /// Whether the sign-in works, and what is left of the allowance.
-pub(in crate::http) async fn status(account: &Account) -> SubtitleAccount {
+pub async fn status(account: &Account) -> SubtitleAccount {
     let answer = match provider(account) {
         Ok(mut provider) => tokio::time::timeout(PATIENCE, provider.status(account))
             .await

@@ -8,7 +8,7 @@ use super::*;
     Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, sqlx::FromRow,
 )]
 #[serde(default, deny_unknown_fields)]
-pub(in crate::http) struct Abilities {
+pub struct Abilities {
     pub av1: Option<bool>,
     pub hevc: Option<bool>,
     pub ten_bit: Option<bool>,
@@ -21,7 +21,7 @@ pub(in crate::http) struct Abilities {
 }
 
 impl Abilities {
-    pub(in crate::http) fn video(&self, codec: &str) -> Option<bool> {
+    pub fn video(&self, codec: &str) -> Option<bool> {
         match codec {
             "av1" => self.av1,
             "hevc" => self.hevc,
@@ -29,7 +29,7 @@ impl Abilities {
         }
     }
 
-    pub(in crate::http) fn sound(&self, codec: &str) -> Option<bool> {
+    pub fn sound(&self, codec: &str) -> Option<bool> {
         match codec {
             "dts" => self.dts,
             "truehd" | "mlp" => self.truehd,
@@ -38,7 +38,7 @@ impl Abilities {
     }
 
     /// Those of the device behind a sign-in.
-    pub(in crate::http) async fn of(pool: &PgPool, session: Uuid) -> sqlx::Result<Self> {
+    pub async fn of(pool: &PgPool, session: Uuid) -> sqlx::Result<Self> {
         let found = sqlx::query_as(
             "SELECT d.av1,d.hevc,d.ten_bit,d.hdr,d.dts,d.truehd,d.max_height
              FROM account_sessions s JOIN device_abilities d ON d.account_id=s.account_id
@@ -52,11 +52,7 @@ impl Abilities {
     }
 
     /// Keep them for the device behind a sign-in. False when it has no name.
-    pub(in crate::http) async fn keep(
-        &self,
-        conn: &mut sqlx::PgConnection,
-        session: Uuid,
-    ) -> sqlx::Result<bool> {
+    pub async fn keep(&self, conn: &mut sqlx::PgConnection, session: Uuid) -> sqlx::Result<bool> {
         let (account, app, name): (Uuid, String, Option<String>) = sqlx::query_as(
             "SELECT account_id,coalesce(app,''),device_name FROM account_sessions
              WHERE id=$1 AND revoked_at IS NULL AND expires_at>now()",

@@ -145,11 +145,7 @@ impl Cli {
     }
 }
 
-pub fn json(value: &impl serde::Serialize) -> Result<()> {
-    serde_json::to_writer_pretty(io::stdout().lock(), value)?;
-    println!();
-    Ok(())
-}
+pub use heya_server_media::json;
 
 #[cfg(test)]
 mod tests {

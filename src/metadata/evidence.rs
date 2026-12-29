@@ -1,7 +1,7 @@
 //! Reconstruct matching input from local catalog evidence.
 mod attached;
 use super::writer::{NFO_ORDINAL, clean};
-pub(crate) use attached::performer;
+pub use attached::performer;
 use heya_metadata_client::api::{
     ALBUM_TRACKS, BookDetails, BookFormat, BookIdentifiers, Claims, Detail, Discovery, Hints, Hit,
     StoreClue,
@@ -51,7 +51,7 @@ pub(super) fn detail_kind(detail: &Detail) -> &'static str {
 
 /// AniDB can identify just one part of a series. Keep that evidence on disk,
 /// but use series-level IDs for both the scanner intent and the worker lookup.
-pub(crate) fn scope_series_ids(kind: &str, ids: &mut Claims) {
+pub fn scope_series_ids(kind: &str, ids: &mut Claims) {
     if kind == "anime"
         && ["tmdb", "tvdb", "tvmaze"]
             .iter()
@@ -62,9 +62,9 @@ pub(crate) fn scope_series_ids(kind: &str, ids: &mut Claims) {
 }
 
 /// The SQL function `tag_mbid` is the same rule.
-pub(crate) use heya_media::sidecar::tag_mbid;
+pub use heya_media::sidecar::tag_mbid;
 
-pub(crate) fn usable_claim(key: &str, value: &str) -> bool {
+pub fn usable_claim(key: &str, value: &str) -> bool {
     !matches!(key, "musicbrainz" | "musicbrainz_release") || tag_mbid(value).is_some()
 }
 
@@ -321,12 +321,12 @@ pub(super) const EVERYONE: [&str; 38] = [
 ];
 
 /// Whether a folder or tag means a compilation of several artists.
-pub(crate) fn everyone(name: &str) -> bool {
+pub fn everyone(name: &str) -> bool {
     let name = name_key(name);
     EVERYONE.iter().any(|one| name_key(one) == name)
 }
 
-pub(crate) fn name_key(title: &str) -> String {
+pub fn name_key(title: &str) -> String {
     title
         .nfkc()
         .flat_map(char::to_lowercase)
@@ -612,10 +612,7 @@ pub(super) fn same_title(wanted: &Discovery, candidates: &[Hit]) -> Option<Uuid>
 }
 
 /// What the local item would be searched with.
-pub(crate) async fn load_local(
-    conn: &mut PgConnection,
-    id: Uuid,
-) -> sqlx::Result<Option<Discovery>> {
+pub async fn load_local(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<Discovery>> {
     load(conn, id, None).await
 }
 

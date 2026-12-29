@@ -1,6 +1,9 @@
 # Standalone checkout. The parent workspace keeps its own watcher and database.
 .PHONY: help backend backend-once backend-check check cleanup cli setup ready db image fmt hooks acceptance database-test
 
+LIBRARIES := heya-admin heya-analysis heya-assistant heya-base heya-browse heya-compat heya-engine heya-imports heya-personal heya-play heya-server-media
+LIBRARY_TARGETS := $(addprefix -p ,$(LIBRARIES))
+
 help:
 	@echo "make backend        Run Heya server, worker and scheduler"
 	@echo "make backend-once   Run Heya once without a watcher"
@@ -16,10 +19,8 @@ backend backend-once:
 
 backend-check check:
 	@cargo fmt --all --check
-	@cargo clippy --locked -p heya --bin heya --test service -- -D warnings
-	@cargo clippy --locked -p heya-base --lib --tests -- -D warnings
-	@cargo test --locked -p heya --bin heya
-	@cargo test --locked -p heya-base --lib
+	@cargo clippy --locked -p heya $(LIBRARY_TARGETS) --all-targets -- -D warnings
+	@cargo test --locked -p heya $(LIBRARY_TARGETS) --bin heya --lib
 
 cleanup:
 	@if [ -f ../dev/cleanup.rs ]; then \
@@ -52,5 +53,5 @@ acceptance:
 		--skip profile:: --skip browse:: --skip hierarchy::
 
 database-test:
-	@cargo test --locked -p heya --bin heya -- --ignored --test-threads=1 \
+	@cargo test --locked -p heya-engine --lib -- --ignored --test-threads=1 \
 		scan_keeps_its_place_and_marks_nothing_on_its_own

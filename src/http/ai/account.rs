@@ -11,7 +11,7 @@ use crate::http::{
     client::{Session, SignedIn, protected, signed_in},
 };
 
-pub(in crate::http) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route(
         "/v1/account/ai",
         get_with(read, |op| {
@@ -103,13 +103,13 @@ pub(super) async fn may_watch(pool: &PgPool, session: &Session) -> Result<Settin
 
 /// What an account chose.
 #[derive(Clone, Copy, sqlx::FromRow)]
-pub(in crate::http) struct Chosen {
+pub struct Chosen {
     on: bool,
-    pub(in crate::http) history: bool,
+    pub history: bool,
 }
 
 impl Chosen {
-    pub(in crate::http) async fn read(pool: &PgPool, session: &Session) -> sqlx::Result<Self> {
+    pub async fn read(pool: &PgPool, session: &Session) -> sqlx::Result<Self> {
         sqlx::query_as(
             "SELECT NOT ai_off AS \"on\",ai_history AS history FROM accounts WHERE id=$1",
         )
@@ -119,7 +119,7 @@ impl Chosen {
     }
 
     /// Why nothing can be asked for this account now, or nothing.
-    pub(in crate::http) async fn trouble(
+    pub async fn trouble(
         self,
         pool: &PgPool,
         session: &Session,

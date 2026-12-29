@@ -37,18 +37,18 @@ const MAX_RELEASE_GROUPS: usize = 20;
 const MAX_TEXT: usize = 500;
 
 #[derive(Default, sqlx::FromRow)]
-pub(crate) struct Connection {
+pub struct Connection {
     /// waiting, connected or refused. Empty without a connection.
-    pub(crate) state: String,
+    pub state: String,
     sealed_key: Option<String>,
-    pub(crate) link: Option<String>,
-    pub(crate) code: Option<String>,
-    pub(crate) expires_at: Option<DateTime<Utc>>,
-    pub(crate) connected_at: Option<DateTime<Utc>>,
+    pub link: Option<String>,
+    pub code: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub connected_at: Option<DateTime<Utc>>,
 }
 
 impl Connection {
-    pub(crate) fn connected(&self) -> bool {
+    pub fn connected(&self) -> bool {
         self.state == "connected"
     }
 
@@ -64,7 +64,7 @@ impl Connection {
     }
 }
 
-pub(crate) async fn connection(db: impl sqlx::PgExecutor<'_>) -> sqlx::Result<Connection> {
+pub async fn connection(db: impl sqlx::PgExecutor<'_>) -> sqlx::Result<Connection> {
     Ok(sqlx::query_as(
         "SELECT state,sealed_key,link,code,expires_at,connected_at FROM acoustid_connection",
     )
@@ -124,7 +124,7 @@ async fn send(request: RequestBuilder) -> Result<Value, Error> {
 
 /// Ask AcoustID for a key and the link by which the owner approves it. A link
 /// that is still open is given again.
-pub(crate) async fn connect(pool: &PgPool) -> Result<Connection> {
+pub async fn connect(pool: &PgPool) -> Result<Connection> {
     let now = connection(pool).await?;
     if now.state == "waiting" && now.open() {
         return Ok(now);
@@ -156,7 +156,7 @@ pub(crate) async fn connect(pool: &PgPool) -> Result<Connection> {
 }
 
 /// Look whether the owner has approved the key by now.
-pub(crate) async fn settle(pool: &PgPool) -> Result<Connection> {
+pub async fn settle(pool: &PgPool) -> Result<Connection> {
     let now = connection(pool).await?;
     if now.state != "waiting" {
         return Ok(now);
@@ -318,11 +318,7 @@ fn found(receipt: Uuid, candidates: Vec<Hit>) -> LookupResult {
 
 /// The answer behind a receipt: one of AcoustID, which this server keeps, or a
 /// lookup of the metadata service.
-pub(crate) async fn answer(
-    pool: &PgPool,
-    client: &Client,
-    receipt: Uuid,
-) -> Result<LookupResult, Error> {
+pub async fn answer(pool: &PgPool, client: &Client, receipt: Uuid) -> Result<LookupResult, Error> {
     let kept: sqlx::Result<Option<Value>> =
         sqlx::query_scalar("SELECT candidates FROM acoustid_answers WHERE receipt=$1")
             .bind(receipt)

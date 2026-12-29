@@ -15,6 +15,16 @@ globs = ["src/library/catalog/song_join.rs"]
 filterset = "test(/^song_join::/)"
 
 [dependencies]
+heya-assistant = { path = "crates/assistant" }
+heya-personal = { path = "crates/personal" }
+heya-play = { path = "crates/play" }
+heya-browse = { path = "crates/browse" }
+heya-admin = { path = "crates/admin" }
+heya-compat = { path = "crates/compat" }
+server = { package = "heya-engine", path = "crates/engine" }
+heya-analysis = { path = "crates/analysis" }
+heya-imports = { path = "crates/imports" }
+heya-server-media = { path = "crates/media" }
 heya-base = { path = "crates/base" }
 heya-metadata-client = { path = "vendor/metadata/client", version = "=0.1.65" }
 aes-gcm = "0.11"
@@ -119,6 +129,8 @@ ort = { version = "=2.0.0-rc.15", features = ["webgpu"] }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(heya_ort, values("cuda", "openvino"))'] }
 
 [dev-dependencies]
+server = { package = "heya-engine", path = "crates/engine", features = ["testing"] }
+heya-server-media = { path = "crates/media", features = ["testing"] }
 heya-airplay = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7", features = ["testing"] }
 heya-files = { git = "https://github.com/HeyaMedia/HeyaShared", rev = "391e6631bc0eb1cfe1d2ee32a4839d7b502849f7", features = ["testing"] }
 tokio = { version = "1", features = ["test-util"] }

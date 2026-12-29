@@ -119,5 +119,5 @@ first, except copies that a session is reading.
 
 ## Source
 
-- [Album loudness](../src/sonic/album.rs)
+- [Album loudness](../crates/analysis/src/sonic/album.rs)
 - [Smaller copies](../src/http/playback/encoded.rs)

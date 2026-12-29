@@ -42,7 +42,7 @@ fn elsewhere(path: &Path) -> Option<File> {
     File::open(Path::new(&copy).join(name)).ok()
 }
 
-pub(crate) async fn document(key: &str) -> Result<Value> {
+pub async fn document(key: &str) -> Result<Value> {
     ensure!(valid_key(key), "invalid metadata document key");
     let path = path(key);
     tokio::task::spawn_blocking(move || {
@@ -132,7 +132,7 @@ async fn remove(path: &Path) -> Result<bool> {
 
 /// Start the grace period when an unreferenced file is first seen. Its creation
 /// time may be much older than the pointer replacement that unreferenced it.
-pub(crate) async fn gc_documents(conn: &mut PgConnection) -> Result<u64> {
+pub async fn gc_documents(conn: &mut PgConnection) -> Result<u64> {
     let mut tx = conn.begin().await?;
     lock(&mut tx).await?;
     let cutoff = SystemTime::now();

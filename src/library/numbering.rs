@@ -22,7 +22,7 @@ const ASSIGNED: &str = "assigned";
 const MOVED: &str = "moved";
 
 #[derive(Debug)]
-pub(crate) enum Error {
+pub enum Error {
     /// The request cannot be applied as it stands. The code says why.
     Refused(&'static str),
     Failed(anyhow::Error),
@@ -47,7 +47,7 @@ impl From<serde_json::Error> for Error {
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(sqlx::FromRow)]
-pub(crate) struct Season {
+pub struct Season {
     pub id: Uuid,
     pub number: i32,
     pub library_id: Uuid,
@@ -57,7 +57,7 @@ pub(crate) struct Season {
     pub series_year: Option<i32>,
 }
 
-pub(crate) async fn season(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<Season>> {
+pub async fn season(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<Season>> {
     sqlx::query_as(
         "SELECT s.id,n.season_number AS number,s.library_id,p.id AS series_id,
                 p.entity_key AS series_key,p.title AS series_title,p.year AS series_year
@@ -72,12 +72,12 @@ pub(crate) async fn season(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Op
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub(crate) struct Slot {
+pub struct Slot {
     pub season: i32,
     pub episodes: Vec<i32>,
 }
 
-pub(crate) struct Move {
+pub struct Move {
     pub file_id: Uuid,
     pub to: Slot,
     /// Which part of the episode the file holds, for an episode in several files.
@@ -122,7 +122,7 @@ struct Record {
 
 /// What a move or its undo carried along.
 #[derive(Default, Serialize, schemars::JsonSchema)]
-pub(crate) struct Carried {
+pub struct Carried {
     /// Watched state and positions, one per account and episode.
     pub progress: usize,
     pub plays: usize,
@@ -131,13 +131,13 @@ pub(crate) struct Carried {
     pub edits: usize,
 }
 
-pub(crate) struct Moved {
+pub struct Moved {
     pub file_id: Uuid,
     pub from: Slot,
     pub to: Slot,
 }
 
-pub(crate) struct Outcome {
+pub struct Outcome {
     pub files: Vec<Moved>,
     pub carried: Carried,
 }
@@ -920,11 +920,7 @@ async fn listed(conn: &mut PgConnection, series: Uuid) -> sqlx::Result<HashMap<(
 }
 
 /// Move the files in the caller's transaction. Roll it back for a dry run.
-pub(crate) async fn apply(
-    conn: &mut PgConnection,
-    season: &Season,
-    moves: &[Move],
-) -> Result<Outcome> {
+pub async fn apply(conn: &mut PgConnection, season: &Season, moves: &[Move]) -> Result<Outcome> {
     let mut tx = conn.begin().await?;
     super::lock_live(&mut tx, season.library_id).await?;
     let before = layout(&mut tx, season.series_id).await?;
@@ -1047,12 +1043,12 @@ async fn latest(conn: &mut PgConnection, season: &Season) -> Result<Option<Recor
     Ok(found)
 }
 
-pub(crate) async fn undoable(conn: &mut PgConnection, season: &Season) -> Result<Option<usize>> {
+pub async fn undoable(conn: &mut PgConnection, season: &Season) -> Result<Option<usize>> {
     Ok(latest(conn, season).await?.map(|record| record.files.len()))
 }
 
 /// Undo the latest move made from this season, in the caller's transaction.
-pub(crate) async fn undo(conn: &mut PgConnection, season: &Season) -> Result<Outcome> {
+pub async fn undo(conn: &mut PgConnection, season: &Season) -> Result<Outcome> {
     let mut tx = conn.begin().await?;
     super::lock_live(&mut tx, season.library_id).await?;
     let record = latest(&mut tx, season)
@@ -1210,7 +1206,7 @@ pub(crate) async fn undo(conn: &mut PgConnection, season: &Season) -> Result<Out
 
 /// Record that the numbers of the files of this season are right. The rows go
 /// when a file's content changes, and a new file has none.
-pub(crate) async fn keep(conn: &mut PgConnection, season: &Season) -> sqlx::Result<u64> {
+pub async fn keep(conn: &mut PgConnection, season: &Season) -> sqlx::Result<u64> {
     Ok(sqlx::query(
         "INSERT INTO library_files_details(file_id,key,ordinal,value)
          SELECT DISTINCT f.id,'numbering_kept',0,$1::text FROM entities e

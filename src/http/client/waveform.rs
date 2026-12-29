@@ -34,7 +34,7 @@ static ASKED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default
 static FAILED: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Default::default);
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct Waveform {
+pub struct Waveform {
     /// False while the server still reads the song. Ask again shortly.
     ready: bool,
     /// Loudness from start to end, 0 to 255. The loudest part is 255.
@@ -48,7 +48,7 @@ struct Song {
     stored: Option<Vec<f32>>,
 }
 
-pub(super) async fn read(
+pub async fn read(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -104,13 +104,13 @@ pub(super) async fn read(
 /// Where a song is audible, for a player that overlaps songs. A missing value
 /// means that nothing has read that part of the song.
 #[derive(Default, Serialize, JsonSchema)]
-pub(in crate::http) struct Audible {
+pub struct Audible {
     start_ms: Option<i64>,
     end_ms: Option<i64>,
 }
 
 impl Audible {
-    pub(in crate::http) fn known(&self) -> bool {
+    pub fn known(&self) -> bool {
         self.start_ms.is_some()
     }
 }
@@ -122,7 +122,7 @@ const ENDED: f32 = 0.02;
 
 /// The audible part of a song, from the shape that the seek bar shows. Sonic
 /// analysis also states where the sound starts and stops, at -60 dBFS.
-pub(in crate::http) async fn audible(
+pub async fn audible(
     pool: &PgPool,
     file_id: Uuid,
     stamp: &str,
@@ -141,10 +141,10 @@ pub(in crate::http) async fn audible(
 
 /// What analysis stored of a file: the length it read, where the sound starts
 /// and stops, and the shape.
-pub(in crate::http) type Shape = (i64, i64, i64, Vec<f32>);
+pub type Shape = (i64, i64, i64, Vec<f32>);
 
 /// As `audible`, from a row that was read already.
-pub(in crate::http) async fn audible_of(
+pub async fn audible_of(
     analyzed: Option<Shape>,
     file_id: Uuid,
     stamp: &str,

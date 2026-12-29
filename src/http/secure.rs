@@ -21,11 +21,11 @@ use super::{
 };
 
 /// The server setting.
-pub(super) const SETTING: &str = "secure_connections";
+pub const SETTING: &str = "secure_connections";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Secure {
+pub enum Secure {
     /// HTTP works from everywhere.
     #[default]
     Off,
@@ -37,7 +37,7 @@ pub(super) enum Secure {
 }
 
 impl Secure {
-    pub(super) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Preferred => "preferred",
@@ -64,7 +64,7 @@ struct Rule {
 static RULE: LazyLock<RwLock<Arc<Rule>>> = LazyLock::new(RwLock::default);
 
 /// Read the rule. The home networks are read at the same time.
-pub(super) async fn load(pool: &PgPool) -> sqlx::Result<()> {
+pub async fn load(pool: &PgPool) -> sqlx::Result<()> {
     let secure = stored(pool).await?;
     let addresses = if secure == Secure::Off {
         Vec::new()
@@ -81,7 +81,7 @@ pub(super) async fn load(pool: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
-pub(super) async fn stored(pool: &PgPool) -> sqlx::Result<Secure> {
+pub async fn stored(pool: &PgPool) -> sqlx::Result<Secure> {
     let value: Option<String> =
         sqlx::query_scalar("SELECT value FROM config WHERE account_id IS NULL AND key=$1")
             .bind(SETTING)
@@ -91,13 +91,13 @@ pub(super) async fn stored(pool: &PgPool) -> sqlx::Result<Secure> {
 }
 
 /// HTTPS works in some way: with a certificate here, or through a proxy.
-pub(super) fn possible() -> bool {
+pub fn possible() -> bool {
     let networks = networks();
     door::has_tls() || !networks.proxies.is_empty() || !networks.edges.is_empty()
 }
 
 /// Whether a request may come over HTTP.
-pub(super) fn safe(parts: &Parts) -> bool {
+pub fn safe(parts: &Parts) -> bool {
     let client = network::client(parts);
     client.home || client.https || (client.ignored && proxy_at_home(parts))
 }
@@ -148,7 +148,7 @@ fn should_send_hsts(secure: Secure, parts: &Parts) -> bool {
 }
 
 /// Keep the rule for every request.
-pub(super) async fn guard(request: Request, next: Next) -> Response {
+pub async fn guard(request: Request, next: Next) -> Response {
     let rule = RULE.read().unwrap_or_else(PoisonError::into_inner).clone();
     if rule.secure == Secure::Off || open(request.uri().path()) {
         return next.run(request).await;

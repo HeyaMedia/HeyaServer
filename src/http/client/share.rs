@@ -6,7 +6,7 @@ use super::*;
 const PAGE: &str = "https://heya.media/share/";
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct ShareLink {
+pub struct ShareLink {
     /// Null when the item has no match at heya.media, so there is nothing to show.
     url: Option<String>,
     /// The item itself, then what it belongs to: a song its album and each of
@@ -48,7 +48,7 @@ const FAMILY_SQL: &str = concat!(
      ORDER BY up.step"
 );
 
-pub(super) async fn read(
+pub async fn read(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,

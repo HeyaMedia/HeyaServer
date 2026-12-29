@@ -298,7 +298,7 @@ struct Stored {
     subtitle: Uuid,
 }
 
-pub(in crate::http::playback) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route(
         "/v1/files/{id}/subtitles/{subtitle}",
         delete_with(delete, |op| {

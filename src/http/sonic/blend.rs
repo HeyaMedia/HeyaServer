@@ -30,7 +30,7 @@ const POOL: i64 = 400;
 /// Pairs of one account.
 const MOST: i64 = 10;
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             ROUTE,

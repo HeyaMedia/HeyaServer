@@ -266,7 +266,7 @@ async fn step(
 
 /// Read a file from exactly this address, up to `most` bytes. The caller has
 /// checked the host, this makes sure that it is a public one.
-pub(in crate::http) async fn direct(target: &Url, most: usize) -> Option<Vec<u8>> {
+pub async fn direct(target: &Url, most: usize) -> Option<Vec<u8>> {
     let headers = [(header::ACCEPT_ENCODING, "identity")];
     let mut response = step(target, &headers, true, TIMEOUT).await.ok()?;
     if response.status() != StatusCode::OK
@@ -321,13 +321,13 @@ async fn travel(
 }
 
 /// Whether the text says where a picture can be read from.
-pub(in crate::http) fn picture_host(source: &str) -> bool {
+pub fn picture_host(source: &str) -> bool {
     url(source).is_ok() || super::icons::station(source).is_some()
 }
 
 /// Read a picture that a feed or a station directory named. Every address on
 /// the way is checked.
-pub(in crate::http) async fn picture(source: &str) -> Option<Vec<u8>> {
+pub async fn picture(source: &str) -> Option<Vec<u8>> {
     read_picture(url(source).ok()?, true).await
 }
 

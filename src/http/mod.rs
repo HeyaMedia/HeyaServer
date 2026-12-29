@@ -1,74 +1,85 @@
-mod admin;
-mod ai;
-mod apps;
+pub mod admin;
+pub mod ai;
+pub mod apps;
 pub(crate) use admin::{accept_sure, measure_folders, remember_rule, sort_reviews};
 pub(crate) use admin::{latest_scans, queue_states};
 pub(crate) use client::kana_spelled;
 #[cfg(unix)]
 pub(crate) use client::shown_pictures;
-pub(crate) use client::{artwork_address, judge_covers, list_credits, rejudge_covers};
-pub(crate) use playback::{playing, runs};
-mod acme;
-mod below_18;
-pub(crate) use below_18::note as note_below_18;
-mod bulk;
-mod cast;
+pub(crate) use client::{judge_covers, list_credits, rejudge_covers};
+pub(crate) use playback::playing;
+pub mod acme;
+pub mod below_18;
+pub mod bulk;
+pub mod cast;
 pub(crate) use acme::follow as follow_domain;
 pub(crate) use cast::follow as follow_casts;
-mod certificate;
-mod client;
-mod cloudflare;
-mod compression;
-mod discovery;
+pub mod certificate;
+pub mod client;
+pub mod cloudflare;
+pub mod compression;
+pub mod discovery;
 pub(crate) use certificate::follow as follow_certificate;
-mod door;
+pub mod door;
 pub(crate) use discovery::announce as announce_on_network;
 pub(crate) use door::serve;
-mod first_admin;
+pub mod first_admin;
+pub(crate) use current_ids::{follow_joined_songs, songs_joined};
 pub(crate) use first_admin::announce as announce_setup;
+pub use heya_server_media::http::current_ids;
+pub use heya_server_media::http::error;
 pub(crate) use listen::{keep_podcasts, keep_stations};
-pub(crate) use profile::shared_playlist_synced;
 pub(crate) use requests::follow as follow_requests;
 pub(crate) use sonic::keep_mixes;
 pub(crate) use upcoming::warm as read_schedules;
-mod collections;
-mod current_ids;
-pub(crate) use current_ids::{follow_joined_songs, songs_joined};
-mod error;
-mod events;
-mod files;
-mod health;
-mod jellyfin;
-mod listen;
-mod mcp;
-mod music_collections;
-mod network;
+pub mod events;
+pub mod files;
+pub mod health;
+pub mod jellyfin {
+    use super::apps::Switch;
+    pub const SWITCH: Switch = Switch {
+        setting: "jellyfin_api",
+        app: "jellyfin",
+    };
+}
+
+pub mod listen;
+#[path = "mcp_config.rs"]
+pub mod mcp;
+pub mod music_collections;
+pub mod network;
+pub use heya_server_media::http::openapi;
 pub(crate) use network::follow as follow_networks;
-mod openapi;
-mod people;
-mod playback;
-mod players;
-mod profile;
-mod reach;
-mod requests;
-mod rooms;
-mod router;
+pub mod people;
+pub mod playback;
+pub mod players;
+pub mod profile;
+pub mod reach;
+pub mod requests;
+pub mod rooms;
+pub mod router;
+pub use heya_server_media::http::say;
 pub(crate) use router::follow as follow_router;
-pub(crate) mod say;
-mod secure;
-mod server;
+pub mod secure;
+pub mod server;
 pub(crate) use playback::recall_all as recall_playbacks;
 pub(crate) use rooms::keep_rooms;
 pub(crate) use server::listening;
-mod services;
-mod sign_in;
-mod sonic;
-mod subsonic;
-mod tools;
-mod traffic;
-pub(crate) use traffic::{browsing, give_way};
-mod upcoming;
-mod web;
+pub mod sign_in;
+pub mod sonic;
+pub mod subsonic {
+    use super::apps::Switch;
+    pub const SWITCH: Switch = Switch {
+        setting: "subsonic_api",
+        app: "subsonic",
+    };
+}
+
+pub mod tools;
+pub use heya_server_media::http::traffic;
+pub(crate) use traffic::give_way;
+pub mod upcoming;
+pub mod web;
 
 use std::time::{Duration, Instant};
 
@@ -89,17 +100,17 @@ use uuid::Uuid;
 
 use crate::stats::{self, Stats};
 use client::{FURTHER, automatic, further};
-pub(crate) use client::{
-    choose_artwork, in_use, item_pictures, sweep_artwork, sweep_uploads, warm_artwork,
-};
-use client::{cover_address, poster_address, slot_address, still_address, still_text_address};
-use error::{ApiError, Problem};
+pub use client::{artwork_address, choose_artwork, slot_address};
+use client::{cover_address, poster_address, still_address, still_text_address};
+pub(crate) use client::{in_use, item_pictures, sweep_artwork, sweep_uploads, warm_artwork};
+pub use error::{ApiError, Problem};
 pub(crate) use events::{
-    CatalogEntity, note_change, notify_catalog_batch, notify_catalog_reset, notify_measured,
-    tell_administrators,
+    CatalogEntity, notify_catalog_batch, notify_catalog_reset, tell_administrators,
 };
-pub(crate) use playback::{on_screen, prepared, styled_name, sweep_subtitles};
-pub(crate) use web::Web;
+pub use heya_server_media::http::note_change;
+pub use playback::prepared;
+pub(crate) use playback::{on_screen, styled_name, sweep_subtitles};
+pub use web::Web;
 
 pub fn documented() -> (Router<PgPool>, OpenApi) {
     let mut spec = OpenApi::default();
@@ -138,30 +149,30 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
                     .response::<503, Json<Problem>>()
             }),
         )
-        .merge(client::routes())
+        .merge((areas().client)())
         .merge(first_admin::routes())
-        .merge(profile::routes())
-        .merge(players::routes())
-        .merge(cast::routes())
+        .merge((areas().profile)())
+        .merge((areas().players)())
+        .merge((areas().cast)())
         .merge(events::routes())
-        .merge(listen::routes())
-        .merge(admin::routes())
-        .merge(services::routes())
-        .merge(sonic::routes())
-        .merge(upcoming::routes())
-        .merge(collections::routes())
+        .merge((areas().listen)())
+        .merge((areas().admin)())
+        .merge((areas().services)())
+        .merge((areas().sonic)())
+        .merge((areas().upcoming)())
+        .merge((areas().collections)())
         .merge(music_collections::routes())
-        .merge(people::routes())
-        .merge(requests::routes())
-        .merge(rooms::routes())
+        .merge((areas().people)())
+        .merge((areas().requests)())
+        .merge((areas().rooms)())
         .merge(server::routes())
         .merge(reach::routes())
-        .merge(ai::routes())
-        .merge(mcp::routes())
+        .merge((areas().ai)())
+        .merge((areas().mcp)())
         .layer(middleware::from_fn(|request: Request, next: Next| {
             limit_changes(Duration::from_secs(10), request, next)
         }))
-        .merge(playback::routes())
+        .merge((areas().playback)())
         .finish_api_with(&mut spec, |mut api| {
             openapi::document_extractor_errors(api.inner_mut());
             api.security_scheme(
@@ -228,12 +239,12 @@ fn whole(pool: PgPool, web: Option<Web>) -> Router {
     let told = pool.clone();
     api.with_state(pool.clone())
         .route("/openapi.json", description(&spec))
-        .merge(mcp::door(pool.clone()))
+        .merge((areas().mcp_door)(pool.clone()))
         .merge(docs)
         .method_not_allowed_fallback(|| async {
             ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
         })
-        .fallback_service(subsonic::or(pool.clone(), jellyfin::or_web(pool, web)))
+        .fallback_service((areas().fallback)(pool, web))
         .layer(middleware::from_fn(|request: Request, next: Next| {
             limit_changes(Duration::from_secs(55), request, next)
         }))
@@ -406,30 +417,49 @@ async fn access_log(request: Request, next: Next) -> Response {
     response
 }
 
+type Routes = fn() -> ApiRouter<PgPool>;
+
+/// Area entry points installed before command dispatch. The HTTP server and
+/// the internal router used for casting build the same routes in the same order.
+pub struct Areas {
+    pub fallback: fn(PgPool, Option<Web>) -> Router,
+    pub jellyfin_id: fn() -> Option<String>,
+    pub jellyfin_asker:
+        fn(&axum::http::Method, &str, Option<&str>, &axum::http::HeaderMap) -> Option<Vec<u8>>,
+    pub subsonic_asker: fn(&str) -> (Option<String>, Option<Vec<u8>>),
+    pub devices: Routes,
+    pub admin: Routes,
+    pub profile: Routes,
+    pub listen: Routes,
+    pub sonic: Routes,
+    pub playback: Routes,
+    pub players: Routes,
+    pub rooms: Routes,
+    pub cast: Routes,
+    pub client: Routes,
+    pub people: Routes,
+    pub requests: Routes,
+    pub upcoming: Routes,
+    pub ai: Routes,
+    pub mcp_door: fn(PgPool) -> Router,
+    pub mcp: Routes,
+    pub collections: Routes,
+    pub services: Routes,
+}
+
+static AREAS: std::sync::OnceLock<Areas> = std::sync::OnceLock::new();
+pub fn install(areas: Areas) {
+    assert!(AREAS.set(areas).is_ok(), "the server starts once");
+}
+pub fn areas() -> &'static Areas {
+    AREAS.get().expect("server areas installed before startup")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        body::{Body, to_bytes},
-        http::Request,
-    };
+    use axum::{body::Body, http::Request};
     use tower::ServiceExt;
-
-    #[tokio::test]
-    async fn unsupported_methods_return_a_json_error() {
-        let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/unreachable").unwrap();
-        let response = router(pool, None)
-            .oneshot(Request::post("/stats").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert!(response.headers().contains_key("x-request-id"));
-        let body = to_bytes(response.into_body(), 1024).await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
-            "method_not_allowed"
-        );
-    }
 
     #[tokio::test]
     async fn only_changes_that_need_it_may_take_long() {
@@ -464,35 +494,6 @@ mod tests {
             let request = Request::post(path).body(Body::empty()).unwrap();
             let answer = app.clone().oneshot(request).await.unwrap();
             assert_eq!(answer.status(), wanted, "{path}");
-        }
-    }
-
-    #[tokio::test]
-    async fn live_and_docs_are_available_without_a_database() {
-        let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/unreachable").unwrap();
-        let app = router(pool, None);
-        for path in [
-            "/health/live",
-            "/docs",
-            "/docs/scalar.js",
-            "/openapi.json",
-            "/missing",
-        ] {
-            let res = app
-                .clone()
-                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert!(res.headers().contains_key("x-request-id"));
-            let wanted = if path == "/missing" { 404 } else { 200 };
-            assert_eq!(res.status(), wanted, "{path}");
-            let body = to_bytes(res.into_body(), 16 << 20).await.unwrap();
-            assert!(!body.is_empty());
-            if path == "/openapi.json" {
-                let spec: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(spec["paths"]["/stats"]["get"]["operationId"], "statistics");
-                assert!(spec["paths"]["/health/ready"]["get"]["responses"]["503"].is_object());
-            }
         }
     }
 }

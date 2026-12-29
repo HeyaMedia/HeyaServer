@@ -121,12 +121,12 @@ async fn position(change: &mut Change, entry: Uuid) -> Result<i32, Refusal> {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "RoomPlay")]
-pub(super) struct At {
+pub struct At {
     /// The entry that the request means.
     entry: Uuid,
 }
 
-pub(super) async fn play(
+pub async fn play(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -147,7 +147,7 @@ pub(super) async fn play(
     .await
 }
 
-pub(super) async fn pause(
+pub async fn pause(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -172,13 +172,13 @@ pub(super) async fn pause(
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "RoomSeek")]
-pub(super) struct Seek {
+pub struct Seek {
     revision: i64,
     entry: Uuid,
     place_ms: i64,
 }
 
-pub(super) async fn seek(
+pub async fn seek(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -210,12 +210,12 @@ pub(super) async fn seek(
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "RoomSelect")]
-pub(super) struct Select {
+pub struct Select {
     revision: i64,
     entry: Uuid,
 }
 
-pub(super) async fn select(
+pub async fn select(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -237,7 +237,7 @@ pub(super) async fn select(
 }
 
 /// End the wait for those who are not ready.
-pub(super) async fn go_on(
+pub async fn go_on(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -261,7 +261,7 @@ pub(super) async fn go_on(
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "RoomEntriesPage")]
-pub(super) struct Part {
+pub struct Part {
     #[serde(default)]
     offset: u32,
     /// At most 100, which is also the default.
@@ -270,13 +270,13 @@ pub(super) struct Part {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "RoomEntries")]
-pub(super) struct Entries {
+pub struct Entries {
     revision: i64,
     total: i64,
     items: Vec<RoomEntry>,
 }
 
-pub(super) async fn list(
+pub async fn list(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -314,7 +314,7 @@ pub(super) async fn list(
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "AddToRoom")]
-pub(super) struct Add {
+pub struct Add {
     /// Films, episodes and songs. At most 100.
     item_ids: Vec<Uuid>,
     /// The entry that they follow. Without it they go to the end.
@@ -323,13 +323,13 @@ pub(super) struct Add {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "AddedToRoom")]
-pub(super) struct Added {
+pub struct Added {
     room: RoomView,
     /// How many members cannot play some of it.
     closed_for: usize,
 }
 
-pub(super) async fn add(
+pub async fn add(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -387,7 +387,7 @@ pub(super) async fn add(
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct EntryPath {
+pub struct EntryPath {
     id: Uuid,
     entry: Uuid,
 }
@@ -395,13 +395,13 @@ pub(super) struct EntryPath {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "MoveInRoom")]
-pub(super) struct Move {
+pub struct Move {
     revision: i64,
     /// The entry that it follows. Null is the start.
     after: Option<Uuid>,
 }
 
-pub(super) async fn reorder(
+pub async fn reorder(
     session: Session,
     State(pool): State<PgPool>,
     Path(EntryPath { id, entry }): Path<EntryPath>,
@@ -434,7 +434,7 @@ pub(super) async fn reorder(
     .await
 }
 
-pub(super) async fn remove(
+pub async fn remove(
     session: Session,
     State(pool): State<PgPool>,
     Path(EntryPath { id, entry }): Path<EntryPath>,

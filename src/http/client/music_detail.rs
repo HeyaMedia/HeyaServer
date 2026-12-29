@@ -166,7 +166,7 @@ impl MusicDetail {
 /// The file of `track` in the edition that its album page lists first for this
 /// account. `album` is the copy that the listener opened, if any.
 /// As `preferred_file`, for several tracks of one album.
-pub(in crate::http) async fn preferred_files(
+pub async fn preferred_files(
     pool: &PgPool,
     account: Uuid,
     album: Uuid,
@@ -186,7 +186,7 @@ pub(in crate::http) async fn preferred_files(
     .await
 }
 
-pub(in crate::http) async fn preferred_file(
+pub async fn preferred_file(
     pool: &PgPool,
     account: Uuid,
     track: Uuid,

@@ -66,7 +66,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 }
 
 /// The token that a browser offers with a socket, before it is checked.
-pub(in crate::http) fn browser_token(headers: &HeaderMap) -> Option<&str> {
+pub fn browser_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get_all(header::SEC_WEBSOCKET_PROTOCOL)
         .iter()

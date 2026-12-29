@@ -3,11 +3,11 @@
 //! With online lookups on, a run asks public services first and makes only what
 //! they do not have. Their times also fill what is left when a file plays.
 mod audio;
-pub(crate) mod auto;
+pub mod auto;
 mod cache;
-pub(crate) use cache::sweep_cache;
-pub(crate) mod movie;
-pub(crate) mod online;
+pub use cache::sweep_cache;
+pub mod movie;
+pub mod online;
 mod segments;
 
 use anyhow::{Result, ensure};
@@ -55,7 +55,7 @@ const INTRO: &[&str] = &[
 ];
 
 /// Chapter names that mark the closing credits, in lower case.
-pub(crate) const CREDITS: &[&str] = &[
+pub const CREDITS: &[&str] = &[
     "ed",
     "credits",
     "end credits",
@@ -66,7 +66,7 @@ pub(crate) const CREDITS: &[&str] = &[
 ];
 
 /// Whether a chapter name in lower case marks the preview of the next episode.
-pub(crate) fn preview(name: &str) -> bool {
+pub fn preview(name: &str) -> bool {
     matches!(
         name,
         "preview" | "next episode preview" | "next episode" | "next time" | "予告" | "次回予告"
@@ -79,7 +79,7 @@ pub(crate) fn preview(name: &str) -> bool {
 }
 
 /// Whether these are closing credits: nothing follows them, or only a preview.
-pub(crate) fn closes(marker: &Marker, all: &[Marker], duration_ms: i64) -> bool {
+pub fn closes(marker: &Marker, all: &[Marker], duration_ms: i64) -> bool {
     let end = all
         .iter()
         .filter(|m| m.kind == "preview" && m.end_ms >= duration_ms - 1000)
@@ -157,7 +157,7 @@ pub async fn for_file(pool: &PgPool, file: Uuid, probe: &Value) -> sqlx::Result<
 /// Where the videos of a library have intro or credits times from. A video
 /// counts once, at the first source that a player would take.
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
-pub(crate) struct Coverage {
+pub struct Coverage {
     library_id: Uuid,
     videos: i64,
     /// Named chapters in the file.
@@ -168,7 +168,7 @@ pub(crate) struct Coverage {
     online: i64,
 }
 
-pub(crate) async fn coverage(pool: &PgPool) -> sqlx::Result<Vec<Coverage>> {
+pub async fn coverage(pool: &PgPool) -> sqlx::Result<Vec<Coverage>> {
     sqlx::query_as(
         "WITH marked AS (
              SELECT file_id, bool_or(kind='chapter') AS chapters,
@@ -256,7 +256,7 @@ async fn insert(
 }
 
 /// Store whether a TV or anime library queues detection by itself.
-pub(crate) async fn set_automatic(
+pub async fn set_automatic(
     conn: &mut sqlx::PgConnection,
     library: Uuid,
     enabled: bool,

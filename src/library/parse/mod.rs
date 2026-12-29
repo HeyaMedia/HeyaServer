@@ -1,8 +1,8 @@
 mod music;
-pub(in crate::library) use music::folders;
+pub use music::folders;
 mod video;
 
-pub(in crate::library) use video::edition;
+pub use video::edition;
 
 use std::{collections::HashMap, path::Path, sync::LazyLock};
 
@@ -20,41 +20,41 @@ pub type Sidecars = HashMap<String, Hints>;
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Entry {
     pub title: String,
-    pub(in crate::library) year: Option<i32>,
-    pub(in crate::library) creator: Option<String>,
-    pub(in crate::library) album: Option<String>,
-    pub(in crate::library) artist: Option<String>,
+    pub year: Option<i32>,
+    pub creator: Option<String>,
+    pub album: Option<String>,
+    pub artist: Option<String>,
     /// The file names no album artist, so `creator` is the artist of the song.
     #[serde(skip)]
-    pub(in crate::library) owner_guessed: bool,
-    pub(in crate::library) disc: Option<i32>,
-    pub(in crate::library) track: Option<i32>,
-    pub(in crate::library) part: Option<i32>,
-    pub(in crate::library) season: Option<i32>,
-    pub(in crate::library) episodes: Vec<i32>,
-    pub(in crate::library) absolute: Option<i32>,
-    pub(in crate::library) episode_title: Option<String>,
+    pub owner_guessed: bool,
+    pub disc: Option<i32>,
+    pub track: Option<i32>,
+    pub part: Option<i32>,
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+    pub absolute: Option<i32>,
+    pub episode_title: Option<String>,
     /// The air date of an episode that the name gives no number for.
-    pub(in crate::library) aired: Option<chrono::NaiveDate>,
-    pub(in crate::library) ids: Ids,
+    pub aired: Option<chrono::NaiveDate>,
+    pub ids: Ids,
     /// Existing catalog items that an administrator put this file in.
     #[serde(skip)]
-    pub(in crate::library) anchor: super::assigned::Anchor,
+    pub anchor: super::assigned::Anchor,
     /// NFO text of the movie or series, of its season and of the episode. In
     /// music the first two hold the edits of the artist and of the album.
-    pub(in crate::library) local: Option<Local>,
-    pub(in crate::library) season_local: Option<Local>,
-    pub(in crate::library) episode_local: Option<Local>,
+    pub local: Option<Local>,
+    pub season_local: Option<Local>,
+    pub episode_local: Option<Local>,
 }
 
 /// What a verified NFO says about a title, beyond its identity.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Local {
-    pub(in crate::library) overview: Option<String>,
-    pub(in crate::library) genres: Vec<String>,
-    pub(in crate::library) rating_imdb: Option<String>,
+    pub overview: Option<String>,
+    pub genres: Vec<String>,
+    pub rating_imdb: Option<String>,
     /// `field=value`, see `Hints::edits`.
-    pub(in crate::library) edits: Vec<String>,
+    pub edits: Vec<String>,
 }
 
 impl Local {
@@ -224,7 +224,7 @@ fn equal_title(left: &str, right: &str) -> bool {
 
 /// An anime file whose name gives only an absolute number, with no season in
 /// the name or the folder. Only a published order shows where it belongs.
-pub(in crate::library) fn absolute_only(path: &str) -> bool {
+pub fn absolute_only(path: &str) -> bool {
     let path = Path::new(path);
     path.parent().and_then(video::season_folder).is_none()
         && video::episode(path, true)

@@ -102,6 +102,6 @@ Clients send the file to `POST /v1/services/file/runs?name=FILE` and then call `
 
 ## Source
 
-- [Services](../src/services.rs)
-- [Plex](../src/services/plex.rs) and [playlist files](../src/services/files.rs)
+- [Services](../crates/imports/src/services.rs)
+- [Plex](../crates/imports/src/services/plex.rs) and [playlist files](../crates/imports/src/services/files.rs)
 - [Tests](../tests/service/plex_import.rs)

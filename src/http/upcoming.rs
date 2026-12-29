@@ -1,15 +1,14 @@
 //! Coming and recent episodes of the library's running series. The calendar, the
 //! upcoming and the missing episodes read the season lists and the broadcast
 //! details in each series' metadata document.
-mod calendar;
-mod missing;
+pub mod calendar;
+pub mod missing;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, LazyLock, Mutex},
 };
 
-use aide::axum::{ApiRouter, routing::get_with};
 use axum::{Json, extract::State};
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use futures_util::{StreamExt, stream};
@@ -19,10 +18,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{
-    ApiError, Problem,
-    client::{Session, protected},
-};
+use super::{ApiError, client::Session};
 use crate::metadata::{ListedEpisode, SeasonList};
 
 /// The saved episodes by season and number.
@@ -34,54 +30,8 @@ const READERS: usize = 16;
 /// How long an episode that has aired counts as recent.
 const RECENT_DAYS: u64 = 14;
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new()
-        .api_route(
-            "/v1/upcoming/calendar",
-            get_with(calendar::calendar, |op| {
-                protected(op)
-                    .id("episodeCalendar")
-                    .tag("Library")
-                    .summary("List the known episodes of a date window")
-                    .response::<200, Json<calendar::Calendar>>()
-            }),
-        )
-        .api_route(
-            "/v1/series/{id}/missing",
-            get_with(missing::series, |op| {
-                protected(op)
-                    .id("missingSeriesEpisodes")
-                    .tag("Library")
-                    .summary("List the aired episodes of a series that are not on the server")
-                    .response::<200, Json<missing::Report>>()
-                    .response::<404, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/libraries/{id}/missing",
-            get_with(missing::library, |op| {
-                protected(op)
-                    .id("missingLibraryEpisodes")
-                    .tag("Library")
-                    .summary("List the series of a library that miss aired episodes")
-                    .response::<200, Json<missing::Listing>>()
-                    .response::<404, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/upcoming",
-            get_with(upcoming, |op| {
-                protected(op)
-                    .id("upcomingEpisodes")
-                    .tag("Library")
-                    .summary("List the next episodes of the library's running series")
-                    .response::<200, Json<Upcoming>>()
-            }),
-        )
-}
-
 #[derive(Serialize, JsonSchema)]
-struct Upcoming {
+pub struct Upcoming {
     /// The next episode of each series, soonest first.
     coming: Vec<Airing>,
     /// Episodes of the last 14 days that are not on the server, newest first.
@@ -306,7 +256,7 @@ async fn documents(keys: Vec<String>) -> HashMap<String, Schedule> {
 /// How far ahead the next episode of a series is looked for.
 const AHEAD_DAYS: u64 = 366;
 
-async fn upcoming(
+pub async fn upcoming(
     session: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<Upcoming>, ApiError> {

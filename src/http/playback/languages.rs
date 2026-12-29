@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use super::{tracks::languages, *};
 use aide::axum::routing::put_with;
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/languages/rules",

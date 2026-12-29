@@ -16,7 +16,7 @@ use super::{
     discovery::{self, Discovery, DiscoveryRequest, Scope},
 };
 
-pub(in crate::http::playback) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/items/{id}/subtitles",

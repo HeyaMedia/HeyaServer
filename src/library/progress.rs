@@ -22,14 +22,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub(crate) const CHANNEL: &str = "heya_progress_v1";
+pub const CHANNEL: &str = "heya_progress_v1";
 const INTERVAL: Duration = Duration::from_secs(1);
 const STALE: Duration = Duration::from_secs(120);
 
 /// The work being reported. Each name matches an activity `kind`.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Task {
+pub enum Task {
     LibraryScan,
     LibraryIdentify,
     LibraryProcess,
@@ -40,7 +40,7 @@ pub(crate) enum Task {
 }
 
 impl Task {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::LibraryScan => "library_scan",
             Self::LibraryIdentify => "library_identify",
@@ -53,7 +53,7 @@ impl Task {
     }
 
     /// The task that reports for an activity kind. File probes run the processing steps.
-    pub(crate) fn of_kind(kind: &str) -> Option<Self> {
+    pub fn of_kind(kind: &str) -> Option<Self> {
         Some(match kind {
             "library_scan" => Self::LibraryScan,
             "library_identify" => Self::LibraryIdentify,
@@ -67,14 +67,14 @@ impl Task {
     }
 
     /// River runs every task except the metadata consumer, so its jobs carry the reports.
-    pub(crate) fn has_job(self) -> bool {
+    pub fn has_job(self) -> bool {
         self != Self::MetadataMatching
     }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Phase {
+pub enum Phase {
     /// Reading top-level folders.
     Listing,
     /// Confirming a listing of local files.
@@ -90,7 +90,7 @@ pub(crate) enum Phase {
 }
 
 impl Phase {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Listing => "listing",
             Self::Verifying => "verifying",
@@ -107,7 +107,7 @@ impl Phase {
 /// What `done` and `total` count.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Unit {
+pub enum Unit {
     Folders,
     Files,
     Items,
@@ -116,7 +116,7 @@ pub(crate) enum Unit {
 }
 
 impl Unit {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Folders => "folders",
             Self::Files => "files",
@@ -130,7 +130,7 @@ impl Unit {
 /// What one task is working on. `current` and `detail` are display labels,
 /// such as folder names inside the library or a title, never a host or an absolute path.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct Progress {
+pub struct Progress {
     /// Empty for server-wide work.
     pub library_id: Option<Uuid>,
     pub task: Task,
@@ -145,7 +145,7 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
-    pub(crate) fn new(task: Task, library_id: Option<Uuid>, phase: Phase) -> Self {
+    pub fn new(task: Task, library_id: Option<Uuid>, phase: Phase) -> Self {
         Self {
             library_id,
             task,
@@ -160,26 +160,26 @@ impl Progress {
     }
 
     /// Label the work with the folders of a relative file path. See [`labels`].
-    pub(crate) fn at(mut self, path: &str) -> Self {
+    pub fn at(mut self, path: &str) -> Self {
         (self.current, self.detail) = labels(path);
         self
     }
 
     /// Label the work with a name, such as a title or a top-level folder.
-    pub(crate) fn named(mut self, current: &str, detail: Option<&str>) -> Self {
+    pub fn named(mut self, current: &str, detail: Option<&str>) -> Self {
         self.current = clean(current);
         self.detail = detail.and_then(clean);
         self
     }
 
-    pub(crate) fn count(mut self, done: usize, total: usize, unit: Unit) -> Self {
+    pub fn count(mut self, done: usize, total: usize, unit: Unit) -> Self {
         self.done = Some(done as i64);
         self.total = Some(total as i64);
         self.unit = Some(unit);
         self
     }
 
-    pub(crate) fn found(mut self, found: usize) -> Self {
+    pub fn found(mut self, found: usize) -> Self {
         self.found = Some(found as i64);
         self
     }
@@ -191,7 +191,7 @@ static LATEST: LazyLock<Mutex<HashMap<Key, (Instant, Progress)>>> = LazyLock::ne
 
 /// Publish progress unless this task reported less than a second ago.
 /// Progress is advisory, so a failed notification never stops the work.
-pub(crate) async fn report<'e>(db: impl sqlx::PgExecutor<'e>, progress: Progress) {
+pub async fn report<'e>(db: impl sqlx::PgExecutor<'e>, progress: Progress) {
     {
         let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
         let key = (progress.library_id, progress.task);
@@ -214,7 +214,7 @@ pub(crate) async fn report<'e>(db: impl sqlx::PgExecutor<'e>, progress: Progress
 }
 
 /// Keep a notification received on [`CHANNEL`].
-pub(crate) fn record(payload: &str) {
+pub fn record(payload: &str) {
     if let Ok(progress) = serde_json::from_str::<Progress>(payload) {
         let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
         latest.retain(|_, (at, _)| at.elapsed() < STALE);
@@ -226,7 +226,7 @@ pub(crate) fn record(payload: &str) {
 }
 
 /// The last progress a task reported for this library within the last two minutes.
-pub(crate) fn latest(library_id: Option<Uuid>, task: Task) -> Option<Progress> {
+pub fn latest(library_id: Option<Uuid>, task: Task) -> Option<Progress> {
     let latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
     latest
         .get(&(library_id, task))
@@ -235,7 +235,7 @@ pub(crate) fn latest(library_id: Option<Uuid>, task: Task) -> Option<Progress> {
 }
 
 /// Every report received within `window`.
-pub(crate) fn recent(window: Duration) -> Vec<Progress> {
+pub fn recent(window: Duration) -> Vec<Progress> {
     let latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
     latest
         .values()
@@ -247,7 +247,7 @@ pub(crate) fn recent(window: Duration) -> Vec<Progress> {
 /// "Show (2020)/Season 02/episode.mkv" reads as "Show (2020)" and "Season 02".
 /// Extras folders are left out, so "Movie (2019)/Trailers/x.mkv" reads as "Movie (2019)".
 /// A file at the library root reads as its name without the extension.
-pub(crate) fn labels(path: &str) -> (Option<String>, Option<String>) {
+pub fn labels(path: &str) -> (Option<String>, Option<String>) {
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     let Some((file, folders)) = parts.split_last() else {
         return (None, None);
@@ -267,7 +267,7 @@ pub(crate) fn labels(path: &str) -> (Option<String>, Option<String>) {
 }
 
 /// A label without separators, control or direction characters, up to 160 characters.
-pub(crate) fn clean(name: &str) -> Option<String> {
+pub fn clean(name: &str) -> Option<String> {
     let text: String = name
         .chars()
         .filter(|c| {

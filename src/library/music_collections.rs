@@ -15,7 +15,7 @@ mod names;
 mod sourced;
 
 use names::{Album, Place};
-pub(crate) use sourced::{Sourced, Volume, save as save_sourced};
+pub use sourced::{Sourced, Volume, save as save_sourced};
 
 const PAUSE: Duration = Duration::from_secs(5);
 /// Changes taken at once.
@@ -77,7 +77,7 @@ async fn pass(pool: &PgPool) -> sqlx::Result<i64> {
 }
 
 /// Every account that has music hears of it; what it sees is up to the page.
-pub(crate) async fn tell(conn: &mut PgConnection, address: &str) -> sqlx::Result<()> {
+pub async fn tell(conn: &mut PgConnection, address: &str) -> sqlx::Result<()> {
     let accounts: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT a.account_id FROM library_access a
          JOIN libraries l ON l.id=a.library_id AND l.removed_at IS NULL AND l.kind='music'",

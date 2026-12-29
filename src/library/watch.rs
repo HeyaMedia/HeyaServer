@@ -78,7 +78,7 @@ fn lock_name(id: Uuid, failure: Option<Failure>) -> String {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Status {
+pub enum Status {
     Off,
     Watching,
     /// The library has no local folder. A share tells of no changes.
@@ -87,12 +87,7 @@ pub(crate) enum Status {
 }
 
 /// The state of one library's watcher. `local` is whether it has a local folder.
-pub(crate) async fn status(
-    pool: &PgPool,
-    id: Uuid,
-    enabled: bool,
-    local: bool,
-) -> sqlx::Result<Status> {
+pub async fn status(pool: &PgPool, id: Uuid, enabled: bool, local: bool) -> sqlx::Result<Status> {
     if !local {
         return Ok(Status::Unsupported);
     }

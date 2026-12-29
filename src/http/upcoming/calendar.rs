@@ -25,7 +25,7 @@ const MAX_DAYS: i64 = 93;
 const LIMIT: usize = 2000;
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct Window {
+pub struct Window {
     pub(super) from: NaiveDate,
     /// The last day, which counts. A window has at most 93 days.
     pub(super) to: NaiveDate,
@@ -36,7 +36,7 @@ pub(super) struct Window {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "EpisodeCalendar")]
-pub(super) struct Calendar {
+pub struct Calendar {
     /// By date, then time and series title.
     episodes: Vec<Entry>,
     /// The window holds more episodes than one answer.
@@ -122,7 +122,7 @@ async fn released(pool: &PgPool, libraries: &[Uuid], window: &Window) -> sqlx::R
     .await
 }
 
-pub(super) async fn calendar(
+pub async fn calendar(
     session: Session,
     State(pool): State<PgPool>,
     Query(window): Query<Window>,

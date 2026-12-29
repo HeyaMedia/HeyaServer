@@ -155,7 +155,7 @@ pub(super) async fn known(
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub(super) struct ArtistBand {
+pub struct ArtistBand {
     /// `ready`, or `pending` when the same request should be sent again.
     pub(super) state: &'static str,
     /// `person`, `group` or another artist type. Null when unknown.
@@ -198,7 +198,7 @@ fn answer(state: &'static str) -> ArtistBand {
     }
 }
 
-pub(super) async fn members(
+pub async fn members(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -274,14 +274,14 @@ pub(super) async fn members_for(
 
 /// The names on the band part of an artist page.
 #[derive(Default)]
-pub(in crate::http) struct LineUp {
+pub struct LineUp {
     /// Those of today, with what they play.
-    pub(in crate::http) members: Vec<(String, Vec<String>)>,
-    pub(in crate::http) groups: Vec<String>,
+    pub members: Vec<(String, Vec<String>)>,
+    pub groups: Vec<String>,
 }
 
 /// Nothing when it cannot be had soon.
-pub(in crate::http) async fn line_up(pool: &PgPool, user: Uuid, id: Uuid) -> Option<LineUp> {
+pub async fn line_up(pool: &PgPool, user: Uuid, id: Uuid) -> Option<LineUp> {
     let (artist, lookups) = known(pool, user, id).await.ok()?;
     let artist = artist?;
     let ask = move |client: Client| async move { client.memberships(artist).await };
@@ -299,7 +299,7 @@ pub(in crate::http) async fn line_up(pool: &PgPool, user: Uuid, id: Uuid) -> Opt
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub(super) struct MusicVideos {
+pub struct MusicVideos {
     /// `ready`, or `pending` when the same request should be sent again.
     state: &'static str,
     /// The artist's own videos first.
@@ -320,7 +320,7 @@ struct MusicVideoClip {
     featured: bool,
 }
 
-pub(super) async fn videos(
+pub async fn videos(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,

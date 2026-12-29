@@ -17,7 +17,7 @@ pub(super) const PATIENCE: Duration = Duration::from_secs(5);
 /// The same, when the song has lyrics that can show meanwhile.
 pub(super) const SHORT_PATIENCE: Duration = Duration::from_secs(2);
 /// The server setting: the services to ask, in the order of preference.
-pub(in crate::http) const SETTING: &str = "lyrics_sources";
+pub const SETTING: &str = "lyrics_sources";
 
 static ASKING: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Default::default);
 
@@ -33,9 +33,9 @@ impl Drop for Asking {
 
 /// The server setting: lyrics with a time for each word come before the song's
 /// own ones that have none. On unless an administrator turns it off.
-pub(in crate::http) const WORDS_FIRST: &str = "lyrics_words_first";
+pub const WORDS_FIRST: &str = "lyrics_words_first";
 
-pub(in crate::http) async fn words_first(pool: &PgPool) -> sqlx::Result<bool> {
+pub async fn words_first(pool: &PgPool) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT NOT EXISTS (SELECT FROM config WHERE account_id IS NULL AND key=$1 AND value='false')",
     )
@@ -57,7 +57,7 @@ pub(super) async fn services(pool: &PgPool) -> sqlx::Result<Vec<Source>> {
     })
 }
 
-pub(in crate::http) async fn service_names(pool: &PgPool) -> sqlx::Result<Vec<&'static str>> {
+pub async fn service_names(pool: &PgPool) -> sqlx::Result<Vec<&'static str>> {
     Ok(names(&services(pool).await?))
 }
 

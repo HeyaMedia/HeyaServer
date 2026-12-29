@@ -99,7 +99,7 @@ pub(in crate::http::client) fn further(item: Uuid, role: &str, source: &str) -> 
 }
 
 /// Replace the provider addresses in an item's details with its own.
-pub(crate) fn item_pictures(item: Uuid, details: &mut Value) {
+pub fn item_pictures(item: Uuid, details: &mut Value) {
     let replace = |row: &mut Value, key: &str, role: Role| {
         let Some(source) = row[key].as_str() else {
             return;
@@ -143,7 +143,7 @@ pub(in crate::http::client) fn release_cover(artist: Uuid, source: &str) -> Opti
 
 /// The address of a credited person's portrait. Its route reads the portrait
 /// from the person, so nothing needs to be noted.
-pub(crate) fn person_portrait(person: Uuid, source: &str) -> Option<String> {
+pub fn person_portrait(person: Uuid, source: &str) -> Option<String> {
     let role = Role::Portrait;
     provider::reads(source).then(|| {
         format!(
@@ -155,7 +155,7 @@ pub(crate) fn person_portrait(person: Uuid, source: &str) -> Option<String> {
 }
 
 /// Give a list of credits, each with its `person`, our own portrait addresses.
-pub(in crate::http) fn credit_portraits(credits: &mut Value) {
+pub fn credit_portraits(credits: &mut Value) {
     for row in credits.as_array_mut().into_iter().flatten() {
         let Some(row) = row.as_object_mut() else {
             continue;
@@ -175,7 +175,7 @@ pub(in crate::http) fn credit_portraits(credits: &mut Value) {
 
 /// Serve a sized portrait. The caller checks access and reads `source` from the
 /// person's row.
-pub(in crate::http) async fn portrait(
+pub async fn portrait(
     person: Uuid,
     source: &str,
     query: PictureQuery,
@@ -190,7 +190,7 @@ pub(in crate::http) async fn portrait(
 }
 
 /// The same portrait for a compatible API.
-pub(in crate::http) async fn portrait_picture(
+pub async fn portrait_picture(
     person: Uuid,
     source: &str,
     width: Option<u32>,
@@ -224,7 +224,7 @@ fn shared(role: Role, source: &str) -> Option<String> {
 }
 
 /// The address of an artwork choice, by its slot.
-pub(in crate::http) fn slot_address(slot: &str, source: &str) -> Option<String> {
+pub fn slot_address(slot: &str, source: &str) -> Option<String> {
     let role = match slot {
         "backdrop" => Role::Backdrop,
         "logo" => Role::Logo,
@@ -240,7 +240,7 @@ pub(in crate::http) fn slot_address(slot: &str, source: &str) -> Option<String> 
 
 /// What one of its own addresses stands for, when a client sends it back.
 /// `None` when the text is not such an address.
-pub(in crate::http) fn address_source(address: &str) -> Option<Option<String>> {
+pub fn address_source(address: &str) -> Option<Option<String>> {
     let (_, rest) = address.split_once(SHARED_PATH)?;
     let source = || {
         let (role, query) = rest.split_once('?')?;
@@ -256,7 +256,7 @@ pub(in crate::http) fn address_source(address: &str) -> Option<Option<String>> {
 macro_rules! addresses {
     ($($name:ident $text:ident $role:ident),*) => {$(
         /// Write a picture's source as its address of this server.
-        pub(in crate::http) fn $name<S: Serializer>(
+        pub fn $name<S: Serializer>(
             source: &Option<String>,
             serializer: S,
         ) -> Result<S::Ok, S::Error> {
@@ -266,7 +266,7 @@ macro_rules! addresses {
 
         /// The same for a picture that is always there.
         #[allow(dead_code)]
-        pub(in crate::http) fn $text<S: Serializer>(
+        pub fn $text<S: Serializer>(
             source: &str,
             serializer: S,
         ) -> Result<S::Ok, S::Error> {
@@ -365,7 +365,7 @@ pub(super) async fn read(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(in crate::http) struct PictureQuery {
+pub struct PictureQuery {
     /// Requested width in pixels. The server selects the nearest preview size.
     w: Option<u32>,
     /// Source revision from the answer that named the picture.

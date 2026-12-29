@@ -11,11 +11,11 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, QueryBuilder};
 use std::collections::HashMap;
 
-pub(in crate::http) use audio::Chapter;
+pub use audio::Chapter;
 use audio::{Audio, Segment};
 pub(super) use document::Locator;
 use document::{Book, Saved};
-pub(in crate::http) use references::resolve_chapters;
+pub use references::resolve_chapters;
 use state::{Cursor, prior};
 
 #[derive(Default)]
@@ -26,7 +26,7 @@ pub(super) struct Selection {
 }
 
 #[derive(Default)]
-pub(in crate::http) struct ChapterSequence {
+pub struct ChapterSequence {
     pub chapters: Vec<Chapter>,
     pub next: Option<Uuid>,
 }
@@ -423,19 +423,19 @@ pub(super) async fn decorate(
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct ChapterQuery {
+pub struct ChapterQuery {
     offset: Option<usize>,
     limit: Option<usize>,
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct ChapterPage {
+pub struct ChapterPage {
     items: Vec<Chapter>,
     total: usize,
     next_offset: Option<usize>,
 }
 
-pub(super) async fn chapters(
+pub async fn chapters(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -562,7 +562,7 @@ pub(super) async fn watched(
     Ok(Change { changed: 1, undo })
 }
 
-pub(in crate::http) async fn undo(
+pub async fn undo(
     pool: &PgPool,
     account: Uuid,
     id: Uuid,

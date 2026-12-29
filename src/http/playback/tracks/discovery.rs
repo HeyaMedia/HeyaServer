@@ -30,7 +30,7 @@ use super::{
     opensubtitles::{self, Account, Refusal, Search, Title},
 };
 
-pub(in crate::http::playback) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/play/{id}/subtitles",

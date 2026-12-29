@@ -9,9 +9,9 @@ If your change would break the shared build, follow [Worktrees and cleaning up](
 - Follow the existing structure. Keep a rule in the module that owns it, and reuse its functions.
 - Leave zero compiler and Clippy warnings.
 - Format with `make fmt`.
-- Read every media file through `src/library/volume.rs`. It handles local folders and network shares alike.
+- Read every media file through `crates/media/src/library/volume.rs`. It handles local folders and network shares alike.
 - Make every client for another machine in `crates/base/src/outbound.rs`, so that `HEYA_OFFLINE` holds.
-- Ask `src/rights.rs` what an account may do.
+- Ask `crates/media/src/rights.rs` what an account may do.
 - Never change or delete a media file, unless a person asked for that action in Heya.
 - Leave the credentials of metadata providers in Heya Metadata.
 

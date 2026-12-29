@@ -6,10 +6,10 @@ mod dictionary;
 mod online;
 mod romaji;
 pub(crate) use romaji::spelled as kana_spelled;
-mod sheet;
+pub mod sheet;
 mod sources;
 mod timed;
-pub(in crate::http) mod translation;
+pub mod translation;
 
 use super::*;
 use crate::{
@@ -19,9 +19,9 @@ use crate::{
         volume::{self, Purpose},
     },
 };
-pub(in crate::http) use online::{SETTING, WORDS_FIRST, service_names, words_first};
-pub(super) use sheet::{Sheet, choose, read as sheet};
-pub(in crate::http) use sources::NAMES as SERVICES;
+pub use online::{SETTING, WORDS_FIRST, service_names, words_first};
+pub use sheet::{Sheet, choose, read as sheet};
+pub use sources::NAMES as SERVICES;
 
 use axum::response::IntoResponse;
 use tokio::io::AsyncReadExt;
@@ -77,7 +77,7 @@ pub(super) async fn available(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<U
 }
 
 #[derive(Serialize, JsonSchema, Debug, Default, PartialEq)]
-pub(super) struct LyricLine {
+pub struct LyricLine {
     /// Milliseconds from the beginning of the track. Null for plain text.
     pub(super) at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -143,7 +143,7 @@ struct Source {
     embedded: bool,
 }
 
-pub(super) async fn read(
+pub async fn read(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,

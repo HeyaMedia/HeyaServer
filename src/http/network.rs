@@ -19,14 +19,14 @@ static NETWORKS: LazyLock<RwLock<Arc<Networks>>> = LazyLock::new(RwLock::default
 /// The last address that sent forwarding headers without being trusted.
 static IGNORED: Mutex<Option<(IpAddr, crate::Timestamp)>> = Mutex::new(None);
 
-pub(super) fn networks() -> Arc<Networks> {
+pub fn networks() -> Arc<Networks> {
     NETWORKS
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
 }
 
-pub(super) fn ignored() -> Option<(IpAddr, crate::Timestamp)> {
+pub fn ignored() -> Option<(IpAddr, crate::Timestamp)> {
     *IGNORED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -46,7 +46,7 @@ pub(crate) async fn follow(pool: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
-pub(super) async fn load(pool: &PgPool) -> sqlx::Result<()> {
+pub async fn load(pool: &PgPool) -> sqlx::Result<()> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT kind,range::text FROM network_ranges
          UNION SELECT 'edge',unnest(proxy_ranges)::text FROM server_cloudflare WHERE proxied
@@ -94,7 +94,7 @@ fn joined(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 /// Who sends this request.
-pub(super) fn client(parts: &Parts) -> Client {
+pub fn client(parts: &Parts) -> Client {
     let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
     let peer = peer.map(|info| info.0.ip().to_canonical());
     let [addresses, scheme, host, visitor] = [
@@ -129,7 +129,7 @@ pub(super) fn client(parts: &Parts) -> Client {
 }
 
 /// Let the rights of the account know whether the request comes from outside.
-pub(super) async fn place(
+pub async fn place(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -140,7 +140,7 @@ pub(super) async fn place(
 }
 
 /// The sender of a request, for a handler.
-pub(super) struct Asked(pub(super) Client);
+pub struct Asked(pub Client);
 impl OperationInput for Asked {}
 impl<S: Sync> FromRequestParts<S> for Asked {
     type Rejection = Infallible;

@@ -1,5 +1,5 @@
 //! Account progress and episode selection. Only return IDs in the current grants.
-pub(super) mod listens;
+pub mod listens;
 mod music;
 pub(super) mod plays;
 mod store;
@@ -314,7 +314,7 @@ pub(super) async fn continuing(
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct ReturnItem {
+pub struct ReturnItem {
     /// Return the updated item, including the account's resume decision.
     #[serde(default)]
     return_item: bool,
@@ -351,7 +351,7 @@ pub(super) async fn response(
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct Progress {
+pub struct Progress {
     pub(super) position: i64,
     /// ms for audio and video, chapter for EPUB, page for PDF and CBZ.
     #[serde(default)]
@@ -394,7 +394,7 @@ pub(super) async fn save_position(
     video::legacy_save(pool, session, item, &progress).await
 }
 
-pub(super) async fn save(
+pub async fn save(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,

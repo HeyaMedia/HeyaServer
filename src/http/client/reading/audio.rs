@@ -14,7 +14,7 @@ pub(super) struct Segment {
 }
 
 #[derive(Clone, Serialize, JsonSchema)]
-pub(in crate::http) struct Chapter {
+pub struct Chapter {
     pub id: Uuid,
     pub file_id: Uuid,
     pub title: String,

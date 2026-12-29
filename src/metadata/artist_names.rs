@@ -21,7 +21,7 @@ const PAUSE: Duration = Duration::from_secs(60);
 const PATIENCE: Duration = Duration::from_secs(60);
 const HITS: i64 = 10;
 
-pub(crate) async fn run(pool: &PgPool, client: &Client) {
+pub async fn run(pool: &PgPool, client: &Client) {
     loop {
         match pass(pool, client).await {
             // More may be due.

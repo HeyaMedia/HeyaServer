@@ -13,7 +13,7 @@ const MARKER: &str = "keyword_fill";
 const BATCH: i64 = 50;
 
 /// Run one batch at a time until every item is done, then wait for the worker to stop.
-pub(crate) async fn fill_keywords(pool: &PgPool) -> Result<()> {
+pub async fn fill_keywords(pool: &PgPool) -> Result<()> {
     loop {
         match step(pool).await {
             Ok(true) => tokio::time::sleep(Duration::from_millis(200)).await,

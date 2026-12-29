@@ -22,25 +22,25 @@ struct ArtistEditions {
 
 /// Reuse the shared catalog's index of published track lists across albums.
 #[derive(Default)]
-pub(crate) struct EditionCache {
+pub struct EditionCache {
     artists: VecDeque<ArtistEditions>,
     releases: VecDeque<(Uuid, Instant)>,
-    pub(crate) batch: std::sync::Arc<BTreeMap<Uuid, heya_metadata_client::api::CatalogBundle>>,
-    pub(crate) batch_language: Option<String>,
-    pub(crate) pending: BTreeMap<Uuid, Uuid>,
-    pub(crate) busy: BTreeSet<Uuid>,
-    pub(crate) deferred: BTreeSet<Uuid>,
+    pub batch: std::sync::Arc<BTreeMap<Uuid, heya_metadata_client::api::CatalogBundle>>,
+    pub batch_language: Option<String>,
+    pub pending: BTreeMap<Uuid, Uuid>,
+    pub busy: BTreeSet<Uuid>,
+    pub deferred: BTreeSet<Uuid>,
 }
 
 impl EditionCache {
-    pub(crate) fn invalidate(&mut self) {
+    pub fn invalidate(&mut self) {
         self.artists.clear();
         self.releases.clear();
         self.clear_batch();
     }
 
     /// A cache for jobs that run beside others, starting from the same batch.
-    pub(crate) fn fork(&self) -> Self {
+    pub fn fork(&self) -> Self {
         Self {
             artists: VecDeque::new(),
             releases: self.releases.clone(),
@@ -52,7 +52,7 @@ impl EditionCache {
         }
     }
 
-    pub(crate) fn clear_batch(&mut self) {
+    pub fn clear_batch(&mut self) {
         self.batch = Default::default();
         self.batch_language = None;
         self.pending.clear();
@@ -60,7 +60,7 @@ impl EditionCache {
         self.deferred.clear();
     }
 
-    pub(crate) async fn prefetch(
+    pub async fn prefetch(
         &mut self,
         client: &Client,
         ids: Vec<Uuid>,
@@ -82,7 +82,7 @@ impl EditionCache {
     }
 
     /// The same for records that are here already and may have changed.
-    pub(crate) async fn prefetch_changed(
+    pub async fn prefetch_changed(
         &mut self,
         client: &Client,
         ids: Vec<Uuid>,
@@ -146,7 +146,7 @@ impl EditionCache {
 
     /// One best-effort edition read exposes the embedded recording IDs to
     /// the metadata service. It never substitutes for the track's own lookup.
-    pub(crate) async fn prime_release(&mut self, client: &Client, release: Uuid) {
+    pub async fn prime_release(&mut self, client: &Client, release: Uuid) {
         self.releases.retain(|(_, at)| at.elapsed() < CACHE_AGE);
         if release.is_nil() || self.releases.iter().any(|(id, _)| *id == release) {
             return;

@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, JsonSchema)]
-pub(crate) struct ScanCounts {
+pub struct ScanCounts {
     pub(super) files: i64,
     pub(super) awaiting: i64,
     /// Top folders that could not be settled and stayed as they were.
@@ -67,7 +67,7 @@ impl ScanCounts {
 /// The numbers of a saved line, if it has some.
 #[derive(Serialize, JsonSchema)]
 #[serde(transparent)]
-pub(crate) struct SummaryCounts(Option<ScanCounts>);
+pub struct SummaryCounts(Option<ScanCounts>);
 
 impl From<Option<String>> for SummaryCounts {
     fn from(line: Option<String>) -> Self {

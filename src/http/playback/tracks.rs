@@ -1,10 +1,10 @@
-pub(super) mod discovery;
-pub(super) mod downloads;
-pub(super) mod item;
+pub mod discovery;
+pub mod downloads;
+pub mod item;
 mod mkv;
-pub(in crate::http) mod opensubtitles;
+pub mod opensubtitles;
 mod signs;
-pub(super) mod styled;
+pub mod styled;
 
 use std::{
     collections::{BTreeSet, HashMap},

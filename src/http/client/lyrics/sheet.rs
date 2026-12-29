@@ -59,7 +59,7 @@ struct Translation {
 /// The lyrics of a song as this account sees them.
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "LyricsSheet")]
-pub(in crate::http::client) struct Sheet {
+pub struct Sheet {
     source: Option<Origin>,
     /// `word`, `line`, `plain`, `instrumental` or `missing`.
     timing: &'static str,
@@ -110,7 +110,7 @@ struct Choice {
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "LyricsWish")]
-pub(in crate::http::client) struct Wish {
+pub struct Wish {
     /// Ask the services too when the song has lyrics of its own.
     #[serde(default)]
     others: bool,
@@ -134,7 +134,7 @@ impl Wish {
 #[derive(Default, Deserialize, JsonSchema)]
 #[schemars(rename = "LyricsChange")]
 #[serde(deny_unknown_fields, default)]
-pub(in crate::http::client) struct Change {
+pub struct Change {
     /// The key of the lyrics to show.
     show: Option<String>,
     /// The key of wrong lyrics, which this account sees no more.
@@ -556,7 +556,7 @@ impl From<Shown> for Sheet {
     }
 }
 
-pub(in crate::http::client) async fn read(
+pub async fn read(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -568,7 +568,7 @@ pub(in crate::http::client) async fn read(
 }
 
 /// Store what a person wants for one song, and answer with what they see now.
-pub(in crate::http::client) async fn choose(
+pub async fn choose(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,

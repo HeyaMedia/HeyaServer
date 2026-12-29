@@ -4,14 +4,14 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 #[derive(Default)]
-pub(in crate::http) struct Filter {
+pub struct Filter {
     pub(super) kind: Option<&'static str>,
     pub(super) id: Option<Uuid>,
     pub(super) role: Option<String>,
 }
 
 impl Filter {
-    pub(in crate::http) fn parse(text: &str) -> Result<Self, ApiError> {
+    pub fn parse(text: &str) -> Result<Self, ApiError> {
         let (kind, key) = text.split_once(':').ok_or_else(invalid)?;
         let parse = |id: &str| Uuid::try_parse(id).map_err(|_| invalid());
         let (kind, id, role) = match kind {
@@ -33,11 +33,7 @@ impl Filter {
     }
 
     /// Take a few playable examples, spreading the seeds across artists first.
-    pub(in crate::http) async fn seeds(
-        self,
-        conn: &mut PgConnection,
-        account: Uuid,
-    ) -> sqlx::Result<Vec<Uuid>> {
+    pub async fn seeds(self, conn: &mut PgConnection, account: Uuid) -> sqlx::Result<Vec<Uuid>> {
         sqlx::query_scalar(concat!(
             "WITH fact_input(account,kind,id,role) AS (VALUES ($1::uuid,$2::text,$3::uuid,$4::text)),
              matches AS (",

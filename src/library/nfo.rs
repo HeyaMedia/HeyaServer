@@ -5,11 +5,11 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use heya_media::nfo::Facts;
-pub(crate) use heya_media::nfo::{Nfo, document, ours};
+pub use heya_media::nfo::{Nfo, document, ours};
 
 /// Everything that Heya knows about a title. `None` for kinds without NFO
 /// and for titles without a match, which have nothing to say.
-pub(crate) async fn load(pool: &PgPool, id: Uuid) -> Result<Option<Nfo>> {
+pub async fn load(pool: &PgPool, id: Uuid) -> Result<Option<Nfo>> {
     let Some(row) = sqlx::query_as::<_, Row>(
         "SELECT e.kind,e.display_title AS title,e.year,
                 to_char(e.release_date,'YYYY-MM-DD') AS date,

@@ -29,7 +29,7 @@ const REACTIONS: [&str; 6] = ["heart", "laugh", "wow", "sad", "clap", "fire"];
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 #[schemars(rename = "RoomMessage")]
-pub(in crate::http) struct Message {
+pub struct Message {
     /// Rises with each message.
     id: i64,
     account_id: Uuid,
@@ -46,7 +46,7 @@ pub(in crate::http) struct Message {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "RoomMessages")]
-pub(super) struct Messages {
+pub struct Messages {
     messages: Vec<Message>,
 }
 
@@ -106,13 +106,13 @@ pub(super) async fn read(
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "RoomMessagesAfter")]
-pub(super) struct Since {
+pub struct Since {
     /// The last message that the app has.
     #[serde(default)]
     after: i64,
 }
 
-pub(super) async fn list(
+pub async fn list(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -136,7 +136,7 @@ enum Kind {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "SendToRoom")]
-pub(super) struct Send {
+pub struct Send {
     kind: Kind,
     /// Up to 500 characters, or one of `heart`, `laugh`, `wow`, `sad`, `clap` and `fire`.
     text: String,
@@ -158,7 +158,7 @@ fn clean(text: &str) -> String {
         .to_owned()
 }
 
-pub(super) async fn send(
+pub async fn send(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -206,13 +206,13 @@ pub(super) async fn send(
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct MessagePath {
+pub struct MessagePath {
     id: Uuid,
     message: i64,
 }
 
 /// Delete a message: one's own, or any for who started the room.
-pub(super) async fn delete(
+pub async fn delete(
     session: Session,
     State(pool): State<PgPool>,
     Path(MessagePath { id, message }): Path<MessagePath>,
@@ -245,7 +245,7 @@ pub(super) async fn delete(
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "RoomOutput")]
-pub(super) struct Report {
+pub struct Report {
     /// Names the app or the device it plays on. The same each time.
     device_id: String,
     entry: Uuid,
@@ -265,7 +265,7 @@ pub(super) struct Report {
     apart: Option<bool>,
 }
 
-pub(super) async fn output(
+pub async fn output(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,

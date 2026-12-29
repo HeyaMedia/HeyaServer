@@ -69,7 +69,7 @@ const DRY: Duration = Duration::from_secs(60 * 60);
 /// one of these only wait for each other.
 static MAKING: [tokio::sync::Mutex<()>; 16] = [const { tokio::sync::Mutex::const_new(()) }; 16];
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/account/radio-host",

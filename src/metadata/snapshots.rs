@@ -51,7 +51,7 @@ pub async fn recheck(conn: &mut PgConnection, scope: Recheck) -> sqlx::Result<i6
 
 /// Ask for the items of a library in another language. Matched items are read
 /// again, parents first, a few each second, so other work keeps its turn.
-pub(crate) async fn relanguage(
+pub async fn relanguage(
     conn: &mut PgConnection,
     library: Uuid,
     language: &str,
@@ -1409,7 +1409,7 @@ async fn unmark(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn clear_projection(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
+pub async fn clear_projection(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     unmark(tx, id).await?;
     writer::clear(tx, id).await?;
     credits::clear(tx, id).await?;

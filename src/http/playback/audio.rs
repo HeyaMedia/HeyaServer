@@ -15,7 +15,7 @@ use crate::http::{
 };
 use axum::http::HeaderMap;
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/play/audio",
@@ -749,7 +749,7 @@ fn job(candidate: &Candidate, kbps: u32) -> Option<encoded::Job> {
 }
 
 /// What a player of another API gets for a song.
-pub(in crate::http) enum WholeSong {
+pub enum WholeSong {
     /// This file as it is.
     Original(Uuid),
     /// A smaller copy in M4A, or the part that was asked for.
@@ -760,7 +760,7 @@ pub(in crate::http) enum WholeSong {
 /// a smaller copy when it wants one of at most `wish` kbps, or when the original
 /// is above the music limit of the account. `files` are those of the song that
 /// the account can open, the best first.
-pub(in crate::http) async fn whole_song(
+pub async fn whole_song(
     pool: &PgPool,
     session: &Session,
     files: &[Uuid],

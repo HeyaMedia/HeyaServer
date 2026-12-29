@@ -31,35 +31,35 @@ static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(SILENCE)
         .timeout(LONGEST)
-        .user_agent(concat!("Heya/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Heya/", env!("HEYA_SERVER_VERSION")))
         .referer(false)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()
 });
 
-pub(in crate::http) struct Question<'a> {
-    pub(in crate::http) task: Task,
-    pub(in crate::http) instructions: &'a str,
+pub struct Question<'a> {
+    pub task: Task,
+    pub instructions: &'a str,
     /// All items of the conversation. The provider keeps none of it.
-    pub(in crate::http) input: &'a [Value],
-    pub(in crate::http) tools: &'a [Value],
+    pub input: &'a [Value],
+    pub tools: &'a [Value],
     /// The JSON schema that the text has to keep to.
-    pub(in crate::http) shape: Option<&'a Value>,
+    pub shape: Option<&'a Value>,
     /// The most tokens of the answer, with the thinking.
-    pub(in crate::http) most: i64,
+    pub most: i64,
 }
 
 /// One text, answered with one value of a fixed shape.
-pub(in crate::http) struct Shaped<'a> {
-    pub(in crate::http) task: Task,
-    pub(in crate::http) instructions: &'a str,
-    pub(in crate::http) text: &'a str,
-    pub(in crate::http) shape: &'a Value,
-    pub(in crate::http) most: i64,
+pub struct Shaped<'a> {
+    pub task: Task,
+    pub instructions: &'a str,
+    pub text: &'a str,
+    pub shape: &'a Value,
+    pub most: i64,
 }
 
-pub(in crate::http) async fn ask_shaped<T: DeserializeOwned>(
+pub async fn ask_shaped<T: DeserializeOwned>(
     pool: &PgPool,
     settings: &Settings,
     shaped: Shaped<'_>,
@@ -80,17 +80,17 @@ pub(in crate::http) async fn ask_shaped<T: DeserializeOwned>(
 
 /// What the model said: items to send again with the next question.
 #[derive(Debug, Default)]
-pub(in crate::http) struct Reply {
-    pub(in crate::http) items: Vec<Value>,
+pub struct Reply {
+    pub items: Vec<Value>,
     /// It was cut off at the most tokens.
-    pub(in crate::http) cut: bool,
+    pub cut: bool,
     /// What it cost in millionths of a dollar, when that is known.
-    pub(in crate::http) micros: Option<i64>,
+    pub micros: Option<i64>,
 }
 
 /// Ask, and hand on each piece of text as it comes. When the future is dropped,
 /// the answer is read to its end without it: only that says what it cost.
-pub(in crate::http) async fn ask(
+pub async fn ask(
     pool: &PgPool,
     settings: &Settings,
     question: Question<'_>,

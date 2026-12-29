@@ -175,7 +175,7 @@ async fn restore(pool: &PgPool, id: Option<Uuid>) -> sqlx::Result<usize> {
 }
 
 /// Before a request that needs the plan. Costs nothing when memory has it.
-pub(in crate::http) async fn recall(pool: &PgPool, id: Uuid) -> sqlx::Result<()> {
+pub async fn recall(pool: &PgPool, id: Uuid) -> sqlx::Result<()> {
     if live::get(id).is_none() {
         restore(pool, Some(id)).await?;
     }

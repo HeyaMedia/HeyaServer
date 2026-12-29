@@ -311,5 +311,5 @@ The worker fills the missing vector without recomputing Discogs, tempo, key or f
 
 - [Music routes](../src/http/sonic.rs)
 - [Mixes made for an account](../src/http/sonic/made.rs)
-- [Text search](../src/sonic/text.rs)
+- [Text search](../crates/analysis/src/sonic/text.rs)
 - [Tests](../tests/service/sonic_recommendations.rs)

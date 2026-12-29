@@ -33,17 +33,17 @@ const DEFAULT_LIMIT: u64 = 5 << 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum LimitSource {
+pub enum LimitSource {
     Setting,
     Environment,
     Default,
 }
 
-pub(crate) fn set_cache_limit(bytes: Option<u64>) {
+pub fn set_cache_limit(bytes: Option<u64>) {
     LIMIT.store(bytes.unwrap_or(0), Ordering::Relaxed);
 }
 
-pub(crate) fn cache_limit() -> (u64, LimitSource) {
+pub fn cache_limit() -> (u64, LimitSource) {
     let env = std::env::var("HEYA_VIDEO_CACHE_BYTES")
         .ok()
         .and_then(|v| v.parse::<u64>().ok());
@@ -56,7 +56,7 @@ pub(crate) fn cache_limit() -> (u64, LimitSource) {
 
 /// What a removal took from the video cache.
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-pub(crate) struct Removed {
+pub struct Removed {
     pub removed_files: u64,
     pub removed_bytes: u64,
     /// Files that stayed because a playback session uses them.
@@ -128,7 +128,7 @@ fn entries(dir: &Path) -> Result<Vec<Entry>> {
 }
 
 /// The size and number of files in the video cache.
-pub(crate) async fn cache_usage() -> Result<(u64, u64)> {
+pub async fn cache_usage() -> Result<(u64, u64)> {
     spawn_blocking(|| {
         let files = entries(&crate::storage::dir("video"))?;
         Ok((files.iter().map(|f| f.bytes).sum(), files.len() as u64))
@@ -137,7 +137,7 @@ pub(crate) async fn cache_usage() -> Result<(u64, u64)> {
 }
 
 /// The names that have preview pictures on disk.
-pub(crate) async fn preview_names() -> Result<HashSet<String>> {
+pub async fn preview_names() -> Result<HashSet<String>> {
     spawn_blocking(|| {
         Ok(entries(&crate::storage::dir("video"))?
             .into_iter()
@@ -150,7 +150,7 @@ pub(crate) async fn preview_names() -> Result<HashSet<String>> {
 
 /// The seek indexes and previews that were made for no file that a library has.
 /// None while the name of a file is still to be worked out.
-pub(crate) async fn unused(pool: &PgPool) -> Result<Vec<PathBuf>> {
+pub async fn unused(pool: &PgPool) -> Result<Vec<PathBuf>> {
     let files = spawn_blocking(|| entries(&crate::storage::dir("video"))).await??;
     let waits: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM preview_names_due)")
         .fetch_one(pool)
@@ -219,7 +219,7 @@ async fn in_use(pool: &PgPool) -> Result<HashSet<String>> {
 }
 
 /// Trim the cache to `target` bytes without touching files in use.
-pub(crate) async fn trim_cache(pool: &PgPool, target: u64) -> Result<Removed> {
+pub async fn trim_cache(pool: &PgPool, target: u64) -> Result<Removed> {
     let keep = in_use(pool).await?;
     spawn_blocking(move || evict(&crate::storage::dir("video"), target, &keep)).await?
 }
@@ -263,7 +263,7 @@ async fn names(pool: &PgPool, files: &[(Uuid, String)]) -> Result<HashMap<Uuid, 
 }
 
 /// The seek-bar pictures of a file: those beside the video, or Heya's own.
-pub(in crate::http) async fn sheets_of(pool: &PgPool, id: Uuid) -> Result<Option<Sheets>> {
+pub async fn sheets_of(pool: &PgPool, id: Uuid) -> Result<Option<Sheets>> {
     if let Some(sheets) = Sheets::find(pool, id).await? {
         return Ok(Some(sheets));
     }
@@ -288,11 +288,7 @@ pub(in crate::http) async fn sheets_of(pool: &PgPool, id: Uuid) -> Result<Option
 /// The sheets that Heya made of a file and still keeps, by their place in the
 /// set, such as `320 - 10x10/0.jpg`.
 #[cfg(unix)]
-pub(crate) async fn kept_sheets(
-    pool: &PgPool,
-    id: Uuid,
-    stamp: &str,
-) -> Result<Vec<(String, PathBuf)>> {
+pub async fn kept_sheets(pool: &PgPool, id: Uuid, stamp: &str) -> Result<Vec<(String, PathBuf)>> {
     let Some(name) = names(pool, &[(id, stamp.to_owned())]).await?.remove(&id) else {
         return Ok(Vec::new());
     };
@@ -351,7 +347,7 @@ async fn plan_names(pool: &PgPool, files: &[(Uuid, String)]) -> Result<HashMap<U
 /// no work. A file that changes while it is planned stays marked. True while
 /// more are due. One caller names at a time: with `wait` this one waits for its
 /// turn, and without it leaves the names to the other caller.
-pub(crate) async fn name_due(pool: &PgPool, wait: bool) -> Result<bool> {
+pub async fn name_due(pool: &PgPool, wait: bool) -> Result<bool> {
     const TOGETHER: usize = 500;
     // Held over the planning too, so that an older plan is never written over a
     // newer one. Changes to files do not take it.
@@ -410,7 +406,7 @@ pub(crate) async fn name_due(pool: &PgPool, wait: bool) -> Result<bool> {
 }
 
 /// Name anew what was named under another format.
-pub(crate) async fn mark_old_names(pool: &PgPool) -> Result<()> {
+pub async fn mark_old_names(pool: &PgPool) -> Result<()> {
     sqlx::query(
         "INSERT INTO preview_names_due(file_id)
          SELECT file_id FROM preview_names WHERE format<>$1 ON CONFLICT DO NOTHING",
@@ -422,7 +418,7 @@ pub(crate) async fn mark_old_names(pool: &PgPool) -> Result<()> {
 }
 
 /// The format of what is made of a video. A new one makes every file due.
-pub(crate) const FORMAT: &str = "v1";
+pub const FORMAT: &str = "v1";
 
 /// The rules that give a file its picture name. A new one makes every name due
 /// and leaves what is made of the videos.
@@ -435,7 +431,7 @@ fn names_format() -> String {
 
 /// The file itself cannot be prepared, so another attempt would not either.
 #[derive(Debug)]
-pub(crate) struct Unfit;
+pub struct Unfit;
 
 impl std::fmt::Display for Unfit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -460,12 +456,12 @@ pub(super) fn data_fault(error: &anyhow::Error) -> bool {
 }
 
 /// The name of an output in `video_made`.
-pub(crate) fn kind_of(preview: bool) -> &'static str {
+pub fn kind_of(preview: bool) -> &'static str {
     if preview { "trickplay" } else { "keyframes" }
 }
 
 /// Keep that a file is done, for as long as its content is the same.
-pub(crate) async fn note(
+pub async fn note(
     pool: &PgPool,
     file: Uuid,
     stamp: &str,
@@ -491,14 +487,14 @@ pub(crate) async fn note(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Video {
+pub struct Video {
     digest: [u8; 32],
     stream: u32,
     duration: u64,
 }
 
 impl Video {
-    pub(crate) fn new(file: Uuid, stamp: &str, stream: u32, duration: u64) -> Self {
+    pub fn new(file: Uuid, stamp: &str, stream: u32, duration: u64) -> Self {
         let digest = Sha256::digest(format!("{FORMAT}:{file}:{stamp}:{stream}:{duration}")).into();
         Self {
             digest,
@@ -652,7 +648,7 @@ async fn sheets(
     Ok(made)
 }
 
-pub(crate) async fn prepare(pool: &PgPool, id: Uuid, stamp: &str, preview: bool) -> Result<()> {
+pub async fn prepare(pool: &PgPool, id: Uuid, stamp: &str, preview: bool) -> Result<()> {
     let (source, probe) = {
         let mut conn = pool.acquire().await?;
         let Some(source) = Source::load(&mut conn, id)
@@ -779,7 +775,7 @@ async fn keep_sheets(path: PathBuf, made: TempDir, make_room: bool) -> Result<bo
 }
 
 /// Whether work ahead still has room for pictures.
-pub(crate) async fn room_ahead() -> Result<bool> {
+pub async fn room_ahead() -> Result<bool> {
     let (used, _) = cache_usage().await?;
     let limit = cache_limit().0;
     Ok(used < limit - limit / 20)

@@ -26,7 +26,7 @@ static NEWS: LazyLock<Lazy<ArtistNews>> = LazyLock::new(Lazy::new);
 
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(rename = "MusicNews")]
-pub(super) struct News {
+pub struct News {
     /// `ready`, or `pending` when the same request should be sent again.
     state: &'static str,
     /// The newest first.
@@ -44,7 +44,7 @@ struct NewsTitle {
     paper_url: String,
 }
 
-pub(super) async fn news(
+pub async fn news(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -76,7 +76,7 @@ pub(super) async fn news(
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub(super) struct Concerts {
+pub struct Concerts {
     /// `ready`, or `pending` when the same request should be sent again. What
     /// is known already is there all the same.
     state: &'static str,
@@ -137,7 +137,7 @@ struct PlayedSong {
     tape: bool,
 }
 
-pub(super) async fn read(
+pub async fn read(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,

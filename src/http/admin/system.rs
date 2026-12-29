@@ -11,7 +11,7 @@ use super::*;
 use crate::{journal, storage};
 use sysinfo::{Disks, System};
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/admin/load",
@@ -132,7 +132,7 @@ fn samples() -> std::sync::MutexGuard<'static, VecDeque<LoadSample>> {
 }
 
 /// Records the host's load until the server stops.
-pub(in crate::http) async fn record_load(pool: PgPool, stop: tokio_util::sync::CancellationToken) {
+pub async fn record_load(pool: PgPool, stop: tokio_util::sync::CancellationToken) {
     LazyLock::force(&STARTED);
     let mut recorder = super::history::Recorder::new(pool.clone());
     let Ok(mut system) = System::new() else {
@@ -284,15 +284,15 @@ async fn traffic_report(_: Admin, State(pool): State<PgPool>) -> Result<Json<Tra
 }
 
 #[derive(Clone, Serialize, JsonSchema)]
-pub(super) struct Disk {
+pub struct Disk {
     /// Where the disk is mounted.
-    pub(super) mount: String,
-    pub(super) total_bytes: u64,
-    pub(super) available_bytes: u64,
+    pub mount: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
     /// Whether the server's own data is on this disk.
-    pub(super) data: bool,
+    pub data: bool,
     /// Libraries with a local folder on this disk.
-    pub(super) libraries: Vec<String>,
+    pub libraries: Vec<String>,
 }
 
 #[derive(Clone, Serialize, JsonSchema)]
@@ -422,7 +422,7 @@ async fn folders() -> Measured {
 }
 
 /// Assigns each path to the disk with the longest matching mount point.
-pub(super) fn disks(data: &FilePath, roots: &[(String, String)]) -> Vec<Disk> {
+pub fn disks(data: &FilePath, roots: &[(String, String)]) -> Vec<Disk> {
     let Ok(known) = Disks::new_with_refreshed_list() else {
         return Vec::new();
     };
@@ -474,7 +474,7 @@ pub(super) fn disks(data: &FilePath, roots: &[(String, String)]) -> Vec<Disk> {
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
-pub(super) struct Backup {
+pub struct Backup {
     /// When the last good copy of the database was reported. Null when none was.
     last_at: Option<crate::Timestamp>,
     /// Whether that is more than two days ago. False when none was reported:
@@ -482,7 +482,7 @@ pub(super) struct Backup {
     overdue: bool,
 }
 
-pub(super) async fn backup(pool: &PgPool) -> Result<Backup> {
+pub async fn backup(pool: &PgPool) -> Result<Backup> {
     Ok(sqlx::query_as(
         "SELECT last_at,last_at<now()-interval '2 days' IS TRUE AS overdue
          FROM (SELECT max(finished_at) AS last_at FROM backups) b",

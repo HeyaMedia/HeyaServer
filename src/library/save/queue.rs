@@ -16,7 +16,7 @@ use crate::library::volume::{
     write::{self, Mark},
 };
 
-pub(crate) const QUEUE: &str = "beside";
+pub const QUEUE: &str = "beside";
 /// What is due and does not wait already.
 macro_rules! queued {
     () => {
@@ -33,16 +33,16 @@ const WAITING: i64 = 200;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
 #[river(kind = "save_beside")]
-pub(crate) struct Save {
+pub struct Save {
     library_id: Uuid,
     item_id: Uuid,
 }
 
-pub(crate) struct Saver(pub PgPool);
+pub struct Saver(pub PgPool);
 
 /// Look at the title of this item at once. For edits, which should not wait
 /// until the next day.
-pub(crate) async fn look_again(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<()> {
+pub async fn look_again(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<()> {
     sqlx::query(
         "DELETE FROM saved_titles WHERE entity_id IN (
              SELECT coalesce(p.parent_id,e.parent_id,e.id) FROM entities e
@@ -73,7 +73,7 @@ async fn wanted(pool: &PgPool, library: Uuid) -> sqlx::Result<Wanted> {
 }
 
 /// Look at the titles of this video at once, as its pictures are ready now.
-pub(crate) async fn look_again_at_file(pool: &PgPool, file: Uuid) -> sqlx::Result<()> {
+pub async fn look_again_at_file(pool: &PgPool, file: Uuid) -> sqlx::Result<()> {
     sqlx::query(
         "DELETE FROM saved_titles WHERE entity_id IN (
              SELECT coalesce(p.parent_id,e.parent_id,e.id) FROM entity_files x
@@ -174,7 +174,7 @@ async fn fill(pool: &PgPool, client: &Client, all: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn maintain(pool: &PgPool) -> Result<()> {
+pub async fn maintain(pool: &PgPool) -> Result<()> {
     if crate::runtime::keeps_files().is_err() {
         return std::future::pending().await;
     }

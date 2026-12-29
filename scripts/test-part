@@ -61,7 +61,9 @@ run() {
 if [[ "$part" == unit ]]; then
     # It compares with recordings and a reference that are not public.
     run target/tests/unit --include-ignored --skip compare_clap_reference
-    run target/tests/heya_base --include-ignored
+    for suite in target/tests/heya_*; do
+        run "$suite" --include-ignored --skip compare_clap_reference
+    done
 else
     mapfile -t all < <(target/tests/service --list --format terse | sed -n 's/: test$//p' | sort)
     # A test that was renamed must not slip out of this list, or into it.

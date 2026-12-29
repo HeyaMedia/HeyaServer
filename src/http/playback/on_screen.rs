@@ -70,7 +70,7 @@ macro_rules! switched_on {
     };
 }
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/items/{id}/on-screen",
@@ -118,7 +118,7 @@ struct Version {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "OnScreenState")]
-pub(in crate::http) enum Progress {
+pub enum Progress {
     /// The whole file was looked at. `people` can still be empty.
     Ready,
     /// Somebody started the title and it is being looked at. `people` holds
@@ -211,7 +211,7 @@ async fn read(
     }))
 }
 
-pub(in crate::http) async fn progress(pool: &PgPool, file_id: Uuid) -> sqlx::Result<Progress> {
+pub async fn progress(pool: &PgPool, file_id: Uuid) -> sqlx::Result<Progress> {
     // What was found stays when the library is switched off, for when it is
     // switched on again.
     let (on, ready, working): (bool, bool, bool) = sqlx::query_as(concat!(

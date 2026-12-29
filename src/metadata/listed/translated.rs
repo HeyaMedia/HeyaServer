@@ -25,7 +25,7 @@ use std::{
 };
 
 /// The batch of the choices of this rule, so that they can be taken back.
-pub(crate) const BATCH: Uuid = Uuid::from_u128(0x01a2_b000_0000_7000_8000_0000_5afe_0002);
+pub const BATCH: Uuid = Uuid::from_u128(0x01a2_b000_0000_7000_8000_0000_5afe_0002);
 const JOB: &str = "translated_titles1";
 const AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 

@@ -3,7 +3,7 @@
 
 mod by_plays;
 mod copies;
-pub(in crate::http) use copies::{left_out, left_out_titles};
+pub use copies::{left_out, left_out_titles};
 mod dashboard;
 mod detail;
 mod facets;
@@ -22,7 +22,7 @@ mod refreshing;
 mod request;
 mod saved;
 mod search;
-pub(in crate::http) use search::{VideoMatches, video_matches};
+pub use search::{VideoMatches, video_matches};
 mod shelves;
 mod smart;
 mod sound;
@@ -35,11 +35,11 @@ use crate::http::bulk;
 use facets::*;
 use listing::*;
 use page::*;
-pub(in crate::http) use queue::{SongPage, album_copies, queue_page};
-pub(in crate::http) use request::listed_songs;
+pub use queue::{SongPage, album_copies, queue_page};
+pub use request::listed_songs;
 use request::*;
 use shelves::*;
-pub(in crate::http) use smart::SmartRules;
+pub use smart::SmartRules;
 use sqlx::{Postgres, QueryBuilder, types::Json as SqlJson};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use titles::*;
@@ -72,7 +72,7 @@ const DETAIL_LIMIT: u32 = 200;
 /// Rows in a Home or dashboard section page that names no limit.
 const SECTION_PAGE: u32 = 24;
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .merge(playlist_files::routes())
         .merge(plays::routes())
@@ -169,18 +169,14 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 use crate::rights::age_open;
 
 /// What `GET /v1/browse` answers to this question, for the tools.
-pub(in crate::http) async fn page_of(
-    session: &Session,
-    pool: &PgPool,
-    question: Value,
-) -> Result<Value, ApiError> {
+pub async fn page_of(session: &Session, pool: &PgPool, question: Value) -> Result<Value, ApiError> {
     let question = serde_json::from_value(question).map_err(|_| invalid())?;
     let Json(page) = browse(session.clone(), State(pool.clone()), Query(question)).await?;
     serde_json::to_value(page).map_err(ApiError::unavailable)
 }
 
 /// What `GET /v1/profile/stats` answers to this question, for the tools.
-pub(in crate::http) async fn stats_of(
+pub async fn stats_of(
     session: &Session,
     pool: &PgPool,
     question: Value,
@@ -191,7 +187,7 @@ pub(in crate::http) async fn stats_of(
 }
 
 /// The songs that these rules of a smart playlist pick, for the tools.
-pub(in crate::http) async fn songs_by_rules(
+pub async fn songs_by_rules(
     session: &Session,
     pool: &PgPool,
     rules: &Value,

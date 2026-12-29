@@ -92,13 +92,13 @@ fn names_mix(part: &str) -> bool {
 }
 
 /// Whether a text asks for remixes, versions or the like.
-pub(in crate::http) fn asks_for_mixes(text: &str) -> bool {
+pub fn asks_for_mixes(text: &str) -> bool {
     names_mix(&text.to_lowercase())
 }
 
 /// The title without the name of the mix and the guests. Mixes and releases of
 /// one song compare equal.
-pub(in crate::http) fn title_key(title: &str) -> String {
+pub fn title_key(title: &str) -> String {
     let lower = title.to_lowercase();
     let mut kept = String::new();
     let mut held = String::new();
@@ -162,7 +162,7 @@ fn whole(title: &str) -> String {
 
 /// A song as two copies of it have it in common.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(in crate::http) struct Song {
+pub struct Song {
     title: String,
     /// The title with the name of the mix.
     mix: String,
@@ -191,7 +191,7 @@ fn names(name: &str) -> impl Iterator<Item = String> {
 impl Song {
     /// `people` perform it, the main one first. `owner` is the artist of its
     /// album, if that is no compilation of several.
-    pub(in crate::http) fn new(title: &str, people: &[String], owner: Option<&str>) -> Self {
+    pub fn new(title: &str, people: &[String], owner: Option<&str>) -> Self {
         let mut known: Vec<String> = Vec::new();
         for name in people.iter().flat_map(|name| names(name)) {
             if !name.is_empty() && !known.contains(&name) {
@@ -212,7 +212,7 @@ impl Song {
     }
 
     /// The main performer.
-    pub(in crate::http) fn artist(&self) -> Option<&str> {
+    pub fn artist(&self) -> Option<&str> {
         self.people.first().map(String::as_str)
     }
 
@@ -254,10 +254,10 @@ impl Song {
 
 /// Songs that a queue has.
 #[derive(Default)]
-pub(in crate::http) struct Songs(HashMap<String, Vec<Song>>);
+pub struct Songs(HashMap<String, Vec<Song>>);
 
 impl Songs {
-    pub(in crate::http) fn insert(&mut self, song: &Song) {
+    pub fn insert(&mut self, song: &Song) {
         self.0
             .entry(song.title.clone())
             .or_default()
@@ -265,14 +265,14 @@ impl Songs {
     }
 
     /// Whether it has this song in any mix.
-    pub(in crate::http) fn has(&self, song: &Song) -> bool {
+    pub fn has(&self, song: &Song) -> bool {
         self.0
             .get(&song.title)
             .is_some_and(|songs| songs.iter().any(|other| other.same(song)))
     }
 
     /// Whether it has this mix of the song.
-    pub(in crate::http) fn has_copy(&self, song: &Song) -> bool {
+    pub fn has_copy(&self, song: &Song) -> bool {
         self.0
             .get(&song.title)
             .is_some_and(|songs| songs.iter().any(|other| other.copy(song)))
@@ -292,7 +292,7 @@ macro_rules! nobody {
         )
     };
 }
-pub(in crate::http) use nobody;
+pub(crate) use nobody;
 
 /// SQL: the names of who performs song `$song`, the first one first. NULL when
 /// its credits name nobody. The record of a song names some whom its tags do
@@ -313,7 +313,7 @@ macro_rules! performers {
         )
     };
 }
-pub(in crate::http) use performers;
+pub(crate) use performers;
 
 #[cfg(test)]
 mod tests {

@@ -47,7 +47,7 @@ impl Mix {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct MixOption {
+pub struct MixOption {
     /// Stable while the mix lasts.
     id: String,
     /// The `mix` value of its queue. `made` also takes `mix_id`.
@@ -1038,7 +1038,7 @@ pub(super) fn sample_queue(mut candidates: Vec<Track>, limit: usize, deep_cuts: 
 
 /// Recompute against the current grants and queue on each page. An absent
 /// seed selects listener history. A revoked seed must never become history.
-pub(in crate::http) async fn extend_music(
+pub async fn extend_music(
     conn: &mut PgConnection,
     user: Uuid,
     seed: Option<Uuid>,

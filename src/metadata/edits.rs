@@ -15,10 +15,10 @@ use uuid::Uuid;
 use super::{documents, writer};
 
 /// Edited detail rows start here, above scanner, NFO and provider rows.
-pub(crate) const EDIT_ORDINAL: i32 = 20_000;
+pub const EDIT_ORDINAL: i32 = 20_000;
 /// Override keys that are also `entities_details` keys. `genre` and `keyword`
 /// hold a JSON array.
-pub(crate) const DETAIL_KEYS: [&str; 6] = [
+pub const DETAIL_KEYS: [&str; 6] = [
     "genre",
     "keyword",
     "tagline",
@@ -39,7 +39,7 @@ fn detail_keys() -> Vec<String> {
 
 /// Apply every edit of these items again. Call this in the transaction that
 /// wrote their rows. Items without edits do not change.
-pub(crate) async fn apply_edits(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<()> {
+pub async fn apply_edits(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<()> {
     let edited: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT entity_id FROM entity_overrides WHERE entity_id=ANY($1)
          AND (key=ANY($2) OR key IN ('sort_title','release_date','release_type'))",
@@ -126,7 +126,7 @@ pub(crate) async fn apply_edits(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::
 }
 
 /// The downloaded record of an item, or null when it has none.
-pub(crate) async fn record(conn: &mut PgConnection, id: Uuid) -> Result<Value> {
+pub async fn record(conn: &mut PgConnection, id: Uuid) -> Result<Value> {
     let key = sqlx::query_scalar::<_, Option<String>>(
         "SELECT document_key FROM entity_metadata WHERE entity_id=$1",
     )
@@ -140,7 +140,7 @@ pub(crate) async fn record(conn: &mut PgConnection, id: Uuid) -> Result<Value> {
     })
 }
 
-pub(crate) fn record_date(record: &Value) -> Option<NaiveDate> {
+pub fn record_date(record: &Value) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(record["date"].as_str()?, "%Y-%m-%d").ok()
 }
 
@@ -186,11 +186,7 @@ const RESTORED: &str = "edits_restored";
 /// Bring back the edits that Heya wrote beside the media, in a database that
 /// knows none of them. Only once for a title, so that an edit that somebody
 /// takes back later stays away. Call `apply_edits` afterwards.
-pub(crate) async fn restore_edits(
-    conn: &mut PgConnection,
-    id: Uuid,
-    edits: &[String],
-) -> Result<()> {
+pub async fn restore_edits(conn: &mut PgConnection, id: Uuid, edits: &[String]) -> Result<()> {
     let first = sqlx::query(
         "INSERT INTO entities_details(entity_id,key,ordinal,value)
          SELECT $1,$2,0,'true' WHERE NOT EXISTS (SELECT FROM entity_overrides
@@ -235,7 +231,7 @@ pub(crate) async fn restore_edits(
 
 /// Save one edit, or remove it with `None`. `name` is the override key. Call
 /// `apply_edits` after the last change. Titles use `set_title`.
-pub(crate) async fn set_edit(
+pub async fn set_edit(
     conn: &mut PgConnection,
     id: Uuid,
     name: &str,

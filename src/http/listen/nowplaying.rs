@@ -21,19 +21,19 @@ static PLAYING: Kept<Option<NowPlaying>> = Kept::new(Duration::from_secs(10), 25
 
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[schemars(rename = "RadioNowPlaying")]
-pub(super) struct NowPlaying {
+pub struct NowPlaying {
     artist: Option<String>,
     title: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct StreamQuery {
+pub struct StreamQuery {
     /// The public address of the stream.
     url: String,
 }
 
-pub(super) async fn now_playing(
+pub async fn now_playing(
     _: Session,
     Query(query): Query<StreamQuery>,
 ) -> Result<Json<Option<NowPlaying>>> {

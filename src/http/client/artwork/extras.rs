@@ -60,7 +60,7 @@ async fn files(pool: &PgPool, item: &Item, ids: &[Uuid]) -> sqlx::Result<Vec<Fil
 
 /// The picture address of each extra that has one. The others are made in the
 /// background. The caller must take `ids` from the extras of `owner`.
-pub(in crate::http) async fn extra_pictures(
+pub async fn extra_pictures(
     pool: &PgPool,
     user: Uuid,
     owner: Uuid,

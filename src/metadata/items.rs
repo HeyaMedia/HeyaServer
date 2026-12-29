@@ -137,7 +137,7 @@ pub async fn enqueue(
 
 /// A library can contain available roots from before lookups were enabled.
 /// A retry must be able to start their first lookup without a rescan.
-pub(crate) async fn start_root(conn: &mut PgConnection, id: Uuid) -> Result<bool> {
+pub async fn start_root(conn: &mut PgConnection, id: Uuid) -> Result<bool> {
     let missing: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM entities e JOIN libraries l ON l.id=e.library_id
            JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
@@ -179,7 +179,7 @@ pub(crate) async fn start_root(conn: &mut PgConnection, id: Uuid) -> Result<bool
 }
 
 /// The admin caller writes its audit row in the same transaction.
-pub(crate) async fn retry_in(
+pub async fn retry_in(
     conn: &mut PgConnection,
     id: Uuid,
     replacement: Option<Uuid>,
@@ -210,7 +210,7 @@ pub async fn select(pool: &PgPool, item: &str, selected: Uuid) -> Result<()> {
 }
 
 /// Record the requested choice. The worker verifies it against the current reviewed result.
-pub(crate) async fn select_in(tx: &mut Tx<'_>, item: &str, selected: Uuid) -> sqlx::Result<bool> {
+pub async fn select_in(tx: &mut Tx<'_>, item: &str, selected: Uuid) -> sqlx::Result<bool> {
     let Ok(id) = Uuid::parse_str(item) else {
         return Ok(false);
     };
@@ -234,7 +234,7 @@ pub(crate) async fn select_in(tx: &mut Tx<'_>, item: &str, selected: Uuid) -> sq
 
 /// Queue the record that an administrator picked for an item, unless the item
 /// already has it.
-pub(crate) async fn pin(conn: &mut PgConnection, id: Uuid, provider: Uuid) -> sqlx::Result<bool> {
+pub async fn pin(conn: &mut PgConnection, id: Uuid, provider: Uuid) -> sqlx::Result<bool> {
     let result = sqlx::query(
         "INSERT INTO entity_metadata AS m(entity_id,match_state,review_choice_key,lookup_retry_key,next_retry_at)
          VALUES ($1,'queued',$2,$3,now()) ON CONFLICT(entity_id) DO UPDATE SET
@@ -259,7 +259,7 @@ const LOOKUPS: usize = 32;
 const RUNTIME_TOLERANCE_MS: i64 = 120_000;
 
 /// Whether a local length agrees with the runtime of a film.
-pub(crate) fn same_runtime(duration_ms: i64, minutes: i32) -> bool {
+pub fn same_runtime(duration_ms: i64, minutes: i32) -> bool {
     minutes > 0 && (i64::from(minutes) * 60_000 - duration_ms).abs() <= RUNTIME_TOLERANCE_MS
 }
 
@@ -330,12 +330,12 @@ async fn lone_film(
     snapshots::confirm_title(pool, client, job, id, &wanted, cache).await
 }
 
-pub(crate) fn review_client() -> Result<Client> {
+pub fn review_client() -> Result<Client> {
     super::service::required()
 }
 
 /// Search saved records only. Browsing options never starts a replacement or provider job.
-pub(crate) async fn review_search(
+pub async fn review_search(
     pool: &PgPool,
     id: Uuid,
     q: String,
@@ -395,7 +395,7 @@ pub(crate) async fn review_search(
         .collect())
 }
 
-pub(crate) async fn review_candidates(pool: &PgPool, id: Uuid) -> Result<Vec<Hit>> {
+pub async fn review_candidates(pool: &PgPool, id: Uuid) -> Result<Vec<Hit>> {
     let Some(receipt) = sqlx::query_scalar::<_, Uuid>(
         "SELECT m.lookup_request_key FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL

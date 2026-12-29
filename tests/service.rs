@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "service/routes.rs"]
+mod routes;
+
 #[path = "service/accounts.rs"]
 mod accounts;
 #[path = "service/acme.rs"]

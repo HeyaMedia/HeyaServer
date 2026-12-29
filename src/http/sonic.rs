@@ -1,23 +1,23 @@
 #[macro_use]
-pub(in crate::http) mod taste;
-mod blend;
-mod discovery;
+pub mod taste;
+pub mod blend;
+pub mod discovery;
 mod dj;
 mod draw;
 mod flow;
-mod lists;
-mod made;
-mod mixes;
+pub mod lists;
+pub mod made;
+pub mod mixes;
 mod moment;
-mod moods;
+pub mod moods;
 mod reasons;
-pub(in crate::http) mod same_song;
+pub mod same_song;
 mod search;
-mod stations;
+pub mod stations;
 
 use super::{
     ApiError,
-    admin::{Admin, admin, audit},
+    admin::{Admin, audit},
     client::{Identity, Session, hidden, protected},
 };
 use crate::sonic::{self, VERSION};
@@ -35,21 +35,17 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-pub(super) use discovery::described;
-pub(super) use dj::{GuestDj, dj_picks};
+pub use discovery::described;
+pub use dj::{GuestDj, dj_picks};
 use mixes::Mix;
-pub(super) use mixes::extend_music;
-pub(super) use same_song::title_key as song_key;
-use search::SimilarItem;
-pub(super) use search::sounds_like;
+pub use mixes::extend_music;
+pub use same_song::title_key as song_key;
+pub use search::SimilarItem;
+pub use search::sounds_like;
 
 /// Songs that the account never played and that sound like what it plays, the
 /// closest first.
-pub(super) async fn near_taste(
-    pool: &PgPool,
-    user: Uuid,
-    limit: usize,
-) -> Result<Vec<Uuid>, ApiError> {
+pub async fn near_taste(pool: &PgPool, user: Uuid, limit: usize) -> Result<Vec<Uuid>, ApiError> {
     let mut tx = snapshot(pool).await?;
     let songs = mixes::queue(&mut tx, user, Mix::Discovery, None, limit).await?;
     tx.commit().await?;
@@ -57,7 +53,7 @@ pub(super) async fn near_taste(
 }
 
 /// A place by chance that stays the same for one text and one song.
-pub(super) fn drawn_place(text: &str, id: Uuid) -> u64 {
+pub fn drawn_place(text: &str, id: Uuid) -> u64 {
     let order = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |sum, byte| {
         (sum ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
@@ -69,114 +65,7 @@ pub(crate) async fn keep_mixes(pool: PgPool, stop: tokio_util::sync::Cancellatio
     made::keep(pool, stop).await;
 }
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new()
-        .merge(stations::routes())
-        .merge(blend::routes())
-        .api_route(
-            "/v1/admin/sonic",
-            get_with(status, |op| {
-                admin(op, "adminSonic")
-                    .summary("Inspect analysis coverage, runtime and measured model providers")
-                    .response::<200, Json<Vec<sonic::SonicLibrary>>>()
-            }),
-        )
-        .api_route(
-            "/v1/admin/libraries/{id}/sonic",
-            post_with(start, |op| {
-                admin(op, "adminQueueSonic")
-                    .summary("Queue missing audio analyses and configure scheduled analysis")
-                    .response::<202, Json<SonicBatch>>()
-            }),
-        )
-        .api_route(
-            "/v1/items/{id}/sonic",
-            get_with(details, |op| {
-                protected(op)
-                    .id("sonicProfile")
-                    .tag("Music")
-                    .summary("Get the current track's waveform, audio features and predictions")
-                    .response::<200, Json<TrackAnalysis>>()
-            }),
-        )
-        .api_route(
-            "/v1/items/{id}/similar",
-            get_with(similar, |op| {
-                protected(op)
-                    .id("similarMusic")
-                    .tag("Music")
-                    .summary("Find similar tracks, albums or artists in granted libraries")
-                    .response::<200, Json<Vec<SimilarItem>>>()
-            }),
-        )
-        .api_route(
-            "/v1/music/mixes/{id}",
-            get_with(lists::page, |op| {
-                protected(op)
-                    .id("musicMix")
-                    .tag("Music")
-                    .summary("Read one mix with the songs that its queue plays")
-                    .response::<200, Json<lists::MixPage>>()
-            }),
-        )
-        .api_route(
-            "/v1/music/query",
-            post_with(discovery::query, |op| {
-                protected(op)
-                    .id("musicQuery")
-                    .tag("Music")
-                    .summary("Find tracks by local styles, moods, tempo, key and voice")
-                    .response::<200, Json<discovery::Matches>>()
-            }),
-        )
-        .api_route(
-            "/v1/items/{id}/music-credits",
-            get_with(discovery::credits, |op| {
-                protected(op)
-                    .id("musicCredits")
-                    .tag("Music")
-                    .summary("Find credited local artists on an album or artist's releases")
-                    .response::<200, Json<Vec<discovery::Credit>>>()
-            }),
-        )
-        .api_route(
-            "/v1/music/mixes",
-            get_with(mix_options, |op| {
-                protected(op)
-                    .id("musicMixes")
-                    .tag("Music")
-                    .summary("List the personal music mixes, the fixed ones and those made for this account")
-                    .response::<200, Json<Vec<mixes::MixOption>>>()
-            }),
-        )
-        .api_route(
-            "/v1/music/mixes/refresh",
-            post_with(refresh_mixes, |op| {
-                protected(op)
-                    .id("refreshMusicMixes")
-                    .tag("Music")
-                    .summary("Make a new set of the mixes made for this account")
-                    .description("Returns the mix list with the new set. One request runs at a time per account, and at most one a minute: `429` with `busy` or `too_soon`.")
-                    .response::<200, Json<Vec<mixes::MixOption>>>()
-                    .response::<429, Json<super::Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/music/queue",
-            get_with(mix_queue, |op| {
-                protected(op)
-                    .id("musicQueue")
-                    .tag("Music")
-                    .summary("Generate an ordered queue from a mix or a radio seed")
-                    .response::<200, Json<Vec<Uuid>>>()
-                    .response::<400, Json<super::Problem>>()
-                    .response::<404, Json<super::Problem>>()
-                    .response::<429, Json<super::Problem>>()
-            }),
-        )
-}
-
-async fn status(
+pub async fn status(
     _: Admin,
     State(pool): State<PgPool>,
 ) -> Result<Json<Vec<sonic::SonicLibrary>>, ApiError> {
@@ -188,19 +77,19 @@ async fn status(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct SonicOptions {
+pub struct SonicOptions {
     scheduled: Option<bool>,
     #[serde(default)]
     retry: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
-struct SonicBatch {
+pub struct SonicBatch {
     /// Number of jobs in this batch. The worker dispatches remaining files as slots open.
     queued: i64,
 }
 
-async fn start(
+pub async fn start(
     actor: Admin,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -238,7 +127,7 @@ struct Style {
     score: f32,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
-struct TrackAnalysis {
+pub struct TrackAnalysis {
     model: String,
     analyzed_ms: u64,
     active_start_ms: u64,
@@ -252,7 +141,7 @@ struct TrackAnalysis {
     key: Option<String>,
     inference: Predictions,
 }
-async fn details(
+pub async fn details(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -340,7 +229,7 @@ async fn snapshot(pool: &PgPool) -> Result<Transaction<'_, Postgres>, ApiError> 
     Ok(tx)
 }
 
-async fn similar(
+pub async fn similar(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -366,14 +255,14 @@ async fn nearest(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<SimilarItem>
 }
 
 /// The titles that sound like this one, for another API.
-pub(super) async fn similar_to(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<Uuid>, ApiError> {
+pub async fn similar_to(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<Uuid>, ApiError> {
     let found = nearest(pool, user, id).await?;
     Ok(found.into_iter().map(|item| item.id).collect())
 }
 
 /// The songs of these parts, one part after the other. Inside a part they stand
 /// in an order that a player can mix.
-pub(super) async fn in_parts(
+pub async fn in_parts(
     pool: &PgPool,
     user: Uuid,
     parts: Vec<Vec<Uuid>>,
@@ -387,7 +276,7 @@ pub(super) async fn in_parts(
 }
 
 /// The radio of a song, an album or an artist, for another API.
-pub(super) async fn radio(
+pub async fn radio(
     pool: &PgPool,
     user: Uuid,
     id: Uuid,
@@ -403,7 +292,7 @@ pub(super) async fn radio(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Clock {
+pub struct Clock {
     /// Minutes the listener's clock is ahead of UTC. With it the list begins
     /// with a mix for this time of the day, if the account has such a habit.
     utc_offset: Option<i32>,
@@ -421,7 +310,7 @@ impl Clock {
     }
 }
 
-async fn mix_options(
+pub async fn mix_options(
     session: Session,
     State(pool): State<PgPool>,
     Query(clock): Query<Clock>,
@@ -432,7 +321,7 @@ async fn mix_options(
     listed(&pool, session.user, moment, made).await
 }
 
-async fn refresh_mixes(
+pub async fn refresh_mixes(
     session: Session,
     State(pool): State<PgPool>,
     Query(clock): Query<Clock>,
@@ -466,7 +355,7 @@ async fn listed(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct QueueQuery {
+pub struct QueueQuery {
     mix: Mix,
     /// The `id` of a listed mix. Required with `mix=made`.
     mix_id: Option<String>,
@@ -478,7 +367,7 @@ struct QueueQuery {
     limit: Option<usize>,
 }
 
-async fn mix_queue(
+pub async fn mix_queue(
     session: Session,
     State(pool): State<PgPool>,
     Query(input): Query<QueueQuery>,

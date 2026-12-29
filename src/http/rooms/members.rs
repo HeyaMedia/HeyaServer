@@ -33,7 +33,7 @@ pub(super) struct Person {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "RoomInvitation")]
-pub(in crate::http) struct Invitation {
+pub struct Invitation {
     room_id: Uuid,
     name: String,
     /// The name for other languages.
@@ -45,7 +45,7 @@ pub(in crate::http) struct Invitation {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "CurrentRoom")]
-pub(super) struct Current {
+pub struct Current {
     room: Option<RoomView>,
     invitations: Vec<Invitation>,
 }
@@ -94,7 +94,7 @@ pub(super) async fn invitations(
     Ok(found)
 }
 
-pub(super) async fn current(
+pub async fn current(
     session: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<Current>, Refusal> {
@@ -120,7 +120,7 @@ pub(super) async fn current(
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "StartRoom")]
-pub(super) struct Start {
+pub struct Start {
     /// What plays now, and what follows.
     #[serde(default)]
     item_ids: Vec<Uuid>,
@@ -130,7 +130,7 @@ pub(super) struct Start {
     playing: bool,
 }
 
-pub(super) async fn start(
+pub async fn start(
     session: Session,
     State(pool): State<PgPool>,
     Json(input): Json<Start>,
@@ -245,7 +245,7 @@ async fn join_room(pool: &PgPool, session: &Session, room: Uuid) -> Answer {
     answer(pool, session, &room).await
 }
 
-pub(super) async fn join(
+pub async fn join(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -270,7 +270,7 @@ pub(super) async fn join(
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "RoomLink")]
-pub(super) struct Link {
+pub struct Link {
     /// The secret of the link.
     link: String,
 }
@@ -280,7 +280,7 @@ fn link_hash(link: &str) -> Vec<u8> {
     account::digest(&format!("heya.room:{link}"))
 }
 
-pub(super) async fn join_by_link(
+pub async fn join_by_link(
     session: Session,
     State(pool): State<PgPool>,
     Json(input): Json<Link>,
@@ -298,7 +298,7 @@ pub(super) async fn join_by_link(
     join_room(&pool, &session, room).await
 }
 
-pub(super) async fn decline(
+pub async fn decline(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -321,7 +321,7 @@ pub(super) async fn decline(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn leave(
+pub async fn leave(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -399,7 +399,7 @@ async fn only_managed(pool: &PgPool, session: &Session, id: Uuid) -> Result<(), 
     }
 }
 
-pub(super) async fn end(
+pub async fn end(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -413,12 +413,12 @@ pub(super) async fn end(
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct MemberPath {
+pub struct MemberPath {
     id: Uuid,
     account: Uuid,
 }
 
-pub(super) async fn remove(
+pub async fn remove(
     session: Session,
     State(pool): State<PgPool>,
     Path(MemberPath { id, account }): Path<MemberPath>,
@@ -457,7 +457,7 @@ pub(super) async fn remove(
     answer(&pool, &session, &room).await
 }
 
-pub(super) async fn new_link(
+pub async fn new_link(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -477,7 +477,7 @@ pub(super) async fn new_link(
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "RoomPeopleSearch")]
-pub(super) struct Search {
+pub struct Search {
     /// Part of a name.
     #[serde(default)]
     q: String,
@@ -487,7 +487,7 @@ pub(super) struct Search {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "RoomPeople")]
-pub(super) struct People {
+pub struct People {
     /// At most 50.
     people: Vec<Person>,
     next_offset: Option<u32>,
@@ -505,7 +505,7 @@ macro_rules! invitable {
     };
 }
 
-pub(super) async fn people(
+pub async fn people(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -537,11 +537,11 @@ pub(super) async fn people(
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "InviteToRoom")]
-pub(super) struct Invite {
+pub struct Invite {
     account_ids: Vec<Uuid>,
 }
 
-pub(super) async fn invite(
+pub async fn invite(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -580,12 +580,12 @@ pub(super) async fn invite(
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "RoomSettings")]
-pub(super) struct Settings {
+pub struct Settings {
     /// Whether others may invite the account. A link works either way.
     invitations: bool,
 }
 
-pub(super) async fn settings(
+pub async fn settings(
     session: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<Settings>, Refusal> {
@@ -596,7 +596,7 @@ pub(super) async fn settings(
     Ok(Json(Settings { invitations }))
 }
 
-pub(super) async fn change_settings(
+pub async fn change_settings(
     SignedIn(session): SignedIn,
     State(pool): State<PgPool>,
     Json(input): Json<Settings>,

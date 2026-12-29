@@ -28,11 +28,11 @@ use crate::{
     db::{By, audit_by},
 };
 
-pub(crate) const FOLDER: &str = ".heya-trash";
+pub const FOLDER: &str = ".heya-trash";
 /// So many files at once, that a mistake does not empty a library.
-pub(crate) const MOST: usize = 5_000;
+pub const MOST: usize = 5_000;
 /// The days after which the list calls a removal old.
-pub(crate) const DAYS: i32 = 30;
+pub const DAYS: i32 = 30;
 
 /// Where a file lies in the trash.
 fn place(removal: Uuid, path: &str) -> PathBuf {
@@ -40,13 +40,13 @@ fn place(removal: Uuid, path: &str) -> PathBuf {
 }
 
 #[derive(Clone, sqlx::FromRow)]
-pub(crate) struct Planned {
-    pub(crate) id: Uuid,
-    pub(crate) library_id: Uuid,
-    pub(crate) library_path_id: Uuid,
-    pub(crate) path: String,
-    pub(crate) class: String,
-    pub(crate) size_bytes: i64,
+pub struct Planned {
+    pub id: Uuid,
+    pub library_id: Uuid,
+    pub library_path_id: Uuid,
+    pub path: String,
+    pub class: String,
+    pub size_bytes: i64,
     modified_us: i64,
 }
 
@@ -62,7 +62,7 @@ impl Planned {
 /// A title that these files play.
 #[derive(serde::Serialize, schemars::JsonSchema, sqlx::FromRow)]
 #[schemars(rename = "TrashTitle")]
-pub(crate) struct Title {
+pub struct Title {
     id: Uuid,
     kind: String,
     title: String,
@@ -79,7 +79,7 @@ pub(crate) struct Title {
 /// The files that go with these items and files. Subtitles, lyrics and extras
 /// go with their file, and the pictures and details of a folder go when no
 /// media file stays in it.
-pub(crate) async fn plan(pool: &PgPool, items: &[Uuid], files: &[Uuid]) -> Result<Vec<Planned>> {
+pub async fn plan(pool: &PgPool, items: &[Uuid], files: &[Uuid]) -> Result<Vec<Planned>> {
     Ok(sqlx::query_as(
         "WITH RECURSIVE tree(id) AS (
              SELECT id FROM entities WHERE id=ANY($1)
@@ -118,7 +118,7 @@ pub(crate) async fn plan(pool: &PgPool, items: &[Uuid], files: &[Uuid]) -> Resul
 }
 
 /// What the accounts have done with the titles of these files.
-pub(crate) async fn titles(pool: &PgPool, files: &[Planned]) -> Result<Vec<Title>> {
+pub async fn titles(pool: &PgPool, files: &[Planned]) -> Result<Vec<Title>> {
     let ids: Vec<Uuid> = files.iter().map(|file| file.id).collect();
     Ok(sqlx::query_as(
         "WITH files AS MATERIALIZED (SELECT unnest($1::uuid[]) AS id),
@@ -144,13 +144,13 @@ pub(crate) async fn titles(pool: &PgPool, files: &[Planned]) -> Result<Vec<Title
 /// Why nothing can be moved in a library folder now.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[schemars(rename = "TrashBlocked")]
-pub(crate) struct Blocked {
-    pub(crate) library_path_id: Uuid,
-    pub(crate) reason: String,
+pub struct Blocked {
+    pub library_path_id: Uuid,
+    pub reason: String,
 }
 
 /// The local folder of each library folder, or why it cannot be written to.
-pub(crate) async fn folders(
+pub async fn folders(
     pool: &PgPool,
     files: &[Planned],
 ) -> Result<(BTreeMap<Uuid, PathBuf>, Vec<Blocked>)> {
@@ -179,23 +179,23 @@ pub(crate) async fn folders(
 /// A file that stayed where it was.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[schemars(rename = "TrashFailure")]
-pub(crate) struct Failure {
+pub struct Failure {
     path: String,
     reason: String,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[schemars(rename = "TrashResult")]
-pub(crate) struct Outcome {
+pub struct Outcome {
     /// Names the removal, to put it back.
-    pub(crate) id: Uuid,
-    pub(crate) files: u64,
-    pub(crate) failed: Vec<Failure>,
+    pub id: Uuid,
+    pub files: u64,
+    pub failed: Vec<Failure>,
 }
 
 /// Move these files into the trash. The caller has shown them, and `folders`
 /// says where they can be moved.
-pub(crate) async fn remove(
+pub async fn remove(
     pool: &PgPool,
     by: Uuid,
     files: Vec<Planned>,
@@ -303,14 +303,14 @@ async fn arrived(
 }
 
 #[derive(sqlx::FromRow)]
-pub(crate) struct Lying {
+pub struct Lying {
     id: Uuid,
-    pub(crate) removal_id: Uuid,
+    pub removal_id: Uuid,
     library_id: Uuid,
-    pub(crate) library_path_id: Uuid,
+    pub library_path_id: Uuid,
     file_id: Option<Uuid>,
-    pub(crate) path: String,
-    pub(crate) size_bytes: i64,
+    pub path: String,
+    pub size_bytes: i64,
     modified_us: i64,
 }
 
@@ -330,7 +330,7 @@ const LYING: &str = "SELECT t.id,t.removal_id,p.library_id,t.library_path_id,t.f
 
 /// Move the files of a removal back to where they were. `None` when there is
 /// no such removal. A file whose place is taken stays in the trash.
-pub(crate) async fn restore(pool: &PgPool, by: Uuid, removal: Uuid) -> Result<Option<Outcome>> {
+pub async fn restore(pool: &PgPool, by: Uuid, removal: Uuid) -> Result<Option<Outcome>> {
     crate::runtime::keeps_files()?;
     let rows: Vec<Lying> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{LYING} WHERE t.removal_id=$1 AND t.moved_at IS NOT NULL ORDER BY t.path"
@@ -432,7 +432,7 @@ pub(crate) async fn restore(pool: &PgPool, by: Uuid, removal: Uuid) -> Result<Op
 
 /// The files in the trash of these removals, and of all that are older than
 /// so many days.
-pub(crate) async fn lying(
+pub async fn lying(
     pool: &PgPool,
     removals: &[Uuid],
     older_than_days: Option<i32>,
@@ -451,18 +451,18 @@ pub(crate) async fn lying(
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 #[schemars(rename = "TrashDeleted")]
-pub(crate) struct Deleted {
-    pub(crate) files: u64,
+pub struct Deleted {
+    pub files: u64,
     /// The room that these files took.
-    pub(crate) size_bytes: i64,
+    pub size_bytes: i64,
     /// What stays in the trash.
-    pub(crate) failed: Vec<Failure>,
+    pub failed: Vec<Failure>,
 }
 
 /// Delete these files from the trash for good. The caller has shown them. A
 /// file that changed in the trash stays. The rows of the files stay as missing,
 /// with the plays and marks of their titles.
-pub(crate) async fn delete(pool: &PgPool, by: Uuid, rows: Vec<Lying>) -> Result<Deleted> {
+pub async fn delete(pool: &PgPool, by: Uuid, rows: Vec<Lying>) -> Result<Deleted> {
     crate::runtime::keeps_files()?;
     let mut outcome = Deleted {
         files: 0,
@@ -563,7 +563,7 @@ fn scan_of(library: Uuid, path_id: Uuid, files: &[Lying]) -> Scan {
 
 /// Finish what a server that stopped in between has begun: a file that arrived
 /// in the trash counts as moved, and the row of one that did not goes.
-pub(crate) async fn settle(pool: &PgPool) -> Result<()> {
+pub async fn settle(pool: &PgPool) -> Result<()> {
     let rows: Vec<Lying> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{LYING} WHERE t.moved_at IS NULL AND t.removed_at<now()-interval '10 minutes'"
     )))
@@ -617,7 +617,7 @@ pub(crate) async fn settle(pool: &PgPool) -> Result<()> {
 /// One removal that can be put back.
 #[derive(serde::Serialize, schemars::JsonSchema, sqlx::FromRow)]
 #[schemars(rename = "TrashRemoval")]
-pub(crate) struct Removal {
+pub struct Removal {
     id: Uuid,
     removed_at: Timestamp,
     /// The administrator who removed the files.
@@ -632,11 +632,7 @@ pub(crate) struct Removal {
     old: bool,
 }
 
-pub(crate) async fn list(
-    pool: &PgPool,
-    limit: i64,
-    offset: i64,
-) -> sqlx::Result<(Vec<Removal>, i64)> {
+pub async fn list(pool: &PgPool, limit: i64, offset: i64) -> sqlx::Result<(Vec<Removal>, i64)> {
     let rows = sqlx::query_as(
         "SELECT t.removal_id AS id,min(t.removed_at) AS removed_at,
              (SELECT a.username FROM accounts a WHERE a.id=(array_agg(t.removed_by))[1]) AS removed_by,

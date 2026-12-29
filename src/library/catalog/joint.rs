@@ -38,7 +38,7 @@ const WORDS: [&str; 5] = [" and ", " with ", " presents ", " pres. ", " pres "];
 
 /// One artist of a credit, as printed, and the text that follows the name.
 #[derive(Clone)]
-pub(crate) struct Credited {
+pub struct Credited {
     pub name: String,
     pub join: String,
     pub mbid: Option<Uuid>,
@@ -62,12 +62,12 @@ fn fold(name: &str) -> String {
 }
 
 /// A name for comparison: "A & B" and "A and B" are printed for each other.
-pub(crate) fn alike(name: &str) -> String {
+pub fn alike(name: &str) -> String {
     fold(name).replace(" & ", " and ")
 }
 
 /// The credit can name several artists.
-pub(crate) fn is_joint(credit: &str) -> bool {
+pub fn is_joint(credit: &str) -> bool {
     !separators(credit, true).is_empty()
 }
 
@@ -106,7 +106,7 @@ fn separators(credit: &str, words: bool) -> Vec<(usize, usize)> {
 }
 
 /// The credit cut at every separator that is not a word of its own.
-pub(crate) fn pieces(credit: &str) -> Vec<Credited> {
+pub fn pieces(credit: &str) -> Vec<Credited> {
     let mut result = Vec::new();
     let mut start = 0;
     let cuts = separators(credit, false);
@@ -127,7 +127,7 @@ pub(crate) fn pieces(credit: &str) -> Vec<Credited> {
 
 /// The credit as these artists and nothing else, in the printed order. A name
 /// that contains a separator stays whole.
-pub(crate) fn arrange(credit: &str, names: &[(String, Option<Uuid>)]) -> Option<Vec<Credited>> {
+pub fn arrange(credit: &str, names: &[(String, Option<Uuid>)]) -> Option<Vec<Credited>> {
     if names.len() < 2 {
         return None;
     }
@@ -290,7 +290,7 @@ pub(super) async fn record(
 }
 
 /// The songs of a library that show this credit as a recorded split.
-pub(crate) async fn credited_songs(
+pub async fn credited_songs(
     conn: &mut PgConnection,
     library: Uuid,
     credit: &str,

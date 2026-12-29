@@ -24,15 +24,12 @@ type Gate = tokio::sync::Mutex<()>;
 static GATES: LazyLock<Mutex<HashMap<String, Weak<Gate>>>> = LazyLock::new(Default::default);
 
 /// What the server notes for the logo of a station, `station:` and its ID.
-pub(in crate::http) fn station(source: &str) -> Option<Uuid> {
+pub fn station(source: &str) -> Option<Uuid> {
     Uuid::parse_str(source.strip_prefix(PREFIX)?).ok()
 }
 
 /// The address of the listed picture and that of the home page.
-pub(in crate::http) async fn addresses(
-    pool: &PgPool,
-    station: Uuid,
-) -> Option<(Option<String>, Option<String>)> {
+pub async fn addresses(pool: &PgPool, station: Uuid) -> Option<(Option<String>, Option<String>)> {
     sqlx::query_as("SELECT image_url,homepage FROM radio_catalog WHERE id=$1")
         .bind(station)
         .fetch_optional(pool)
@@ -41,7 +38,7 @@ pub(in crate::http) async fn addresses(
 }
 
 /// The picture of the icon that a home page names.
-pub(in crate::http) async fn icon(pool: &PgPool, homepage: &str) -> Option<Vec<u8>> {
+pub async fn icon(pool: &PgPool, homepage: &str) -> Option<Vec<u8>> {
     let gate = {
         let mut gates = GATES.lock().unwrap_or_else(|e| e.into_inner());
         gates.retain(|_, gate| gate.strong_count() > 0);

@@ -14,19 +14,19 @@ mod sources;
 mod upload;
 mod vector;
 
-pub(in crate::http) use choice::{Beside as BesideFile, beside};
-pub(in crate::http) use extras::extra_pictures;
-pub(in crate::http) use pictures::{
+pub use choice::{Beside as BesideFile, beside};
+pub use extras::extra_pictures;
+pub use pictures::{
     PictureQuery, address_source, cover_address, credit_portraits, portrait, portrait_picture,
     poster_address, slot_address, still_address, still_text_address,
 };
 pub(super) use pictures::{further, release_cover};
-pub(crate) use pictures::{item_pictures, person_portrait};
+pub use pictures::{item_pictures, person_portrait};
 pub(crate) use upload::sweep_uploads;
-pub(in crate::http) use upload::{prune_uploads, save_upload};
+pub use upload::{prune_uploads, save_upload};
 
 /// The address of an uploaded playlist cover. It changes with the picture.
-pub(in crate::http) fn cover_url(playlist: Uuid, value: &str) -> String {
+pub fn cover_url(playlist: Uuid, value: &str) -> String {
     format!(
         "/v1/playlists/playlist-{playlist}/cover?v={}",
         revision(Role::Cover.name(), value)
@@ -35,7 +35,7 @@ pub(in crate::http) fn cover_url(playlist: Uuid, value: &str) -> String {
 
 /// Serve a sized preview of an uploaded picture. The caller checks access and
 /// reads `value` from the database, never from the request.
-pub(in crate::http) async fn upload_preview(
+pub async fn upload_preview(
     value: &str,
     query: PreviewQuery,
     headers: &HeaderMap,
@@ -200,7 +200,7 @@ struct ArtworkPath {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(in crate::http) struct PreviewQuery {
+pub struct PreviewQuery {
     /// Requested width in pixels. The server selects the nearest preview size.
     w: Option<u32>,
     /// Source revision from the browse response.
@@ -245,12 +245,12 @@ pub fn preview_url(item_id: Uuid, role: &str, width: u32, source: &str) -> Strin
 }
 
 /// The address of a provider poster, when it is from a host that the server reads.
-pub(in crate::http) fn remote_poster_source(image: &serde_json::Value) -> Option<String> {
+pub fn remote_poster_source(image: &serde_json::Value) -> Option<String> {
     super::display::image_url(image, "poster")
 }
 
 /// The revision and width part of a poster path for a film that is in no library.
-pub(in crate::http) fn remote_poster_query(source: &str) -> String {
+pub fn remote_poster_query(source: &str) -> String {
     let role = Role::Poster;
     format!(
         "w={}&v={}",
@@ -261,7 +261,7 @@ pub(in crate::http) fn remote_poster_query(source: &str) -> String {
 
 /// Serve the poster of a film that is in no library. The caller checks access
 /// and takes `source` from a provider record, never from the request.
-pub(in crate::http) async fn remote_poster(
+pub async fn remote_poster(
     tmdb: u64,
     source: &str,
     query: PreviewQuery,
@@ -575,20 +575,20 @@ async fn judged(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(in crate::http) enum PictureFormat {
+pub enum PictureFormat {
     Webp,
     /// JPEG, or PNG for a picture that one can see through.
     Older,
 }
 
 /// A sized picture for a compatible API.
-pub(in crate::http) struct Picture {
+pub struct Picture {
     pub data: Bytes,
     pub mime: &'static str,
 }
 
 impl Picture {
-    pub(in crate::http) fn etag(&self) -> String {
+    pub fn etag(&self) -> String {
         format!("\"{}\"", hex::encode(Sha256::digest(&self.data)))
     }
 
@@ -629,7 +629,7 @@ impl Picture {
 }
 
 /// The picture of an item that the account can open, by the name of its role.
-pub(in crate::http) async fn picture(
+pub async fn picture(
     pool: &PgPool,
     account: Uuid,
     id: Uuid,

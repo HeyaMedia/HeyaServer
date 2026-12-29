@@ -300,11 +300,11 @@ fn same_network(a: IpAddr, b: IpAddr) -> bool {
 }
 
 /// What a device says about itself.
-pub(in crate::http) struct About {
-    pub(in crate::http) key: String,
-    pub(in crate::http) name: String,
-    pub(in crate::http) model: String,
-    pub(in crate::http) video: bool,
+pub struct About {
+    pub key: String,
+    pub name: String,
+    pub model: String,
+    pub video: bool,
 }
 
 /// The same device has its key with or without dashes.
@@ -313,7 +313,7 @@ pub(super) fn key(text: &str) -> String {
 }
 
 /// Ask who is at this address. None when it is no Chromecast.
-pub(in crate::http) async fn look(at: SocketAddr) -> Option<About> {
+pub async fn look(at: SocketAddr) -> Option<About> {
     let ask = async {
         let mut link = Link::open(at).await?;
         let status = json!({"type": "GET_STATUS"});

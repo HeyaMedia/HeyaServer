@@ -9,18 +9,16 @@ use std::{
 use axum::{extract::Request, http::Method, middleware::Next, response::Response};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-/// A channel of its own: an older server beside this one would take these
-/// messages for a gap on the other.
-pub(super) const CHANNEL: &str = "heya_changed_v1";
+pub(super) use heya_server_media::http::CHANNEL;
 
 /// The account behind a request. [`note_changes`] puts it there and the check
 /// of the sign-in fills it in.
 #[derive(Clone, Default)]
-pub(in crate::http) struct Asker(Arc<OnceLock<Uuid>>);
+pub struct Asker(Arc<OnceLock<Uuid>>);
 
 impl Asker {
     pub fn is(&self, account: Uuid) {
@@ -38,28 +36,7 @@ pub(super) struct Written {
     pub of: String,
 }
 
-/// Count a change and tell the open sockets of it, both when the transaction
-/// commits. `account` is None for the administration. The address must hold no
-/// name and no secret.
-pub(crate) async fn note_change(
-    conn: &mut PgConnection,
-    account: Option<Uuid>,
-    of: &str,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "WITH counted AS (
-             INSERT INTO change_marks AS m (account_id) VALUES ($1)
-             ON CONFLICT (account_id) DO UPDATE SET revision=m.revision+1 RETURNING revision
-         ) SELECT pg_notify($2,json_build_object('account',$1::uuid,'revision',revision,'of',$3::text)::text)
-           FROM counted",
-    )
-    .bind(account)
-    .bind(CHANNEL)
-    .bind(of)
-    .execute(conn)
-    .await?;
-    Ok(())
-}
+pub(crate) use heya_server_media::http::note_change;
 
 /// [`note_change`] by itself. The commit does not wait for the disk: a crash of
 /// PostgreSQL changes all marks.
@@ -110,11 +87,7 @@ fn subject(method: &Method, path: &str) -> Option<String> {
 }
 
 /// Tell the clients what a request changed.
-pub(in crate::http) async fn note_changes(
-    pool: PgPool,
-    mut request: Request,
-    next: Next,
-) -> Response {
+pub async fn note_changes(pool: PgPool, mut request: Request, next: Next) -> Response {
     let Some(of) = subject(request.method(), request.uri().path()) else {
         return next.run(request).await;
     };

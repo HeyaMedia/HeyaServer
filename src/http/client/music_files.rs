@@ -21,6 +21,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// Whether two tracks, given as SQL expressions, are matched to one recording.
+#[macro_export]
 macro_rules! same_recording {
     ($track:literal, $other:literal) => {
         concat!(
@@ -34,7 +35,7 @@ macro_rules! same_recording {
         )
     };
 }
-pub(in crate::http) use same_recording;
+pub use crate::same_recording;
 
 /// The config key of the pick for track `$2`.
 macro_rules! pick_key {
@@ -73,7 +74,7 @@ macro_rules! song_files {
 }
 
 #[derive(sqlx::FromRow)]
-pub(in crate::http) struct Picked {
+pub struct Picked {
     pub file_id: Uuid,
     /// The track that holds the file: the song itself or one of its copies.
     pub track_id: Uuid,
@@ -81,7 +82,7 @@ pub(in crate::http) struct Picked {
 }
 
 /// The file that the account picked for this song, while it can still be played.
-pub(in crate::http) async fn picked_file(
+pub async fn picked_file(
     pool: &PgPool,
     account: Uuid,
     track: Uuid,
@@ -102,11 +103,7 @@ pub(in crate::http) async fn picked_file(
 
 /// The songs among these for which the account stored a pick. Few have one,
 /// and `picked_file` then says whether it can still be played.
-pub(in crate::http) async fn with_pick(
-    pool: &PgPool,
-    account: Uuid,
-    tracks: &[Uuid],
-) -> sqlx::Result<Vec<Uuid>> {
+pub async fn with_pick(pool: &PgPool, account: Uuid, tracks: &[Uuid]) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
         "SELECT w.id FROM unnest($2::uuid[]) w(id) WHERE EXISTS (
              SELECT FROM config WHERE account_id=$1 AND key='track_file_'||replace(coalesce(
@@ -124,11 +121,7 @@ pub(in crate::http) async fn with_pick(
 const SAME_LENGTH_MS: i64 = 3000;
 
 /// The files of a song's copies that can stand in for its own, largest bitrate first.
-pub(in crate::http) async fn copy_files(
-    pool: &PgPool,
-    account: Uuid,
-    track: Uuid,
-) -> sqlx::Result<Vec<Picked>> {
+pub async fn copy_files(pool: &PgPool, account: Uuid, track: Uuid) -> sqlx::Result<Vec<Picked>> {
     sqlx::query_as(song_files!(
         "SELECT f.id AS file_id,t.id AS track_id,f.probed_at IS NULL AS pending",
         "WHERE t.id<>$2 AND EXISTS (SELECT FROM entity_files mine JOIN library_files o ON o.id=mine.file_id
@@ -213,7 +206,7 @@ pub(super) struct TrackFiles {
     files: Vec<TrackFile>,
 }
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/music/tracks/{id}/files",

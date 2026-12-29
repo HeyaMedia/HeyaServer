@@ -19,7 +19,7 @@ const IMPORT_INTERVAL: Duration = Duration::from_secs(10);
 static IMPORT_SLOT: LazyLock<Mutex<HashMap<Uuid, Instant>>> = LazyLock::new(Default::default);
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct Podcast {
+pub struct Podcast {
     pub id: Uuid,
     title: String,
     pub feed_url: String,
@@ -41,7 +41,7 @@ pub(super) struct Podcast {
 
 #[derive(Clone, Serialize, JsonSchema)]
 #[schemars(rename = "PodcastEpisode")]
-pub(super) struct Episode {
+pub struct Episode {
     id: Uuid,
     title: String,
     summary: String,
@@ -57,7 +57,7 @@ pub(super) struct Episode {
 
 #[derive(Clone, Serialize, JsonSchema, sqlx::FromRow)]
 #[schemars(rename = "PodcastProgress")]
-pub(super) struct Progress {
+pub struct Progress {
     position_ms: i64,
     finished: bool,
     updated_at: DateTime<Utc>,
@@ -84,7 +84,7 @@ struct PodcastPreview {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "PodcastProgressSummary")]
-pub(super) struct ProgressSummary {
+pub struct ProgressSummary {
     #[serde(flatten)]
     podcast: Podcast,
     total_count: i64,
@@ -316,7 +316,7 @@ fn of_all(sql: &mut QueryBuilder<Postgres>, owner: Uuid) {
 }
 
 #[derive(Debug, sqlx::FromRow)]
-pub(in crate::http) struct EpisodeRef {
+pub struct EpisodeRef {
     pub feed_key: String,
     pub feed_url: String,
     pub episode_key: String,
@@ -341,11 +341,11 @@ fn wire_id(domain: &[u8], feed_key: &str, episode_key: &str) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
-pub(in crate::http) fn podcast_id(feed_key: &str) -> Uuid {
+pub fn podcast_id(feed_key: &str) -> Uuid {
     wire_id(b"heya:podcast:", feed_key, "")
 }
 
-pub(in crate::http) fn episode_id(feed_key: &str, episode_key: &str) -> Uuid {
+pub fn episode_id(feed_key: &str, episode_key: &str) -> Uuid {
     wire_id(b"heya:podcast-episode:", feed_key, episode_key)
 }
 
@@ -387,7 +387,7 @@ pub(super) async fn owned_feed<'e>(
         .ok_or_else(hidden)
 }
 
-pub(in crate::http) async fn episode_ref(
+pub async fn episode_ref(
     conn: &mut PgConnection,
     user: Uuid,
     episode: Uuid,
@@ -514,7 +514,7 @@ async fn all(pool: &PgPool, owner: Uuid, wanted: &Wanted) -> Result<(Vec<Episode
 /// An episode with what a list shows of its podcast.
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "PodcastListedEpisode")]
-pub(super) struct Listed {
+pub struct Listed {
     podcast: Named,
     #[serde(flatten)]
     episode: Episode,
@@ -570,7 +570,7 @@ pub(super) async fn listed(
 
 /// What one reading of a feed brought to an account that follows the show.
 #[derive(Serialize)]
-pub(in crate::http) struct Arrival {
+pub struct Arrival {
     id: Uuid,
     title: String,
     #[serde(serialize_with = "crate::http::cover_address")]
@@ -587,7 +587,7 @@ struct ArrivedEpisode {
 }
 
 /// `None` when the account does not follow the show or may not hear them.
-pub(in crate::http) async fn arrival(
+pub async fn arrival(
     conn: &mut PgConnection,
     account: Uuid,
     key: &str,

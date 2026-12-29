@@ -10,7 +10,7 @@ use tokio::{io::AsyncReadExt, sync::mpsc, time::timeout};
 
 type Sender = mpsc::Sender<io::Result<Bytes>>;
 
-pub(super) async fn serve(
+pub async fn serve(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
     Query(key): Query<Key>,

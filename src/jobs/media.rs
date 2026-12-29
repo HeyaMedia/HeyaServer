@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::{http, sonic::basics};
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum, PartialEq, Eq)]
-pub(crate) enum Task {
+pub enum Task {
     Keyframes,
     Trickplay,
     Loudness,
@@ -96,24 +96,7 @@ macro_rules! worker {
     };
 }
 
-/// The error chain for River and the log, without addresses or paths. Those
-/// can name files, hosts, accounts and access tokens.
-pub(crate) fn cause(error: &anyhow::Error) -> String {
-    format!("{error:#}")
-        .split_whitespace()
-        .map(|word| {
-            if word.contains('/') || word.contains('\\') {
-                "<location>"
-            } else {
-                word
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(400)
-        .collect()
-}
+pub use heya_server_media::settings::cause;
 
 worker!(IndexVideo, "video_keyframes", Keyframes);
 worker!(ScrubVideo, "video_trickplay", Trickplay);
@@ -313,10 +296,7 @@ impl Task {
 
 /// Fingerprint the files that matching waits for. Each entry is a library, a
 /// file and its content stamp.
-pub(crate) async fn queue_fingerprints(
-    pool: &PgPool,
-    files: Vec<(Uuid, Uuid, String)>,
-) -> Result<()> {
+pub async fn queue_fingerprints(pool: &PgPool, files: Vec<(Uuid, Uuid, String)>) -> Result<()> {
     let client = Client::builder(pool.clone()).build()?;
     for (library_id, item_id, stamp) in files {
         let target = Target {
@@ -349,7 +329,7 @@ async fn look_ahead(pool: &PgPool, watched: Uuid) -> Result<()> {
 
 /// A played file gets both indexes, whatever is prepared ahead. Hand the work
 /// to River after the ticket commits without delaying the response.
-pub(crate) fn played(pool: &PgPool, id: Uuid, stamp: &str) {
+pub fn played(pool: &PgPool, id: Uuid, stamp: &str) {
     // A server without a worker reads the engine settings from here on.
     super::settings::follow(pool);
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -400,7 +380,7 @@ pub(crate) fn played(pool: &PgPool, id: Uuid, stamp: &str) {
 /// Trickplay pictures of one video library. A file with sheets beside it and
 /// others that Heya made counts as `beside`.
 #[derive(Default, sqlx::FromRow)]
-pub(crate) struct Previews {
+pub struct Previews {
     #[sqlx(try_from = "i64")]
     pub eligible: u64,
     /// Sheets lie beside the video.
@@ -453,7 +433,7 @@ const PREVIEWS: &str = "
 
 /// Work out up to two batches of the picture names that are due, unless
 /// somebody else is at it.
-pub(crate) async fn name_some_previews(pool: &PgPool) -> Result<()> {
+pub async fn name_some_previews(pool: &PgPool) -> Result<()> {
     http::prepared::mark_old_names(pool).await?;
     for _ in 0..2 {
         if !http::prepared::name_due(pool, false).await? {
@@ -475,7 +455,7 @@ async fn read_all(pool: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Post
 
 /// Count the pictures of these video libraries. A file whose name is still due
 /// is in no number but `uncounted`.
-pub(crate) async fn previews(pool: &PgPool, libraries: &[Uuid]) -> Result<HashMap<Uuid, Previews>> {
+pub async fn previews(pool: &PgPool, libraries: &[Uuid]) -> Result<HashMap<Uuid, Previews>> {
     let names: Vec<_> = http::prepared::preview_names().await?.into_iter().collect();
     let mut tx = read_all(pool).await?;
     let counted: Vec<Counted> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -542,7 +522,7 @@ async fn without_previews(pool: &PgPool, library: Uuid) -> Result<Vec<Target>> {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub(crate) struct QueuedPreviews {
+pub struct QueuedPreviews {
     /// Jobs added by this request.
     pub queued: u64,
     /// Missing files that already had a job waiting or running.
@@ -551,7 +531,7 @@ pub(crate) struct QueuedPreviews {
 
 /// Queue pictures for every file that lacks them. These jobs take the lowest
 /// priority, so files that someone plays stay first.
-pub(crate) async fn queue_previews(pool: &PgPool, library: Uuid) -> Result<QueuedPreviews> {
+pub async fn queue_previews(pool: &PgPool, library: Uuid) -> Result<QueuedPreviews> {
     http::prepared::mark_old_names(pool).await?;
     // Every file is queued, so every name is needed first.
     while http::prepared::name_due(pool, true).await? {}
@@ -605,7 +585,7 @@ struct Selection {
 }
 
 #[derive(clap::Args)]
-pub(crate) struct Options {
+pub struct Options {
     #[arg(value_enum)]
     task: Task,
     /// A file UUID, or an entity UUID for artwork.
@@ -620,7 +600,7 @@ pub(crate) struct Options {
     now: bool,
 }
 
-pub(crate) async fn command(pool: &PgPool, library: Uuid, options: Options) -> Result<()> {
+pub async fn command(pool: &PgPool, library: Uuid, options: Options) -> Result<()> {
     ensure!(
         options.task != Task::OnScreen || options.item.is_some(),
         "name one file: nothing is looked at ahead"

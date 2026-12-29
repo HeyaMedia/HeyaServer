@@ -26,10 +26,10 @@ use super::{
 };
 use heya_files::standstill::Watch;
 
-pub(crate) mod identify;
+pub mod identify;
 
-pub(crate) const DEFAULT_LIMIT: u32 = 250;
-pub(crate) const MAX_LIMIT: u32 = 1000;
+pub const DEFAULT_LIMIT: u32 = 250;
+pub const MAX_LIMIT: u32 = 1000;
 const BATCH: i64 = 64;
 const PARALLEL_INSPECTIONS: usize = 6;
 /// Sessions of the pool that inspections leave to others.
@@ -47,7 +47,7 @@ type Probes = HashMap<(String, String), Value>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
 #[river(kind = "library_probe", unique(by_args))]
-pub(crate) struct ProbeFiles {
+pub struct ProbeFiles {
     #[river(unique)]
     library_id: Uuid,
     limit: u32,
@@ -55,12 +55,12 @@ pub(crate) struct ProbeFiles {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
 #[river(kind = "library_process")]
-pub(crate) struct Process {
+pub struct Process {
     id: Uuid,
 }
 
-pub(crate) struct Processor(pub PgPool);
-pub(crate) struct Prober(pub PgPool);
+pub struct Processor(pub PgPool);
+pub struct Prober(pub PgPool);
 
 #[derive(Default, Debug, Serialize)]
 pub(super) struct Report {
@@ -137,7 +137,7 @@ fn options() -> InsertOpts {
         ]))
 }
 
-pub(crate) async fn enqueue(
+pub async fn enqueue(
     pool: &PgPool,
     tx: &mut Transaction<'_, Postgres>,
     library_id: Uuid,
@@ -175,7 +175,7 @@ pub(super) async fn schedule(
 }
 
 // Recover a committed batch if a worker exits or finishes while a scan queues more.
-pub(crate) async fn maintain(pool: &PgPool) -> Result<()> {
+pub async fn maintain(pool: &PgPool) -> Result<()> {
     let mut timer = tokio::time::interval(Duration::from_secs(15));
     loop {
         timer.tick().await;

@@ -128,5 +128,5 @@ A device that the server found can still fail with a certain format. The measure
 
 ## Source
 
-- [Device selection](../src/accelerator.rs)
+- [Device selection](../crates/media/src/accelerator.rs)
 - [Conversion](../src/http/playback/render.rs)

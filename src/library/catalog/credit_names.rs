@@ -48,7 +48,7 @@ fn plain(name: &str) -> String {
 
 /// The names that the library knows, folded.
 #[derive(Default)]
-pub(crate) struct Known {
+pub struct Known {
     /// Names that are one, whatever they contain.
     whole: HashSet<String>,
     /// Names with a MusicBrainz ID.
@@ -286,7 +286,7 @@ fn unasked(pieces: &[Piece], known: &Known) -> Vec<String> {
 
 /// The people that one entry names, if it names others than itself. A name that
 /// has to be asked about first goes to `ask`, and the entry stays as it is.
-pub(crate) fn people(entry: &str, known: &Known, ask: &mut Vec<String>) -> Option<Vec<String>> {
+pub fn people(entry: &str, known: &Known, ask: &mut Vec<String>) -> Option<Vec<String>> {
     if known.whole.contains(&fold(entry)) {
         return None;
     }
@@ -438,7 +438,7 @@ pub(crate) fn people(entry: &str, known: &Known, ask: &mut Vec<String>) -> Optio
 
 /// One credit that a tag gave.
 #[derive(Clone, Serialize, sqlx::FromRow)]
-pub(crate) struct Row {
+pub struct Row {
     pub entity_id: Uuid,
     pub ordinal: i32,
     pub role: String,
@@ -458,7 +458,7 @@ impl Row {
 }
 
 #[derive(Default)]
-pub(crate) struct Tidied {
+pub struct Tidied {
     /// Entries that now name other people than before, with those names.
     pub split: Vec<(String, Vec<String>)>,
     /// Credits that took the ID of their person.
@@ -470,11 +470,7 @@ pub(crate) struct Tidied {
 /// Split the entries that name several people, and give a name the ID of the
 /// person it means: the only one of that name, with the same role on the same
 /// song or album. Without `split`, the second part runs alone.
-pub(crate) async fn tidy(
-    conn: &mut PgConnection,
-    entities: &[Uuid],
-    split: bool,
-) -> Result<Tidied> {
+pub async fn tidy(conn: &mut PgConnection, entities: &[Uuid], split: bool) -> Result<Tidied> {
     let mut done = Tidied::default();
     // A file may give one of a duo the ID of the duo.
     sqlx::query(
@@ -654,7 +650,7 @@ pub(crate) async fn tidy(
 /// Run the rules over the credits saved before. Without `apply`, only say what
 /// they would change.
 /// The changed credits go to a file first, one JSON row in each line.
-pub(crate) async fn run(pool: &PgPool, apply: bool) -> Result<()> {
+pub async fn run(pool: &PgPool, apply: bool) -> Result<()> {
     let songs: Vec<Uuid> = sqlx::query_scalar(
         "SELECT entity_id FROM music_contributors
          WHERE source='local' AND artist_id IS NULL AND musicbrainz_key IS NULL

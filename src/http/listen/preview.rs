@@ -26,7 +26,7 @@ static RECENT: LazyLock<Mutex<HashMap<Uuid, Vec<Instant>>>> = LazyLock::new(Defa
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "PodcastPreviewFeed")]
-pub(super) struct PreviewFeed {
+pub struct PreviewFeed {
     #[serde(flatten)]
     podcast: store::Podcast,
     /// The account's show with the same feed.
@@ -39,7 +39,7 @@ pub(super) struct PreviewFeed {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FeedQuery {
+pub struct FeedQuery {
     /// The public HTTPS address of the feed.
     feed_url: String,
     /// The first episode of the page.
@@ -64,7 +64,7 @@ fn allow(user: Uuid) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn preview(
+pub async fn preview(
     session: Session,
     State(pool): State<PgPool>,
     Query(query): Query<FeedQuery>,

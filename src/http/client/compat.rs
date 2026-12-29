@@ -6,21 +6,21 @@ use axum::http::StatusCode;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-pub(in crate::http) use super::artwork::{Picture, PictureFormat, picture, portrait_picture};
+pub use super::artwork::{Picture, PictureFormat, picture, portrait_picture};
 use super::{Item, Session, display, progress};
 use crate::http::ApiError;
 
 impl Session {
     /// A sign-in that opens nothing.
-    #[cfg(test)]
-    pub(in crate::http) fn nobody() -> Self {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn nobody() -> Self {
         let rights = crate::rights::Rights::nothing();
         Self::of_app(rights, Uuid::nil(), String::new(), Vec::new())
     }
 
     /// The sign-in of an app for the functions behind Heya's own routes. It can
     /// play and mark, and has no power of an administrator or an editor.
-    pub(in crate::http) fn of_app(
+    pub fn of_app(
         mut rights: crate::rights::Rights,
         id: Uuid,
         username: String,
@@ -43,7 +43,7 @@ impl Session {
 
     /// Save how far a player of another API is in a film or an episode. Heya
     /// decides whether that finishes it.
-    pub(in crate::http) async fn save_position(
+    pub async fn save_position(
         &self,
         pool: &PgPool,
         item: Uuid,
@@ -55,7 +55,7 @@ impl Session {
 
     /// Count a whole play of a song that a player of another API reports. The
     /// same ID counts once. The text says why it was refused.
-    pub(in crate::http) async fn played(
+    pub async fn played(
         &self,
         pool: &PgPool,
         id: Uuid,
@@ -68,11 +68,7 @@ impl Session {
 
     /// The lines of a song, with the time of each in milliseconds when it is
     /// known. None for a song without lyrics that can be read.
-    pub(in crate::http) async fn lyrics(
-        &self,
-        pool: &PgPool,
-        song: Uuid,
-    ) -> Result<Vec<Verse>, ApiError> {
+    pub async fn lyrics(&self, pool: &PgPool, song: Uuid) -> Result<Vec<Verse>, ApiError> {
         match super::lyrics::lines(pool, self.user, song).await {
             Ok((_, lines)) => Ok(lines.into_iter().map(Verse::from).collect()),
             Err(error)
@@ -88,18 +84,14 @@ impl Session {
     }
 
     /// The songs that the rules of a smart playlist of this account pick now.
-    pub(in crate::http) async fn smart_songs(
-        &self,
-        pool: &PgPool,
-        list: Uuid,
-    ) -> Result<Vec<Uuid>, ApiError> {
+    pub async fn smart_songs(&self, pool: &PgPool, list: Uuid) -> Result<Vec<Uuid>, ApiError> {
         let id = format!("playlist-{list}");
         super::browse::smart_songs(self, pool, &self.rights.libraries, id).await
     }
 }
 
 /// The addresses of the pictures of these items, by role.
-pub(in crate::http) async fn artwork_of(
+pub async fn artwork_of(
     pool: &PgPool,
     account: Uuid,
     ids: &[Uuid],
@@ -125,7 +117,7 @@ pub(in crate::http) async fn artwork_of(
 }
 
 /// The episode to watch next in each show with progress, and how many there are.
-pub(in crate::http) async fn next_episodes(
+pub async fn next_episodes(
     pool: &PgPool,
     account: Uuid,
     libraries: &[Uuid],
@@ -147,37 +139,33 @@ pub(in crate::http) async fn next_episodes(
 }
 
 /// How far an account is in a show.
-pub(in crate::http) struct Place {
-    pub(in crate::http) show: Uuid,
+pub struct Place {
+    pub show: Uuid,
     /// An episode was begun or seen.
-    pub(in crate::http) begun: bool,
-    pub(in crate::http) finished: bool,
+    pub begun: bool,
+    pub finished: bool,
 }
 
 /// The places of an account in these shows. One without episodes has none.
-pub(in crate::http) async fn show_places(
-    pool: &PgPool,
-    account: Uuid,
-    shows: &[Uuid],
-) -> sqlx::Result<Vec<Place>> {
+pub async fn show_places(pool: &PgPool, account: Uuid, shows: &[Uuid]) -> sqlx::Result<Vec<Place>> {
     let places = progress::shows(pool, account, shows).await?;
     Ok(places.iter().map(progress::Summary::place).collect())
 }
 
 /// A line of lyrics as other apps read it.
-pub(in crate::http) struct Verse {
-    pub(in crate::http) at_ms: Option<i64>,
-    pub(in crate::http) text: String,
-    pub(in crate::http) cues: Vec<Cue>,
+pub struct Verse {
+    pub at_ms: Option<i64>,
+    pub text: String,
+    pub cues: Vec<Cue>,
 }
 
 /// When a part of a line is sung.
-pub(in crate::http) struct Cue {
-    pub(in crate::http) start_ms: i64,
-    pub(in crate::http) end_ms: Option<i64>,
+pub struct Cue {
+    pub start_ms: i64,
+    pub end_ms: Option<i64>,
     /// Where the part is in the text, in units of UTF-16.
-    pub(in crate::http) from: usize,
-    pub(in crate::http) to: usize,
+    pub from: usize,
+    pub to: usize,
 }
 
 impl From<super::lyrics::LyricLine> for Verse {

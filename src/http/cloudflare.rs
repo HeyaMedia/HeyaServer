@@ -23,7 +23,7 @@ const AGAIN: i64 = 5;
 /// Until every name server of Cloudflare knows a new record.
 const SPREAD: Duration = Duration::from_secs(20);
 
-pub(super) type Done<T> = Result<T, Trouble>;
+pub type Done<T> = Result<T, Trouble>;
 
 /// Shows a person in the list of Cloudflare where a record comes from, and tells
 /// the records of this server from those of another Heya.
@@ -37,7 +37,7 @@ fn comment() -> Done<String> {
 
 /// A code for the client, and the words of Cloudflare.
 #[derive(Debug)]
-pub(super) struct Trouble(pub(super) &'static str, pub(super) String);
+pub struct Trouble(pub &'static str, pub String);
 
 impl From<reqwest::Error> for Trouble {
     fn from(error: reqwest::Error) -> Self {
@@ -52,7 +52,7 @@ impl From<sqlx::Error> for Trouble {
     }
 }
 
-pub(super) struct Api {
+pub struct Api {
     client: reqwest::Client,
     root: String,
     token: Password,
@@ -73,18 +73,18 @@ struct Fault {
 }
 
 #[derive(Deserialize)]
-pub(super) struct Zone {
-    pub(super) id: String,
-    pub(super) name: String,
+pub struct Zone {
+    pub id: String,
+    pub name: String,
 }
 
 impl Zone {
-    pub(super) fn holds(&self, name: &str) -> bool {
+    pub fn holds(&self, name: &str) -> bool {
         within(name, &self.name)
     }
 }
 
-pub(super) fn within(name: &str, zone: &str) -> bool {
+pub fn within(name: &str, zone: &str) -> bool {
     name.strip_suffix(zone)
         .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
@@ -109,7 +109,7 @@ impl Record {
 }
 
 impl Api {
-    pub(super) fn new(token: Password) -> Done<Self> {
+    pub fn new(token: Password) -> Done<Self> {
         let client = crate::outbound::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
@@ -170,7 +170,7 @@ impl Api {
     }
 
     /// The one zone that the token opens.
-    pub(super) async fn zone(&self) -> Done<Zone> {
+    pub async fn zone(&self) -> Done<Zone> {
         let mut zones: Vec<Zone> = self
             .call(Method::GET, "/zones", &[("per_page", "5")], None)
             .await?;
@@ -211,7 +211,7 @@ impl Api {
     }
 
     /// What is at this name and not made by this server, as a person reads it.
-    pub(super) async fn taken(&self, pool: &PgPool, zone: &str, name: &str) -> Done<Vec<String>> {
+    pub async fn taken(&self, pool: &PgPool, zone: &str, name: &str) -> Done<Vec<String>> {
         let own = own_record(pool, name, "A").await?;
         let comment = comment()?;
         let found = self.records(zone, name).await?;
@@ -269,7 +269,7 @@ async fn remember(
 
 /// How the domain stands at Cloudflare.
 #[derive(Serialize, JsonSchema)]
-pub(super) struct Cloudflare {
+pub struct Cloudflare {
     zone: String,
     /// The public address that the domain leads to.
     address: Option<IpAddr>,
@@ -336,11 +336,11 @@ async fn row(pool: &PgPool) -> sqlx::Result<Option<Row>> {
         .await
 }
 
-pub(super) fn home_name(domain: &str) -> String {
+pub fn home_name(domain: &str) -> String {
     format!("home.{domain}")
 }
 
-pub(super) async fn read(pool: &PgPool) -> sqlx::Result<Option<Cloudflare>> {
+pub async fn read(pool: &PgPool) -> sqlx::Result<Option<Cloudflare>> {
     let Some(row) = row(pool).await? else {
         return Ok(None);
     };
@@ -364,19 +364,19 @@ pub(super) async fn read(pool: &PgPool) -> sqlx::Result<Option<Cloudflare>> {
 }
 
 /// The stored token, for a change that does not send it again.
-pub(super) async fn token(pool: &PgPool) -> Done<Option<Password>> {
+pub async fn token(pool: &PgPool) -> Done<Option<Password>> {
     row(pool)
         .await?
         .map(|row| open(&row.sealed_token))
         .transpose()
 }
 
-pub(super) fn seal(token: &Password) -> anyhow::Result<String> {
+pub fn seal(token: &Password) -> anyhow::Result<String> {
     secret::seal(SCOPE, token.expose().as_bytes(), WHAT)
 }
 
 /// Point the names at this server, when it is time.
-pub(super) async fn turn(pool: &PgPool) -> sqlx::Result<()> {
+pub async fn turn(pool: &PgPool) -> sqlx::Result<()> {
     let due: Option<DateTime<Utc>> = sqlx::query_scalar(
         "UPDATE server_cloudflare SET busy_until=now()+$1::text::interval
          WHERE next_at<=now() AND (busy_until IS NULL OR busy_until<=now())
@@ -543,7 +543,7 @@ async fn set(
 /// Delete the records of this server. `conn` holds the settings, so that no
 /// record is made meanwhile. Gives back the names that stay, when
 /// Cloudflare does not let it.
-pub(super) async fn clear(pool: &PgPool, conn: &mut PgConnection) -> sqlx::Result<Vec<String>> {
+pub async fn clear(pool: &PgPool, conn: &mut PgConnection) -> sqlx::Result<Vec<String>> {
     sqlx::query("SELECT FROM server_cloudflare FOR UPDATE")
         .execute(conn)
         .await?;
@@ -567,17 +567,17 @@ pub(super) async fn clear(pool: &PgPool, conn: &mut PgConnection) -> sqlx::Resul
 }
 
 /// The proofs for the certificate authority, as records of the zone.
-pub(super) struct Proofs {
+pub struct Proofs {
     api: Api,
     zone: String,
     changed_at: DateTime<Utc>,
     /// The second name, which leads into the home.
-    pub(super) home: Option<String>,
+    pub home: Option<String>,
 }
 
 impl Proofs {
     /// Nothing without a token.
-    pub(super) async fn new(pool: &PgPool) -> Done<Option<Self>> {
+    pub async fn new(pool: &PgPool) -> Done<Option<Self>> {
         let Some(row) = row(pool).await? else {
             return Ok(None);
         };
@@ -589,7 +589,7 @@ impl Proofs {
         }))
     }
 
-    pub(super) async fn publish(&self, pool: &PgPool, name: &str, value: &str) -> Done<()> {
+    pub async fn publish(&self, pool: &PgPool, name: &str, value: &str) -> Done<()> {
         let _held = hold(pool, self.changed_at).await?;
         let comment = comment()?;
         let name = format!("_acme-challenge.{name}");
@@ -606,13 +606,13 @@ impl Proofs {
         Ok(())
     }
 
-    pub(super) async fn spread(&self) {
+    pub async fn spread(&self) {
         if std::env::var_os("HEYA_TEST_CLOUDFLARE_URL").is_none() {
             tokio::time::sleep(SPREAD).await;
         }
     }
 
-    pub(super) async fn remove(&self, pool: &PgPool) {
+    pub async fn remove(&self, pool: &PgPool) {
         let removed = async {
             let own: Vec<(String, String, String)> = sqlx::query_as(
                 "SELECT name,zone_id,record_id FROM server_dns_records WHERE kind='TXT'",

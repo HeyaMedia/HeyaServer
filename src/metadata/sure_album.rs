@@ -5,7 +5,7 @@ use heya_metadata_client::api::{EditionSong, versions::same_cut};
 use std::collections::HashSet;
 
 /// Whether every file has its own song on this release.
-pub(crate) fn on_release(ours: &[(String, Option<i64>)], release: &[EditionSong]) -> bool {
+pub fn on_release(ours: &[(String, Option<i64>)], release: &[EditionSong]) -> bool {
     !ours.is_empty() && held(ours, release).len() == ours.len()
 }
 
@@ -13,7 +13,7 @@ pub(crate) fn on_release(ours: &[(String, Option<i64>)], release: &[EditionSong]
 /// A version such as "(Extended Mix)" is part of the title, and a song without
 /// a length on either side proves nothing. A single song proves less, so its
 /// length has to be closer.
-pub(crate) fn held(ours: &[(String, Option<i64>)], release: &[EditionSong]) -> HashSet<usize> {
+pub fn held(ours: &[(String, Option<i64>)], release: &[EditionSong]) -> HashSet<usize> {
     let mut used = HashSet::new();
     for (title, length) in ours {
         if let Some(length) = *length {

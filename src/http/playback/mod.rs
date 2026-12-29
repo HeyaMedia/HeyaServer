@@ -1,52 +1,51 @@
-mod audio;
-pub(in crate::http) use audio::{WholeSong, whole_song};
-mod cues;
+pub mod audio;
+pub use audio::{WholeSong, whole_song};
+pub mod cues;
 mod device;
-mod encoded;
-mod intent;
-mod languages;
+pub mod encoded;
+pub mod intent;
+pub mod languages;
 mod live;
 mod loudness;
-mod mp4;
-pub(crate) mod on_screen;
-mod plan;
-pub(crate) mod prepared;
-mod still;
-pub(in crate::http) mod watch;
-pub(in crate::http) use still::{StillError, still};
-mod progressive;
+pub mod mp4;
+pub mod on_screen;
+pub mod plan;
+pub mod prepared;
+pub mod still;
+pub mod watch;
+pub use still::{StillError, still};
+pub mod progressive;
 mod render;
 mod saved;
-pub(in crate::http) use saved::recall;
+pub use saved::recall;
 mod playing;
 mod steps;
 pub(crate) use saved::recall_all;
-mod tracks;
-pub(in crate::http) use tracks::opensubtitles;
+pub mod tracks;
+pub use tracks::opensubtitles;
 
 use super::{
     ApiError, Problem,
-    admin::{Admin, admin},
+    admin::Admin,
     client::{Identity, Session, hidden, protected, unauthorized},
     files,
-    openapi::{TICKET_SECURITY, media_types, text_media_type},
+    openapi::TICKET_SECURITY,
     players,
 };
 use crate::{account, library::trickplay::Sheets};
 use aide::axum::{
     ApiRouter,
-    routing::{delete_with, get_with, post_with},
+    routing::{get_with, post_with},
 };
 use aide::transform::TransformOperation;
 use axum::{
     Json,
-    body::Bytes,
     extract::{Path, Query, State, rejection::JsonRejection},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-pub(in crate::http) use device::Abilities;
-pub(in crate::http) use plan::AppPlayer;
+pub use device::Abilities;
+pub use plan::AppPlayer;
 use plan::{Action, Plan, Profile};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -85,179 +84,11 @@ fn refused(code: &'static str) -> ApiError {
     }
 }
 
-fn ticketed(op: TransformOperation<'_>) -> TransformOperation<'_> {
+pub fn ticketed(op: TransformOperation<'_>) -> TransformOperation<'_> {
     op.security_requirement(TICKET_SECURITY)
         .response::<401, Json<Problem>>()
         .response::<404, Json<Problem>>()
         .response::<503, Json<Problem>>()
-}
-
-pub(super) fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new()
-        .merge(audio::routes())
-        .merge(intent::routes())
-        .merge(languages::routes())
-        .merge(tracks::discovery::routes())
-        .merge(tracks::downloads::routes())
-        .merge(tracks::item::routes())
-        .merge(on_screen::routes())
-        .merge(tracks::styled::routes())
-        // Outside the OpenAPI document: only the native player reads it.
-        .route(
-            "/v1/playback/{id}/audio.m4a",
-            axum::routing::get(encoded::serve),
-        )
-        // A download, for a client that keeps songs on its disk.
-        .route(
-            "/v1/files/{id}/audio.m4a",
-            axum::routing::get(encoded::download),
-        )
-        .api_route(
-            "/v1/files/{id}/plan",
-            post_with(explain, |op| {
-                protected(op)
-                    .id("playbackPlan")
-                    .tag("Playback")
-                    .summary("Choose direct play, remux, audio conversion or video transcoding")
-                    .response::<200, Json<Plan>>()
-                    .response::<409, Json<Problem>>()
-                    .response::<422, Json<Problem>>()
-                    .response::<429, Json<Problem>>()
-                    .response::<503, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/files/{id}/playback",
-            post_with(start, |op| {
-                protected(op)
-                    .id("startPlayback")
-                    .tag("Playback")
-                    .summary("Create a seekable four-hour playback session")
-                    .response::<201, Json<Started>>()
-                    .response::<409, Json<Problem>>()
-                    .response::<422, Json<Problem>>()
-                    .response::<429, Json<Problem>>()
-                    .response::<503, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/files/{id}/preview",
-            get_with(preview, |op| {
-                protected(op)
-                    .id("previewFrame")
-                    .tag("Playback")
-                    .summary("Render a JPEG preview at the requested position")
-                    .response_with::<200, Bytes, _>(|r| media_types(r, &["image/jpeg"]))
-                    .response::<409, Json<Problem>>()
-                    .response::<422, Json<Problem>>()
-                    .response::<429, Json<Problem>>()
-                    .response::<503, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/playback/{id}",
-            get_with(check, |op| {
-                protected(op)
-                    .id("checkPlayback")
-                    .tag("Playback")
-                    .summary("Check that this login can still play a buffered stream")
-                    .response::<204, ()>()
-                    .response::<503, Json<Problem>>()
-            })
-            .delete_with(close, |op| {
-                protected(op)
-                    .id("closePlayback")
-                    .tag("Playback")
-                    .summary("End playback and invalidate its file URLs")
-                    .response::<204, ()>()
-                    .response::<503, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/playback/{id}/stream.mp4",
-            get_with(progressive::serve, |op| {
-                ticketed(op)
-                    .id("playbackMp4")
-                    .tag("Playback")
-                    .summary("Stream fragmented MP4 from the session's file position")
-                    .response_with::<200, Bytes, _>(|r| media_types(r, &["video/mp4"]))
-                    .response::<409, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/playback/{id}/index.m3u8",
-            get_with(playlist, |op| {
-                ticketed(op)
-                    .id("playbackPlaylist")
-                    .tag("Playback")
-                    .summary("Read the ticketed HLS playlist")
-                    .response_with::<200, String, _>(|r| {
-                        text_media_type(r, "application/vnd.apple.mpegurl")
-                    })
-            }),
-        )
-        .api_route(
-            "/v1/playback/{id}/segments/{part}",
-            get_with(segment, |op| {
-                ticketed(op)
-                    .id("playbackSegment")
-                    .tag("Playback")
-                    .summary("Read a ticketed MPEG-TS or MP4 segment")
-                    .response_with::<200, Bytes, _>(|r| {
-                        media_types(r, &["video/mp2t", "video/mp4"])
-                    })
-                    .response::<409, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/playback/{id}/subtitles.json",
-            get_with(cues::serve, |op| {
-                ticketed(op)
-                    .id("playbackCues")
-                    .tag("Playback")
-                    .summary("Read plain subtitle cues in absolute file time")
-                    .response::<200, Json<Vec<cues::Cue>>>()
-                    .response::<409, Json<Problem>>()
-                    .response::<422, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/playback/{id}/subtitles.vtt",
-            get_with(subtitle, |op| {
-                ticketed(op)
-                    .id("playbackSubtitles")
-                    .tag("Playback")
-                    .summary("Read the selected text subtitle stream as WebVTT")
-                    .response_with::<200, String, _>(|r| text_media_type(r, "text/vtt"))
-                    .response::<409, Json<Problem>>()
-                    .response::<422, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/admin/playback",
-            get_with(list, |op| {
-                admin(op, "adminPlayback")
-                    .summary("Inspect playback choices, segment activity and acceleration")
-                    .response::<200, Json<Vec<Playback>>>()
-            }),
-        )
-        .api_route(
-            "/v1/admin/playback/{id}",
-            delete_with(stop, |op| {
-                admin(op, "adminStopPlayback")
-                    .summary("Revoke a playback session and stop in-flight segment work")
-                    .response::<204, ()>()
-            }),
-        )
-        .api_route(
-            "/v1/admin/playback/{id}/commands",
-            post_with(command_player, |op| {
-                admin(op, "adminCommandPlayback")
-                    .summary("Pause, resume or message the player of a playback session")
-                    .input::<Json<PlaybackCommand>>()
-                    .response::<202, ()>()
-            }),
-        )
 }
 
 struct Source {
@@ -404,7 +235,7 @@ fn decision(source: &Source, p: &Profile) -> Result<Plan> {
     plan.offer_qualities(&source.probe, p, extension, &source.limits);
     Ok(plan)
 }
-async fn explain(
+pub async fn explain(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -417,7 +248,7 @@ async fn explain(
 }
 
 /// How an app of a compatible API gets a file.
-pub(in crate::http) enum AppWay {
+pub enum AppWay {
     Original,
     /// A stream that Heya makes, with segments of MP4 or of MPEG-TS.
     Stream {
@@ -433,14 +264,14 @@ fn app_profile(source: &Source, player: &AppPlayer) -> Profile {
 /// The tracks that playback would take of a file, for an app that asks before
 /// it plays: the audio's and the subtitle's numbers in the file, or the row of
 /// a subtitle that is a file of its own.
-pub(in crate::http) struct Preselected {
-    pub(in crate::http) audio: Option<u32>,
-    pub(in crate::http) subtitle: Option<u32>,
-    pub(in crate::http) stored_subtitle: Option<Uuid>,
+pub struct Preselected {
+    pub audio: Option<u32>,
+    pub subtitle: Option<u32>,
+    pub stored_subtitle: Option<Uuid>,
 }
 
 /// The version of a title that playback would take when nobody names one.
-pub(in crate::http) async fn preselect_version(
+pub async fn preselect_version(
     pool: &PgPool,
     account: Uuid,
     title: Uuid,
@@ -449,7 +280,7 @@ pub(in crate::http) async fn preselect_version(
     intent::version(pool, account, title, limits).await
 }
 
-pub(in crate::http) async fn preselect(
+pub async fn preselect(
     pool: &PgPool,
     account: Uuid,
     file: Uuid,
@@ -465,7 +296,7 @@ pub(in crate::http) async fn preselect(
 }
 
 /// Choose the way, within the limits of the account. Opens and starts nothing.
-pub(in crate::http) async fn plan_for_app(
+pub async fn plan_for_app(
     pool: &PgPool,
     session: &Session,
     file: Uuid,
@@ -491,7 +322,7 @@ fn app_ticket(playback: Uuid) -> Result<String> {
 }
 
 /// Where the player of the app finds its stream.
-pub(in crate::http) fn app_address(playback: Uuid) -> Result<String> {
+pub fn app_address(playback: Uuid) -> Result<String> {
     let ticket = app_ticket(playback)?;
     Ok(format!(
         "/v1/playback/{playback}/index.m3u8?ticket={ticket}"
@@ -499,7 +330,7 @@ pub(in crate::http) fn app_address(playback: Uuid) -> Result<String> {
 }
 
 /// Plan the stream and give it a ticket. The first segment starts the work.
-pub(in crate::http) async fn play_for_app(
+pub async fn play_for_app(
     pool: &PgPool,
     session: &Session,
     title: Uuid,
@@ -536,12 +367,12 @@ pub(in crate::http) async fn play_for_app(
 }
 
 /// Whether a stream is there still, from memory alone.
-pub(in crate::http) fn lives(playback: Uuid) -> bool {
+pub fn lives(playback: Uuid) -> bool {
     live::get(playback).is_some()
 }
 
 /// Whether this sign-in can go on with a stream of this file.
-pub(in crate::http) async fn plays_for_app(
+pub async fn plays_for_app(
     pool: &PgPool,
     session: &Session,
     playback: Uuid,
@@ -565,11 +396,7 @@ pub(in crate::http) async fn plays_for_app(
 }
 
 /// End a stream of this sign-in. One that has ended already is no mistake.
-pub(in crate::http) async fn end_for_app(
-    pool: &PgPool,
-    session: &Session,
-    playback: Uuid,
-) -> Result<()> {
+pub async fn end_for_app(pool: &PgPool, session: &Session, playback: Uuid) -> Result<()> {
     match end(pool, playback, Some(&session.digest), None).await {
         Err(error) if error.status() == StatusCode::NOT_FOUND => {
             clear(playback);
@@ -581,7 +408,7 @@ pub(in crate::http) async fn end_for_app(
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "PlaybackSession")]
-struct Started {
+pub struct Started {
     markers: Vec<crate::library::markers::Marker>,
     id: Uuid,
     plan: Plan,
@@ -594,7 +421,7 @@ struct Started {
     expires_in_seconds: u32,
 }
 
-async fn start(
+pub async fn start(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -930,7 +757,7 @@ impl Prepared {
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "PlaybackTicket")]
-struct Key {
+pub struct Key {
     ticket: String,
     rendition: Option<usize>,
 }
@@ -979,7 +806,7 @@ fn playback_changed() -> ApiError {
     ApiError::new(StatusCode::CONFLICT, "playback_changed")
 }
 
-pub(in crate::http) use live::{Ended, open_playbacks, why_ended};
+pub use live::{Ended, open_playbacks, why_ended};
 
 fn clear(id: Uuid) {
     live::remove(id);
@@ -987,20 +814,20 @@ fn clear(id: Uuid) {
     render::clear(id);
 }
 
-pub(super) fn check_direct_state(id: Uuid, subtitle_stamp: Option<&str>) -> Result<()> {
+pub fn check_direct_state(id: Uuid, subtitle_stamp: Option<&str>) -> Result<()> {
     live::require(id)?.check_subtitle_stamp(subtitle_stamp)
 }
 
 /// The same for a route that reads the file itself.
-pub(super) fn check_full_file(id: Uuid, subtitle_stamp: Option<&str>) -> Result<()> {
+pub fn check_full_file(id: Uuid, subtitle_stamp: Option<&str>) -> Result<()> {
     live::full_file(id)?.check_subtitle_stamp(subtitle_stamp)
 }
 
-pub(in crate::http) use playing::{end_long_pauses, heard, silent, still_there};
+pub use playing::{end_long_pauses, heard, silent, still_there};
 pub(crate) use playing::{playing, runs};
 
 /// A subtitle file of a video, for the apps of a compatible API.
-pub(super) async fn subtitle_file(
+pub async fn subtitle_file(
     pool: &PgPool,
     account: Uuid,
     file: Uuid,
@@ -1011,11 +838,11 @@ pub(super) async fn subtitle_file(
 }
 
 /// The lines of such a file, for an app that draws them itself.
-pub(in crate::http) use cues::lines as subtitle_lines;
+pub use cues::lines as subtitle_lines;
 
 /// The same for a text track inside the file, which FFprobe gave this number.
 /// Always WebVTT.
-pub(in crate::http) async fn embedded_subtitle(
+pub async fn embedded_subtitle(
     pool: &PgPool,
     session: &Session,
     file: Uuid,
@@ -1041,7 +868,7 @@ pub(in crate::http) async fn embedded_subtitle(
     Ok(bytes)
 }
 
-pub(super) fn record_direct_bytes(id: Uuid, bytes: i64) {
+pub fn record_direct_bytes(id: Uuid, bytes: i64) {
     if let Some(runtime) = live::get(id) {
         runtime.record(|stats| stats.delivered_bytes = stats.delivered_bytes.saturating_add(bytes));
     }
@@ -1049,7 +876,7 @@ pub(super) fn record_direct_bytes(id: Uuid, bytes: i64) {
 
 /// The server itself reads the file of this playback, for a device. False when its
 /// ticket opens it no longer.
-pub(in crate::http) async fn still_read(pool: &PgPool, id: Uuid, ticket: &str) -> Result<bool> {
+pub async fn still_read(pool: &PgPool, id: Uuid, ticket: &str) -> Result<bool> {
     recall(pool, id).await?;
     Ok(touch(pool, id, &account::digest(ticket)).await?)
 }
@@ -1115,7 +942,7 @@ async fn load(pool: &PgPool, id: Uuid, key: &Key) -> Result<Live> {
     })
 }
 
-async fn playlist(
+pub async fn playlist(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
     Query(key): Query<Key>,
@@ -1163,14 +990,14 @@ async fn playlist(
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "SegmentPath")]
-struct Part {
+pub struct Part {
     id: Uuid,
     /// A zero-based segment number followed by .ts, or by .m4s for copied
     /// video in MP4. The name init.mp4 returns the MP4 initialization segment.
     part: String,
 }
 
-async fn segment(
+pub async fn segment(
     State(pool): State<PgPool>,
     Path(Part { id, part }): Path<Part>,
     Query(key): Query<Key>,
@@ -1249,7 +1076,7 @@ async fn segment(
         .into_response())
 }
 
-async fn subtitle(
+pub async fn subtitle(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
     Query(key): Query<Key>,
@@ -1267,10 +1094,10 @@ async fn subtitle(
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct Preview {
+pub struct Preview {
     at_ms: u64,
 }
-async fn preview(
+pub async fn preview(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -1398,7 +1225,7 @@ async fn player_on_title(
 
 // A direct player may have the whole file buffered by the time an administrator
 // stops it. Check the original login and ticket without reading any media.
-async fn check(
+pub async fn check(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -1417,14 +1244,14 @@ async fn check(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn close(
+pub async fn close(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<StatusCode> {
     end(&pool, id, Some(&session.digest), None).await
 }
-async fn stop(
+pub async fn stop(
     actor: Admin,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -1438,7 +1265,7 @@ fn invalid_input() -> ApiError {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
-enum PlaybackCommand {
+pub enum PlaybackCommand {
     Pause {},
     Play {},
     Message {
@@ -1448,7 +1275,7 @@ enum PlaybackCommand {
     },
 }
 
-async fn command_player(
+pub async fn command_player(
     actor: Admin,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -1513,7 +1340,7 @@ async fn command_player(
 }
 
 #[derive(Serialize, JsonSchema)]
-struct Playback {
+pub struct Playback {
     id: Uuid,
     file_id: Uuid,
     title: Option<String>,
@@ -1550,7 +1377,7 @@ struct PlaybackPlayer {
     paused: bool,
 }
 
-async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<Playback>>> {
+pub async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<Playback>>> {
     if !session.rights.permissions.may_see_activity {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "activity_not_allowed"));
     }

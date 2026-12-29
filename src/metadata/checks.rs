@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 /// The items of a pass that are still to do. The statement that finds them
 /// reads a whole library, so it does not run again at every round.
-pub(crate) struct Due<T> {
+pub struct Due<T> {
     pub left: VecDeque<T>,
     read: Option<Instant>,
 }
@@ -43,17 +43,14 @@ impl<T> Due<T> {
 }
 
 /// Changes when the facts that a check reads change.
-pub(crate) fn stamp(facts: impl Hash) -> u64 {
+pub fn stamp(facts: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     facts.hash(&mut hasher);
     hasher.finish()
 }
 
 /// The items that are not due yet, with their state and the time left.
-pub(crate) async fn load(
-    pool: &PgPool,
-    job: &str,
-) -> sqlx::Result<HashMap<Uuid, (String, Duration)>> {
+pub async fn load(pool: &PgPool, job: &str) -> sqlx::Result<HashMap<Uuid, (String, Duration)>> {
     let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
         "SELECT entity_id,state,ceil(extract(epoch FROM due_at-now()))::bigint
          FROM background_checks WHERE job=$1 AND due_at>now()",
@@ -80,7 +77,7 @@ pub(super) async fn last(pool: &PgPool, job: &str) -> sqlx::Result<Option<Uuid>>
 
 /// Remember these items and their states. They are due again after `wait`. An
 /// item that is gone is left out.
-pub(crate) async fn save(
+pub async fn save(
     pool: &PgPool,
     job: &str,
     items: &[(Uuid, String)],

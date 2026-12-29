@@ -5,16 +5,13 @@ use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-pub(crate) fn same_title(left: &str, right: &str) -> bool {
+pub fn same_title(left: &str, right: &str) -> bool {
     let left = episode_title(&left.replace('&', " and "));
     let right = episode_title(&right.replace('&', " and "));
     !left.is_empty() && episode_words(&left) == episode_words(&right)
 }
 
-pub(crate) async fn titles(
-    pool: &PgPool,
-    ids: &[Uuid],
-) -> sqlx::Result<BTreeMap<Uuid, BTreeSet<String>>> {
+pub async fn titles(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<BTreeMap<Uuid, BTreeSet<String>>> {
     let mut titles = BTreeMap::<Uuid, BTreeSet<String>>::new();
     if ids.is_empty() {
         return Ok(titles);

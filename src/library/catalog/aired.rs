@@ -12,7 +12,7 @@ use super::{super::parse::Entry, plan::series_key};
 use crate::metadata::SeasonList;
 
 /// The file issue of a dated episode that no list places.
-pub(crate) const UNMATCHED: &str = "unmatched_air_date";
+pub const UNMATCHED: &str = "unmatched_air_date";
 
 /// Regular episodes win over specials of the same day. Two episodes of one day
 /// cannot be told apart by date.
@@ -107,7 +107,7 @@ pub(super) async fn place(
 
 /// Try the unplaced dated files of these libraries again, after their episode
 /// lists changed. The processing queue picks them up.
-pub(crate) async fn retry(pool: &sqlx::PgPool, libraries: &[Uuid]) -> sqlx::Result<()> {
+pub async fn retry(pool: &sqlx::PgPool, libraries: &[Uuid]) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE library_files SET inspection_pending=true,retry_count=0,last_error=NULL
          WHERE library_id=ANY($1) AND class='primary' AND status='ok' AND NOT rescan_needed

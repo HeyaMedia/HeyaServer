@@ -222,13 +222,13 @@ async fn next(change: &mut Change, ended: Option<DateTime<Utc>>) -> sqlx::Result
 
 /// An open event stream of the account. Its end counts however it comes, also
 /// by a crash.
-pub(in crate::http) struct Arrival {
+pub struct Arrival {
     pool: PgPool,
     account: Uuid,
 }
 
 impl Arrival {
-    pub(in crate::http) fn new(pool: &PgPool, account: Uuid) -> Self {
+    pub fn new(pool: &PgPool, account: Uuid) -> Self {
         if live::arrive(account) {
             let pool = pool.clone();
             tokio::spawn(async move {

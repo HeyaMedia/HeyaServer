@@ -24,7 +24,7 @@ fn chosen(address: Option<String>, debug: bool) -> Option<String> {
 }
 
 /// Whether this server asks a metadata service at all.
-pub(crate) fn configured() -> bool {
+pub fn configured() -> bool {
     address().is_some_and(|address| {
         Url::parse(&address)
             .ok()
@@ -34,19 +34,19 @@ pub(crate) fn configured() -> bool {
 }
 
 /// None when no service is to be asked.
-pub(crate) fn client() -> Result<Option<Client>> {
+pub fn client() -> Result<Option<Client>> {
     if !configured() {
         return Ok(None);
     }
     address().as_deref().map(client_at).transpose()
 }
 
-pub(crate) fn client_at(address: &str) -> Result<Client> {
+pub fn client_at(address: &str) -> Result<Client> {
     Ok(crate::outbound::metadata(address)?)
 }
 
 /// For what cannot be done without the service.
-pub(crate) fn required() -> Result<Client> {
+pub fn required() -> Result<Client> {
     client()?.context("no metadata service is configured")
 }
 

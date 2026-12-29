@@ -31,6 +31,16 @@ ENV CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_INCREMENTAL=0 ORT_CACHE_DIR=/src/t
 FROM base AS manifests
 COPY Cargo.toml Cargo.lock ./
 COPY crates/base/Cargo.toml crates/base/
+COPY crates/assistant/Cargo.toml crates/assistant/
+COPY crates/personal/Cargo.toml crates/personal/
+COPY crates/play/Cargo.toml crates/play/
+COPY crates/browse/Cargo.toml crates/browse/
+COPY crates/admin/Cargo.toml crates/admin/
+COPY crates/compat/Cargo.toml crates/compat/
+COPY crates/engine/Cargo.toml crates/engine/
+COPY crates/analysis/Cargo.toml crates/analysis/
+COPY crates/imports/Cargo.toml crates/imports/
+COPY crates/media/Cargo.toml crates/media/
 COPY vendor/ vendor/
 RUN sha256sum --check vendor/metadata/SHA256SUMS \
     && rm vendor/metadata/SHA256SUMS \
@@ -43,11 +53,11 @@ FROM base AS dependencies
 ARG TARGETARCH
 ARG HEYA_ORT
 COPY --from=manifests /src/ ./
-RUN mkdir src && echo 'fn main() {}' > src/main.rs \
+RUN mkdir src && touch src/engine.rs && echo 'fn main() {}' > src/main.rs \
     && for crate in crates/*; do mkdir "$crate/src" && touch "$crate/src/lib.rs"; done \
     && if [ -n "$HEYA_ORT" ]; then export RUSTFLAGS="--cfg heya_ort=\"$HEYA_ORT\""; fi \
     && cargo build --locked --release --bin heya \
-    && cargo clean --locked --release -p heya -p heya-base \
+    && cargo clean --locked --release -p heya -p heya-base -p heya-assistant -p heya-personal -p heya-play -p heya-browse -p heya-admin -p heya-compat -p heya-engine -p heya-analysis -p heya-imports -p heya-server-media \
     && rm -rf src crates Cargo.toml Cargo.lock
 
 FROM dependencies AS build

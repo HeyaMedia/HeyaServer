@@ -290,7 +290,7 @@ impl Copies {
 /// What browsing each of these libraries on its own leaves out as a copy of
 /// another of its titles. A count of one library takes these off. An age limit
 /// picks the copy as the lists do, so the title counts if any copy is open.
-pub(in crate::http) async fn left_out(
+pub async fn left_out(
     pool: &PgPool,
     libraries: &[Uuid],
     age: crate::rights::Age,
@@ -303,7 +303,7 @@ pub(in crate::http) async fn left_out(
 
 /// The same for the titles at the top of a library alone, which are all that a
 /// count of titles takes away. Songs and episodes are most of the copies.
-pub(in crate::http) async fn left_out_titles(
+pub async fn left_out_titles(
     pool: &PgPool,
     libraries: &[Uuid],
     age: crate::rights::Age,

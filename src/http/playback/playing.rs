@@ -5,36 +5,7 @@ use sqlx::Postgres;
 
 use super::*;
 
-/// Whether the playback `p` of the sign-in `s` runs, or is paused with its player
-/// still there. Every place that shows or counts playbacks asks this.
-///
-/// Players report at least every 15 seconds. An app of a compatible API that
-/// reports nothing still reads, and one that pauses may say nothing until it goes
-/// on. A sign-in plays one thing at a time, which is the last one heard.
-macro_rules! runs {
-    () => {
-        "(greatest(p.heard_at,CASE WHEN s.app IS NOT NULL THEN p.last_read_at END)
-              >clock_timestamp()-CASE WHEN p.paused AND s.app IS NOT NULL
-                  THEN interval '5 minutes' ELSE interval '30 seconds' END
-          AND NOT EXISTS (SELECT FROM playback_sessions later
-              WHERE later.account_session_id=p.account_session_id AND later.id<>p.id
-                AND later.heard_at>p.heard_at AND later.expires_at>clock_timestamp()))"
-    };
-}
-pub(crate) use runs;
-
-/// How many sign-ins play now. A paused player counts only when asked for.
-pub(crate) async fn playing(pool: &PgPool, paused: bool) -> sqlx::Result<i64> {
-    sqlx::query_scalar(concat!(
-        "SELECT count(DISTINCT p.account_session_id) FROM playback_sessions p
-         JOIN account_sessions s ON s.id=p.account_session_id
-         WHERE p.expires_at>clock_timestamp() AND s.revoked_at IS NULL AND ($1 OR NOT p.paused) AND ",
-        runs!()
-    ))
-    .bind(paused)
-    .fetch_one(pool)
-    .await
-}
+pub(crate) use heya_server_media::{http::playing, runs};
 
 /// Which playbacks run or are paused.
 pub(super) async fn running(pool: &PgPool) -> sqlx::Result<Vec<Uuid>> {
@@ -62,7 +33,7 @@ async fn note(pool: &PgPool, query: sqlx::query::Query<'_, Postgres, sqlx::postg
 /// The player of this sign-in has the title open. Of several playbacks of it the
 /// one that was heard goes on, then the newest: a song that repeats is loaded
 /// again while it plays.
-pub(in crate::http) async fn heard(pool: &PgPool, session: Uuid, title: Uuid, paused: bool) {
+pub async fn heard(pool: &PgPool, session: Uuid, title: Uuid, paused: bool) {
     let query = sqlx::query(concat!(
         "UPDATE playback_sessions SET heard_at=clock_timestamp(),paused=$3,
              paused_at=CASE WHEN $3 THEN coalesce(paused_at,clock_timestamp()) END WHERE id=(
@@ -82,7 +53,7 @@ pub(in crate::http) async fn heard(pool: &PgPool, session: Uuid, title: Uuid, pa
 }
 
 /// The player is still there, with what it had open.
-pub(in crate::http) async fn still_there(pool: &PgPool, session: Uuid) {
+pub async fn still_there(pool: &PgPool, session: Uuid) {
     let query = sqlx::query(
         "UPDATE playback_sessions SET heard_at=clock_timestamp() WHERE id=(
              SELECT id FROM playback_sessions WHERE account_session_id=$1 AND heard_at IS NOT NULL
@@ -93,7 +64,7 @@ pub(in crate::http) async fn still_there(pool: &PgPool, session: Uuid) {
 }
 
 /// The player of this sign-in stopped the title, or whatever it had open.
-pub(in crate::http) async fn silent(pool: &PgPool, session: Uuid, title: Option<Uuid>) {
+pub async fn silent(pool: &PgPool, session: Uuid, title: Option<Uuid>) {
     let query = sqlx::query(
         "UPDATE playback_sessions p SET heard_at=NULL,paused=false,paused_at=NULL
          WHERE account_session_id=$1 AND heard_at IS NOT NULL
@@ -109,7 +80,7 @@ pub(in crate::http) async fn silent(pool: &PgPool, session: Uuid, title: Option<
 const TOLD_BY: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// End the videos that have been paused for longer than an administrator allows.
-pub(in crate::http) async fn end_long_pauses(pool: &PgPool) -> anyhow::Result<()> {
+pub async fn end_long_pauses(pool: &PgPool) -> anyhow::Result<()> {
     let due: Vec<Uuid> = sqlx::query_scalar(
         "SELECT p.id FROM playback_sessions p CROSS JOIN stream_limits l
          WHERE p.paused AND p.paused_at<=clock_timestamp()-l.pause_minutes*interval '1 minute'

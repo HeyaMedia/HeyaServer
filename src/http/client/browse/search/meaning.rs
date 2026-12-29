@@ -93,12 +93,12 @@ pub(super) fn merge(close: &mut Close, hits: Vec<(Uuid, f64)>) {
 
 /// The same scope, copy selection, literal ranks and meaning ranks used by
 /// normal search. Tonight also needs the exclusions for its general pool.
-pub(in crate::http) struct VideoMatches {
-    pub(in crate::http) ids: Vec<Uuid>,
-    pub(in crate::http) hidden: Vec<Uuid>,
+pub struct VideoMatches {
+    pub ids: Vec<Uuid>,
+    pub hidden: Vec<Uuid>,
 }
 
-pub(in crate::http) async fn video_matches(
+pub async fn video_matches(
     pool: &PgPool,
     session: &Session,
     with: Option<Uuid>,

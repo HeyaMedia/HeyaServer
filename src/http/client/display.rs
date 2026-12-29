@@ -337,7 +337,7 @@ pub(super) fn image_url(image: &Value, slot: &str) -> Option<String> {
     Some(url.to_string())
 }
 
-pub(crate) fn choose(images: &Value, slot: &str) -> Option<String> {
+pub fn choose(images: &Value, slot: &str) -> Option<String> {
     let mut best = None;
     let mut score = None;
     for image in images.as_array()? {
@@ -699,7 +699,7 @@ async fn catalog_details(
 }
 
 /// The address of the stored picture of an item, as browse answers name it.
-pub(crate) fn art_address(item: Uuid, slot: &str, path: &str) -> Option<String> {
+pub fn art_address(item: Uuid, slot: &str, path: &str) -> Option<String> {
     let source = stored_art(path, slot)?;
     let width = if slot == "backdrop" { 1280 } else { 480 };
     Some(super::artwork::preview_url(item, slot, width, &source))
@@ -1085,12 +1085,7 @@ fn video_quality(item: &mut Item, probe: &Value) {
     }
 }
 
-pub(in crate::http) fn audio_label(
-    codec: &str,
-    depth: Option<u32>,
-    hz: Option<u32>,
-    bps: Option<u32>,
-) -> String {
+pub fn audio_label(codec: &str, depth: Option<u32>, hz: Option<u32>, bps: Option<u32>) -> String {
     let name = if codec.starts_with("pcm_") {
         "PCM".to_owned()
     } else {

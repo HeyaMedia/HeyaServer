@@ -29,7 +29,7 @@ const LONGEST: usize = 300;
 /// More than a square picture of medium quality takes with any listed model.
 const MOST_TOKENS: i64 = 1_800;
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route(
         "/v1/playlists/{id}/cover/suggestion",
         post_with(paint, |op| {

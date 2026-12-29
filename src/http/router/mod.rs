@@ -36,14 +36,14 @@ const LOCK: i64 = 0x6865_7961_706f_7274;
 static NOW: Notify = Notify::const_new();
 
 /// An administrator changed something.
-pub(super) fn wake() {
+pub fn wake() {
     NOW.notify_one();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "RouterWay")]
-pub(super) enum Way {
+pub enum Way {
     Pcp,
     NatPmp,
     Upnp,
@@ -70,7 +70,7 @@ impl Way {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "RouterProblem")]
-pub(super) enum Problem {
+pub enum Problem {
     /// No router answers. Most have this switched off, and a container network
     /// keeps the question inside.
     NoRouter,
@@ -114,7 +114,7 @@ impl Problem {
             Self::Offline => "offline",
         }
     }
-    pub(super) fn named(name: &str) -> Option<Self> {
+    pub fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|problem| problem.name() == name)
     }
 }
@@ -123,7 +123,7 @@ impl Problem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "RouterMissing")]
-pub(super) enum Missing {
+pub enum Missing {
     /// The server has no certificate.
     Https,
     /// Secure connections are not `required`.
@@ -155,25 +155,25 @@ struct Given {
 }
 
 #[derive(Clone, Debug, sqlx::FromRow)]
-pub(super) struct Row {
-    pub(super) enabled: bool,
-    pub(super) outside_port: i32,
-    pub(super) inside_address: Option<String>,
-    pub(super) inside_port: Option<i32>,
+pub struct Row {
+    pub enabled: bool,
+    pub outside_port: i32,
+    pub inside_address: Option<String>,
+    pub inside_port: Option<i32>,
     nonce: Vec<u8>,
-    pub(super) problem: Option<String>,
+    pub problem: Option<String>,
     tried_at: Option<crate::Timestamp>,
-    pub(super) made_way: Option<String>,
+    pub made_way: Option<String>,
     made_inside_address: Option<String>,
     made_inside_port: Option<i32>,
     made_asked_port: Option<i32>,
-    pub(super) made_outside_port: Option<i32>,
-    pub(super) made_address: Option<String>,
-    pub(super) made_until: Option<crate::Timestamp>,
+    pub made_outside_port: Option<i32>,
+    pub made_address: Option<String>,
+    pub made_until: Option<crate::Timestamp>,
 }
 
 impl Row {
-    pub(super) fn way(&self) -> Option<Way> {
+    pub fn way(&self) -> Option<Way> {
         self.made_way.as_deref().map(Way::named)
     }
 
@@ -192,7 +192,7 @@ impl Row {
     }
 }
 
-pub(super) async fn row(pool: &PgPool) -> sqlx::Result<Option<Row>> {
+pub async fn row(pool: &PgPool) -> sqlx::Result<Option<Row>> {
     sqlx::query_as(
         "SELECT enabled,outside_port,host(inside_address) AS inside_address,inside_port,nonce,
                 problem,tried_at,made_way,host(made_inside_address) AS made_inside_address,
@@ -206,7 +206,7 @@ pub(super) async fn row(pool: &PgPool) -> sqlx::Result<Option<Row>> {
 
 /// What stands in the way of an open port. When the port leads `elsewhere`, a
 /// proxy there can have HTTPS.
-pub(super) async fn missing(pool: &PgPool, elsewhere: bool) -> Result<Vec<Missing>> {
+pub async fn missing(pool: &PgPool, elsewhere: bool) -> Result<Vec<Missing>> {
     let mut missing = Vec::new();
     if !door::has_tls() && !(elsewhere && secure::possible()) {
         missing.push(Missing::Https);
@@ -231,7 +231,7 @@ fn own_address() -> Option<Ipv4Addr> {
 }
 
 /// Where the router should send the connections, when nobody chose another place.
-pub(super) async fn inside(pool: &PgPool) -> Result<Result<(Ipv4Addr, u16), Problem>> {
+pub async fn inside(pool: &PgPool) -> Result<Result<(Ipv4Addr, u16), Problem>> {
     let Some(listen) = server::listens() else {
         return Ok(Err(Problem::OnlyHere));
     };

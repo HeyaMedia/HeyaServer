@@ -13,41 +13,37 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
-pub(super) enum Scope {
+pub enum Scope {
     Catalog,
     Podcast,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Watched {
-    pub(super) finished: bool,
+pub struct Watched {
+    pub finished: bool,
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow, Default)]
-pub(super) struct Change {
-    pub(super) changed: i64,
-    pub(super) undo: Option<Uuid>,
+pub struct Change {
+    pub changed: i64,
+    pub undo: Option<Uuid>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "PlayedUndo")]
-pub(super) struct Undo {
+pub struct Undo {
     undo: Uuid,
 }
 
 #[derive(Default, Serialize, JsonSchema)]
-pub(super) struct Restored {
-    pub(super) restored: u64,
-    pub(super) skipped: u64,
+pub struct Restored {
+    pub restored: u64,
+    pub skipped: u64,
 }
 
-pub(super) async fn is_audiobook(
-    pool: &PgPool,
-    account: Uuid,
-    item: Uuid,
-) -> Result<bool, ApiError> {
+pub async fn is_audiobook(pool: &PgPool, account: Uuid, item: Uuid) -> Result<bool, ApiError> {
     Ok(sqlx::query_scalar(
         "SELECT e.kind = 'audiobook' FROM entities e
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
@@ -128,7 +124,7 @@ const MARK_VIDEO: &str = concat!("WITH ", targets!(), ", changed AS (
     RETURNING 1
 ) SELECT count(*) FROM changed");
 
-pub(super) async fn apply(
+pub async fn apply(
     pool: &PgPool,
     user: Uuid,
     id: Uuid,
@@ -231,7 +227,7 @@ async fn restore(
     }))
 }
 
-pub(super) async fn undo_catalog(
+pub async fn undo_catalog(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -246,7 +242,7 @@ pub(super) async fn undo_catalog(
     }
 }
 
-pub(super) async fn undo_show(
+pub async fn undo_show(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,

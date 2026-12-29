@@ -1,12 +1,12 @@
 //! Direct catalogue reads are stateless. Library operations persist locally.
 mod acoustic;
-pub(crate) mod acoustid;
+pub mod acoustid;
 mod ahead;
 mod album_editions;
 mod artist_names;
 mod artist_releases;
 mod barcode;
-pub(crate) mod checks;
+pub mod checks;
 mod collections;
 pub mod copies;
 mod credits;
@@ -26,15 +26,13 @@ mod listed;
 mod music_credits;
 mod music_facts;
 mod music_series;
-pub(crate) mod other_names;
+pub mod other_names;
 mod performers;
 mod person_join;
 mod ratings;
-pub(crate) mod service;
-pub(crate) mod sure_album;
-pub(crate) use ratings::{
-    RATED, RATED_IDS, RATING, SETTING as RATING_COUNTRY, country as rating_country,
-};
+pub mod service;
+pub mod sure_album;
+pub use ratings::{RATED, RATED_IDS, RATING, SETTING as RATING_COUNTRY, country as rating_country};
 mod second_try;
 mod snapshots;
 mod song_version;
@@ -45,7 +43,7 @@ mod work;
 mod writer;
 mod wrong_artists;
 use crate::cli::json;
-pub(crate) use acoustic::{
+pub use acoustic::{
     FingerprintCandidate, FingerprintMatch, FingerprintSummary,
     candidates as fingerprint_candidates, matches as fingerprint_matches,
     summary as fingerprint_summary,
@@ -54,29 +52,27 @@ use anyhow::{Context, Result};
 pub use artist_releases::run as read_artist_releases;
 use clap::{Args, Subcommand};
 pub use display_links::display_links;
-pub(crate) use documents::{document, gc_documents};
-pub(crate) use edits::{EDIT_ORDINAL, apply_edits, record, record_date, restore_edits, set_edit};
-pub(crate) use episodes::{ListedEpisode, SeasonList};
-pub(crate) use evidence::load_local as local_evidence;
-pub(crate) use evidence::{
-    everyone, name_key, performer, scope_series_ids, tag_mbid, usable_claim,
-};
+pub use documents::{document, gc_documents};
+pub use edits::{EDIT_ORDINAL, apply_edits, record, record_date, restore_edits, set_edit};
+pub use episodes::{ListedEpisode, SeasonList};
+pub use evidence::load_local as local_evidence;
+pub use evidence::{everyone, name_key, performer, scope_series_ids, tag_mbid, usable_claim};
 use heya_metadata_client::{
     Read, Uuid,
     api::{LinkQuery, Search},
 };
-pub(crate) use hierarchy::parts;
-pub(crate) use hierarchy::queue as queue_hierarchy;
-pub(crate) use items::enqueue_library;
-pub(crate) use items::{
+pub use hierarchy::parts;
+pub use hierarchy::queue as queue_hierarchy;
+pub use items::enqueue_library;
+pub use items::{
     pin, retry_in, review_candidates, review_client, review_search, same_runtime, select_in,
     start_root,
 };
-pub(crate) use keywords::fill_keywords;
-pub(crate) use snapshots::{Recheck, clear_projection as clear_match, recheck, relanguage};
-pub(crate) use storefront::queue as queue_store_tags;
+pub use keywords::fill_keywords;
+pub use snapshots::{Recheck, clear_projection as clear_match, recheck, relanguage};
+pub use storefront::queue as queue_store_tags;
 pub use sync::{consume, merged_artists, read_album_series, read_performers};
-pub(crate) use writer::{NFO_ORDINAL, PROVIDER_ORDINAL, set_title};
+pub use writer::{NFO_ORDINAL, PROVIDER_ORDINAL, set_title};
 
 #[derive(Args)]
 pub struct Metadata {

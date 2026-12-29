@@ -193,7 +193,7 @@ pub(super) async fn placed(
     Ok(found)
 }
 
-pub(crate) async fn run(pool: &PgPool, client: &Client) {
+pub async fn run(pool: &PgPool, client: &Client) {
     let mut lists = Lists::new();
     // What changed since the last pass is looked at again.
     let mut since: Option<crate::Timestamp> = None;

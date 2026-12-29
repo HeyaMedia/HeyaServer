@@ -10,10 +10,10 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 // Catalog publication writes scanner evidence below this range.
-pub(crate) const PROVIDER_ORDINAL: i32 = 10_000;
+pub const PROVIDER_ORDINAL: i32 = 10_000;
 // NFO plots, genres and ratings start here. They are a fallback, shown only
 // while the item has no downloaded value of the same key.
-pub(crate) const NFO_ORDINAL: i32 = 5_000;
+pub const NFO_ORDINAL: i32 = 5_000;
 
 /// Call in the transaction that writes downloaded details.
 pub(super) async fn drop_superseded_nfo(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<()> {
@@ -370,11 +370,7 @@ pub(super) async fn clear(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     details(tx, id, Vec::new()).await
 }
 
-pub(crate) async fn set_title(
-    conn: &mut PgConnection,
-    id: Uuid,
-    value: Option<&str>,
-) -> Result<bool> {
+pub async fn set_title(conn: &mut PgConnection, id: Uuid, value: Option<&str>) -> Result<bool> {
     let value = value
         .map(|input| {
             let value = clean(input).context("empty title")?;

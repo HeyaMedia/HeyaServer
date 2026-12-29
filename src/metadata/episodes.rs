@@ -34,13 +34,13 @@ const RETRY: Duration = Duration::from_secs(10 * 60);
 const FETCHED: usize = 2;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub(crate) struct SeasonList {
+pub struct SeasonList {
     pub number: i32,
     pub episodes: Vec<ListedEpisode>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub(crate) struct ListedEpisode {
+pub struct ListedEpisode {
     pub number: i32,
     pub date: Option<chrono::NaiveDate>,
     pub title: Option<String>,

@@ -18,7 +18,7 @@ const STALE: Duration = Duration::from_secs(35);
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(in crate::http) enum Ended {
+pub enum Ended {
     Ended,
     Removed,
     Empty,
@@ -27,7 +27,7 @@ pub(in crate::http) enum Ended {
 /// What happened. Each socket makes the event for its own account from it, so
 /// that the rights hold at that moment.
 #[derive(Clone, Debug)]
-pub(in crate::http) enum Signal {
+pub enum Signal {
     /// The state or the members changed.
     Room(Uuid),
     Member {
@@ -129,7 +129,7 @@ fn state() -> MutexGuard<'static, State> {
     HUB.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(in crate::http) fn subscribe() -> broadcast::Receiver<Signal> {
+pub fn subscribe() -> broadcast::Receiver<Signal> {
     HUB.send.subscribe()
 }
 

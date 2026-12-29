@@ -1,88 +1,69 @@
-pub(crate) mod actions;
-pub(crate) mod assigned;
+pub mod actions;
+pub mod assigned;
 mod books;
 mod bootstrap;
 mod catalog;
-pub(crate) mod deferred;
-pub(crate) mod extras;
-pub(crate) mod inventory;
-pub(crate) mod markers;
-pub(crate) mod music_collections;
-pub(crate) mod numbering;
+pub mod deferred;
+pub mod extras;
+pub use heya_server_media::library::inventory;
+pub mod markers;
+pub mod music_collections;
+pub mod numbering;
 mod parse;
-pub(crate) mod probe;
-pub(crate) mod progress;
+pub use heya_server_media::library::probe;
+pub mod progress;
 mod scan;
 mod scan_summary;
-pub(crate) use scan::{
+pub use scan::{
     Confirmation, Refused, Unread, confirm as confirm_held, held as held_files,
     unread as unread_paths,
 };
-pub(crate) use scan_summary::SummaryCounts;
+pub use scan_summary::SummaryCounts;
 mod places;
-pub(crate) mod short_songs;
-pub(crate) mod title_streams;
-pub(crate) mod trickplay;
-pub(crate) mod unused;
-pub(crate) use catalog::{
+pub mod short_songs;
+pub mod title_streams;
+pub mod trickplay;
+pub mod unused;
+pub use catalog::{
     Artists, Credited, Performed, Performer, absolute_only, alike, arrange, artist_key,
     credited_songs, is_joint, join_artist_entries, join_songs, mend_album_artists, perform, pieces,
     place_episodes, retry_aired, tidy_artists, tidy_credit_names, tidy_credits,
 };
 mod joint_split;
-pub(crate) mod missing;
-pub(crate) use joint_split::{
-    republish_albums, republish_artist, split_credit_again, split_joint_artist,
-};
+pub mod missing;
+pub use joint_split::{republish_albums, republish_artist, split_credit_again, split_joint_artist};
 
-pub(crate) fn scan_lock(id: uuid::Uuid) -> sqlx::postgres::PgAdvisoryLock {
-    sqlx::postgres::PgAdvisoryLock::new(format!("heya:library:{id}"))
-}
-/// Hold the scan lock until the transaction ends. `false` while a scan or
-/// inventory holds it.
-pub(crate) async fn lock_inventory(
-    conn: &mut sqlx::PgConnection,
-    id: uuid::Uuid,
-) -> sqlx::Result<bool> {
-    let lock = scan_lock(id);
-    let sqlx::postgres::PgAdvisoryLockKey::BigInt(key) = lock.key() else {
-        unreachable!()
-    };
-    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(*key)
-        .fetch_one(conn)
-        .await
-}
+pub use heya_server_media::library::{lock_inventory, lock_live, scan_lock};
 mod remove;
-pub(crate) use remove::{Remover, remove};
+pub use remove::{Remover, remove};
 #[cfg(unix)]
 mod nfo;
 #[cfg(unix)]
 mod save;
 #[cfg(unix)]
-pub(crate) mod trash;
+pub mod trash;
 #[cfg(unix)]
-pub(crate) use save::{Saver, look_again, look_again_at_file, maintain as maintain_saved};
+pub use save::{Saver, look_again, look_again_at_file, maintain as maintain_saved};
 #[cfg(not(unix))]
-pub(crate) async fn maintain_saved(_: &sqlx::PgPool) -> anyhow::Result<()> {
+pub async fn maintain_saved(_: &sqlx::PgPool) -> anyhow::Result<()> {
     std::future::pending().await
 }
 #[cfg(not(unix))]
-pub(crate) async fn look_again_at_file(_: &sqlx::PgPool, _: uuid::Uuid) -> sqlx::Result<()> {
+pub async fn look_again_at_file(_: &sqlx::PgPool, _: uuid::Uuid) -> sqlx::Result<()> {
     Ok(())
 }
 #[cfg(not(unix))]
-pub(crate) async fn look_again(_: &mut sqlx::PgConnection, _: uuid::Uuid) -> sqlx::Result<()> {
+pub async fn look_again(_: &mut sqlx::PgConnection, _: uuid::Uuid) -> sqlx::Result<()> {
     Ok(())
 }
 mod sidecar;
-pub(crate) mod volume;
+pub use heya_server_media::library::volume;
 pub mod watch;
 
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Subcommand, ValueEnum};
+use clap::Subcommand;
 use riverqueue::{
     Client, InsertOpts, Job, JobArgs, JobState, UniqueOpts, WorkContext, WorkOutcome, Worker,
     WorkerTimeout,
@@ -92,62 +73,16 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    ValueEnum,
-    sqlx::Type,
-    Serialize,
-    Deserialize,
-    schemars::JsonSchema,
-)]
-#[serde(rename_all = "lowercase")]
-#[sqlx(type_name = "text", rename_all = "lowercase")]
-pub enum Kind {
-    Movies,
-    Tv,
-    Anime,
-    Music,
-    Books,
-    Audiobooks,
-}
-
-impl From<Kind> for heya_media::files::Kind {
-    fn from(kind: Kind) -> Self {
-        match kind {
-            Kind::Movies => Self::Movies,
-            Kind::Tv => Self::Tv,
-            Kind::Anime => Self::Anime,
-            Kind::Music => Self::Music,
-            Kind::Books => Self::Books,
-            Kind::Audiobooks => Self::Audiobooks,
-        }
-    }
-}
+pub use heya_server_media::library::Kind;
 
 #[derive(Clone, Serialize, sqlx::FromRow)]
-pub(crate) struct Library {
-    pub(crate) id: Uuid,
-    pub(crate) name: String,
-    pub(crate) kind: Kind,
+pub struct Library {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: Kind,
 }
 
-/// Lock a library that is not removed, for a write of it, and say its kind.
-pub(crate) async fn lock_live(conn: &mut sqlx::PgConnection, id: Uuid) -> sqlx::Result<Kind> {
-    // Writers of the library exclude each other and those who read it FOR
-    // SHARE, but not rows that refer to it. Only removal needs more.
-    sqlx::query_scalar(
-        "SELECT kind FROM libraries WHERE id=$1 AND removed_at IS NULL FOR NO KEY UPDATE",
-    )
-    .bind(id)
-    .fetch_one(conn)
-    .await
-}
-
-pub(crate) async fn audit(
+pub async fn audit(
     conn: &mut sqlx::PgConnection,
     actor: Option<Uuid>,
     action: &str,
@@ -166,7 +101,7 @@ pub(crate) async fn audit(
     Ok(())
 }
 
-pub(crate) fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     name.trim() == name
         && (1..=160).contains(&name.chars().count())
         && !name.chars().any(char::is_control)
@@ -478,7 +413,7 @@ async fn get(pool: &PgPool, name: &str) -> Result<Library> {
         .context("unknown library")
 }
 
-pub(crate) async fn create(
+pub async fn create(
     conn: &mut sqlx::PgConnection,
     name: &str,
     kind: Kind,
@@ -873,7 +808,7 @@ async fn describe_files(
 }
 
 /// The language of a library without a choice of its own.
-pub(crate) const DEFAULT_LANGUAGE: &str = "en-US";
+pub const DEFAULT_LANGUAGE: &str = "en-US";
 
 /// Store a metadata language, or return to the default with `default` or an
 /// empty value. A change asks for the library's matched items again.
@@ -909,7 +844,7 @@ async fn set_language(conn: &mut sqlx::PgConnection, id: Uuid, value: &str) -> R
     Ok(())
 }
 
-pub(crate) async fn configure(
+pub async fn configure(
     conn: &mut sqlx::PgConnection,
     id: Uuid,
     scheduled: Option<bool>,
@@ -996,7 +931,7 @@ pub async fn request(
 
 impl Scan {
     /// A scan with nothing but what may be asked through the API.
-    pub(crate) fn asked(id: Uuid, reprobe: bool, verify: bool) -> Self {
+    pub fn asked(id: Uuid, reprobe: bool, verify: bool) -> Self {
         Self {
             id,
             reprobe,
@@ -1072,7 +1007,7 @@ pub async fn scheduled(pool: &PgPool, requested: bool) -> Result<i64> {
 
 // Boxing anyhow for River erases the top-level error's concrete type. Keep
 // WorkCancelled in the source chain so shutdown doesn't use a retry attempt.
-pub(crate) fn interrupted() -> anyhow::Error {
+pub fn interrupted() -> anyhow::Error {
     anyhow::Error::new(riverqueue::WorkCancelled).context("library work interrupted")
 }
 
@@ -1146,4 +1081,97 @@ pub async fn reindex(pool: &PgPool, name: &str) -> Result<()> {
     let job = Scan::asked(library.id, true, false);
     scan::run(pool, &job, None, None).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use crate::library::{
+        self,
+        volume::{Volume, paths::*},
+    };
+    use anyhow::Result;
+    use std::path::Path;
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_folder_comes_into_one_library_only() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("folder_test").await;
+        crate::db::migrate(&pool).await?;
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir_all(root.path().join("music/live"))?;
+        std::fs::create_dir_all(root.path().join("other"))?;
+        let local = async |name: &str| {
+            Input::Local {
+                path: root.path().join(name),
+            }
+            .prepare()
+            .await
+        };
+        let mut conn = pool.acquire().await?;
+        let kind = library::Kind::Music;
+        let first = library::create(&mut conn, "first", kind, vec![local("music").await?]).await?;
+        let second =
+            library::create(&mut conn, "second", kind, vec![local("other").await?]).await?;
+
+        for name in ["music", "music/live", ""] {
+            let refused = add(&mut conn, second, local(name).await?)
+                .await
+                .unwrap_err();
+            let used = refused.downcast::<FolderInUse>().expect("folder in use");
+            assert_eq!(used.library, "first", "{name}");
+        }
+        assert!(shared(&mut conn).await?.is_empty());
+
+        // A folder that two libraries share from before stays as it is.
+        sqlx::query("INSERT INTO library_paths(library_id,path) SELECT $1,path FROM library_paths WHERE library_id=$2")
+            .bind(second)
+            .bind(first)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "INSERT INTO libraries_config(library_id,library_path_id,key,value)
+             SELECT library_id,id,'share_type','file' FROM library_paths p
+             WHERE NOT EXISTS (SELECT FROM libraries_config c WHERE c.library_path_id=p.id)",
+        )
+        .execute(&mut *conn)
+        .await?;
+        let told = shared(&mut conn).await?;
+        assert_eq!(told[&first], ["second"]);
+        assert_eq!(told[&second], ["first"]);
+        let path = list(&mut *conn, first).await?[0].id;
+        replace(&mut conn, first, path, local("music").await?).await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs FFmpeg"]
+    async fn the_ends_of_a_song_are_read_from_a_share() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        // The first two are read whole at once, the last one by its two ends.
+        for (name, seconds) in [("a.mp3", 40), ("short.m4a", 136), ("long.m4a", 180)] {
+            let mut ffmpeg = std::process::Command::new("ffmpeg");
+            ffmpeg.args(["-v", "error", "-f", "lavfi", "-i"]);
+            ffmpeg.arg(format!("sine=frequency=440:duration={seconds},volume=4"));
+            let path = root.join(name);
+            assert!(ffmpeg.arg(&path).status().unwrap().success());
+            let volume = Volume::fixture(&root);
+            let stat = volume.stat(Path::new(name)).await.unwrap();
+            let stamp = volume.stamp(&root.join(name), &stat);
+            let file = volume.checked(Path::new(name), &stamp).await.unwrap();
+            let input = file.input().await.unwrap();
+            let container = if name == "a.mp3" {
+                "mp3"
+            } else {
+                "mov,mp4,m4a"
+            };
+            let found = crate::sonic::ends::read(&input, Some(seconds * 1000), Some(container));
+            let found = found.await.unwrap().expect("the edges of the song");
+            let (_, end) = found.edges.sound_ms.unwrap();
+            assert!(
+                (i64::from(end) - seconds * 1000).abs() < 300,
+                "{name} {end}"
+            );
+        }
+    }
 }

@@ -373,11 +373,11 @@ struct Shared {
 
 /// Shared recordings to look through, each with its first song and the state of
 /// its songs.
-pub(crate) type Open = checks::Due<(Uuid, Uuid, String)>;
+pub type Open = checks::Due<(Uuid, Uuid, String)>;
 
 /// Move the songs to their own version, each shared recording once until it
 /// changes. False when some are left for the next run.
-pub(crate) async fn pass(
+pub async fn pass(
     pool: &PgPool,
     client: &Client,
     cache: &mut hierarchy::EditionCache,

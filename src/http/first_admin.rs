@@ -195,7 +195,7 @@ async fn create(
     Ok(StatusCode::CREATED)
 }
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route(
         "/v1/setup",
         get_with(state, |op| {

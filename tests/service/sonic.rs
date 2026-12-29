@@ -112,8 +112,10 @@ async fn run(real: bool) {
             .map(PathBuf::from)
             .filter(|path| path.is_dir())
         {
-            let manifest: Value =
-                serde_json::from_str(include_str!("../../src/sonic/manifest.json")).unwrap();
+            let manifest: Value = serde_json::from_str(include_str!(
+                "../../crates/analysis/src/sonic/manifest.json"
+            ))
+            .unwrap();
             for name in manifest.as_object().unwrap().keys() {
                 let file = if name.ends_with(".json") {
                     name.clone()
@@ -443,7 +445,10 @@ async fn analysis_controls(check: &Check<'_>) {
     assert!((1..=4).contains(&found["memory_gb"].as_u64().unwrap()));
     let models = rows(&found["models"]);
     // Each file of the manifest, and the two of the beat finder as one.
-    let all: Value = serde_json::from_str(include_str!("../../src/sonic/manifest.json")).unwrap();
+    let all: Value = serde_json::from_str(include_str!(
+        "../../crates/analysis/src/sonic/manifest.json"
+    ))
+    .unwrap();
     assert_eq!(models.len(), all.as_object().unwrap().len() - 1);
     assert!(models.iter().all(|model| model["installed"] == false));
     let libraries = rows(&found["libraries"]);

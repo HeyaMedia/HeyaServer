@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::{Credited, Kind, catalog, deferred, inventory::facts, parse};
 
-pub(crate) async fn split_joint_artist(
+pub async fn split_joint_artist(
     pool: &PgPool,
     library: Uuid,
     artist: Uuid,
@@ -21,7 +21,7 @@ pub(crate) async fn split_joint_artist(
 
 /// Publish the songs of an artist again, after what its tags say about it
 /// changed.
-pub(crate) async fn republish_artist(pool: &PgPool, library: Uuid, artist: Uuid) -> Result<()> {
+pub async fn republish_artist(pool: &PgPool, library: Uuid, artist: Uuid) -> Result<()> {
     let mut conn = pool.acquire().await?;
     let entries = of_artist(&mut conn, artist).await?;
     catalog::republish(&mut conn, library, &entries).await
@@ -51,7 +51,7 @@ async fn of_artist(
 }
 
 /// Split a credit in another way, on all songs that show it.
-pub(crate) async fn split_credit_again(
+pub async fn split_credit_again(
     pool: &PgPool,
     library: Uuid,
     songs: &[Uuid],
@@ -72,7 +72,7 @@ pub(crate) async fn split_credit_again(
 }
 
 /// Publish the songs of these albums again, after their artist changed.
-pub(crate) async fn republish_albums(pool: &PgPool, library: Uuid, albums: &[Uuid]) -> Result<()> {
+pub async fn republish_albums(pool: &PgPool, library: Uuid, albums: &[Uuid]) -> Result<()> {
     let mut conn = pool.acquire().await?;
     let files: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
         "SELECT DISTINCT f.id,f.library_path_id,f.path FROM entities t

@@ -62,7 +62,7 @@ macro_rules! active_ticket {
 pub(super) use active_ticket;
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct Ticket {
+pub struct Ticket {
     /// Resolve against the server origin. The ticket permits this file only.
     url: String,
     expires_in_seconds: u32,
@@ -70,7 +70,7 @@ pub(super) struct Ticket {
 
 /// Refuse the original of a file that the account may only have in a lower
 /// quality. Ask after checking that the file is open to the account at all.
-pub(super) async fn check_original(
+pub async fn check_original(
     conn: &mut sqlx::PgConnection,
     rights: &crate::rights::Rights,
     file: Uuid,
@@ -85,7 +85,7 @@ pub(super) async fn check_original(
     }
 }
 
-pub(super) async fn ticket(
+pub async fn ticket(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -109,7 +109,7 @@ pub(super) async fn ticket(
 
 /// What a ticket is for.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Sends {
+pub enum Sends {
     Original,
     /// A smaller copy, within the limits of the account.
     Copy,
@@ -119,7 +119,7 @@ pub(super) enum Sends {
 /// It is for players that do not know tickets, and ask for many parts of a file
 /// at once. All of them share one. The caller sends a smaller copy with `Copy`,
 /// also when the original is above the limits of the account.
-pub(super) async fn standing_ticket(
+pub async fn standing_ticket(
     pool: &PgPool,
     session: &Session,
     id: Uuid,
@@ -212,14 +212,14 @@ async fn issue(
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct Release {
+pub struct Release {
     /// The `ticket` value of the URL to give back.
     ticket: String,
 }
 
 /// End a ticket of this sign-in before it expires. A ticket that is gone or
 /// belongs to another sign-in gets the same answer and stays as it is.
-pub(super) async fn release(
+pub async fn release(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -238,13 +238,13 @@ pub(super) async fn release(
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct Access {
+pub struct Access {
     ticket: Option<String>,
 }
 
 /// A scanned file relative to its own library path.
 #[derive(Clone, sqlx::FromRow)]
-pub(super) struct LocalFile {
+pub struct LocalFile {
     pub library_path_id: Uuid,
     pub path: String,
     pub stamp: String,
@@ -252,13 +252,13 @@ pub(super) struct LocalFile {
 }
 
 /// Changes when the file's bytes do. It never shows the stamp it is made from.
-pub(super) fn version(file_id: Uuid, stamp: &str) -> String {
+pub fn version(file_id: Uuid, stamp: &str) -> String {
     hex::encode(account::digest(&format!("{file_id}:{stamp}")))
 }
 
 /// The range asked for, unless `If-Range` names another version. Then the
 /// client gets the whole file, so that it never joins parts of two.
-pub(super) fn requested_range<'a>(headers: &'a HeaderMap, etag: &str) -> Option<&'a HeaderValue> {
+pub fn requested_range<'a>(headers: &'a HeaderMap, etag: &str) -> Option<&'a HeaderValue> {
     let current = headers
         .get(header::IF_RANGE)
         .is_none_or(|v| v.as_bytes() == etag.as_bytes());
@@ -266,7 +266,7 @@ pub(super) fn requested_range<'a>(headers: &'a HeaderMap, etag: &str) -> Option<
 }
 
 /// Open the file only while it matches the scanned stamp.
-pub(super) async fn open(pool: &PgPool, file: &LocalFile) -> Result<volume::File, ApiError> {
+pub async fn open(pool: &PgPool, file: &LocalFile) -> Result<volume::File, ApiError> {
     let path = std::path::Path::new(&file.path);
     let folder = file.library_path_id;
     let opened = volume::pulse::answered(folder, async {
@@ -292,7 +292,7 @@ pub(super) async fn open(pool: &PgPool, file: &LocalFile) -> Result<volume::File
 }
 
 /// A file that the account of a playback may read, as that answer said.
-pub(super) async fn known(pool: &PgPool, id: Uuid) -> sqlx::Result<LocalFile> {
+pub async fn known(pool: &PgPool, id: Uuid) -> sqlx::Result<LocalFile> {
     sqlx::query_as(
         "SELECT library_path_id,path,content_stamp AS stamp,container FROM library_files
          WHERE id=$1 AND status='ok'",
@@ -303,7 +303,7 @@ pub(super) async fn known(pool: &PgPool, id: Uuid) -> sqlx::Result<LocalFile> {
 }
 
 /// The FFmpeg input for a checked file.
-pub(super) async fn input(pool: &PgPool, file: &LocalFile) -> Result<MediaInput, ApiError> {
+pub async fn input(pool: &PgPool, file: &LocalFile) -> Result<MediaInput, ApiError> {
     open(pool, file)
         .await?
         .input()
@@ -312,7 +312,7 @@ pub(super) async fn input(pool: &PgPool, file: &LocalFile) -> Result<MediaInput,
 }
 
 /// Only scanned sidecars can be read here. Recheck both the grant and the file stamp.
-pub(super) async fn artwork(
+pub async fn artwork(
     session: super::client::Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -362,7 +362,7 @@ pub(super) async fn artwork(
         .map_err(ApiError::unavailable)
 }
 
-pub(super) fn mime(path: &str, container: Option<&str>) -> &'static str {
+pub fn mime(path: &str, container: Option<&str>) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match (
         container.unwrap_or("").split(',').next().unwrap_or(""),
@@ -395,7 +395,7 @@ struct DeliveryFile {
     quiet: bool,
 }
 
-pub(super) async fn content(
+pub async fn content(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
     Query(access): Query<Access>,
@@ -422,7 +422,7 @@ pub(super) async fn content(
 
 /// The file, or the part that is asked for. `hash` is the digest of a ticket or
 /// of an account's own token. It is checked again while the file is sent.
-pub(super) async fn send(
+pub async fn send(
     pool: PgPool,
     id: Uuid,
     hash: Vec<u8>,

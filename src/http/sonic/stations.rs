@@ -17,7 +17,7 @@ const DRAWN: usize = 400;
 /// How many decades a time travel tries for a full queue.
 const JOURNEYS: usize = 3;
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/music/stations/queue",

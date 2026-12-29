@@ -9,9 +9,9 @@
 !LICENSES.md
 !src/**/*.rs
 !src/**/*.sql
-!src/sonic/manifest.json
-!src/sonic/genres.json
-!src/sonic/beat-this-license.txt
+!crates/analysis/src/sonic/manifest.json
+!crates/analysis/src/sonic/genres.json
+!crates/analysis/src/sonic/beat-this-license.txt
 !migrations/*.sql
 !vendor/metadata/SHA256SUMS
 !vendor/metadata/*/Cargo.toml

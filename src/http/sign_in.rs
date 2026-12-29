@@ -44,7 +44,7 @@ const REPEAT: Duration = Duration::from_secs(60);
 
 /// The address of who signs in. Forwarding headers count only from a proxy that
 /// an administrator trusts, because any client can write them.
-pub(super) struct Peer {
+pub struct Peer {
     address: Option<IpAddr>,
     home: bool,
 }
@@ -62,7 +62,7 @@ impl<S: Sync> FromRequestParts<S> for Peer {
 impl Peer {
     /// The key of the place that a request comes from. None when only a proxy is
     /// known, because anybody can be behind it.
-    pub(super) fn place(parts: &Parts) -> Option<String> {
+    pub fn place(parts: &Parts) -> Option<String> {
         let client = super::network::client(parts);
         let known = !client.ignored && client.address.is_some() && client.address != client.proxy;
         known.then(|| {
@@ -75,7 +75,7 @@ impl Peer {
     }
 
     /// One IPv6 client usually has a whole /64 network.
-    pub(super) fn key(&self) -> String {
+    pub fn key(&self) -> String {
         match self.address {
             Some(IpAddr::V6(ip)) => {
                 let network = u128::from(ip) >> 64 << 64;
@@ -88,7 +88,7 @@ impl Peer {
 }
 
 #[derive(Clone, Serialize, JsonSchema)]
-pub(super) struct Refused {
+pub struct Refused {
     at: crate::Timestamp,
     /// The account's name. Null when no account has the name that was typed.
     username: Option<String>,
@@ -100,7 +100,7 @@ pub(super) struct Refused {
 }
 
 #[derive(Clone, Default, Serialize, JsonSchema)]
-pub(super) struct SignIns {
+pub struct SignIns {
     /// Successful sign-ins since the server started.
     accepted: u64,
     /// Wrong names or passwords since the server started.
@@ -228,7 +228,7 @@ impl State {
 }
 
 /// One attempt to sign in.
-pub(super) struct Attempt {
+pub struct Attempt {
     keys: [String; 2],
     address: Option<IpAddr>,
     home: bool,
@@ -295,7 +295,7 @@ impl Attempt {
     }
 }
 
-pub(super) fn snapshot() -> SignIns {
+pub fn snapshot() -> SignIns {
     state().seen.clone()
 }
 

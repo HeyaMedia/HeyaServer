@@ -10,20 +10,12 @@ use sqlx::{PgPool, postgres::PgAdvisoryLock};
 use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
 
-/// The server setting with the country of the shown rating.
-pub(crate) const SETTING: &str = "rating_country";
-
-/// ISO 3166-1 alpha-2 codes.
-const COUNTRIES: &str = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW";
-
-pub(crate) fn country(code: &str) -> bool {
-    code.len() == 2 && COUNTRIES.split(' ').any(|known| known == code)
-}
+pub use heya_base::ratings::{SETTING, country};
 
 /// Joins `certification.value` and `certification.country` to the entity `b`.
 /// An edit by hand wins, then the country of the setting, then the US. An edit
 /// has no country. The setting is read once per statement.
-pub(crate) const RATING: &str = " LEFT JOIN LATERAL (
+pub const RATING: &str = " LEFT JOIN LATERAL (
     SELECT CASE WHEN r.manual IS NOT NULL THEN nullif(r.manual,'')
                 ELSE coalesce(r.local,r.us) END AS value,
            CASE WHEN r.manual IS NOT NULL THEN NULL
@@ -55,10 +47,10 @@ macro_rules! rated_ids {
 
 /// The IDs of the titles that [`RATING`] gives a value. One title can appear
 /// more than once.
-pub(crate) const RATED_IDS: &str = rated_ids!();
+pub const RATED_IDS: &str = rated_ids!();
 
 /// Whether [`RATING`] gives the title `b` a value.
-pub(crate) const RATED: &str = concat!("b.id IN (", rated_ids!(), ")");
+pub const RATED: &str = concat!("b.id IN (", rated_ids!(), ")");
 
 fn rating(text: &str) -> Option<&str> {
     writer::clean(text).filter(|text| text.len() <= 32 && !text.chars().any(char::is_control))

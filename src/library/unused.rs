@@ -139,7 +139,7 @@ const BESIDE: &str = "SELECT count(*),coalesce(sum(s.size_bytes),0)::bigint FROM
 
 /// Count what nothing needs, and with `remove` delete it. Returns the files and
 /// bytes that are gone.
-pub(crate) async fn run(pool: &PgPool, remove: bool) -> Result<(i64, i64)> {
+pub async fn run(pool: &PgPool, remove: bool) -> Result<(i64, i64)> {
     let mut gone = (0, 0);
     let mut kinds = Vec::new();
     for Found { kind, paths } in find(pool).await? {

@@ -18,18 +18,18 @@ use super::{
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Since {
+pub struct Since {
     since: Option<Uuid>,
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct Feed {
+pub struct Feed {
     cursor: Uuid,
     server_time: DateTime<Utc>,
     sections: BTreeMap<&'static str, Page>,
 }
 
-pub(super) async fn read(
+pub async fn read(
     session: Result<Session, ApiError>,
     State(pool): State<PgPool>,
     input: Result<Query<Since>, QueryRejection>,

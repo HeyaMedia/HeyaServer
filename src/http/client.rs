@@ -18,62 +18,62 @@ macro_rules! available_source {
 /// nothing to resume: it starts from the beginning and does not stand in
 /// Continue watching for it. 30 s, or 5 % of a video where that is less. The
 /// stored place stays as it is. `episode_progress.sql` holds the same rule.
+#[macro_export]
 macro_rules! resume_floor {
     ($duration:literal) => {
         concat!("least(30000,coalesce(nullif(", $duration, ",0)/20,30000))")
     };
 }
-pub(in crate::http) use resume_floor;
+pub use crate::resume_floor;
 
 /// [`resume_floor`] for a row that has been read.
-pub(in crate::http) fn resume_floor_ms(duration: Option<i64>) -> i64 {
+pub fn resume_floor_ms(duration: Option<i64>) -> i64 {
     duration
         .filter(|ms| *ms > 0)
         .map_or(30_000, |ms| (ms / 20).min(30_000))
 }
 
-mod artwork;
+pub mod artwork;
 use artwork::extra_pictures;
+pub use artwork::person_portrait;
 #[cfg(unix)]
 pub(crate) use artwork::shown as shown_pictures;
-pub(in crate::http) use artwork::{
+pub use artwork::{
     BesideFile, PreviewQuery, beside, cover_url, preview_url, prune_uploads, remote_poster,
     remote_poster_query, remote_poster_source, save_upload, upload_preview,
 };
-pub(in crate::http) use artwork::{PictureQuery, credit_portraits, portrait};
-pub(crate) use artwork::{
-    in_use, item_pictures, person_portrait, sweep as sweep_artwork, warm as warm_artwork,
-};
+pub use artwork::{PictureQuery, credit_portraits, portrait};
+pub(crate) use artwork::{in_use, item_pictures, sweep as sweep_artwork, warm as warm_artwork};
 pub(crate) use artwork::{judge_covers, rejudge_covers, sweep_uploads};
 mod display;
-pub(in crate::http) use display::audio_label;
-pub(in crate::http) use display::extras::{FURTHER, automatic, further};
-mod lyrics;
+pub use display::audio_label;
+pub use display::extras::{FURTHER, automatic, further};
+pub mod lyrics;
 pub(crate) use lyrics::kana_spelled;
-pub(in crate::http) use lyrics::{
+pub use lyrics::{
     SERVICES as LYRICS_SERVICES, SETTING as LYRICS_SETTING, WORDS_FIRST as LYRICS_WORDS_FIRST,
     service_names as lyrics_services, translation as lyrics_translation,
     words_first as lyrics_words_first,
 };
-mod biography;
-mod concerts;
-mod facts;
-pub(in crate::http) use facts::{watch_books, watch_places};
-mod music_artist;
+pub mod biography;
+pub mod concerts;
+pub mod facts;
+pub use facts::{watch_books, watch_places};
+pub mod music_artist;
 mod music_detail;
-pub(in crate::http) mod music_fact_filter;
-mod music_files;
-mod music_lookup;
-mod music_releases;
-mod waveform;
-pub(in crate::http) use music_detail::{preferred_file, preferred_files};
-pub(in crate::http) use music_files::{copy_files, picked_file, same_recording, with_pick};
-pub(in crate::http) use music_lookup::{LineUp, line_up};
-pub(in crate::http) use waveform::{Audible, audible, audible_of};
-mod music_people;
+pub mod music_fact_filter;
+pub mod music_files;
+pub mod music_lookup;
+pub mod music_releases;
+pub mod waveform;
+pub use music_detail::{preferred_file, preferred_files};
+pub use music_files::{copy_files, picked_file, same_recording, with_pick};
+pub use music_lookup::{LineUp, line_up};
+pub use waveform::{Audible, audible, audible_of};
+pub mod music_people;
 pub(crate) use music_people::lists::{edited as credits_edited, follow as list_credits};
 mod recording;
-mod share;
+pub mod share;
 use aide::{
     OperationInput,
     axum::{
@@ -84,7 +84,6 @@ use aide::{
 };
 use axum::{
     Json,
-    body::Bytes,
     extract::{FromRequestParts, Path, Query, State},
     http::{StatusCode, header, request::Parts},
 };
@@ -97,15 +96,14 @@ use uuid::Uuid;
 
 use super::{
     ApiError, Problem, files,
-    openapi::{TICKET_SECURITY, media_types, request_header, response_header},
     sign_in::{Attempt, Peer},
 };
 use crate::account;
 
-pub(super) fn unauthorized() -> ApiError {
+pub fn unauthorized() -> ApiError {
     ApiError::new(StatusCode::UNAUTHORIZED, "invalid_session")
 }
-pub(super) fn hidden() -> ApiError {
+pub fn hidden() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not_found")
 }
 fn invalid() -> ApiError {
@@ -113,7 +111,7 @@ fn invalid() -> ApiError {
 }
 
 #[derive(Clone)]
-pub(super) struct Session {
+pub struct Session {
     /// What the account may do.
     pub rights: crate::rights::Rights,
     pub id: Uuid,
@@ -128,7 +126,7 @@ pub(super) struct Session {
 }
 /// A session that came from a password sign-in. Take this, not [`Session`],
 /// for anything that manages credentials, so that an API token cannot.
-pub(super) struct SignedIn(pub Session);
+pub struct SignedIn(pub Session);
 impl OperationInput for SignedIn {}
 impl FromRequestParts<PgPool> for SignedIn {
     type Rejection = ApiError;
@@ -141,7 +139,7 @@ impl FromRequestParts<PgPool> for SignedIn {
     }
 }
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct Identity {
+pub struct Identity {
     pub id: Uuid,
 }
 impl OperationInput for Session {}
@@ -197,19 +195,19 @@ fn only_reads(method: &axum::http::Method, path: &str) -> bool {
         )
 }
 
-pub(super) fn protected(op: TransformOperation<'_>) -> TransformOperation<'_> {
+pub fn protected(op: TransformOperation<'_>) -> TransformOperation<'_> {
     op.security_requirement("session")
         .response::<401, Json<Problem>>()
         .response::<404, Json<Problem>>()
 }
 
 /// [`protected`] for a route that takes [`SignedIn`].
-pub(super) fn signed_in(op: TransformOperation<'_>) -> TransformOperation<'_> {
+pub fn signed_in(op: TransformOperation<'_>) -> TransformOperation<'_> {
     super::admin::errors::<403>(protected(op), &["sign_in_required"])
 }
 
 #[derive(Serialize, JsonSchema)]
-struct Profile {
+pub struct Profile {
     id: Uuid,
     username: String,
     admin: bool,
@@ -221,7 +219,10 @@ struct Profile {
     subsonic: bool,
 }
 
-async fn profile(session: Session, State(pool): State<PgPool>) -> Result<Json<Profile>, ApiError> {
+pub async fn profile(
+    session: Session,
+    State(pool): State<PgPool>,
+) -> Result<Json<Profile>, ApiError> {
     let expires_at = sqlx::query_scalar("SELECT expires_at FROM account_sessions WHERE id=$1")
         .bind(session.id)
         .fetch_one(&pool)
@@ -236,150 +237,19 @@ async fn profile(session: Session, State(pool): State<PgPool>) -> Result<Json<Pr
     }))
 }
 
-pub fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new().merge(browse::routes()).merge(artwork::routes()).merge(music_people::routes()).merge(music_files::routes())
-        .api_route("/v1/sessions",post_with(login,|op|{
-            use super::admin::errors;
-            let op=errors::<400>(op,&["invalid_input"]);
-            let op=errors::<401>(op,&["invalid_credentials"]);
-            let op=errors::<429>(op,&["busy","too_many_attempts"]);
-            errors::<503>(op,&["service_unavailable"]).id("login").tag("Sessions").summary("Sign in for 30 days").response::<200,Json<Login>>()
-        }))
-        .api_route("/v1/sessions/current",get_with(profile,|op|protected(op).id("currentSession").tag("Sessions")
-            .summary("Identify the signed-in user and server role").response::<200,Json<Profile>>()))
-        .api_route("/v1/sessions/current",delete_with(logout,|op|signed_in(op).id("logout").tag("Sessions")
-            .summary("Revoke this session and its file tickets").response::<204,()>()))
-        .api_route("/v1/sessions/others",delete_with(sign_out_others,|op|signed_in(op).id("signOutOtherSessions").tag("Sessions")
-            .summary("Revoke every other session of this account and their file tickets").response::<200,Json<SignedOut>>()))
-        .api_route("/v1/account/password",put_with(change_password,|op|{
-            use super::admin::errors;
-            let op=errors::<400>(protected(op),&["invalid_input"]);
-            let op=errors::<403>(op,&["sign_in_required","wrong_password"]);
-            let op=errors::<429>(op,&["busy","too_many_attempts"]);
-            errors::<503>(op,&["service_unavailable"]).id("changeOwnPassword").tag("Sessions")
-                .summary("Change your own password and end your other sign-ins").response::<204,()>()
-        }))
-        .api_route("/v1/libraries",get_with(libraries,|op|protected(op).id("libraries").tag("Library")
-            .summary("List libraries this user can read").response::<200,Json<Vec<Library>>>()))
-        .api_route("/v1/items",get_with(items,|op|protected(op).id("items").tag("Library")
-            .summary("Browse roots or children and search accessible items").response::<200,Json<Vec<Item>>>()))
-        .api_route("/v1/items/{id}",get_with(detail,|op|protected(op).id("item").tag("Library")
-            .summary("Get an item, its metadata and playback sources").response::<200,Json<Detail>>()))
-        .api_route("/v1/items/{id}/lyrics",get_with(lyrics::read,|op|protected(op).id("trackLyrics").tag("Playback")
-            .summary("Read lyrics for a granted track: its own, else found online")
-            .response::<200,Json<Vec<lyrics::LyricLine>>>().response::<409,Json<Problem>>().response::<422,Json<Problem>>()))
-        .api_route("/v1/items/{id}/lyrics/sheet",get_with(lyrics::sheet,|op|protected(op).id("songLyrics").tag("Playback")
-            .summary("Read the lyrics of a granted track with word times, thanks and what else there is")
-            .response::<200,Json<lyrics::Sheet>>().response::<409,Json<Problem>>().response::<503,Json<Problem>>()))
-        .api_route("/v1/items/{id}/lyrics/choice",put_with(lyrics::choose,|op|protected(op).id("chooseSongLyrics").tag("Playback")
-            .summary("Choose, hide or shift the lyrics of a track for this account")
-            .response::<200,Json<lyrics::Sheet>>().response::<400,Json<Problem>>().response::<503,Json<Problem>>()))
-        .api_route("/v1/items/{id}/share",get_with(share::read,|op|protected(op).id("shareLink").tag("Library")
-            .summary("Read the public address of music, a film or a part of a series at heya.media")
-            .response::<200,Json<share::ShareLink>>().response::<404,Json<Problem>>()))
-        .api_route("/v1/items/{id}/waveform",get_with(waveform::read,|op|protected(op).id("trackWaveform").tag("Playback")
-            .summary("Read the loudness shape of a granted track; 202 while the server reads it")
-            .response::<200,Json<waveform::Waveform>>().response::<202,Json<waveform::Waveform>>().response::<404,Json<Problem>>()))
-        .api_route("/v1/music/artists/{id}/catalog",get_with(music_artist::read,|op|protected(op).id("musicArtistCatalog").tag("Library")
-            .summary("Match an artist's popular songs and releases to the library")
-            .response::<200,Json<music_artist::ArtistCatalog>>()))
-        .api_route("/v1/music/releases",get_with(music_releases::read,|op|protected(op).id("musicReleases").tag("Library")
-            .summary("Read new and coming releases of the artists that this account plays or loves")
-            .response::<200,Json<music_releases::MusicReleases>>()))
-        .api_route("/v1/music/artists/{id}/members",get_with(music_lookup::members,|op|protected(op).id("musicArtistMembers").tag("Library")
-            .summary("Read an artist's band members and groups")
-            .description("Asks the metadata service on first use and keeps the answer. Send the request again while `state` is `pending`.")
-            .response::<200,Json<music_lookup::ArtistBand>>()
-            .response::<503,Json<Problem>>()))
-        .api_route("/v1/music/artists/{id}/biography",get_with(biography::read,|op|protected(op).id("musicArtistBiography").tag("Library")
-            .summary("Read an artist's biography in one language")
-            .description("Ask beside the artist's page when `overview_language` is another language than the reader's. Without a `text` the one of the page stays. Send the request again after a few seconds while `state` is `pending`, a few times at most.")
-            .response::<200,Json<biography::Biography>>()
-            .response::<400,Json<Problem>>()
-            .response::<503,Json<Problem>>()))
-        .api_route("/v1/music/artists/{id}/concerts",get_with(concerts::read,|op|protected(op).id("musicArtistConcerts").tag("Library")
-            .summary("Read an artist's concerts")
-            .description("Coming concerts, and what was played at past ones with the library's own songs. Ask only when somebody opens the artist. Send the request again after a few seconds while `state` is `pending`, a few times at most.")
-            .response::<200,Json<concerts::Concerts>>()
-            .response::<503,Json<Problem>>()))
-        .api_route("/v1/items/{id}/facts",get_with(facts::read,|op|protected(op).id("itemFacts").tag("Library")
-            .summary("Read what links an item to others")
-            .description("Film and series facts include soundtracks, prizes, source works and places. Music facts include credits, labels, studios, song families and memberships. Ask beside the page. A group without entries is left out. Send the request again after `retry_after` seconds while `state` is `pending`, a few times at most.")
-            .response::<200,Json<facts::Facts>>()
-            .response::<404,Json<Problem>>()
-            .response::<503,Json<Problem>>()))
-        .api_route("/v1/people/{id}/facts",get_with(facts::person,|op|protected(op).id("personFacts").tag("Library")
-            .summary("Read the prizes of a person")
-            .description("With the titles of the library that they were for. It is the answer of `/v1/items/{id}/facts` and works like it.")
-            .response::<200,Json<facts::Facts>>()
-            .response::<404,Json<Problem>>()
-            .response::<503,Json<Problem>>()))
-        .api_route("/v1/music/artists/{id}/news",get_with(concerts::news,|op|protected(op).id("musicArtistNews").tag("Library")
-            .summary("Read titles of music papers about an artist")
-            .description("Stories of the last 30 days. Ask only when somebody opens the artist.")
-            .response::<200,Json<concerts::News>>()
-            .response::<503,Json<Problem>>()))
-        .api_route("/v1/music/artists/{id}/videos",get_with(music_lookup::videos,|op|protected(op).id("musicArtistVideos").tag("Library")
-            .summary("Read an artist's official videos")
-            .description("Asks the metadata service on first use and keeps the answer. Send the request again while `state` is `pending`.")
-            .response::<200,Json<music_lookup::MusicVideos>>()
-            .response::<503,Json<Problem>>()))
-        .api_route("/v1/items/{id}/chapters",get_with(reading::chapters,|op|protected(op).id("audiobookChapters").tag("Library")
-            .summary("Read a page of audiobook chapters and account progress")
-            .response::<200,Json<reading::ChapterPage>>().response::<404,Json<Problem>>()))
-        .api_route("/v1/listens",put_with(progress::listens::save,|op|protected(op).id("reportListens").tag("Playback")
-            .summary("Report plays of songs, such as ones made without the server").response::<200,Json<progress::listens::ListenResults>>()))
-        .api_route("/v1/items/{id}/progress",put_with(progress::save,|op|protected(op).id("progress").tag("Playback")
-            .summary("Save the current user's playback or reading position").response::<200,Json<Item>>().response::<204,()>().response::<400,Json<Problem>>()))
-        .api_route("/v1/files/{id}/artwork", get_with(files::artwork, |op| {
-            protected(op).id("localArtwork").tag("Library")
-                .summary("Read an image from a granted library")
-                .response_with::<200, Bytes, _>(|r| {
-                    media_types(r, &["image/jpeg", "image/png", "image/webp", "image/gif"])
-                })
-                .response::<409, Json<Problem>>()
-                .response::<503, Json<Problem>>()
-        }))
-        .api_route("/v1/files/{id}/ticket",post_with(files::ticket,|op|protected(op).id("ticket").tag("Playback")
-            .summary("Create a URL for a player that cannot set authorization headers").response::<200,Json<files::Ticket>>()))
-        .api_route("/v1/files/{id}/ticket",delete_with(files::release,|op|protected(op).id("releaseTicket").tag("Playback")
-            .summary("End a file ticket of this sign-in before it expires").response::<204,()>()))
-        .api_route("/v1/files/{id}/content", get_with(files::content, |op| {
-            request_header(op, "Range", "A single byte range, for example bytes=0-4095.")
-                .with(protected)
-                .security_requirement(TICKET_SECURITY)
-                .id("content").tag("Playback")
-                .summary("Stream a local file or a single byte range")
-                .description("GET and HEAD support Range. A file ticket takes precedence over a bearer token when both are supplied. The response media type depends on the file.")
-                .response_with::<200, Bytes, _>(|r| {
-                    response_header(media_types(r, &["*/*"]), "Accept-Ranges", "bytes")
-                })
-                .response_with::<206, Bytes, _>(|r| {
-                    response_header(media_types(r, &["*/*"]), "Accept-Ranges", "bytes")
-                        .with(|r| response_header(r, "Content-Range", "The served byte range and full file length."))
-                })
-                .response::<409, Json<Problem>>()
-                .response_with::<416, (), _>(|r| {
-                    response_header(r, "Content-Range", "The full file length, in the form bytes */length.")
-                        .description("Invalid or unsatisfiable byte range")
-                })
-                .response::<503, Json<Problem>>()
-        }))
-}
-
 #[derive(Deserialize, JsonSchema)]
-struct Credentials {
+pub struct Credentials {
     /// User-facing client label. Omit for an unnamed device. Maximum 80 characters.
     client_name: Option<String>,
     username: String,
     password: String,
 }
 #[derive(Serialize, JsonSchema)]
-struct Login {
+pub struct Login {
     token: String,
 }
 
-async fn login(
+pub async fn login(
     peer: Peer,
     State(pool): State<PgPool>,
     Json(input): Json<Credentials>,
@@ -402,7 +272,7 @@ async fn login(
 }
 
 /// Check a password and start a sign-in, within the limits on wrong attempts.
-pub(super) async fn sign_in(
+pub async fn sign_in(
     pool: &PgPool,
     peer: &Peer,
     username: String,
@@ -479,7 +349,7 @@ async fn note_refusal(
 /// Sign-in and password changes share this limit on password checks.
 static SLOTS: Semaphore = Semaphore::const_new(4);
 
-fn busy() -> ApiError {
+pub fn busy() -> ApiError {
     ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy")
 }
 
@@ -508,7 +378,7 @@ async fn app_slot() -> Result<(SemaphorePermit<'static>, Option<SemaphorePermit<
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct PasswordChange {
+pub struct PasswordChange {
     current_password: String,
     password: String,
     /// Also revoke the personal API tokens of this account.
@@ -516,7 +386,7 @@ struct PasswordChange {
     revoke_api_tokens: bool,
 }
 
-async fn change_password(
+pub async fn change_password(
     SignedIn(session): SignedIn,
     peer: Peer,
     State(pool): State<PgPool>,
@@ -569,11 +439,11 @@ async fn change_password(
 }
 
 #[derive(Serialize, JsonSchema)]
-struct SignedOut {
+pub struct SignedOut {
     revoked: i64,
 }
 
-async fn sign_out_others(
+pub async fn sign_out_others(
     SignedIn(session): SignedIn,
     State(pool): State<PgPool>,
 ) -> Result<Json<SignedOut>, ApiError> {
@@ -598,7 +468,7 @@ async fn sign_out_others(
     Ok(Json(SignedOut { revoked }))
 }
 
-async fn logout(
+pub async fn logout(
     SignedIn(session): SignedIn,
     State(pool): State<PgPool>,
 ) -> Result<StatusCode, ApiError> {
@@ -615,14 +485,14 @@ async fn logout(
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
-struct Library {
+pub struct Library {
     id: Uuid,
     name: String,
     kind: String,
     roots: i64,
 }
 
-async fn libraries(
+pub async fn libraries(
     session: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<Vec<Library>>, ApiError> {
@@ -680,7 +550,7 @@ async fn counted_libraries(
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
-struct Filter {
+pub struct Filter {
     /// Include all levels and compact playback sources for native catalog browsing.
     flat: Option<bool>,
     library_id: Option<Uuid>,
@@ -698,40 +568,40 @@ struct Filter {
 
 /// The newest addition to a show: the files that arrived together.
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
-pub(in crate::http) struct RecentlyAdded {
+pub struct RecentlyAdded {
     /// series: the whole show is new. season: a season is new. episodes or
     /// episode: an existing season has more.
     #[schemars(extend("enum" = ["series", "season", "episodes", "episode"]))]
-    pub(in crate::http) kind: String,
-    pub(in crate::http) added_at: chrono::DateTime<chrono::Utc>,
+    pub kind: String,
+    pub added_at: chrono::DateTime<chrono::Utc>,
     /// How many episodes arrived: of the whole show for series, else of the season.
-    pub(in crate::http) episodes: i64,
+    pub episodes: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(in crate::http) season_id: Option<Uuid>,
+    pub season_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(in crate::http) season_number: Option<i32>,
+    pub season_number: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(in crate::http) episode_id: Option<Uuid>,
+    pub episode_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(in crate::http) episode_number: Option<i32>,
+    pub episode_number: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(in crate::http) episode_title: Option<String>,
+    pub episode_title: Option<String>,
 }
 
 impl Item {
-    pub(in crate::http) fn is_track(&self) -> bool {
+    pub fn is_track(&self) -> bool {
         self.kind == "track"
     }
 
     /// The album of a track, the season of an episode, and so on.
-    pub(in crate::http) fn parent(&self) -> Option<Uuid> {
+    pub fn parent(&self) -> Option<Uuid> {
         self.parent_id
     }
 }
 
 /// A local trailer. Ask for a ticket for the file as for any extra.
 #[derive(Serialize, JsonSchema)]
-pub(in crate::http) struct Trailer {
+pub struct Trailer {
     id: Uuid,
     duration_ms: Option<i64>,
 }
@@ -744,7 +614,7 @@ struct SongPerformer {
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
-pub(in crate::http) struct Item {
+pub struct Item {
     /// The local trailer of a Home banner title, null without one. Absent on
     /// every other row.
     #[sqlx(skip)]
@@ -760,7 +630,7 @@ pub(in crate::http) struct Item {
     /// What is new in a show on a recently added shelf.
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(in crate::http) recently_added: Option<RecentlyAdded>,
+    pub recently_added: Option<RecentlyAdded>,
     progress_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     play_count: Option<i64>,
@@ -791,7 +661,7 @@ pub(in crate::http) struct Item {
     #[sqlx(skip)]
     progress_fraction: Option<f64>,
     #[sqlx(skip)]
-    pub(in crate::http) resume_position: Option<i64>,
+    pub resume_position: Option<i64>,
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_id: Option<Uuid>,
@@ -821,7 +691,7 @@ pub(in crate::http) struct Item {
     locator: Option<reading::Locator>,
     #[serde(skip)]
     reading_state: Option<sqlx::types::Json<reading::ReadingState>>,
-    pub(in crate::http) id: Uuid,
+    pub id: Uuid,
     library_id: Uuid,
     parent_id: Option<Uuid>,
     kind: String,
@@ -911,11 +781,7 @@ macro_rules! visible {
 
 /// The display records of songs, their albums and their artists, as
 /// `POST /v1/browse/resolve` gives them.
-pub(in crate::http) async fn song_items(
-    pool: &PgPool,
-    user: Uuid,
-    songs: &[Uuid],
-) -> Result<Vec<Item>, ApiError> {
+pub async fn song_items(pool: &PgPool, user: Uuid, songs: &[Uuid]) -> Result<Vec<Item>, ApiError> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT k FROM entities t JOIN entities a ON a.id=t.parent_id
          CROSS JOIN LATERAL unnest(ARRAY[t.id,a.id,a.parent_id]) k
@@ -941,30 +807,26 @@ pub(in crate::http) async fn song_items(
     Ok(items)
 }
 
-mod browse;
+pub mod browse;
 mod compat;
-pub(super) use artwork::{
+pub use artwork::{
     address_source, cover_address, poster_address, slot_address, still_address, still_text_address,
 };
-pub(super) use browse::{SmartRules, SongPage, album_copies, queue_page};
-pub(in crate::http) use browse::{
+pub use browse::{SmartRules, SongPage, album_copies, queue_page};
+pub use browse::{
     VideoMatches, left_out, listed_songs, page_of, songs_by_rules, stats_of, video_matches,
 };
-pub(super) use compat::{
+pub use compat::{
     Picture, PictureFormat, artwork_of, next_episodes, picture, portrait_picture, show_places,
 };
-pub(crate) use display::art_address as artwork_address;
-pub(crate) use display::choose as choose_artwork;
-mod progress;
-pub(in crate::http) mod reading;
+pub use display::art_address as artwork_address;
+pub use display::choose as choose_artwork;
+pub mod progress;
+pub mod reading;
 
 /// The items among these that the account may see, read in one statement. None
 /// of their display facts, which playing a list does not need.
-pub(in crate::http) async fn seen_items(
-    pool: &PgPool,
-    account: Uuid,
-    ids: &[Uuid],
-) -> sqlx::Result<Vec<Item>> {
+pub async fn seen_items(pool: &PgPool, account: Uuid, ids: &[Uuid]) -> sqlx::Result<Vec<Item>> {
     sqlx::query_as(visible!("AND i.id=ANY($2)"))
         .bind(account)
         .bind(ids)
@@ -972,7 +834,7 @@ pub(in crate::http) async fn seen_items(
         .await
 }
 
-pub(in crate::http) async fn audio_item(
+pub async fn audio_item(
     pool: &PgPool,
     account: Uuid,
     id: Uuid,
@@ -1007,11 +869,7 @@ pub(in crate::http) async fn audio_item(
     Ok((row, selection.playback.unwrap_or_default()))
 }
 
-pub(in crate::http) async fn play_item(
-    pool: &PgPool,
-    account: Uuid,
-    item: Uuid,
-) -> Result<Item, ApiError> {
+pub async fn play_item(pool: &PgPool, account: Uuid, item: Uuid) -> Result<Item, ApiError> {
     let mut row: Item = sqlx::query_as(visible!("AND i.id=$2"))
         .bind(account)
         .bind(item)
@@ -1069,7 +927,7 @@ async fn video_neighbors(pool: &PgPool, account: Uuid, item: &mut Item) -> sqlx:
     Ok(())
 }
 
-async fn items(
+pub async fn items(
     session: Session,
     State(pool): State<PgPool>,
     Query(f): Query<Filter>,
@@ -1197,7 +1055,7 @@ struct Source {
     available: bool,
 }
 #[derive(Serialize, JsonSchema)]
-struct Detail {
+pub struct Detail {
     item: Item,
     sources: Vec<Source>,
     /// Trailers and other extra videos of a movie, series or season. They are not playback
@@ -1214,7 +1072,7 @@ struct Detail {
     local_edits: Value,
 }
 
-async fn detail(
+pub async fn detail(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,

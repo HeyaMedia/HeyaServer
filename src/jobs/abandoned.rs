@@ -161,7 +161,7 @@ async fn gone(pool: &PgPool, job: &Running) -> Result<bool> {
 
 /// Hand back the jobs that two looks in a row find without an owner. They
 /// keep their place. Returns each job with its new state.
-pub(crate) async fn free(pool: &PgPool, only: Option<i64>) -> Result<Vec<(i64, String)>> {
+pub async fn free(pool: &PgPool, only: Option<i64>) -> Result<Vec<(i64, String)>> {
     let first = orphans(pool, only).await?;
     if first.is_empty() {
         return Ok(Vec::new());

@@ -15,9 +15,9 @@ use super::volume::{self, Purpose};
 
 /// What Heya makes itself: the defaults of Jellyfin, which assumes the seconds
 /// of its own settings for every set that it finds.
-pub(crate) const SECONDS: u32 = 10;
-pub(crate) const WIDTH: u32 = 320;
-pub(crate) const GRID: u32 = 10;
+pub const SECONDS: u32 = 10;
+pub const WIDTH: u32 = 320;
+pub const GRID: u32 = 10;
 
 const MAX_SHEET: u64 = 32 << 20;
 /// Seconds between two pictures that programs use, the usual one first.
@@ -25,7 +25,7 @@ const INTERVALS: [u32; 8] = [10, 5, 15, 20, 30, 2, 1, 60];
 
 /// The pictures of one video that may be shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Sheets {
+pub struct Sheets {
     /// The library path that holds the sheets. `None`: Heya's own folder.
     path_id: Option<Uuid>,
     grid: Grid,
@@ -162,7 +162,7 @@ fn filled(sheet: &DynamicImage, grid: Grid, height: u32) -> u32 {
 }
 
 /// Name the folder of new sheets by their size, as `320 - 10x10`.
-pub(crate) fn settle(folder: &Path, duration_ms: u64) -> Result<()> {
+pub fn settle(folder: &Path, duration_ms: u64) -> Result<()> {
     let first = imagesize::size(folder.join("0.jpg")).context("no sheet was made")?;
     let set = folder.join(format!("{} - {GRID}x{GRID}", first.width as u32 / GRID));
     let sheets: Vec<_> = fs::read_dir(folder)?.collect::<std::io::Result<_>>()?;
@@ -176,7 +176,7 @@ pub(crate) fn settle(folder: &Path, duration_ms: u64) -> Result<()> {
 
 impl Sheets {
     /// The pictures that Heya made and keeps in its own folder.
-    pub(crate) fn own(folder: &Path, duration_ms: u64) -> Option<Self> {
+    pub fn own(folder: &Path, duration_ms: u64) -> Option<Self> {
         let set = fs::read_dir(folder).ok()?.next()?.ok()?;
         let grid = Grid::parse(set.file_name().to_str()?)?;
         let count = fs::read_dir(set.path()).ok()?.count() as u32;
@@ -203,12 +203,12 @@ impl Sheets {
 
     /// Where each sheet lies, in order.
     #[cfg(unix)]
-    pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.files.iter().map(|(path, _)| Path::new(path))
     }
 
     /// The ready-made pictures of a video that belong to it.
-    pub(crate) async fn find(pool: &PgPool, file: Uuid) -> Result<Option<Self>> {
+    pub async fn find(pool: &PgPool, file: Uuid) -> Result<Option<Self>> {
         let Some((path_id, path, stamp, duration, width, height)) =
             sqlx::query_as::<_, (Uuid, String, String, i64, Option<i32>, Option<i32>)>(
                 "SELECT f.library_path_id,f.path,f.content_stamp,f.duration_ms,s.width,s.height
@@ -321,36 +321,32 @@ impl Sheets {
     }
 
     /// How many sheets there are.
-    pub(crate) fn count(&self) -> usize {
+    pub fn count(&self) -> usize {
         self.files.len()
     }
 
     /// The width of a picture, the columns and rows of a sheet, the time between
     /// two pictures in milliseconds, and how many pictures there are.
-    pub(crate) fn shape(&self) -> (u32, u32, u32, u32, u32) {
+    pub fn shape(&self) -> (u32, u32, u32, u32, u32) {
         let grid = self.grid;
         let every = self.interval_ms;
         (grid.width, grid.columns, grid.rows, every, self.pictures)
     }
 
     /// One sheet as it is.
-    pub(crate) async fn file(&self, pool: &PgPool, number: usize) -> Result<Vec<u8>> {
+    pub async fn file(&self, pool: &PgPool, number: usize) -> Result<Vec<u8>> {
         let (path, stamp) = self.files.get(number).context("no such sheet")?;
         read(pool, self.path_id, path, stamp).await
     }
 
     /// The height of a picture. `sheet` is the first one, which is not cut off
     /// when there are more.
-    pub(crate) fn height(&self, sheet: &[u8]) -> Result<u32> {
+    pub fn height(&self, sheet: &[u8]) -> Result<u32> {
         tile_height(sheet, self.grid)
     }
 
     /// All pictures of one sheet with their times.
-    pub(crate) async fn sheet(
-        &self,
-        pool: &PgPool,
-        number: usize,
-    ) -> Result<Vec<(i64, image::RgbImage)>> {
+    pub async fn sheet(&self, pool: &PgPool, number: usize) -> Result<Vec<(i64, image::RgbImage)>> {
         let first = self.files.first().context("no sheet")?;
         let (path, stamp) = self.files.get(number).context("no such sheet")?;
         let data = read(pool, self.path_id, path, stamp).await?;
@@ -380,7 +376,7 @@ impl Sheets {
     }
 
     /// The picture of one moment as a JPEG.
-    pub(crate) async fn picture(&self, pool: &PgPool, at_ms: u64) -> Result<Vec<u8>> {
+    pub async fn picture(&self, pool: &PgPool, at_ms: u64) -> Result<Vec<u8>> {
         let number = (at_ms / u64::from(self.interval_ms)).min(u64::from(self.pictures) - 1) as u32;
         let (sheet, place) = (number / self.grid.places(), number % self.grid.places());
         let first = self.files.first().context("no sheet")?;

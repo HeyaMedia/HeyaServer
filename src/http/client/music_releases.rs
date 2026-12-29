@@ -11,14 +11,14 @@ const PLAYS: i64 = 5;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ReleasesQuery {
+pub struct ReleasesQuery {
     /// Give singles too. Only albums and EPs without it.
     #[serde(default)]
     singles: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub(super) struct MusicReleases {
+pub struct MusicReleases {
     /// Releases of the last 90 days, newest first.
     recent: Vec<MusicRelease>,
     /// Releases to come, the next one first.
@@ -82,7 +82,7 @@ struct Row {
     cover: Option<String>,
 }
 
-pub(super) async fn read(
+pub async fn read(
     session: Session,
     State(pool): State<PgPool>,
     Query(query): Query<ReleasesQuery>,

@@ -223,7 +223,7 @@ async fn available_mib() -> Result<u64> {
 
 /// Leave room for queued writes and interactive playback above the hard reserve.
 /// Both media schedulers share one volume check per worker every 30 seconds.
-pub(crate) async fn preparation_space() -> bool {
+pub async fn preparation_space() -> bool {
     use std::time::Instant;
     static LAST: tokio::sync::Mutex<Option<(Instant, bool)>> = tokio::sync::Mutex::const_new(None);
     let mut last = LAST.lock().await;

@@ -4,7 +4,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]
-pub(in crate::http) struct Context {
+pub struct Context {
     pub item: Uuid,
     pub file: Uuid,
     pub title: String,
@@ -30,7 +30,7 @@ impl Context {
         self.start + ms.min(self.duration as u64) as i64
     }
 
-    pub(in crate::http) async fn dialogue(
+    pub async fn dialogue(
         &self,
         pool: &PgPool,
         session: &Session,
@@ -70,11 +70,7 @@ impl Context {
     }
 }
 
-pub(in crate::http) async fn load(
-    pool: &PgPool,
-    session: &Session,
-    playback: Uuid,
-) -> Result<Context> {
+pub async fn load(pool: &PgPool, session: &Session, playback: Uuid) -> Result<Context> {
     let found = sqlx::query_as::<_, Context>(files::active_ticket!(
         "SELECT e.id AS item,f.id AS file,e.title,show.title AS series,show.id AS series_id,
             number.season_number AS season,episode.episode_number AS episode,e.year,

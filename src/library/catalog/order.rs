@@ -259,10 +259,7 @@ fn published(anime: bool, links: &[Link]) -> BTreeMap<i32, Option<Destination>> 
 
 /// Episodes in season 1 of an anime series, or of that season, whose files
 /// give only an absolute number.
-pub(crate) async fn absolute_only(
-    conn: &mut PgConnection,
-    scope: Uuid,
-) -> sqlx::Result<BTreeSet<Uuid>> {
+pub async fn absolute_only(conn: &mut PgConnection, scope: Uuid) -> sqlx::Result<BTreeSet<Uuid>> {
     let files: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT e.id,f.path FROM entities s
          JOIN tv_seasons n ON n.id=s.id AND n.season_number=1
@@ -311,7 +308,7 @@ fn event(id: Uuid, parent: Uuid, kind: &str) -> CatalogEntity {
 }
 
 /// The caller has locked the verified series and its library after all remote reads.
-pub(crate) async fn place_episodes(
+pub async fn place_episodes(
     conn: &mut PgConnection,
     series: Uuid,
     links: &[Link],

@@ -8,13 +8,13 @@ use super::tasks::CancelOnDrop;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
 #[river(kind = "reindex")]
-pub(crate) struct Reindex {
+pub struct Reindex {
     pub index: String,
 }
 
 /// The indexes of the media server that can be rebuilt. `$1` names one, or is
 /// null for all. Exclusion constraints cannot be rebuilt without a write lock.
-pub(crate) const INDEXES: &str = "
+pub const INDEXES: &str = "
     SELECT i.relname::text AS name,t.relname::text AS table_name,
            pg_relation_size(i.oid) AS bytes,x.indisvalid AS valid
     FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid
@@ -23,7 +23,7 @@ pub(crate) const INDEXES: &str = "
       AND pg_has_role(i.relowner,'USAGE') AND ($1::text IS NULL OR i.relname=$1)
     ORDER BY bytes DESC,name";
 
-pub(crate) struct Reindexer(pub PgPool);
+pub struct Reindexer(pub PgPool);
 
 impl Worker<Reindex> for Reindexer {
     type Error = anyhow::Error;

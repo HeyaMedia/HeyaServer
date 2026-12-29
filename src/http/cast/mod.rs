@@ -8,7 +8,7 @@ mod driver;
 mod inside;
 mod known;
 mod link;
-mod stream;
+pub mod stream;
 mod title;
 
 use std::{
@@ -18,7 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aide::axum::{ApiRouter, routing::put_with};
 use axum::{
     Json,
     body::Bytes,
@@ -35,26 +34,26 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    ApiError, Problem,
-    client::{SignedIn, protected},
+    ApiError,
+    client::SignedIn,
     network::Asked,
     players::{self, Command, Instruction, Signal},
     server::{self, Place},
 };
 use crate::addresses::private_ip;
-pub(super) use known::look;
+pub use known::look;
 
 /// The server setting with the address that devices fetch from.
-pub(super) const ADDRESS: &str = "cast_address";
-pub(super) const CAST_PORT: u16 = 8009;
-pub(super) const AIRPLAY_PORT: u16 = 7000;
+pub const ADDRESS: &str = "cast_address";
+pub const CAST_PORT: u16 = 8009;
+pub const AIRPLAY_PORT: u16 = 7000;
 const MOST: usize = 50;
 /// An app reports every five minutes.
 const FORGET: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum PlayerKind {
+pub enum PlayerKind {
     App,
     Cast,
 }
@@ -62,7 +61,7 @@ pub(super) enum PlayerKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "DeviceState")]
-pub(super) enum State {
+pub enum State {
     #[default]
     Ready,
     Connecting,
@@ -74,7 +73,7 @@ pub(super) enum State {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "DeviceRepeat")]
-pub(super) enum Repeat {
+pub enum Repeat {
     #[default]
     Off,
     One,
@@ -102,7 +101,7 @@ impl Repeat {
 /// The file of a film on a device and the tracks that play.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[schemars(rename = "DeviceTracks")]
-pub(super) struct Tracks {
+pub struct Tracks {
     file_id: Uuid,
     audio_track: Option<i32>,
     /// Null without subtitles.
@@ -110,17 +109,17 @@ pub(super) struct Tracks {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Device {
+pub struct Device {
     /// What the device calls itself for ever, unlike its address.
     key: String,
-    pub(super) name: String,
-    pub(super) model: String,
-    pub(super) video: bool,
-    pub(super) state: State,
-    pub(super) repeat: Repeat,
+    pub name: String,
+    pub model: String,
+    pub video: bool,
+    pub state: State,
+    pub repeat: Repeat,
     /// Whether songs are mixed by their beats.
-    pub(super) dj: bool,
-    pub(super) tracks: Option<Tracks>,
+    pub dj: bool,
+    pub tracks: Option<Tracks>,
     address: SocketAddr,
     seen: HashMap<Uuid, Instant>,
 }
@@ -128,15 +127,15 @@ pub(super) struct Device {
 impl Device {
     /// The ID of the player and of its sign-in: the same for each app of the
     /// account, and after a restart.
-    pub(super) fn player(&self, account: Uuid) -> Uuid {
+    pub fn player(&self, account: Uuid) -> Uuid {
         players::cast_player_id(account, &self.key)
     }
 
-    pub(super) fn same_host(&self, other: &Self) -> bool {
+    pub fn same_host(&self, other: &Self) -> bool {
         self.address.ip() == other.address.ip()
     }
 
-    pub(super) fn protocol(&self) -> CastProtocol {
+    pub fn protocol(&self) -> CastProtocol {
         if self.air() {
             CastProtocol::Airplay
         } else {
@@ -149,29 +148,29 @@ impl Device {
         self.key.starts_with(air::KEY)
     }
 
-    pub(super) fn seen(&self) -> bool {
+    pub fn seen(&self) -> bool {
         self.seen.values().any(|at| at.elapsed() < FORGET)
     }
 
-    pub(super) fn seen_by(&mut self, session: Uuid) {
+    pub fn seen_by(&mut self, session: Uuid) {
         self.seen.insert(session, Instant::now());
     }
 
     /// No account may use it through an earlier report.
-    pub(super) fn unseen(&mut self) {
+    pub fn unseen(&mut self) {
         self.seen.clear();
     }
 
-    pub(super) fn has_key(&self, key: &str) -> bool {
+    pub fn has_key(&self, key: &str) -> bool {
         self.key == key
     }
 
-    pub(super) fn unseen_by(&mut self, session: Uuid) {
+    pub fn unseen_by(&mut self, session: Uuid) {
         self.seen.remove(&session);
     }
 
     /// Take over what an app says now. Whether the list shows it differently.
-    pub(super) fn update(&mut self, new: Self) -> bool {
+    pub fn update(&mut self, new: Self) -> bool {
         let state = match self.state {
             State::Unreachable => State::Ready,
             state => state,
@@ -190,32 +189,6 @@ impl Device {
         };
         shown(self) != before
     }
-}
-
-pub(super) fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new()
-        .api_route(
-            "/v1/players/nearby",
-            put_with(nearby, |op| {
-                protected(op)
-                    .id("reportNearbyDevices")
-                    .tag("Playback")
-                    .summary("Report the Chromecasts that this app sees on its network")
-                    .description("The list replaces the last one of this sign-in. Send it when it changes and every five minutes, also when it is empty: an app at home then gets the devices that an administrator added by hand. Devices that the account may not use are left out. A device is a player of the account while one of its apps sees it, and while the server plays there. `not_a_private_address` means that a device is not at home.")
-                    .response::<204, ()>()
-                    .response::<400, Json<Problem>>()
-                    .response::<403, Json<Problem>>()
-            }),
-        )
-        // Outside the OpenAPI document: only a device that plays reads it.
-        .route(
-            "/v1/players/pictures/{key}",
-            axum::routing::get(picture),
-        )
-        .route(
-            "/v1/players/streams/{name}",
-            axum::routing::get(stream::send),
-        )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -243,14 +216,14 @@ struct NearbyDevice {
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum CastProtocol {
+pub enum CastProtocol {
     Chromecast,
     Airplay,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Nearby {
+pub struct Nearby {
     /// The address of this server as the app uses it (kept for compatibility;
     /// ignored by the server, which always chooses its own address).
     #[allow(dead_code)]
@@ -271,13 +244,13 @@ fn link_local(ip: IpAddr) -> bool {
 
 /// Only debug service tests with an explicit opt-in may talk to a local
 /// stand-in on loopback and an ephemeral port.
-pub(super) fn test_standin() -> bool {
+pub fn test_standin() -> bool {
     cfg!(debug_assertions) && std::env::var_os("HEYA_TEST_CAST_STANDIN").is_some()
 }
 
 /// An address at home. Link-local, cloud metadata and loopback addresses are
 /// never accepted.
-pub(super) fn at_home(ip: IpAddr) -> bool {
+pub fn at_home(ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
     if link_local(ip) {
         return false;
@@ -290,12 +263,12 @@ pub(super) fn at_home(ip: IpAddr) -> bool {
 
 /// Only the ports of Chromecast and AirPlay are accepted for discovered
 /// devices; other ports require an administrator to enter the device by hand.
-pub(super) fn standard_port(air: bool, port: u16) -> bool {
+pub fn standard_port(air: bool, port: u16) -> bool {
     let expected = if air { AIRPLAY_PORT } else { CAST_PORT };
     port == expected || test_standin()
 }
 
-async fn nearby(
+pub async fn nearby(
     SignedIn(session): SignedIn,
     Stored(pool): Stored<PgPool>,
     Asked(client): Asked,
@@ -349,7 +322,7 @@ async fn nearby(
 }
 
 /// The address that an administrator chose.
-pub(super) async fn chosen_address(pool: &PgPool) -> sqlx::Result<Option<String>> {
+pub async fn chosen_address(pool: &PgPool) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar("SELECT value FROM config WHERE account_id IS NULL AND key=$1")
         .bind(ADDRESS)
         .fetch_optional(pool)
@@ -458,7 +431,7 @@ fn tell(pool: &PgPool, stop: &CancellationToken, player: Uuid, command: Command)
 
 /// The picture of what a device plays. The device has no sign-in for the
 /// pictures of the library, so each one gets an address that nobody can guess.
-struct Shown {
+pub struct Shown {
     key: String,
     kind: HeaderValue,
     bytes: Bytes,
@@ -466,7 +439,7 @@ struct Shown {
 
 static PICTURES: LazyLock<Mutex<HashMap<Uuid, Shown>>> = LazyLock::new(Mutex::default);
 
-fn pictures() -> MutexGuard<'static, HashMap<Uuid, Shown>> {
+pub fn pictures() -> MutexGuard<'static, HashMap<Uuid, Shown>> {
     PICTURES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -490,7 +463,7 @@ fn shown(player: Uuid) -> Option<(String, Bytes)> {
     Some((kind, shown.bytes.clone()))
 }
 
-async fn picture(Path(key): Path<String>) -> Result<Response, ApiError> {
+pub async fn picture(Path(key): Path<String>) -> Result<Response, ApiError> {
     let pictures = pictures();
     let shown = pictures.values().find(|shown| shown.key == key);
     let shown = shown.ok_or_else(super::client::hidden)?;
@@ -501,7 +474,7 @@ async fn picture(Path(key): Path<String>) -> Result<Response, ApiError> {
 /// The page on a Chromecast comes from Google, so its browser reads a stream
 /// or subtitles only when this server allows it. Whoever has the ticket may
 /// read the file anyway, and no cookie is involved.
-pub(super) async fn open_to_devices(request: Request, next: Next) -> Response {
+pub async fn open_to_devices(request: Request, next: Next) -> Response {
     let uri = request.uri();
     let ticket = |query: &str| query.split('&').any(|part| part.starts_with("ticket="));
     let open = uri.path().starts_with("/v1/players/pictures/")

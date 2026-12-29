@@ -10,12 +10,12 @@ use super::{
 };
 
 /// A picture file beside the media.
-pub(in crate::http) struct Beside {
+pub struct Beside {
     /// `file:<id>`, as a choice keeps it.
-    pub(in crate::http) value: String,
+    pub value: String,
     /// The name of the file, without its folder.
-    pub(in crate::http) name: String,
-    pub(in crate::http) url: String,
+    pub name: String,
+    pub url: String,
 }
 
 pub(super) fn value(source: &Source) -> String {
@@ -39,7 +39,7 @@ fn role(kind: &str, slot: &str) -> Option<Role> {
 }
 
 /// The files that the item would show in this slot, its first choice first.
-pub(in crate::http) async fn beside(
+pub async fn beside(
     pool: &PgPool,
     account: Uuid,
     id: Uuid,

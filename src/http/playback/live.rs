@@ -141,7 +141,7 @@ pub(super) fn full_file(id: Uuid) -> Result<Arc<Runtime>> {
 /// Why a playback ended that its client did not end.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(in crate::http) enum Ended {
+pub enum Ended {
     /// An administrator stopped it.
     Stopped,
     /// It was paused for longer than the server allows.
@@ -158,12 +158,12 @@ pub(super) fn ended(id: Uuid, why: Ended) {
     reasons.insert(id, (why, std::time::Instant::now()));
 }
 
-pub(in crate::http) fn why_ended(id: Uuid) -> Option<Ended> {
+pub fn why_ended(id: Uuid) -> Option<Ended> {
     REASONS.lock().unwrap().get(&id).map(|(why, _)| *why)
 }
 
 /// The playbacks that a sign-in has open, with the time each ends.
-pub(in crate::http) fn open_playbacks(session: Uuid) -> HashMap<Uuid, crate::Timestamp> {
+pub fn open_playbacks(session: Uuid) -> HashMap<Uuid, crate::Timestamp> {
     let now = chrono::Utc::now();
     PLANS
         .lock()

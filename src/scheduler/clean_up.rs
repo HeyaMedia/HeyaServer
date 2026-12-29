@@ -11,19 +11,19 @@ use uuid::Uuid;
 use super::{Task, tasks};
 use crate::library::missing::{self, Rows};
 
-pub(crate) const ALL: &str = "clean_up";
-pub(crate) const MISSING: &str = "missing_files";
-pub(crate) const UNUSED: &str = "unused_data";
-pub(crate) const DATABASE: &str = tasks::VACUUM;
+pub const ALL: &str = "clean_up";
+pub const MISSING: &str = "missing_files";
+pub const UNUSED: &str = "unused_data";
+pub const DATABASE: &str = tasks::VACUUM;
 /// What runs in the night, in this order. The database is last: it then also
 /// clears what the others removed.
 const PARTS: [&str; 3] = [MISSING, UNUSED, DATABASE];
 /// The setting for the days after which the row of a missing file goes.
-pub(crate) const DAYS: &str = "missing_days";
+pub const DAYS: &str = "missing_days";
 /// How long the night waits for scans and playback to end.
 const PATIENCE: Duration = Duration::from_secs(2 * 60 * 60);
 
-pub(crate) fn is_part(name: &str) -> bool {
+pub fn is_part(name: &str) -> bool {
     name == ALL || PARTS.contains(&name)
 }
 
@@ -36,7 +36,7 @@ struct Did {
     sizes: Option<(i64, i64)>,
 }
 
-pub(crate) async fn days(pool: &PgPool) -> Result<i32> {
+pub async fn days(pool: &PgPool) -> Result<i32> {
     let days: Option<String> =
         sqlx::query_scalar("SELECT value FROM config WHERE account_id IS NULL AND key=$1")
             .bind(DAYS)
@@ -46,7 +46,7 @@ pub(crate) async fn days(pool: &PgPool) -> Result<i32> {
 }
 
 /// Queue one part, or all. `None` while it waits or runs.
-pub(crate) async fn request(
+pub async fn request(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     jobs: &Client,
     name: &'static str,
@@ -211,14 +211,14 @@ async fn missing_files(pool: &PgPool, rows: Rows) -> Result<Did> {
     })
 }
 
-pub(crate) async fn database_size(pool: &PgPool) -> sqlx::Result<i64> {
+pub async fn database_size(pool: &PgPool) -> sqlx::Result<i64> {
     sqlx::query_scalar("SELECT pg_database_size(current_database())")
         .fetch_one(pool)
         .await
 }
 
 /// Whether a scan runs or something plays now.
-pub(crate) async fn busy(pool: &PgPool) -> sqlx::Result<Option<&'static str>> {
+pub async fn busy(pool: &PgPool) -> sqlx::Result<Option<&'static str>> {
     let scan: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM river_job WHERE kind='library_scan' AND state='running')",
     )

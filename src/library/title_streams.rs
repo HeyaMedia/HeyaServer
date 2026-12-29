@@ -13,13 +13,13 @@ const PAUSE: Duration = Duration::from_secs(2);
 const BATCH: i64 = 500;
 
 /// Codecs that also hold the cover art of a video file.
-pub(crate) const PICTURES: &str = "('mjpeg','png','bmp','gif')";
-pub(crate) const LANGUAGE_KEY: &str = "split_part(replace(lower(s.language),'_','-'),'-',1)";
-pub(crate) const RESOLUTION: &str = "CASE WHEN s.width>=3840 OR s.height>=2160 THEN '2160p'
+pub const PICTURES: &str = "('mjpeg','png','bmp','gif')";
+pub const LANGUAGE_KEY: &str = "split_part(replace(lower(s.language),'_','-'),'-',1)";
+pub const RESOLUTION: &str = "CASE WHEN s.width>=3840 OR s.height>=2160 THEN '2160p'
     WHEN s.width>=1800 OR s.height>=1000 THEN '1080p'
     WHEN s.width>=1200 OR s.height>=700 THEN '720p'
     WHEN s.width IS NOT NULL OR s.height IS NOT NULL THEN 'sd' END";
-pub(crate) const DOLBY_VISION_STREAM: &str = concat!(
+pub const DOLBY_VISION_STREAM: &str = concat!(
     "EXISTS(SELECT FROM library_files_details dv
     WHERE dv.file_id=s.file_id AND dv.ordinal=s.stream_index
       AND (dv.key='probe_stream_dv_profile'
@@ -28,11 +28,11 @@ pub(crate) const DOLBY_VISION_STREAM: &str = concat!(
     ")))"
 );
 /// As `item_audio_codecs` names them.
-pub(crate) const AUDIO_CODEC: &str = "heya_audio_codec(s.codec)";
+pub const AUDIO_CODEC: &str = "heya_audio_codec(s.codec)";
 /// The DTS extensions are probe profiles of the `dts` codec.
-pub(crate) const DTS_PROFILES: &[(&str, &str)] = &[("dts_hd", "DTS-HD%"), ("dts_x", "%DTS:X%")];
+pub const DTS_PROFILES: &[(&str, &str)] = &[("dts_hd", "DTS-HD%"), ("dts_x", "%DTS:X%")];
 
-pub(crate) fn not_picture() -> String {
+pub fn not_picture() -> String {
     format!(
         "(s.codec IS NULL OR s.codec NOT IN {PICTURES}
           OR NOT EXISTS(SELECT FROM library_files_details pic WHERE pic.file_id=s.file_id
@@ -41,7 +41,7 @@ pub(crate) fn not_picture() -> String {
     )
 }
 
-pub(crate) fn dts_profile(pattern: &str) -> String {
+pub fn dts_profile(pattern: &str) -> String {
     format!(
         "EXISTS(SELECT FROM library_files_details p WHERE p.file_id=s.file_id
             AND p.key='probe_stream_profile' AND p.ordinal=s.stream_index AND p.value LIKE '{pattern}')"
@@ -50,7 +50,7 @@ pub(crate) fn dts_profile(pattern: &str) -> String {
 
 /// The CTE `title_files`: the playable files of the titles in a CTE `scoped`
 /// of `id` and `kind`. A series has those of its episodes.
-pub(crate) const FILES: &str = "title_files AS MATERIALIZED (
+pub const FILES: &str = "title_files AS MATERIALIZED (
             SELECT sources.title,sources.file_id FROM (
                 SELECT r.id AS title,m.file_id FROM scoped r JOIN entity_files m ON m.entity_id=r.id
                 UNION ALL
@@ -69,7 +69,7 @@ pub(crate) const FILES: &str = "title_files AS MATERIALIZED (
 
 /// `title_files` and, as the CTE `live`, what `title_streams` should hold for
 /// the titles in `scoped`: `title`, `field` and `value`.
-pub(crate) fn live() -> String {
+pub fn live() -> String {
     let picture = not_picture();
     let profiles: String = DTS_PROFILES
         .iter()
@@ -123,7 +123,7 @@ const TITLES: &str = "SELECT DISTINCT x.id FROM due d JOIN entities e ON e.id=d.
      WHERE x.kind IN ('movie','series')";
 
 /// The titles that `title_streams` may be wrong about. Mostly there are none.
-pub(crate) async fn stale(pool: &PgPool) -> sqlx::Result<Vec<Uuid>> {
+pub async fn stale(pool: &PgPool) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "WITH due AS MATERIALIZED (SELECT DISTINCT entity_id FROM title_streams_due) {TITLES}"
     )))
@@ -153,7 +153,7 @@ pub async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> {
 }
 
 /// Look at the titles of the oldest changes. Gives how many changes that were.
-pub(crate) async fn pass(pool: &PgPool) -> sqlx::Result<i64> {
+pub async fn pass(pool: &PgPool) -> sqlx::Result<i64> {
     let mut tx = pool.begin().await?;
     // Two at once could write what the other has just found to be old.
     if !sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext('title_streams'))")

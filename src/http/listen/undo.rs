@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 // The bulk caller holds the account row lock for both operations. The feed row
 // keeps the original count even when later playback invalidates every episode.
-pub(in crate::http) async fn bulk_mark(
+pub async fn bulk_mark(
     conn: &mut PgConnection,
     user: Uuid,
     show: Uuid,
@@ -37,7 +37,7 @@ pub(in crate::http) async fn bulk_mark(
     Ok(changed.unwrap_or_default())
 }
 
-pub(in crate::http) async fn bulk_restore(
+pub async fn bulk_restore(
     conn: &mut PgConnection,
     user: Uuid,
     show: Uuid,

@@ -41,7 +41,7 @@ impl Web {
         ))
     }
 
-    pub(super) async fn serve(mut self, request: Request) -> Response {
+    pub async fn serve(mut self, request: Request) -> Response {
         let (parts, _) = request.into_parts();
         let path = parts.uri.path();
         let api = path

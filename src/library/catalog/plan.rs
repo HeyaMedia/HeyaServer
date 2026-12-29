@@ -145,7 +145,7 @@ fn key(kind: Layout, parent: Option<&str>, fields: &[&str]) -> String {
     hex::encode(digest.finalize())
 }
 
-pub(crate) fn artist_key(name: &str) -> String {
+pub fn artist_key(name: &str) -> String {
     key(Layout::Artist, None, &[&name.trim().to_lowercase()])
 }
 
@@ -184,7 +184,7 @@ pub(super) fn mbid_key(name: &str, id: Uuid) -> String {
 }
 
 /// The key of an artist that shares its name, told apart by its artist record.
-pub(crate) fn namesake_key(name: &str, record: Uuid) -> String {
+pub fn namesake_key(name: &str, record: Uuid) -> String {
     let name = name.trim().to_lowercase();
     key(
         Layout::Artist,

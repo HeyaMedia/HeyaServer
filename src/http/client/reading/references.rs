@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use sqlx::{PgConnection, QueryBuilder};
 use uuid::Uuid;
 
-pub(in crate::http) async fn resolve_chapters(
+pub async fn resolve_chapters(
     conn: &mut PgConnection,
     account: Uuid,
     requested: HashSet<Uuid>,

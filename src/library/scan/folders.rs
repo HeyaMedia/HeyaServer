@@ -575,7 +575,7 @@ async fn look(volume: &Volume, path: &str) -> Result<Option<volume::Stat>> {
 /// is gone too if what answers is not the version saved of it, and is the
 /// version saved of a file whose path differs only in capitals. A file that
 /// merely changed, and one of a pair that only cannot be opened, are not.
-pub(in crate::library) async fn gone(
+pub async fn gone(
     conn: &mut PgConnection,
     volume: &Volume,
     candidates: Vec<(Uuid, String)>,
@@ -634,21 +634,17 @@ thread_local! {
 }
 
 /// Asks the storage, so never call it inside a transaction that holds a lock.
-pub(in crate::library) async fn root_identity(volume: &Volume) -> Result<String> {
+pub async fn root_identity(volume: &Volume) -> Result<String> {
     Ok(volume::answered(volume.identity()).await??.stable)
 }
 
-pub(in crate::library) async fn same_root(
-    conn: &mut PgConnection,
-    path_id: Uuid,
-    volume: &Volume,
-) -> Result<()> {
+pub async fn same_root(conn: &mut PgConnection, path_id: Uuid, volume: &Volume) -> Result<()> {
     let identity = root_identity(volume).await?;
     inventory::check_root_identity(conn, path_id, &identity).await
 }
 
 /// Mark files missing. Their records, matches, ratings and plays stay.
-pub(in crate::library) async fn mark(
+pub async fn mark(
     tx: &mut Transaction<'_, Postgres>,
     library_id: Uuid,
     path_id: Uuid,
@@ -721,7 +717,7 @@ pub struct Held {
     files: Vec<HeldFile>,
 }
 
-pub(crate) async fn held(pool: &PgPool, library_id: Uuid, limit: i64, offset: i64) -> Result<Held> {
+pub async fn held(pool: &PgPool, library_id: Uuid, limit: i64, offset: i64) -> Result<Held> {
     let mut tx = pool.begin().await?;
     // One view, so that the total, the folders and the time belong together.
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -797,7 +793,7 @@ pub struct UnreadPath {
 const UNREAD: &str = "FROM scan_checkpoints c JOIN library_paths p ON p.id=c.library_path_id
     WHERE p.library_id=$1 AND c.skip_reason IN ('unopenable','case_collision')";
 
-pub(crate) async fn unread(pool: &PgPool, library_id: Uuid) -> Result<Unread> {
+pub async fn unread(pool: &PgPool, library_id: Uuid) -> Result<Unread> {
     let paths = sqlx::query_as(
         "SELECT c.relative_path path,c.skip_reason reason
          FROM scan_checkpoints c JOIN library_paths p ON p.id=c.library_path_id
@@ -814,10 +810,7 @@ pub(crate) async fn unread(pool: &PgPool, library_id: Uuid) -> Result<Unread> {
     })
 }
 
-pub(crate) async fn unread_count(
-    db: impl sqlx::PgExecutor<'_>,
-    library_id: Uuid,
-) -> sqlx::Result<i64> {
+pub async fn unread_count(db: impl sqlx::PgExecutor<'_>, library_id: Uuid) -> sqlx::Result<i64> {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) {UNREAD}")))
         .bind(library_id)
         .fetch_one(db)
@@ -827,7 +820,7 @@ pub(crate) async fn unread_count(
 /// An administrator's answer to the held files they were shown: those found up
 /// to `as_of`, `total` of them. Asks the storage for each once more and marks
 /// those that are not there.
-pub(crate) async fn confirm(
+pub async fn confirm(
     pool: &PgPool,
     library_id: Uuid,
     as_of: crate::Timestamp,

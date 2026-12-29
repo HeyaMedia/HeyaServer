@@ -7,12 +7,12 @@ use crate::http::say::Say;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct QueryText {
+pub struct QueryText {
     text: String,
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct Matches {
+pub struct Matches {
     ids: Vec<Uuid>,
     reason: String,
     /// The parts of the reason, in its order, for other languages.
@@ -125,9 +125,10 @@ impl Features {
     fn named_styles(&self) -> Vec<&str> {
         static LABELS: std::sync::LazyLock<std::collections::HashSet<String>> =
             std::sync::LazyLock::new(|| {
-                let labels: Vec<String> =
-                    serde_json::from_str(include_str!("../../sonic/genres.json"))
-                        .expect("Discogs labels");
+                let labels: Vec<String> = serde_json::from_str(include_str!(
+                    "../../../crates/analysis/src/sonic/genres.json"
+                ))
+                .expect("Discogs labels");
                 labels
                     .iter()
                     .flat_map(|label| label.split("---"))
@@ -205,8 +206,10 @@ const WANTED: usize = 512;
 /// The labels of the classifier that hold all of these words.
 fn labels(words: &[&str]) -> Vec<&'static str> {
     static LABELS: std::sync::LazyLock<Vec<(String, String)>> = std::sync::LazyLock::new(|| {
-        let labels: Vec<String> =
-            serde_json::from_str(include_str!("../../sonic/genres.json")).expect("Discogs labels");
+        let labels: Vec<String> = serde_json::from_str(include_str!(
+            "../../../crates/analysis/src/sonic/genres.json"
+        ))
+        .expect("Discogs labels");
         let small = |label: String| (label.to_lowercase(), label);
         labels.into_iter().map(small).collect()
     });
@@ -525,7 +528,7 @@ fn description_filters_and_similarity_floor() {
 }
 
 /// The songs a description such as "calm jazz under 100 BPM" fits, best first.
-pub(in crate::http) async fn described(
+pub async fn described(
     pool: &PgPool,
     user: Uuid,
     text: &str,
@@ -573,7 +576,7 @@ async fn in_mood(
     }))
 }
 
-pub(super) async fn query(
+pub async fn query(
     session: Session,
     State(pool): State<PgPool>,
     Json(input): Json<QueryText>,
@@ -603,7 +606,7 @@ pub(super) async fn query(
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
-pub(super) struct Credit {
+pub struct Credit {
     id: Uuid,
     title: String,
     album: String,
@@ -611,7 +614,7 @@ pub(super) struct Credit {
 }
 
 /// Resolve local artists through the album's primary artist and typed music credits.
-pub(super) async fn credits(
+pub async fn credits(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,

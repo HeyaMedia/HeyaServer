@@ -342,7 +342,7 @@ pub(super) async fn neighbors(
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct SimilarItem {
+pub struct SimilarItem {
     pub id: Uuid,
     title: String,
     score: f32,
@@ -444,7 +444,7 @@ pub(super) async fn similar(
 }
 
 /// The songs closest in sound to a track, album or artist, best first.
-pub(in crate::http) async fn sounds_like(
+pub async fn sounds_like(
     pool: &sqlx::PgPool,
     user: Uuid,
     id: Uuid,

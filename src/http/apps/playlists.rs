@@ -6,23 +6,23 @@ use uuid::Uuid;
 use crate::http::{ApiError, client::Session};
 
 /// The most songs that a playlist of Heya holds.
-pub(in crate::http) const MOST: usize = 500;
+pub const MOST: usize = 500;
 
 #[derive(sqlx::FromRow)]
-pub(in crate::http) struct Playlist {
-    pub(in crate::http) id: Uuid,
-    pub(in crate::http) name: String,
-    pub(in crate::http) description: Option<String>,
+pub struct Playlist {
+    pub id: Uuid,
+    pub name: String,
+    pub description: Option<String>,
     /// Rules pick its songs.
-    pub(in crate::http) smart: bool,
-    pub(in crate::http) owner_name: String,
+    pub smart: bool,
+    pub owner_name: String,
     /// The account may change it: its own, or one that is shared for that.
-    pub(in crate::http) may_change: bool,
-    pub(in crate::http) created_at: crate::Timestamp,
-    pub(in crate::http) updated_at: crate::Timestamp,
+    pub may_change: bool,
+    pub created_at: crate::Timestamp,
+    pub updated_at: crate::Timestamp,
 }
 
-pub(in crate::http) async fn find(
+pub async fn find(
     pool: &PgPool,
     session: &Session,
     only: Option<Uuid>,
@@ -46,7 +46,7 @@ pub(in crate::http) async fn find(
 }
 
 /// The songs of a playlist that the account can open, in order.
-pub(in crate::http) async fn songs_of(
+pub async fn songs_of(
     pool: &PgPool,
     session: &Session,
     list: &Playlist,
@@ -67,17 +67,13 @@ pub(in crate::http) async fn songs_of(
 }
 
 #[derive(sqlx::FromRow)]
-pub(in crate::http) struct Songs {
-    pub(in crate::http) count: i64,
-    pub(in crate::http) duration_ms: i64,
-    pub(in crate::http) first_album: Option<Uuid>,
+pub struct Songs {
+    pub count: i64,
+    pub duration_ms: i64,
+    pub first_album: Option<Uuid>,
 }
 
-pub(in crate::http) async fn sum(
-    pool: &PgPool,
-    session: &Session,
-    songs: &[Uuid],
-) -> sqlx::Result<Songs> {
+pub async fn sum(pool: &PgPool, session: &Session, songs: &[Uuid]) -> sqlx::Result<Songs> {
     sqlx::query_as(
         "SELECT count(*) AS count,coalesce(sum(e.duration_ms),0)::bigint AS duration_ms,
             (array_agg(e.parent_id ORDER BY w.place))[1] AS first_album

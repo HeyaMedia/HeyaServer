@@ -117,7 +117,7 @@ struct Attempt {
 
 /// Why a fingerprint bound a record.
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
-pub(crate) struct FingerprintMatch {
+pub struct FingerprintMatch {
     /// AcoustID score from 0 to 1.
     score: f32,
     duration_difference_ms: i32,
@@ -129,7 +129,7 @@ pub(crate) struct FingerprintMatch {
 
 /// How one fingerprint review candidate compares with the local file.
 #[derive(Serialize, JsonSchema)]
-pub(crate) struct FingerprintCandidate {
+pub struct FingerprintCandidate {
     /// The candidate token or catalog ID of the candidate.
     choice: Uuid,
     score: f64,
@@ -143,7 +143,7 @@ pub(crate) struct FingerprintCandidate {
 }
 
 #[derive(Clone, Default, Serialize, JsonSchema, sqlx::FromRow)]
-pub(crate) struct FingerprintSummary {
+pub struct FingerprintSummary {
     /// Whether songs are looked up: not_connected without a key that the owner
     /// approved, refused when AcoustID does not take that key any more, and
     /// otherwise the result of the latest answered lookup.
@@ -157,7 +157,7 @@ pub(crate) struct FingerprintSummary {
     matched: i64,
 }
 
-pub(crate) async fn summary(pool: &PgPool) -> sqlx::Result<FingerprintSummary> {
+pub async fn summary(pool: &PgPool) -> sqlx::Result<FingerprintSummary> {
     let sql = format!(
         "{WANTED}, asked AS MATERIALIZED (
             -- Few songs have an answer, so they are read once and not looked for
@@ -189,10 +189,7 @@ pub(crate) async fn summary(pool: &PgPool) -> sqlx::Result<FingerprintSummary> {
 }
 
 /// The fingerprint evidence of the items that a fingerprint still binds.
-pub(crate) async fn matches(
-    pool: &PgPool,
-    ids: &[Uuid],
-) -> sqlx::Result<HashMap<Uuid, FingerprintMatch>> {
+pub async fn matches(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uuid, FingerprintMatch>> {
     #[derive(sqlx::FromRow)]
     struct Row {
         entity_id: Uuid,
@@ -215,7 +212,7 @@ pub(crate) async fn matches(
 }
 
 /// Compare the candidates of a review with the file that was looked up.
-pub(crate) async fn candidates(
+pub async fn candidates(
     pool: &PgPool,
     id: Uuid,
     hits: &[Hit],

@@ -5,7 +5,6 @@
 //!
 //! A sign-in that comes through the wrong copy is refused by `rights::bearer`,
 //! so a request that this file does not recognize names nothing.
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::{
     Router,
@@ -18,19 +17,13 @@ use sqlx::PgPool;
 use tokio::sync::OnceCell;
 use tower::ServiceExt;
 
-use super::{events, jellyfin, subsonic};
+use super::events;
 use crate::{account, db};
 
-/// Whether any account has such a limit. Most servers have none, and then no
-/// request is looked at. It stays set until the server starts again.
-static ANY: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn note() {
-    ANY.store(true, Ordering::Relaxed);
-}
+use heya_server_media::http::{has_age_limit, note_below_18 as note};
 
 /// The routes that `build` makes, each account at the copy for its age.
-pub(super) fn fork(pool: PgPool, build: impl Fn(PgPool) -> Router) -> Router {
+pub fn fork(pool: PgPool, build: impl Fn(PgPool) -> Router) -> Router {
     let below = build(db::below_18(&pool));
     let all = build(pool.clone());
     let looked = std::sync::Arc::new(OnceCell::new());
@@ -43,8 +36,7 @@ pub(super) fn fork(pool: PgPool, build: impl Fn(PgPool) -> Router) -> Router {
         // `rights::bearer` has just found it.
         match again {
             Some(request)
-                if answer.status() == StatusCode::SERVICE_UNAVAILABLE
-                    && ANY.load(Ordering::Relaxed) =>
+                if answer.status() == StatusCode::SERVICE_UNAVAILABLE && has_age_limit() =>
             {
                 below.oneshot(request).await.into_response()
             }
@@ -55,7 +47,7 @@ pub(super) fn fork(pool: PgPool, build: impl Fn(PgPool) -> Router) -> Router {
 
 /// A copy of a read, while no account is known to have a limit.
 fn first_read(request: &Request) -> Option<Request> {
-    if ANY.load(Ordering::Relaxed) || request.method() != Method::GET {
+    if has_age_limit() || request.method() != Method::GET {
         return None;
     }
     let mut copy = Request::new(Body::empty());
@@ -69,7 +61,7 @@ fn first_read(request: &Request) -> Option<Request> {
 /// names nobody asks the database nothing, so that Heya answers those also while
 /// the database is away.
 async fn choose(pool: &PgPool, looked: &OnceCell<()>, request: Request) -> (bool, Request) {
-    if looked.initialized() && !ANY.load(Ordering::Relaxed) {
+    if looked.initialized() && !has_age_limit() {
         return (false, request);
     }
     let (asker, request) = asker(request).await;
@@ -106,7 +98,7 @@ impl Asker {
                 Ok::<_, sqlx::Error>(())
             })
             .await?;
-        if !ANY.load(Ordering::Relaxed) {
+        if !has_age_limit() {
             return Ok(false);
         }
         sqlx::query_scalar(
@@ -148,13 +140,16 @@ async fn asker(request: Request) -> (Asker, Request) {
             }
             false => (query, body),
         };
-        let (name, digest) = subsonic::asker(&text);
+        let (name, digest) = (super::areas().subsonic_asker)(&text);
         asker.name = name;
         asker.digests.extend(digest);
         return (asker, Request::from_parts(parts, body));
     }
-    asker
-        .digests
-        .extend(jellyfin::asker(method, uri.path(), uri.query(), headers));
+    asker.digests.extend((super::areas().jellyfin_asker)(
+        method,
+        uri.path(),
+        uri.query(),
+        headers,
+    ));
     (asker, request)
 }

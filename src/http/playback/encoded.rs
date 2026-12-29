@@ -332,7 +332,7 @@ pub(super) fn attach(playback: Uuid, folder: PathBuf) {
 }
 
 /// The same ticket, grant and file checks as the original file's route.
-pub(super) async fn serve(
+pub async fn serve(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
     Query(key): Query<Key>,
@@ -410,14 +410,14 @@ pub(super) async fn send(
 }
 
 #[derive(Deserialize)]
-pub(super) struct Copy {
+pub struct Copy {
     stream: u32,
     kbps: u32,
 }
 
 /// A copy for a client that keeps songs on its disk. The account token opens
 /// it, as it opens the original.
-pub(super) async fn download(
+pub async fn download(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,

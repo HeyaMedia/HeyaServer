@@ -27,7 +27,7 @@ const MOST_NAME: usize = 80;
 static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
     crate::outbound::builder()
         .timeout(PATIENCE)
-        .user_agent(concat!("Heya/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Heya/", env!("HEYA_SERVER_VERSION")))
         .referer(false)
         .redirect(reqwest::redirect::Policy::none())
         .build()

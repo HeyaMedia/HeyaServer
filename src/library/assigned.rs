@@ -30,7 +30,7 @@ const NAME_ERRORS: [&str; 5] = [
 
 /// Keys of existing catalog items that a choice puts its file in.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct Anchor {
+pub struct Anchor {
     pub artist: Option<String>,
     /// The movie, series or album.
     pub top: Option<String>,
@@ -41,7 +41,7 @@ pub(crate) struct Anchor {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct Choice {
+pub struct Choice {
     pub title: String,
     pub year: Option<i32>,
     pub ids: Ids,
@@ -82,7 +82,7 @@ impl Choice {
 
 /// What the name of a file says on its own.
 #[derive(Debug, Default, Serialize, schemars::JsonSchema)]
-pub(crate) struct Parsed {
+pub struct Parsed {
     pub title: Option<String>,
     pub year: Option<i32>,
     pub season: Option<i32>,
@@ -92,7 +92,7 @@ pub(crate) struct Parsed {
     pub track: Option<i32>,
 }
 
-pub(crate) fn parsed(kind: Kind, path: &str) -> Parsed {
+pub fn parsed(kind: Kind, path: &str) -> Parsed {
     match parse::identify(kind, path, &HashMap::new(), None).0 {
         Some(entry) => Parsed {
             title: Some(entry.title),
@@ -108,7 +108,7 @@ pub(crate) fn parsed(kind: Kind, path: &str) -> Parsed {
 }
 
 /// A review reason in words.
-pub(crate) fn reason_text(code: &str) -> &'static str {
+pub fn reason_text(code: &str) -> &'static str {
     match code {
         "unrecognized_name" => "Heya could not tell what this file is from its name or tags.",
         "sidecar_conflict" => "The NFO file and the file or folder name say different things.",
@@ -154,10 +154,7 @@ pub(super) async fn load(conn: &mut PgConnection, files: &[Uuid]) -> Result<Hash
         .collect())
 }
 
-pub(crate) async fn choices(
-    conn: &mut PgConnection,
-    files: &[Uuid],
-) -> Result<HashMap<Uuid, Choice>> {
+pub async fn choices(conn: &mut PgConnection, files: &[Uuid]) -> Result<HashMap<Uuid, Choice>> {
     let rows: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT file_id,value FROM library_files_details
          WHERE file_id=ANY($1) AND key=$2 AND ordinal=0",
@@ -187,7 +184,7 @@ pub(super) async fn clear_name_errors(conn: &mut PgConnection, files: &[Uuid]) -
 
 /// Save the choices and publish them in the caller's transaction. The caller
 /// has checked that each file is a current primary file of the library.
-pub(crate) async fn assign(
+pub async fn assign(
     conn: &mut PgConnection,
     library: Uuid,
     choices: &[(Uuid, Choice)],
@@ -213,11 +210,7 @@ pub(crate) async fn assign(
 
 /// Remove the choices and publish what the files say on their own again.
 /// Returns the files that had one.
-pub(crate) async fn unassign(
-    conn: &mut PgConnection,
-    library: Uuid,
-    files: &[Uuid],
-) -> Result<Vec<Uuid>> {
+pub async fn unassign(conn: &mut PgConnection, library: Uuid, files: &[Uuid]) -> Result<Vec<Uuid>> {
     let mut tx = conn.begin().await?;
     super::lock_live(&mut tx, library).await?;
     let kind: Kind = sqlx::query_scalar("SELECT kind FROM libraries WHERE id=$1")
@@ -316,7 +309,7 @@ pub(crate) async fn unassign(
 
 /// The artist of a choice. Without a `key` the name decides, as for a file
 /// that nobody assigned.
-pub(crate) struct Artist {
+pub struct Artist {
     pub key: Option<String>,
     pub name: String,
     /// The artist record to match the artist to.
@@ -324,7 +317,7 @@ pub(crate) struct Artist {
 }
 
 impl Artist {
-    pub(crate) fn named(name: String) -> Self {
+    pub fn named(name: String) -> Self {
         Self {
             key: None,
             name,
@@ -332,7 +325,7 @@ impl Artist {
         }
     }
 
-    pub(crate) fn apply(&self, choice: &mut Choice) {
+    pub fn apply(&self, choice: &mut Choice) {
         choice.album_artist = Some(self.name.clone());
         choice.anchor.artist.clone_from(&self.key);
     }
@@ -340,7 +333,7 @@ impl Artist {
 
 /// The first artist that a record credits, other than a featured one, with its
 /// artist record.
-pub(crate) async fn credit(
+pub async fn credit(
     client: &Client,
     record: Uuid,
 ) -> heya_metadata_client::Result<Option<(Option<Uuid>, String)>> {
@@ -362,7 +355,7 @@ pub(crate) async fn credit(
 }
 
 /// An artist of this library that a person picked.
-pub(crate) async fn local(pool: &PgPool, library: Uuid, id: Uuid) -> sqlx::Result<Artist> {
+pub async fn local(pool: &PgPool, library: Uuid, id: Uuid) -> sqlx::Result<Artist> {
     let (name, key): (String, String) = sqlx::query_as(
         "SELECT title,entity_key FROM entities WHERE id=$1 AND library_id=$2 AND kind='artist'",
     )
@@ -379,7 +372,7 @@ pub(crate) async fn local(pool: &PgPool, library: Uuid, id: Uuid) -> sqlx::Resul
 
 /// The artist for an artist record: the one that already has it, else the one
 /// of that name without a match, else a new one.
-pub(crate) async fn of_record(
+pub async fn of_record(
     pool: &PgPool,
     library: Uuid,
     record: Uuid,
@@ -432,6 +425,6 @@ pub(crate) async fn of_record(
 
 /// Whether this library file can be assigned: a video in a video library or a
 /// song in a music library.
-pub(crate) fn assignable(kind: Kind, path: &str) -> bool {
+pub fn assignable(kind: Kind, path: &str) -> bool {
     inventory::classify(kind, Path::new(path)).is_some_and(|(class, _)| class == "primary")
 }

@@ -124,7 +124,7 @@ pub(super) enum Presence {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "RoomMember")]
-pub(in crate::http) struct Member {
+pub struct Member {
     /// The account.
     id: Uuid,
     name: String,
@@ -141,7 +141,7 @@ pub(in crate::http) struct Member {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "Room")]
-pub(in crate::http) struct RoomView {
+pub struct RoomView {
     id: Uuid,
     name: String,
     /// The name for other languages.

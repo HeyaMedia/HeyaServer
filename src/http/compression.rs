@@ -14,14 +14,14 @@ const SMALL: u64 = 1024;
 const LEVEL: CompressionLevel = CompressionLevel::Precise(3);
 
 /// Zstandard, Brotli or gzip, whichever the client names.
-pub(super) fn layer() -> CompressionLayer<Text> {
+pub fn layer() -> CompressionLayer<Text> {
     CompressionLayer::new().quality(LEVEL).compress_when(Text)
 }
 
 /// Whole answers of text. An answer that grows while it is sent has no length
 /// yet, and one in ranges has to keep its bytes.
 #[derive(Clone, Copy)]
-pub(super) struct Text;
+pub struct Text;
 
 impl Predicate for Text {
     fn should_compress<B: HttpBody>(&self, response: &axum::http::Response<B>) -> bool {

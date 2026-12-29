@@ -4,7 +4,7 @@ use riverqueue::{Client, database::begin_postgres};
 
 mod work;
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .merge(work::routes())
         .api_route(
@@ -124,7 +124,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 #[schemars(rename = "QueueStatus")]
-pub(super) struct Queue {
+pub struct Queue {
     name: String,
     paused: bool,
     #[sqlx(skip)]
@@ -139,7 +139,7 @@ pub(super) struct Queue {
     oldest_wait_seconds: Option<i64>,
 }
 
-pub(super) async fn queues(pool: &PgPool) -> Result<Vec<Queue>> {
+pub async fn queues(pool: &PgPool) -> Result<Vec<Queue>> {
     let mut queues: Vec<Queue> = sqlx::query_as("SELECT n.name,q.paused_at IS NOT NULL paused,q.name IS NOT NULL registered,
         count(*) FILTER(WHERE j.state IN ('available','scheduled','pending','retryable')) waiting,
         count(*) FILTER(WHERE j.state='running') running,count(*) FILTER(WHERE j.state='completed') completed,

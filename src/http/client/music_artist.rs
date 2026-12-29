@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 const PLAYED: usize = 20;
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub(super) struct ArtistCatalog {
+pub struct ArtistCatalog {
     /// The metadata service's popular songs, most popular first.
     top_tracks: Vec<ChartTrack>,
     /// This account's most played songs by the artist.
@@ -338,7 +338,7 @@ pub(super) async fn albums(
     .await
 }
 
-pub(super) async fn read(
+pub async fn read(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,

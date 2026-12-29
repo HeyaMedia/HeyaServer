@@ -50,6 +50,6 @@ Never write to a kept table by hand. Change the source, and let the trigger note
 ## Rules
 
 - [Migrations](develop.md#migrations) says how to change the schema.
-- Settings are rows, not columns. `src/keys.rs` defines each key and checks its value.
+- Settings are rows, not columns. `crates/base/src/keys.rs` defines each key and checks its value.
 - Pictures, metadata documents and prepared media are files in the data directory. The database holds only their keys.
 - Paths of media files are relative to their library folder. Passwords of shares are sealed with a key that is not in the database.

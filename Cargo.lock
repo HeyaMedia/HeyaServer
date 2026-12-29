@@ -1684,13 +1684,23 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "heya-admin",
  "heya-airplay",
+ "heya-analysis",
+ "heya-assistant",
  "heya-audio",
  "heya-base",
+ "heya-browse",
+ "heya-compat",
+ "heya-engine",
  "heya-files",
+ "heya-imports",
  "heya-keys",
  "heya-media",
  "heya-metadata-client",
+ "heya-personal",
+ "heya-play",
+ "heya-server-media",
  "heya-watch",
  "hmac",
  "hyper",
@@ -1747,6 +1757,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "heya-admin"
+version = "0.1.0"
+dependencies = [
+ "aide",
+ "anyhow",
+ "axum",
+ "chrono",
+ "futures-util",
+ "heya-engine",
+ "libc",
+ "rand_core 0.6.4",
+ "regex",
+ "riverqueue",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "sysinfo",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zip",
+]
+
+[[package]]
 name = "heya-airplay"
 version = "0.1.0"
 source = "git+https://github.com/HeyaMedia/HeyaShared?rev=391e6631bc0eb1cfe1d2ee32a4839d7b502849f7#391e6631bc0eb1cfe1d2ee32a4839d7b502849f7"
@@ -1759,6 +1795,60 @@ dependencies = [
  "rand 0.10.5",
  "sha2",
  "tokio",
+]
+
+[[package]]
+name = "heya-analysis"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "ebur128",
+ "futures-util",
+ "hex",
+ "heya-audio",
+ "heya-base",
+ "heya-files",
+ "heya-media",
+ "heya-server-media",
+ "image",
+ "md-5",
+ "ort",
+ "rand_core 0.6.4",
+ "reqwest",
+ "riverqueue",
+ "rustfft",
+ "rusty-chromaprint",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "sysinfo",
+ "tempfile",
+ "tokenizers",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "heya-assistant"
+version = "0.1.0"
+dependencies = [
+ "aide",
+ "axum",
+ "base64 0.22.1",
+ "heya-engine",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1779,6 +1869,7 @@ dependencies = [
  "chrono",
  "hex",
  "heya-metadata-client",
+ "lofty",
  "reqwest",
  "riverqueue",
  "schemars",
@@ -1790,6 +1881,133 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "heya-browse"
+version = "0.1.0"
+dependencies = [
+ "aide",
+ "axum",
+ "chrono",
+ "heya-engine",
+ "heya-metadata-client",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "heya-compat"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "aide",
+ "anyhow",
+ "axum",
+ "chrono",
+ "futures-util",
+ "hex",
+ "heya-engine",
+ "hmac",
+ "md-5",
+ "percent-encoding",
+ "rand_core 0.6.4",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "heya-engine"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "aide",
+ "anyhow",
+ "argon2",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "crossbeam-channel",
+ "ebur128",
+ "flate2",
+ "futures-util",
+ "hex",
+ "heya-airplay",
+ "heya-analysis",
+ "heya-audio",
+ "heya-base",
+ "heya-files",
+ "heya-imports",
+ "heya-keys",
+ "heya-media",
+ "heya-metadata-client",
+ "heya-server-media",
+ "heya-watch",
+ "hmac",
+ "hyper",
+ "hyper-util",
+ "image",
+ "imagesize",
+ "instant-acme",
+ "libc",
+ "lindera",
+ "lofty",
+ "lopdf",
+ "md-5",
+ "mdns-sd",
+ "ort",
+ "percent-encoding",
+ "plist",
+ "rand_core 0.6.4",
+ "rcgen",
+ "regex",
+ "reqwest",
+ "resvg",
+ "ring",
+ "riverqueue",
+ "roxmltree",
+ "rpassword",
+ "rustfft",
+ "rustls",
+ "rusty-chromaprint",
+ "scalar_api_reference",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "sysinfo",
+ "tempfile",
+ "tokenizers",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-normalization",
+ "uuid",
+ "walkdir",
+ "webp",
+ "whatlang",
+ "x509-parser",
+ "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -1815,6 +2033,39 @@ dependencies = [
  "uuid",
  "walkdir",
  "zeroize",
+]
+
+[[package]]
+name = "heya-imports"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "hex",
+ "heya-base",
+ "heya-media",
+ "heya-server-media",
+ "hmac",
+ "md-5",
+ "percent-encoding",
+ "reqwest",
+ "riverqueue",
+ "roxmltree",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "unicode-normalization",
+ "uuid",
+ "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -1871,6 +2122,77 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "heya-personal"
+version = "0.1.0"
+dependencies = [
+ "aide",
+ "anyhow",
+ "axum",
+ "chrono",
+ "heya-engine",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "heya-play"
+version = "0.1.0"
+dependencies = [
+ "aide",
+ "axum",
+ "heya-engine",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "uuid",
+]
+
+[[package]]
+name = "heya-server-media"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "aide",
+ "anyhow",
+ "argon2",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "futures-util",
+ "hex",
+ "heya-base",
+ "heya-files",
+ "heya-keys",
+ "heya-media",
+ "hmac",
+ "libc",
+ "percent-encoding",
+ "rand_core 0.6.4",
+ "reqwest",
+ "ring",
+ "riverqueue",
+ "rpassword",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

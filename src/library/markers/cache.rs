@@ -132,7 +132,7 @@ impl Cache {
 
 /// Remove the slots of files that no library has any more, and those of the
 /// earlier naming, which lay in the folder itself.
-pub(crate) async fn sweep_cache(pool: &PgPool) -> Result<usize> {
+pub async fn sweep_cache(pool: &PgPool) -> Result<usize> {
     sweep(pool, &crate::storage::dir("markers")).await
 }
 

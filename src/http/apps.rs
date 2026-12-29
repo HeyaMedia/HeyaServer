@@ -1,23 +1,22 @@
 //! What the APIs for apps of other servers share: turning them on and off.
 
-pub(super) mod music;
-pub(super) mod playlists;
+pub mod playlists;
 
 use sqlx::{PgConnection, PgExecutor};
 
 /// One of these APIs.
-pub(super) struct Switch {
+pub struct Switch {
     /// The server setting. Only `true` answers the apps, so a setting that is
     /// missing or damaged counts as off.
-    pub(super) setting: &'static str,
+    pub setting: &'static str,
     /// What its sign-ins have in `account_sessions.app`.
-    pub(super) app: &'static str,
+    pub app: &'static str,
 }
 
 impl Switch {
     /// Asked with each request, so that turning the setting off closes the
     /// routes at once.
-    pub(super) async fn enabled<'e>(&self, db: impl PgExecutor<'e>) -> sqlx::Result<bool> {
+    pub async fn enabled<'e>(&self, db: impl PgExecutor<'e>) -> sqlx::Result<bool> {
         sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM config WHERE account_id IS NULL AND key=$1 AND value='true')",
         )
@@ -29,7 +28,7 @@ impl Switch {
     /// Store the setting. The caller audits and commits.
     /// Turning it off also stops what the apps are playing. Their sign-ins stay,
     /// so nobody has to type a password when it is turned on again.
-    pub(super) async fn set(&self, conn: &mut PgConnection, on: bool) -> sqlx::Result<()> {
+    pub async fn set(&self, conn: &mut PgConnection, on: bool) -> sqlx::Result<()> {
         sqlx::query(
             "INSERT INTO config(account_id,key,value) VALUES(NULL,$1,$2)
              ON CONFLICT(account_id,key) DO UPDATE SET value=excluded.value,updated_at=clock_timestamp()",

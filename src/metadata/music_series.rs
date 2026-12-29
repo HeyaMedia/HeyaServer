@@ -20,7 +20,7 @@ const REST: Duration = Duration::from_secs(3600);
 /// A new volume can come out at any time.
 const AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-pub(crate) async fn run(pool: &PgPool, client: &Client) {
+pub async fn run(pool: &PgPool, client: &Client) {
     loop {
         match round(pool, client).await {
             Ok(0) => {}

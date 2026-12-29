@@ -8,14 +8,14 @@ use uuid::Uuid;
 use super::{alike, artist_key, changes, plan, project, visible};
 
 /// A performer as a tag or a record names it.
-pub(crate) struct Performer {
+pub struct Performer {
     pub name: String,
     pub mbid: Option<Uuid>,
     /// The artist's own record at the metadata service.
     pub record: Option<Uuid>,
 }
 
-pub(crate) struct Performed {
+pub struct Performed {
     pub song: Uuid,
     /// The record that names them, or nothing when the tags do.
     pub source: Option<Uuid>,
@@ -29,7 +29,7 @@ struct Artist {
 }
 
 /// The artists of a library, to find a performer among them.
-pub(crate) struct Artists {
+pub struct Artists {
     library: Uuid,
     all: Vec<Artist>,
     names: HashMap<String, BTreeSet<usize>>,
@@ -55,7 +55,7 @@ enum Found {
 }
 
 impl Artists {
-    pub(crate) async fn load(pool: &PgPool, library: Uuid) -> sqlx::Result<Self> {
+    pub async fn load(pool: &PgPool, library: Uuid) -> sqlx::Result<Self> {
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT e.id,e.entity_key,e.title,e.display_title,
                  CASE WHEN m.match_state='ready' THEN m.provider_entity_key END AS record,
@@ -173,7 +173,7 @@ impl Artists {
 
 /// Write these performers, in place of any that an earlier record gave. Gives
 /// the songs left alone, as an artist of theirs is not clear.
-pub(crate) async fn perform(
+pub async fn perform(
     conn: &mut PgConnection,
     artists: &mut Artists,
     songs: &[Performed],

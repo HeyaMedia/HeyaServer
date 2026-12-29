@@ -7,10 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aide::axum::{ApiRouter, routing::get_with};
 use axum::{
     Json,
-    body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::Response,
@@ -31,12 +29,11 @@ use sqlx::{PgPool, types::Json as Stored};
 use uuid::Uuid;
 
 use super::{
-    ApiError, Problem,
+    ApiError,
     client::{
-        PictureQuery, PreviewQuery, Session, hidden, person_portrait, portrait, protected,
-        remote_poster, remote_poster_query, remote_poster_source,
+        PictureQuery, PreviewQuery, Session, hidden, person_portrait, portrait, remote_poster,
+        remote_poster_query, remote_poster_source,
     },
-    openapi::{media_types, request_header, response_header},
 };
 use crate::rights::Named;
 
@@ -57,81 +54,6 @@ const SOON: [Duration; 12] = [Duration::from_millis(250); 12];
 const AWAY: Duration = Duration::from_secs(1);
 const READERS: usize = 8;
 const ALIASES: usize = 6;
-
-pub(super) fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new()
-        .api_route(
-            "/v1/people/{id}",
-            get_with(person, |op| {
-                protected(op)
-                    .id("person")
-                    .tag("Library")
-                    .summary("Read an actor’s or crew member’s biography and best known titles")
-                    .response::<200, Json<Person>>()
-                    .response::<404, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/people/{id}/artwork/portrait",
-            get_with(picture, |op| {
-                request_header(op, "If-None-Match", "Entity tag from an earlier preview.")
-                    .with(protected)
-                    .id("personPortrait")
-                    .tag("Library")
-                    .summary("Read a sized portrait of a credited person")
-                    .response_with::<200, Bytes, _>(|r| {
-                        response_header(r, "ETag", "Entity tag for the returned preview.")
-                            .with(|r| media_types(r, &["image/webp"]))
-                            .description("Sized WebP image")
-                    })
-                    .response_with::<304, (), _>(|r| {
-                        response_header(r, "ETag", "Entity tag for the matching preview.")
-                            .description("The preview matches If-None-Match")
-                    })
-                    .response::<404, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/people/{id}/photos/{key}",
-            get_with(photo, |op| {
-                request_header(op, "If-None-Match", "Entity tag from an earlier preview.")
-                    .with(protected)
-                    .id("personPhoto")
-                    .tag("Library")
-                    .summary("Read one of the sized photos of a credited person")
-                    .response_with::<200, Bytes, _>(|r| {
-                        response_header(r, "ETag", "Entity tag for the returned preview.")
-                            .with(|r| media_types(r, &["image/webp"]))
-                            .description("Sized WebP image")
-                    })
-                    .response_with::<304, (), _>(|r| {
-                        response_header(r, "ETag", "Entity tag for the matching preview.")
-                            .description("The preview matches If-None-Match")
-                    })
-                    .response::<404, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/people/{id}/known-for/{kind}/{tmdb_id}/poster",
-            get_with(poster, |op| {
-                request_header(op, "If-None-Match", "Entity tag from an earlier preview.")
-                    .with(protected)
-                    .id("knownForPoster")
-                    .tag("Library")
-                    .summary("Read the poster of a title that a person is known for")
-                    .response_with::<200, Bytes, _>(|r| {
-                        response_header(r, "ETag", "Entity tag for the returned preview.")
-                            .with(|r| media_types(r, &["image/webp"]))
-                            .description("Sized WebP image")
-                    })
-                    .response_with::<304, (), _>(|r| {
-                        response_header(r, "ETag", "Entity tag for the matching preview.")
-                            .description("The preview matches If-None-Match")
-                    })
-                    .response::<404, Json<Problem>>()
-            }),
-        )
-}
 
 #[derive(Serialize, JsonSchema, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -178,7 +100,7 @@ struct Credit {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "Person")]
-struct Person {
+pub struct Person {
     state: Availability,
     /// The language of the biography and titles.
     language: Option<String>,
@@ -237,7 +159,7 @@ struct Details {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-struct Title {
+pub struct Title {
     title: String,
     date: Option<String>,
     kind: Kind,
@@ -305,11 +227,7 @@ async fn visible(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Row, ApiError> {
 
 /// The language of most of the person's titles, from libraries with metadata
 /// lookups. Nothing means that the person may not be sent to the service.
-pub(in crate::http) async fn language(
-    pool: &PgPool,
-    user: Uuid,
-    id: Uuid,
-) -> sqlx::Result<Option<String>> {
+pub async fn language(pool: &PgPool, user: Uuid, id: Uuid) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(concat!(
         "SELECT coalesce(nullif(m.language,'und'),'en-US') AS language
          FROM credits c JOIN entities e ON e.id=c.entity_id AND e.available
@@ -328,11 +246,7 @@ pub(in crate::http) async fn language(
 }
 
 /// The record of a person that the account can open.
-pub(in crate::http) async fn record_of(
-    pool: &PgPool,
-    user: Uuid,
-    id: Uuid,
-) -> Result<Option<Uuid>, ApiError> {
+pub async fn record_of(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Option<Uuid>, ApiError> {
     Ok(record_key(&visible(pool, user, id).await?.external_keys))
 }
 
@@ -637,7 +551,7 @@ fn links(ids: &BTreeMap<String, String>, homepage: Option<&str>) -> Vec<External
 }
 
 /// The ranked titles of the service, in its order.
-fn titles(links: Vec<Link>) -> Vec<Title> {
+pub fn titles(links: Vec<Link>) -> Vec<Title> {
     links
         .into_iter()
         .filter_map(|link| {
@@ -680,12 +594,12 @@ fn titles(links: Vec<Link>) -> Vec<Title> {
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct PersonPath {
+pub struct PersonPath {
     /// The person ID that credits return.
     id: Uuid,
 }
 
-async fn person(
+pub async fn person(
     session: Session,
     State(pool): State<PgPool>,
     Path(PersonPath { id }): Path<PersonPath>,
@@ -837,7 +751,7 @@ async fn owned(pool: &PgPool, user: Uuid, titles: &[Title]) -> sqlx::Result<Vec<
         .collect())
 }
 
-async fn picture(
+pub async fn picture(
     session: Session,
     State(pool): State<PgPool>,
     Path(PersonPath { id }): Path<PersonPath>,
@@ -857,14 +771,14 @@ const PHOTOS: usize = 40;
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "PersonLanguage")]
-struct PersonQuery {
+pub struct PersonQuery {
     /// The reader's language, such as `da-DK`. A missing biography uses
     /// English. Without it, the language of the person's titles.
     language: Option<String>,
 }
 
 /// A language with an optional region.
-pub(in crate::http) fn tag(language: &str) -> bool {
+pub fn tag(language: &str) -> bool {
     let mut parts = language.split('-');
     let word = |part: &str, length: std::ops::RangeInclusive<usize>| {
         length.contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphabetic())
@@ -875,19 +789,19 @@ pub(in crate::http) fn tag(language: &str) -> bool {
 }
 
 /// The name of one photo in its address.
-fn key(source: &str) -> String {
+pub fn key(source: &str) -> String {
     hex::encode(&Sha256::digest(source)[..8])
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct PhotoPath {
+pub struct PhotoPath {
     id: Uuid,
     key: String,
 }
 
 /// Only a saved photo of the person is here, so the request never chooses what
 /// the server downloads.
-async fn photo(
+pub async fn photo(
     session: Session,
     State(pool): State<PgPool>,
     Path(mut path): Path<PhotoPath>,
@@ -908,7 +822,7 @@ async fn photo(
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "PersonPosterPath")]
-struct PosterPath {
+pub struct PosterPath {
     id: Uuid,
     kind: Kind,
     tmdb_id: u64,
@@ -916,7 +830,7 @@ struct PosterPath {
 
 /// Only a saved title of the person has a poster here, so the request never
 /// chooses what the server downloads.
-async fn poster(
+pub async fn poster(
     session: Session,
     State(pool): State<PgPool>,
     Path(PosterPath { id, kind, tmdb_id }): Path<PosterPath>,

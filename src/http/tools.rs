@@ -26,15 +26,15 @@ const MOST: usize = 50;
 
 /// For whom a tool runs, and how far it may go.
 #[derive(Clone)]
-pub(in crate::http) struct Caller {
-    pub(in crate::http) session: Session,
-    pub(in crate::http) change: Change,
+pub struct Caller {
+    pub session: Session,
+    pub change: Change,
     /// Whether the tools may read what the account played and watched.
-    pub(in crate::http) history: bool,
+    pub history: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(in crate::http) enum Change {
+pub enum Change {
     /// Read only.
     None,
     /// A new playlist is a proposal, which the person saves or not.
@@ -44,47 +44,47 @@ pub(in crate::http) enum Change {
 }
 
 /// A tool as a model sees it.
-pub(in crate::http) struct Tool {
-    pub(in crate::http) name: &'static str,
-    pub(in crate::http) title: &'static str,
-    pub(in crate::http) description: &'static str,
+pub struct Tool {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
     /// JSON Schema. Every object names all its properties as required and takes
     /// no others; one that can be left out also takes null.
-    pub(in crate::http) input: Value,
+    pub input: Value,
     /// Whether the tool changes something for this caller.
-    pub(in crate::http) changes: bool,
+    pub changes: bool,
 }
 
 #[derive(Debug, Default)]
-pub(in crate::http) struct Answer {
+pub struct Answer {
     /// For the model.
-    pub(in crate::http) value: Value,
+    pub value: Value,
     /// The titles in the answer, for a client that shows its own rows.
-    pub(in crate::http) found: Vec<Found>,
-    pub(in crate::http) proposal: Option<Proposal>,
+    pub found: Vec<Found>,
+    pub proposal: Option<Proposal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::http) struct Found {
+pub struct Found {
     /// song, album, artist, playlist, film, show, season or episode.
-    pub(in crate::http) kind: &'static str,
-    pub(in crate::http) id: Uuid,
+    pub kind: &'static str,
+    pub id: Uuid,
 }
 
 /// A playlist that nobody has saved yet.
 #[derive(Debug)]
-pub(in crate::http) struct Proposal {
-    pub(in crate::http) name: String,
-    pub(in crate::http) songs: Vec<Uuid>,
-    pub(in crate::http) why: Option<String>,
+pub struct Proposal {
+    pub name: String,
+    pub songs: Vec<Uuid>,
+    pub why: Option<String>,
 }
 
 /// Why a call did nothing. The message is for the model, so it says what to do.
 #[derive(Debug)]
-pub(in crate::http) struct Refusal {
+pub struct Refusal {
     /// unknown_tool, invalid_arguments, not_allowed, not_found, busy or unavailable.
-    pub(in crate::http) code: &'static str,
-    pub(in crate::http) message: String,
+    pub code: &'static str,
+    pub message: String,
 }
 
 impl Refusal {
@@ -179,7 +179,7 @@ impl Entry {
 }
 
 /// The tools that this caller may use, always in the same order.
-pub(in crate::http) fn list(caller: &Caller) -> Vec<Tool> {
+pub fn list(caller: &Caller) -> Vec<Tool> {
     TOOLS
         .iter()
         .filter(|tool| tool.open_to(caller))
@@ -207,12 +207,7 @@ pub(in crate::http) fn list(caller: &Caller) -> Vec<Tool> {
 }
 
 /// Run one tool. Whatever a model makes up gets a [`Refusal`].
-pub(in crate::http) async fn call(
-    pool: &PgPool,
-    caller: &Caller,
-    name: &str,
-    arguments: Value,
-) -> Outcome {
+pub async fn call(pool: &PgPool, caller: &Caller, name: &str, arguments: Value) -> Outcome {
     let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
         return Err(Refusal::new(
             "unknown_tool",

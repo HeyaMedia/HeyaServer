@@ -55,7 +55,7 @@ fn fold(name: &str) -> String {
         .collect()
 }
 
-pub(crate) async fn run(pool: &PgPool, client: &Client) {
+pub async fn run(pool: &PgPool, client: &Client) {
     let mut names = Names::new();
     loop {
         if let Err(error) = pass(pool, client, &mut names).await {

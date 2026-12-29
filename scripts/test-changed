@@ -39,14 +39,15 @@ def run(*args, **kwargs):
 def artifacts(unit):
     args = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics"]
     targets = {unit_target(path) for path in unit}
-    server = ["--test", "service"]
-    if "heya" in targets:
-        server += ["--bin", "heya"]
     programs = {}
-    reports = [run(*args, *server)]
-    for target in sorted(targets - {"heya"}):
-        reports.append(run(*args, "-p", target.replace("_", "-"), "--lib"))
-    for line in "\n".join(reports).splitlines():
+    args.extend(("-p", "heya", "--test", "service"))
+    if targets:
+        libraries = ["heya-engine" if name == "heya" else name.replace("_", "-")
+                     for name in sorted(targets)]
+        args.append("--lib")
+        for name in libraries:
+            args.extend(("-p", name))
+    for line in run(*args).splitlines():
         if line.startswith("{"):
             item = json.loads(line)
             if item.get("executable"):

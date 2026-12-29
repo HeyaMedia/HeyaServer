@@ -21,7 +21,7 @@ struct Episode {
 
 /// What the files and the records of a series say about each other.
 #[derive(Default)]
-pub(crate) struct Proof {
+pub struct Proof {
     /// Title and stated TVDB ID of the files that state one.
     files: BTreeMap<Uuid, (String, String)>,
     /// Title and TVDB ID of the records.
@@ -43,7 +43,7 @@ impl Proof {
 
     /// Two contradictions can still be two wordings of one episode. A third
     /// proof is needed: another file names the record.
-    pub(crate) fn refuses(&self, file: Uuid, record: Uuid) -> bool {
+    pub fn refuses(&self, file: Uuid, record: Uuid) -> bool {
         self.contradicts(file, record)
             && self
                 .claims
@@ -125,11 +125,7 @@ fn part(title: &str) -> Option<(&str, u32)> {
 /// A season on its own does not know what other files claim. It gives no record
 /// that another episode holds to a file which states another TVDB ID and has
 /// another title, or a match by number would undo the release of that file.
-pub(crate) async fn keep_apart(
-    pool: &PgPool,
-    bindings: &mut Vec<Binding>,
-    links: &[Link],
-) -> Result<()> {
+pub async fn keep_apart(pool: &PgPool, bindings: &mut Vec<Binding>, links: &[Link]) -> Result<()> {
     let (files, records): (Vec<_>, Vec<_>) =
         bindings.iter().map(|b| (b.local_id, b.entity_id)).unzip();
     let taken: Vec<(Uuid, Uuid, String)> = sqlx::query_as(

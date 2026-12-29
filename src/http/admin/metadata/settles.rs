@@ -9,7 +9,7 @@
 /// The review list, the approval and the dashboard count with this one
 /// condition. An item that a person took back still waits (`undone` in
 /// `dismissed_fingerprint`), and a rejected one does not.
-pub(in crate::http::admin) fn settles(id: &str, parent: &str, kind: &str, chooses: &str) -> String {
+pub fn settles(id: &str, parent: &str, kind: &str, chooses: &str) -> String {
     // The IN lists are read once for a statement, however many rows ask.
     // An EXISTS for each artist took half a second for a large library.
     const KEPT: &str = "coalesce(om.dismissed_fingerprint,'undone')='undone'";

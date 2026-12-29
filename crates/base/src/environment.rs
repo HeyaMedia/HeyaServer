@@ -50,3 +50,13 @@ pub fn keeps_files() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Service tests that watch several successive maintenance passes need not
+/// wait a minute between them. The work and its due dates stay unchanged.
+pub fn pass_interval(normal: std::time::Duration) -> std::time::Duration {
+    if cfg!(debug_assertions) && std::env::var_os("HEYA_TEST_FAST_PASSES").is_some() {
+        normal.min(std::time::Duration::from_millis(250))
+    } else {
+        normal
+    }
+}

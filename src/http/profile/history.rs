@@ -12,7 +12,7 @@ use super::{ApiError, Session, invalid, limit};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct HistoryQuery {
+pub struct HistoryQuery {
     before: Option<String>,
     limit: Option<i64>,
 }
@@ -33,7 +33,7 @@ struct Progress {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "ListeningHistory")]
-pub(super) struct History {
+pub struct History {
     entries: Vec<Progress>,
     next: Option<String>,
 }
@@ -46,7 +46,7 @@ fn cursor(value: &str) -> Result<(DateTime<Utc>, Uuid), ApiError> {
     ))
 }
 
-pub(super) async fn read(
+pub async fn read(
     session: Session,
     State(pool): State<PgPool>,
     Query(query): Query<HistoryQuery>,

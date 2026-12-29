@@ -22,6 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  LIBRARY_TARGETS: -p heya-admin -p heya-analysis -p heya-assistant -p heya-base -p heya-browse -p heya-compat -p heya-engine -p heya-imports -p heya-personal -p heya-play -p heya-server-media
   HEYA_TEST_POSTGRES: ${{ inputs.postgres || 'postgres:19-alpine' }}
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
@@ -43,8 +44,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --locked -p heya --bin heya --test service
-      - run: cargo clippy --locked -p heya-base --lib --tests
+      - run: cargo clippy --locked -p heya $LIBRARY_TARGETS --all-targets
 
   build:
     name: Compile
@@ -62,8 +62,7 @@ jobs:
       - name: Compile the server and its tests
         run: |
           set -euo pipefail
-          cargo test --locked -p heya --bin heya --test service --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
-          cargo test --locked -p heya-base --lib --no-run --message-format=json-render-diagnostics >> "$RUNNER_TEMP/build.json"
+          cargo test --locked -p heya $LIBRARY_TARGETS --lib --test service --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
           mkdir -p target/tests
           jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable) | "\(.target.name) \(.executable)"' \
             "$RUNNER_TEMP/build.json" | while read -r name program; do
@@ -108,7 +107,7 @@ jobs:
         id: models
         with:
           path: ~/heya-models
-          key: sonic-models-${{ hashFiles('src/sonic/manifest.json') }}
+          key: sonic-models-${{ hashFiles('crates/analysis/src/sonic/manifest.json') }}
       - name: Download the music models
         if: matrix.part == 'alone' && steps.models.outputs.cache-hit != 'true'
         run: |
@@ -121,7 +120,7 @@ jobs:
         if: matrix.part == 'alone' && steps.models.outputs.cache-hit != 'true'
         with:
           path: ~/heya-models
-          key: sonic-models-${{ hashFiles('src/sonic/manifest.json') }}
+          key: sonic-models-${{ hashFiles('crates/analysis/src/sonic/manifest.json') }}
       - run: HEYA_TEST_MODELS_SOURCE="$HOME/heya-models/models" scripts/test-part ${{ matrix.part }}
 
   release:

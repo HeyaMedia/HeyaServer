@@ -249,6 +249,6 @@ Deleting the playlist here does not delete the ListenBrainz playlist. Disconnect
 
 ## Source
 
-- [Sending, import and sync](../src/scrobble.rs)
+- [Sending, import and sync](../crates/imports/src/scrobble.rs)
 - [ListenBrainz API](https://listenbrainz.readthedocs.io/)
 - [Last.fm API](https://www.last.fm/api)

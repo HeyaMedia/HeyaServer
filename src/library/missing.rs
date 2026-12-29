@@ -34,15 +34,15 @@ const MISSING: &str =
     "f.status='missing' AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id)";
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Removed {
-    pub(crate) files: u64,
-    pub(crate) titles: u64,
+pub struct Removed {
+    pub files: u64,
+    pub titles: u64,
     /// Seasons, series, albums and artists that had no title left.
-    pub(crate) groups: u64,
+    pub groups: u64,
 }
 
 impl Removed {
-    pub(crate) fn add(&mut self, other: &Self) {
+    pub fn add(&mut self, other: &Self) {
         self.files += other.files;
         self.titles += other.titles;
         self.groups += other.groups;
@@ -50,13 +50,13 @@ impl Removed {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Settled {
-    pub(crate) hidden_files: usize,
-    pub(crate) hidden_titles: usize,
+pub struct Settled {
+    pub hidden_files: usize,
+    pub hidden_titles: usize,
     /// Files that wait for an answer.
-    pub(crate) asked: usize,
+    pub asked: usize,
     /// Rows of replaced files.
-    pub(crate) replaced: Removed,
+    pub replaced: Removed,
 }
 
 fn too_many(lost: i64, titles: i64) -> bool {
@@ -495,7 +495,7 @@ async fn remove_empty(conn: &mut PgConnection, titles: Vec<Uuid>) -> Result<(u64
 
 /// Which rows of missing files go.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Rows {
+pub enum Rows {
     /// Only those that nobody needs.
     Replaced,
     /// Also those of files that are gone for this many days.
@@ -505,7 +505,7 @@ pub(crate) enum Rows {
 
 /// Remove rows of missing files. `None` while a scan has the library. A folder
 /// that does not answer keeps its rows, and the time without it does not count.
-pub(crate) async fn expire(pool: &PgPool, library: Uuid, rows: Rows) -> Result<Option<Removed>> {
+pub async fn expire(pool: &PgPool, library: Uuid, rows: Rows) -> Result<Option<Removed>> {
     let Some(mut guard) = super::scan_lock(library)
         .try_acquire(pool.acquire().await?)
         .await?
@@ -575,7 +575,7 @@ async fn answered(conn: &mut PgConnection, root: Uuid) -> Result<()> {
 }
 
 /// The files that are missing, and the titles that have none left.
-pub(crate) async fn count(pool: &PgPool) -> sqlx::Result<(i64, i64)> {
+pub async fn count(pool: &PgPool) -> sqlx::Result<(i64, i64)> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH gone AS MATERIALIZED (SELECT f.id FROM library_paths p
              JOIN libraries l ON l.id=p.library_id AND l.removed_at IS NULL
@@ -607,7 +607,7 @@ enum Code {
 /// Files that were not found and may be on a disk that is away.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 #[schemars(rename = "CleanUpQuestion")]
-pub(crate) struct Question {
+pub struct Question {
     id: String,
     code: Code,
     library_id: Uuid,
@@ -621,14 +621,14 @@ pub(crate) struct Question {
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "CleanUpAnswerChoice")]
-pub(crate) enum Answer {
+pub enum Answer {
     LookAgain,
     Gone,
 }
 
 #[derive(Debug, Default, Serialize, JsonSchema)]
 #[schemars(rename = "CleanUpAnswered")]
-pub(crate) struct Answered {
+pub struct Answered {
     /// The scan that looks again.
     job_id: Option<i64>,
     hidden_files: i64,
@@ -637,7 +637,7 @@ pub(crate) struct Answered {
 }
 
 #[derive(Debug)]
-pub(crate) enum Unanswered {
+pub enum Unanswered {
     Unknown,
     /// Not the number of titles that was shown.
     Changed,
@@ -744,7 +744,7 @@ async fn asked(pool: &PgPool) -> Result<Vec<Asked>> {
     Ok(found)
 }
 
-pub(crate) async fn questions(pool: &PgPool) -> Result<Vec<Question>> {
+pub async fn questions(pool: &PgPool) -> Result<Vec<Question>> {
     Ok(asked(pool)
         .await?
         .into_iter()
@@ -753,7 +753,7 @@ pub(crate) async fn questions(pool: &PgPool) -> Result<Vec<Question>> {
 }
 
 /// Look again with a scan, or hide what a question names after one more look.
-pub(crate) async fn answer(
+pub async fn answer(
     pool: &PgPool,
     by: crate::db::By<'_>,
     id: &str,

@@ -57,10 +57,7 @@ fn sanitize(input: &[u8]) -> Option<Vec<u8>> {
 
 /// Store a picture for one item and return the value that selects it.
 /// `Ok(None)` means that the input is not an accepted picture.
-pub(in crate::http) async fn save_upload(
-    item: Uuid,
-    input: axum::body::Bytes,
-) -> anyhow::Result<Option<String>> {
+pub async fn save_upload(item: Uuid, input: axum::body::Bytes) -> anyhow::Result<Option<String>> {
     crate::runtime::keeps_files()?;
     let slot = RESIZERS.acquire().await?;
     tokio::task::spawn_blocking(move || {
@@ -92,7 +89,7 @@ pub(super) async fn read(value: &str) -> Option<Vec<u8>> {
 }
 
 /// Delete the uploaded pictures of an item that no choice uses now.
-pub(in crate::http) async fn prune_uploads(pool: &PgPool, item: Uuid) -> anyhow::Result<()> {
+pub async fn prune_uploads(pool: &PgPool, item: Uuid) -> anyhow::Result<()> {
     let values: Vec<String> = sqlx::query_scalar(
         "SELECT value FROM entity_overrides WHERE entity_id=$1 AND value LIKE 'upload:%'
          UNION ALL SELECT cover FROM lists WHERE id=$1 AND cover IS NOT NULL",

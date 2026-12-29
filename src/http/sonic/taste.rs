@@ -48,7 +48,7 @@ macro_rules! marked {
 
 /// What the account's thumbs down on artists and albums covers. Queries built
 /// at run time bind this list.
-pub(in crate::http) async fn shunned(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<Uuid>> {
+pub async fn shunned(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(concat!(
         "SELECT id FROM ",
         marked!("disliked"),

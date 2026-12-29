@@ -87,30 +87,30 @@ struct Memory {
 static MEMORY: LazyLock<Mutex<Memory>> = LazyLock::new(Default::default);
 
 /// What the provider offers, or why that is not known.
-pub(in crate::http) struct Offered {
-    pub(in crate::http) asked_at: Option<Timestamp>,
-    pub(in crate::http) trouble: Option<Trouble>,
+pub struct Offered {
+    pub asked_at: Option<Timestamp>,
+    pub trouble: Option<Trouble>,
     offers: Vec<Offer>,
     /// The provider is OpenAI, whose models Heya knows by itself.
     openai: bool,
 }
 
 /// One model for one task.
-pub(in crate::http) struct Fit {
-    pub(in crate::http) model: String,
+pub struct Fit {
+    pub model: String,
     /// Heya knows that it can do the task well. The others may.
-    pub(in crate::http) fits: bool,
-    pub(in crate::http) mark: Option<&'static str>,
+    pub fits: bool,
+    pub mark: Option<&'static str>,
     /// None when nobody told Heya.
-    pub(in crate::http) prices: Option<super::Prices>,
-    pub(in crate::http) ends_on: Option<NaiveDate>,
+    pub prices: Option<super::Prices>,
+    pub ends_on: Option<NaiveDate>,
     /// About what a try costs.
-    pub(in crate::http) try_cents: Option<f64>,
+    pub try_cents: Option<f64>,
 }
 
 impl Offered {
     /// The kept list, or a new one when it is old or `again` is set.
-    pub(in crate::http) async fn read(settings: &Settings, again: bool) -> Self {
+    pub async fn read(settings: &Settings, again: bool) -> Self {
         let of = settings.digest();
         // Two pages at once ask only once.
         let mut memory = MEMORY.lock().await;
@@ -162,20 +162,20 @@ impl Offered {
     }
 
     /// Whether the provider named any model.
-    pub(in crate::http) fn listed(&self) -> bool {
+    pub fn listed(&self) -> bool {
         !self.offers.is_empty()
     }
 
-    pub(in crate::http) fn gone(&self, model: &str) -> bool {
+    pub fn gone(&self, model: &str) -> bool {
         self.listed() && !self.offers.iter().any(|offer| offer.id == model)
     }
 
-    pub(in crate::http) fn ends_on(&self, model: &str) -> Option<NaiveDate> {
+    pub fn ends_on(&self, model: &str) -> Option<NaiveDate> {
         self.offers.iter().find(|offer| offer.id == model)?.ends_on
     }
 
     /// What can be chosen for the task, the best known first.
-    pub(in crate::http) fn fits(&self, task: Task) -> Vec<Fit> {
+    pub fn fits(&self, task: Task) -> Vec<Fit> {
         self.fits_on(task, Utc::now().date_naive())
     }
 
@@ -355,13 +355,13 @@ fn a_try(task: Task) -> Tokens {
 
 /// How a try went: why it did not work, and what it cost in cents when that is
 /// known.
-pub(in crate::http) struct Tried {
-    pub(in crate::http) result: &'static str,
-    pub(in crate::http) cents: Option<f64>,
+pub struct Tried {
+    pub result: &'static str,
+    pub cents: Option<f64>,
 }
 
 /// Ask the model of a task for something small of the kind that the task needs.
-pub(in crate::http) async fn attempt(pool: &PgPool, settings: &Settings, task: Task) -> Tried {
+pub async fn attempt(pool: &PgPool, settings: &Settings, task: Task) -> Tried {
     let model = settings.model(task);
     let asked = match (task.needs(), task) {
         (Makes::Text, Task::Assistant) => with_a_tool(pool, settings).await,

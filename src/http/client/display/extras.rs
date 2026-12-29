@@ -65,7 +65,7 @@ fn audiodb(record: &Value) -> Credit {
 }
 
 /// The kinds of picture that only an artist has.
-pub(in crate::http) const FURTHER: [&str; 4] = ["cutout", "clearart", "banner", "wide"];
+pub const FURTHER: [&str; 4] = ["cutout", "clearart", "banner", "wide"];
 
 /// Which of these kinds a file of the item's folder is, by its name without the
 /// ending. The page, the picture's address and the editor all ask this.
@@ -96,7 +96,7 @@ fn has(kind: &str, slot: &str) -> bool {
 
 /// Which of these kinds a picture of the record is, with its address. The page
 /// and the editor both ask this.
-pub(in crate::http) fn further(record: &Value, image: &Value) -> Option<(&'static str, String)> {
+pub fn further(record: &Value, image: &Value) -> Option<(&'static str, String)> {
     let slot = match image["category"].as_str()? {
         "cutout" => "cutout",
         "clearart" | "hdclearart" | "movieart" | "hdmovieclearart" => "clearart",
@@ -111,7 +111,7 @@ pub(in crate::http) fn further(record: &Value, image: &Value) -> Option<(&'stati
 }
 
 /// The picture of such a kind that shows without a choice: most likes first.
-pub(in crate::http) fn automatic(record: &Value, slot: &str) -> Option<String> {
+pub fn automatic(record: &Value, slot: &str) -> Option<String> {
     record["artwork"]
         .as_array()?
         .iter()

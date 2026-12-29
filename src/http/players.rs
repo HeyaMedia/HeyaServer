@@ -7,10 +7,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aide::axum::{
-    ApiRouter,
-    routing::{get_with, post_with, put_with},
-};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -23,11 +19,11 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 mod cast_history;
-pub(super) use cast_history::{cast_player_id, remember_cast_sightings};
+pub use cast_history::{cast_player_id, remember_cast_sightings};
 
 use super::{
-    ApiError, Problem, cast,
-    client::{Identity, Session, hidden, protected},
+    ApiError, cast,
+    client::{Identity, Session, hidden},
 };
 
 /// Clients that play report every 15 seconds. A player that misses three is gone.
@@ -38,7 +34,7 @@ const MAX_POSITION: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Playing {
+pub struct Playing {
     /// The item that plays or is paused. Absent on an idle player.
     item: Option<Uuid>,
     #[serde(default)]
@@ -96,7 +92,7 @@ impl Player {
 }
 
 #[derive(Clone)]
-pub(super) enum Signal {
+pub enum Signal {
     /// The account's players changed.
     Changed {
         account: Uuid,
@@ -114,7 +110,7 @@ pub(super) enum Signal {
 /// What a player receives: a command of its account, or an administrator's message.
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
-pub(super) enum Instruction {
+pub enum Instruction {
     Control(Command),
     Message(Message),
 }
@@ -122,7 +118,7 @@ pub(super) enum Instruction {
 /// Only an administrator sends this, so `Command` leaves it out.
 #[derive(Clone, Serialize)]
 #[serde(tag = "command", rename = "message")]
-pub(super) struct Message {
+pub struct Message {
     pub text: String,
     /// The administrator's username.
     pub from: String,
@@ -145,12 +141,12 @@ fn accounts() -> MutexGuard<'static, HashMap<Uuid, Account>> {
     HUB.accounts.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(super) fn subscribe() -> broadcast::Receiver<Signal> {
+pub fn subscribe() -> broadcast::Receiver<Signal> {
     HUB.send.subscribe()
 }
 
 /// Tell the account's clients to read the queue again.
-pub(super) fn queue_changed(account: Uuid) {
+pub fn queue_changed(account: Uuid) {
     let _ = HUB.send.send(Signal::Queue { account });
 }
 
@@ -160,7 +156,7 @@ fn changed(account: Uuid) {
 
 /// The session's WebSocket is open, so a player that makes no sound is still
 /// there without a report.
-pub(super) fn alive(account: Uuid, session: Uuid) {
+pub fn alive(account: Uuid, session: Uuid) {
     if let Some(player) = accounts()
         .get_mut(&account)
         .and_then(|players| players.get_mut(&session))
@@ -171,7 +167,7 @@ pub(super) fn alive(account: Uuid, session: Uuid) {
 }
 
 /// Drop the players that stopped reporting.
-pub(super) fn expire(account: Uuid) {
+pub fn expire(account: Uuid) {
     let mut accounts = accounts();
     let Some(entry) = accounts.get_mut(&account) else {
         return;
@@ -193,12 +189,12 @@ fn connected(account: Uuid, session: Uuid) -> Option<Playing> {
 }
 
 /// The title that a session's player has open, playing or paused.
-pub(super) fn open_item(account: Uuid, session: Uuid) -> Option<Uuid> {
+pub fn open_item(account: Uuid, session: Uuid) -> Option<Uuid> {
     connected(account, session)?.item
 }
 
 /// That title and where its player is now, in milliseconds.
-pub(super) fn place(account: Uuid, session: Uuid) -> Option<(Uuid, u64)> {
+pub fn place(account: Uuid, session: Uuid) -> Option<(Uuid, u64)> {
     let accounts = accounts();
     let player = accounts
         .get(&account)?
@@ -209,13 +205,13 @@ pub(super) fn place(account: Uuid, session: Uuid) -> Option<(Uuid, u64)> {
 }
 
 /// Whether that title is paused. None when the player has nothing open.
-pub(super) fn paused(account: Uuid, session: Uuid) -> Option<bool> {
+pub fn paused(account: Uuid, session: Uuid) -> Option<bool> {
     let playing = connected(account, session)?;
     playing.item.map(|_| playing.paused)
 }
 
 /// Whether the account has players that report and none of them plays.
-pub(super) fn resting(account: Uuid) -> bool {
+pub fn resting(account: Uuid) -> bool {
     accounts().get(&account).is_some_and(|players| {
         let mut live = players
             .values()
@@ -229,7 +225,7 @@ pub(super) fn resting(account: Uuid) -> bool {
 }
 
 /// The app of `session` sees these devices now, and no others.
-pub(super) fn nearby(account: Uuid, session: Uuid, found: Vec<cast::Device>) {
+pub fn nearby(account: Uuid, session: Uuid, found: Vec<cast::Device>) {
     let mut accounts = accounts();
     let players = accounts.entry(account).or_default();
     let mut news = false;
@@ -269,7 +265,7 @@ pub(super) fn nearby(account: Uuid, session: Uuid, found: Vec<cast::Device>) {
 
 /// Only these accounts may still use the device with this key. What another
 /// one plays there stops.
-pub(super) fn keep_device_for(key: &str, allowed: &[Uuid]) {
+pub fn keep_device_for(key: &str, allowed: &[Uuid]) {
     let mut stop = Vec::new();
     let mut news = Vec::new();
     for (&account, players) in accounts().iter_mut() {
@@ -297,7 +293,7 @@ pub(super) fn keep_device_for(key: &str, allowed: &[Uuid]) {
 }
 
 /// The device behind a player and the account that has it.
-pub(super) fn device(id: Uuid) -> Option<(Uuid, cast::Device)> {
+pub fn device(id: Uuid) -> Option<(Uuid, cast::Device)> {
     accounts().iter().find_map(|(&account, players)| {
         let device = players.get(&id)?.device.clone()?;
         Some((account, device))
@@ -306,7 +302,7 @@ pub(super) fn device(id: Uuid) -> Option<(Uuid, cast::Device)> {
 
 /// What the driver of a device says about it. With a title, that one stands
 /// still in the list until the device reports it.
-pub(super) fn device_is(
+pub fn device_is(
     account: Uuid,
     id: Uuid,
     device: &cast::Device,
@@ -340,7 +336,7 @@ pub(super) fn device_is(
 }
 
 /// Nothing plays on this device any more.
-pub(super) fn device_rests(account: Uuid, id: Uuid) {
+pub fn device_rests(account: Uuid, id: Uuid) {
     if let Some(player) = accounts()
         .get_mut(&account)
         .and_then(|players| players.get_mut(&id))
@@ -355,7 +351,7 @@ pub(super) fn device_rests(account: Uuid, id: Uuid) {
 }
 
 /// Hand a command to a session's player. False when it is not connected.
-pub(super) fn send_to(account: Uuid, session: Uuid, command: Instruction) -> bool {
+pub fn send_to(account: Uuid, session: Uuid, command: Instruction) -> bool {
     if connected(account, session).is_none() {
         return false;
     }
@@ -402,7 +398,7 @@ struct PlayerView {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct Players {
+pub struct Players {
     /// The players that reported within the last 45 seconds, and the devices
     /// that an app of the account sees, by name.
     players: Vec<PlayerView>,
@@ -411,7 +407,7 @@ pub(super) struct Players {
     cast_history: Option<Vec<cast_history::SeenCastDevice>>,
 }
 
-pub(super) fn view(account: Uuid, session: Uuid) -> Players {
+pub fn view(account: Uuid, session: Uuid) -> Players {
     let accounts = accounts();
     let Some(entry) = accounts.get(&account) else {
         return Players {
@@ -462,7 +458,7 @@ pub(super) fn view(account: Uuid, session: Uuid) -> Players {
 
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Command {
+pub enum Command {
     Play {},
     Pause {},
     Next {},
@@ -539,37 +535,14 @@ impl Command {
     }
 }
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new()
-        .api_route("/v1/players", get_with(list, |op| {
-            protected(op).id("players").tag("Playback")
-                .summary("List the account's players")
-                .response::<200, Json<Players>>()
-        }))
-        .api_route("/v1/players/current", put_with(report, |op| {
-            protected(op).id("reportPlayer").tag("Playback")
-                .summary("Report what this session's player does")
-                .description("Send a report when playback changes, and every 15 seconds while it runs or while no WebSocket is open. The server forgets a player after 45 seconds without one, or when the session's WebSocket closes. A silent player stays as long as its WebSocket is open. A player that starts pauses the others.")
-                .response::<204, ()>()
-                .response::<400, Json<Problem>>()
-        }))
-        .api_route("/v1/players/{id}/commands", post_with(command, |op| {
-            protected(op).id("commandPlayer").tag("Playback")
-                .summary("Control another player of the account")
-                .description("The player receives the command as a `command` event on its WebSocket. For a player with the kind `cast`, the server does it. The answer does not wait for the device: its `state` in the list is `connecting`, and `unreachable` when it does not answer.")
-                .response::<202, ()>()
-                .response::<400, Json<Problem>>()
-        }))
-}
-
 #[derive(Deserialize, JsonSchema)]
-struct PlayerQuery {
+pub struct PlayerQuery {
     /// Include names and last sightings of casting devices this account may use.
     #[serde(default)]
     cast_history: bool,
 }
 
-async fn list(
+pub async fn list(
     session: Session,
     State(pool): State<PgPool>,
     Query(query): Query<PlayerQuery>,
@@ -585,7 +558,7 @@ fn invalid() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_input")
 }
 
-async fn report(
+pub async fn report(
     session: Session,
     State(pool): State<PgPool>,
     Json(playing): Json<Playing>,
@@ -657,7 +630,7 @@ async fn report(
 }
 
 /// A client that closes its event stream can no longer take commands.
-pub(super) fn leave(account: Uuid, session: Uuid) {
+pub fn leave(account: Uuid, session: Uuid) {
     let gone = accounts()
         .get_mut(&account)
         .and_then(|players| players.remove(&session));
@@ -666,7 +639,7 @@ pub(super) fn leave(account: Uuid, session: Uuid) {
     }
 }
 
-async fn command(
+pub async fn command(
     session: Session,
     Path(Identity { id }): Path<Identity>,
     Json(command): Json<Command>,

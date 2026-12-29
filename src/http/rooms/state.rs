@@ -30,7 +30,7 @@ pub(super) struct Room {
 }
 
 #[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
-pub(super) struct Entry {
+pub struct Entry {
     pub id: Uuid,
     pub position: i32,
     pub entity_id: Uuid,

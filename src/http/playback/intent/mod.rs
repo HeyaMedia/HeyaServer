@@ -14,7 +14,7 @@ use versions::{VideoPart, VideoVersion};
 
 const AUTOPLAY_LIMIT: u32 = 3;
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .merge(page::routes())
         .merge(transition::routes())

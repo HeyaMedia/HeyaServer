@@ -13,7 +13,7 @@ use crate::http::sonic::GuestDj;
 
 #[derive(Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Section {
+pub enum Section {
     Preferences,
     Saved,
     Loved,

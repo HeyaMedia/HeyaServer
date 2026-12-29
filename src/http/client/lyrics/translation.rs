@@ -25,17 +25,17 @@ const MAX_LINES: usize = 4_096;
 const MAX_CHARACTERS: usize = 20_000;
 const MAX_RESPONSE: usize = 4 << 20;
 /// Both services give 500,000 a month. The rest is for what they count otherwise.
-pub(in crate::http) const MONTH: i64 = 450_000;
+pub const MONTH: i64 = 450_000;
 /// Some fifteen songs for each account.
-pub(in crate::http) const DAY: i64 = 20_000;
-pub(in crate::http) const ORDER_SETTING: &str = "translators";
-pub(in crate::http) const MONTH_SETTING: &str = "translation_month";
-pub(in crate::http) const DAY_SETTING: &str = "translation_day";
+pub const DAY: i64 = 20_000;
+pub const ORDER_SETTING: &str = "translators";
+pub const MONTH_SETTING: &str = "translation_month";
+pub const DAY_SETTING: &str = "translation_day";
 
 static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
     crate::outbound::builder()
         .timeout(TIMEOUT)
-        .user_agent(concat!("Heya/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Heya/", env!("HEYA_SERVER_VERSION")))
         .referer(false)
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -43,13 +43,13 @@ static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::http) enum Maker {
+pub enum Maker {
     Deepl,
     Google,
 }
 
 /// An API key. It is never shown, logged or part of an address.
-pub(in crate::http) struct Secret(Zeroizing<String>);
+pub struct Secret(Zeroizing<String>);
 
 impl<'de> serde::Deserialize<'de> for Secret {
     fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
@@ -58,7 +58,7 @@ impl<'de> serde::Deserialize<'de> for Secret {
 }
 
 impl Secret {
-    pub(in crate::http) fn sound(&self) -> bool {
+    pub fn sound(&self) -> bool {
         (16..=200).contains(&self.0.len())
             && self
                 .0
@@ -79,23 +79,23 @@ impl Secret {
 }
 
 impl Maker {
-    pub(in crate::http) const ALL: [Self; 2] = [Self::Deepl, Self::Google];
+    pub const ALL: [Self; 2] = [Self::Deepl, Self::Google];
 
-    pub(in crate::http) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Deepl => "deepl",
             Self::Google => "google",
         }
     }
 
-    pub(in crate::http) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Deepl => "DeepL",
             Self::Google => "Google Translate",
         }
     }
 
-    pub(in crate::http) fn named(name: &str) -> Option<Self> {
+    pub fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|maker| maker.name() == name)
     }
 
@@ -150,15 +150,15 @@ impl Maker {
 }
 
 /// What an administrator chose.
-pub(in crate::http) struct Settings {
-    pub(in crate::http) order: Vec<Maker>,
-    pub(in crate::http) month: i64,
-    pub(in crate::http) day: i64,
+pub struct Settings {
+    pub order: Vec<Maker>,
+    pub month: i64,
+    pub day: i64,
     keys: HashMap<Maker, Secret>,
 }
 
 impl Settings {
-    pub(in crate::http) async fn read(pool: &PgPool) -> sqlx::Result<Self> {
+    pub async fn read(pool: &PgPool) -> sqlx::Result<Self> {
         let rows: Vec<(String, String)> =
             sqlx::query_as("SELECT key,value FROM config WHERE account_id IS NULL AND key=ANY($1)")
                 .bind([
@@ -204,7 +204,7 @@ impl Settings {
         })
     }
 
-    pub(in crate::http) fn has_key(&self, maker: Maker) -> bool {
+    pub fn has_key(&self, maker: Maker) -> bool {
         self.keys.contains_key(&maker)
     }
 
@@ -225,7 +225,7 @@ fn unread(maker: Maker) -> bool {
 }
 
 /// Store or forget a key. The caller commits and audits.
-pub(in crate::http) async fn set_key(
+pub async fn set_key(
     conn: &mut PgConnection,
     maker: Maker,
     key: Option<&Secret>,
@@ -320,7 +320,7 @@ impl Failed {
 }
 
 /// A stored key gets a new chance, also when it is the same one.
-pub(in crate::http) fn wake(maker: Maker) {
+pub fn wake(maker: Maker) {
     RESTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -330,7 +330,7 @@ pub(in crate::http) fn wake(maker: Maker) {
 }
 
 /// `ready`, or what an administrator should know.
-pub(in crate::http) fn state(settings: &Settings, maker: Maker) -> &'static str {
+pub fn state(settings: &Settings, maker: Maker) -> &'static str {
     let Some(key) = settings.keys.get(&maker) else {
         return "no_key";
     };
@@ -343,7 +343,7 @@ pub(in crate::http) fn state(settings: &Settings, maker: Maker) -> &'static str 
 }
 
 /// What was sent to it in this month.
-pub(in crate::http) async fn used(pool: &PgPool, maker: Maker) -> sqlx::Result<i64> {
+pub async fn used(pool: &PgPool, maker: Maker) -> sqlx::Result<i64> {
     Ok(sqlx::query_scalar(
         "SELECT characters FROM translation_use
          WHERE maker=$1 AND month=date_trunc('month',now() AT TIME ZONE 'utc')::date",

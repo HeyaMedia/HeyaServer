@@ -2,16 +2,15 @@
 mod activity;
 mod catalog;
 mod live;
-pub(super) use live::browser_token;
+pub use live::browser_token;
 mod look;
 mod playbacks;
 mod told;
 mod watch;
 
-pub(crate) use catalog::notify_measured;
 pub(crate) use catalog::{CatalogEntity, notify_catalog_batch, notify_catalog_reset};
-pub(super) use catalog::{ask, asked, forget, notify_podcast, notify_watch};
-pub(super) use told::{Asker, note_changes};
+pub use catalog::{ask, asked, forget, notify_podcast, notify_watch};
+pub use told::{Asker, note_changes};
 pub(crate) use told::{note_change, tell_administrators};
 
 use std::{
@@ -44,7 +43,7 @@ use super::{
     players,
 };
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route("/v1/events", get_with(open, |op| {
         op.id("libraryEvents").tag("Library")
             .security_requirement("session")
@@ -65,7 +64,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 const PAUSE_BETWEEN: Duration = Duration::from_secs(10);
 static OPEN: LazyLock<Mutex<HashMap<Uuid, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// How many event streams each account has open.
-pub(super) fn open_streams() -> Vec<(Uuid, i64)> {
+pub fn open_streams() -> Vec<(Uuid, i64)> {
     let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
     open.iter().map(|(id, n)| (*id, *n as i64)).collect()
 }

@@ -32,7 +32,7 @@ const VERSIONS: [&str; 5] = ["live", "remix", "instrumental", "cover", "karaoke"
 static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
     crate::outbound::builder()
         .timeout(TIMEOUT)
-        .user_agent(concat!("Heya/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Heya/", env!("HEYA_SERVER_VERSION")))
         .referer(false)
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -46,7 +46,7 @@ pub(super) enum Source {
 }
 
 /// Their names, the preferred one first.
-pub(in crate::http) const NAMES: [&str; 2] = ["unison", "lrclib"];
+pub const NAMES: [&str; 2] = ["unison", "lrclib"];
 
 /// When a service may be asked again. One for the whole server.
 #[derive(Default)]

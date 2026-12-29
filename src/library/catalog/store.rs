@@ -470,7 +470,7 @@ pub(super) async fn replace_links(
 /// so a better copy does not make an old title new. `afresh` is for files whose
 /// arrival was not known: the date of the title may then go forward, up to the
 /// day on which Heya found it, which its ID holds.
-pub(in crate::library) async fn date_titles(
+pub async fn date_titles(
     conn: &mut PgConnection,
     files: &[Uuid],
     afresh: bool,

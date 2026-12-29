@@ -4,7 +4,7 @@ use super::*;
 
 const TABLES: i64 = 25;
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/admin/database",
@@ -186,7 +186,7 @@ async fn reset_statements(actor: Admin, State(pool): State<PgPool>) -> Result<St
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "AdminDatabase")]
-pub(super) struct Database {
+pub struct Database {
     size_bytes: i64,
     /// Share of block reads that the PostgreSQL cache served, from 0 to 1.
     /// Null before the first read.
@@ -256,7 +256,7 @@ struct Vacuum {
     finished_at: Option<crate::Timestamp>,
 }
 
-pub(super) async fn report(_: Admin, State(pool): State<PgPool>) -> Result<Json<Database>> {
+pub async fn report(_: Admin, State(pool): State<PgPool>) -> Result<Json<Database>> {
     let (size_bytes, cache_hit_rate): (i64, Option<f64>) = sqlx::query_as(
         "SELECT pg_database_size(current_database()),
             blks_hit::double precision/nullif(blks_hit+blks_read,0)

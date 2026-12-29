@@ -31,7 +31,7 @@ struct Choice {
     dj: Option<GuestDj>,
 }
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route("/v1/queue/dj", put_with(choose, |op| {
         protected(op).id("guestDj").tag("Music")
             .summary("Choose the guest DJ that adds songs to the account's queue")
@@ -62,7 +62,7 @@ async fn choose(
         queue_changed(user);
         // The DJ is on even when this turn finds nothing. The next change tries again.
         if let Err(error) = turn(&pool, user).await {
-            tracing::warn!(
+            tracing::warn!(target: "heya::http::profile::dj",
                 code = error.into_problem().1.code,
                 "guest DJ could not extend the queue"
             );
@@ -93,11 +93,11 @@ fn dismiss(queue: &mut Queue) {
 }
 
 /// Let the DJ follow a queue change without holding up its answer.
-pub(super) fn follow(pool: &PgPool, user: Uuid) {
+pub fn follow(pool: &PgPool, user: Uuid) {
     let pool = pool.clone();
     tokio::spawn(async move {
         if let Err(error) = turn(&pool, user).await {
-            tracing::warn!(
+            tracing::warn!(target: "heya::http::profile::dj",
                 code = error.into_problem().1.code,
                 "guest DJ could not extend the queue"
             );

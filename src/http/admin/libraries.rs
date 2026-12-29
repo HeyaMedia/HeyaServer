@@ -20,7 +20,7 @@ const PATH_CONFLICTS: &[&str] = &[
     "folder_in_use",
 ];
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/admin/roots",
@@ -331,7 +331,7 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
     Ok(Json(libraries))
 }
 
-pub(super) fn allowed() -> Vec<PathBuf> {
+pub fn allowed() -> Vec<PathBuf> {
     std::env::var_os("HEYA_LIBRARY_ROOTS")
         .map(|paths| {
             std::env::split_paths(&paths)

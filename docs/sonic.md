@@ -111,7 +111,7 @@ The current `batch` counts distinct files with running analysis jobs. Its pause 
 
 ### Add a model or a new version
 
-Add an entry to [the list of steps](../src/sonic/steps.rs). Write its result and call `steps::note` in one transaction. A step that reads both ends belongs in `ends.rs`, one that reads the whole song in `queue.rs`.
+Add an entry to [the list of steps](../crates/analysis/src/sonic/steps.rs). Write its result and call `steps::note` in one transaction. A step that reads both ends belongs in `ends.rs`, one that reads the whole song in `queue.rs`.
 
 For most steps, raise the version. Each song uses its new result at once.
 The vectors of `styles` and `clap` are compared between songs, so two versions must not mix. Give the new vectors a place of their own before you raise the version. The server takes them into use when 98 of 100 songs have them. `version_in_use` shows which one that is.
@@ -235,13 +235,13 @@ The server writes a warning to its log and does not change the file. A file that
 
 ## Source
 
-- [Pinned model digests](../src/sonic/manifest.json)
-- [Audio features](../src/sonic/dsp.rs)
-- [Inference and hardware checks](../src/sonic/inference.rs)
-- [CLAP audio windows](../src/sonic/semantic.rs)
-- [Text inference and ranking](../src/sonic/text.rs)
+- [Pinned model digests](../crates/analysis/src/sonic/manifest.json)
+- [Audio features](../crates/analysis/src/sonic/dsp.rs)
+- [Inference and hardware checks](../crates/analysis/src/sonic/inference.rs)
+- [CLAP audio windows](../crates/analysis/src/sonic/semantic.rs)
+- [Text inference and ranking](../crates/analysis/src/sonic/text.rs)
 - [CLAP storage](../migrations/0008_sonic_clap.sql) and [its version](../migrations/0107_clap_version.sql)
-- [The list of steps](../src/sonic/steps.rs)
-- [Queue and recovery](../src/sonic/queue.rs)
+- [The list of steps](../crates/analysis/src/sonic/steps.rs)
+- [Queue and recovery](../crates/analysis/src/sonic/queue.rs)
 - [Acceptance tests](../tests/service/sonic.rs)
 - [Recommendation tests](../tests/service/sonic_recommendations.rs)

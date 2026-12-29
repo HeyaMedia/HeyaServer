@@ -252,7 +252,7 @@ enum Availability {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "SeriesMissingEpisodes")]
-pub(super) struct Report {
+pub struct Report {
     series_id: Uuid,
     title: String,
     state: Availability,
@@ -522,11 +522,11 @@ async fn reports(pool: &PgPool, user: Uuid, series: &[Series]) -> sqlx::Result<V
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct Id {
+pub struct Id {
     id: Uuid,
 }
 
-pub(super) async fn series(
+pub async fn series(
     session: Session,
     State(pool): State<PgPool>,
     Path(Id { id }): Path<Id>,
@@ -546,7 +546,7 @@ pub(super) async fn series(
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "MissingPage")]
-pub(super) struct Page {
+pub struct Page {
     #[serde(default)]
     offset: u32,
     limit: Option<u32>,
@@ -554,14 +554,14 @@ pub(super) struct Page {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "LibraryMissingEpisodes")]
-pub(super) struct Listing {
+pub struct Listing {
     /// Series that miss episodes, in title order.
     items: Vec<Report>,
     /// Pass as `offset` to read on. Null at the end of the library.
     next_offset: Option<u32>,
 }
 
-pub(super) async fn library(
+pub async fn library(
     session: Session,
     State(pool): State<PgPool>,
     Path(Id { id }): Path<Id>,

@@ -36,7 +36,7 @@ const MAX_CACHE: u64 = 1 << 30;
 const EXTRACT: Duration = Duration::from_secs(30 * 60);
 static EXTRACTIONS: Semaphore = Semaphore::const_new(2);
 
-pub(in crate::http::playback) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/playback/{id}/subtitles.ass",

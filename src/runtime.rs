@@ -11,7 +11,7 @@ use uuid::Uuid;
 static RESTART: std::sync::LazyLock<CancellationToken> =
     std::sync::LazyLock::new(CancellationToken::new);
 
-pub(crate) use heya_base::environment::{development, keeps_files};
+pub use heya_base::environment::{development, keeps_files};
 
 /// Stop the services and start this program again.
 pub fn restart() {
@@ -180,21 +180,13 @@ impl<F: Future> Future for Named<F> {
 /// A pass that nobody waits for takes its first look this long after the start,
 /// each at its own second: the first pages are asked for right after a start.
 /// What is due stays in the database. The service tests turn the wait off.
-pub(crate) async fn after_start(seconds: u64) {
+pub async fn after_start(seconds: u64) {
     if std::env::var_os("HEYA_NO_START_DELAY").is_none() {
         tokio::time::sleep(Duration::from_secs(seconds)).await;
     }
 }
 
-/// Service tests that watch several successive maintenance passes need not
-/// wait a minute between them. The work and its due dates stay unchanged.
-pub(crate) fn pass_interval(normal: Duration) -> Duration {
-    if cfg!(debug_assertions) && std::env::var_os("HEYA_TEST_FAST_PASSES").is_some() {
-        normal.min(Duration::from_millis(250))
-    } else {
-        normal
-    }
-}
+pub use heya_base::environment::pass_interval;
 
 /// How often the runtime shows that it moves, and how late it may be.
 const BEAT: Duration = Duration::from_millis(250);

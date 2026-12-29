@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::support::{Api, Postgres, RunningService, Service};
 
-#[path = "../../src/sonic/projection.rs"]
+#[path = "../../crates/analysis/src/sonic/projection.rs"]
 mod projection;
 
 struct Track {

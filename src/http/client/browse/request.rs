@@ -132,7 +132,7 @@ pub(super) struct Resolve {
 }
 
 /// Songs in a fixed order, as `POST /v1/browse/resolve` gives them.
-pub(in crate::http) struct Listed {
+pub struct Listed {
     /// The songs with their albums and artists.
     pub items: Vec<Item>,
     /// `results` has the songs in order.
@@ -141,11 +141,7 @@ pub(in crate::http) struct Listed {
     pub duration_ms: i64,
 }
 
-pub(in crate::http) async fn listed_songs(
-    pool: &PgPool,
-    user: Uuid,
-    ids: Vec<Uuid>,
-) -> Result<Listed, ApiError> {
+pub async fn listed_songs(pool: &PgPool, user: Uuid, ids: Vec<Uuid>) -> Result<Listed, ApiError> {
     let mut page = Page::default();
     page.shelves.insert("results".into(), ids);
     page.hydrate(pool, user, true, None, &copies::Copies::default())

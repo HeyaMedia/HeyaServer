@@ -14,7 +14,7 @@ use super::{Detect, segments};
 /// Season jobs that can wait or run at one time.
 const OUTSTANDING: i64 = 16;
 
-pub(crate) async fn maintain(pool: &PgPool) -> Result<()> {
+pub async fn maintain(pool: &PgPool) -> Result<()> {
     let client = Client::builder(pool.clone()).build()?;
     let mut timer = tokio::time::interval(Duration::from_secs(30));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

@@ -5,7 +5,7 @@ use heya_metadata_client::api::{
 };
 use serde_json::Value;
 
-pub(in crate::library) struct Evidence {
+pub struct Evidence {
     book: BookLookup,
     conflict: bool,
 }
@@ -37,7 +37,7 @@ fn credits(slot: &mut Vec<String>, values: Vec<String>, conflict: &mut bool) {
 }
 
 impl Evidence {
-    pub(in crate::library) fn new(kind: &str) -> Self {
+    pub fn new(kind: &str) -> Self {
         Self {
             book: BookLookup {
                 title: None,
@@ -61,7 +61,7 @@ impl Evidence {
         }
     }
 
-    pub(in crate::library) fn observe(
+    pub fn observe(
         &mut self,
         title: &str,
         creator: Option<&str>,
@@ -172,7 +172,7 @@ impl Evidence {
         }
     }
 
-    pub(in crate::library) fn discovery(&self) -> Option<Discovery> {
+    pub fn discovery(&self) -> Option<Discovery> {
         let mut book = self.book.clone();
         let mut conflict = self.conflict;
         if book.ids.claims().is_none() {

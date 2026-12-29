@@ -13,14 +13,14 @@ const BATCH: i64 = 512;
 const BATCHES_PER_JOB: usize = 16;
 
 #[derive(Serialize)]
-pub(crate) struct Removed {
-    pub(crate) id: Uuid,
-    pub(crate) name: String,
-    pub(crate) job_id: i64,
+pub struct Removed {
+    pub id: Uuid,
+    pub name: String,
+    pub job_id: i64,
 }
 
 /// The hide marker, revoked permissions and queue insertion commit together.
-pub(crate) async fn remove(pool: &PgPool, id: Uuid, actor: Option<Uuid>) -> Result<Removed> {
+pub async fn remove(pool: &PgPool, id: Uuid, actor: Option<Uuid>) -> Result<Removed> {
     let mut tx = pool.begin().await?;
     let (name, visible): (String, bool) =
         sqlx::query_as("SELECT name,removed_at IS NULL FROM libraries WHERE id=$1 FOR UPDATE")
@@ -72,11 +72,11 @@ pub(crate) async fn remove(pool: &PgPool, id: Uuid, actor: Option<Uuid>) -> Resu
 
 #[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
 #[river(kind = "library_purge")]
-pub(crate) struct PurgeLibrary {
+pub struct PurgeLibrary {
     id: Uuid,
 }
 
-pub(crate) struct Remover(pub PgPool);
+pub struct Remover(pub PgPool);
 
 impl Worker<PurgeLibrary> for Remover {
     type Error = anyhow::Error;

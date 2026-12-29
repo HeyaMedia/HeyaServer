@@ -18,7 +18,7 @@ const MAX: i64 = 50;
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "RadioPlayInput")]
-pub(super) struct PlayInput {
+pub struct PlayInput {
     title: String,
     stream_url: String,
     /// The picture that an answer named, or the public address of a logo.
@@ -31,7 +31,7 @@ pub(super) struct PlayInput {
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 #[schemars(rename = "RadioPlay")]
-pub(super) struct Play {
+pub struct Play {
     /// The account's saved station with this stream. Null when it has none.
     station_id: Option<Uuid>,
     station_uuid: Option<Uuid>,
@@ -43,13 +43,13 @@ pub(super) struct Play {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct PlayQuery {
+pub struct PlayQuery {
     /// From 1 to 50. The default is 20.
     limit: Option<i64>,
 }
 
 /// Note that a station started to play. Playing it again moves it first.
-pub(super) async fn record(
+pub async fn record(
     session: Session,
     State(pool): State<PgPool>,
     Json(input): Json<PlayInput>,
@@ -75,7 +75,7 @@ pub(super) async fn record(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn recent(
+pub async fn recent(
     session: Session,
     State(pool): State<PgPool>,
     Query(query): Query<PlayQuery>,

@@ -218,7 +218,7 @@ macro_rules! works {
 pub(crate) mod lists;
 mod names;
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/music/people",

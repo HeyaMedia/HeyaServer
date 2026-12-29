@@ -45,11 +45,11 @@ pub(crate) fn listening(at: SocketAddr) {
 }
 
 /// Where the server listens, once it does.
-pub(super) fn listens() -> Option<SocketAddr> {
+pub fn listens() -> Option<SocketAddr> {
     LISTEN.get().copied()
 }
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/server/addresses",
@@ -80,7 +80,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Place {
+pub enum Place {
     /// Reached only from the home networks.
     Home,
     /// Reached from everywhere.
@@ -88,7 +88,7 @@ pub(super) enum Place {
 }
 
 impl Place {
-    pub(super) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Home => "home",
             Self::Outside => "outside",
@@ -98,10 +98,10 @@ impl Place {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Address {
+pub struct Address {
     /// Scheme, host and port, such as `https://heya.example.com`.
-    pub(super) url: String,
-    pub(super) place: Place,
+    pub url: String,
+    pub place: Place,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -133,7 +133,7 @@ struct Proof {
 
 /// An address as it is stored and signed: scheme, host and port, and the port
 /// only when it is not the usual one.
-pub(super) fn plain(text: &str) -> Option<String> {
+pub fn plain(text: &str) -> Option<String> {
     let url = reqwest::Url::parse(text.trim()).ok()?;
     let bare = matches!(url.scheme(), "http" | "https")
         && url.username().is_empty()
@@ -146,7 +146,7 @@ pub(super) fn plain(text: &str) -> Option<String> {
 }
 
 /// In a container the server sees addresses that nobody else can reach.
-pub(super) fn contained() -> bool {
+pub fn contained() -> bool {
     std::env::var_os("KUBERNETES_SERVICE_HOST").is_some()
         || ["/.dockerenv", "/run/.containerenv"]
             .iter()
@@ -154,7 +154,7 @@ pub(super) fn contained() -> bool {
 }
 
 /// The addresses that the server finds itself. They are all for home.
-pub(super) fn found() -> Vec<Address> {
+pub fn found() -> Vec<Address> {
     let Some(listen) = LISTEN.get().filter(|_| !contained()) else {
         return Vec::new();
     };
@@ -201,7 +201,7 @@ fn found_at<'a>(
 }
 
 /// The addresses that an administrator added.
-pub(super) async fn own(conn: &mut sqlx::PgConnection) -> sqlx::Result<Vec<Address>> {
+pub async fn own(conn: &mut sqlx::PgConnection) -> sqlx::Result<Vec<Address>> {
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT url,place FROM server_addresses ORDER BY url")
             .fetch_all(conn)

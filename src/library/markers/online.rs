@@ -18,7 +18,7 @@ use uuid::Uuid;
 use super::{CREDITS, INTRO, Marker};
 use gate::{Pace, Unanswered};
 
-pub(crate) const SETTING: &str = "online_markers";
+pub const SETTING: &str = "online_markers";
 
 /// A library run waits this long by itself, for a service that asks for it.
 const PAUSE: Duration = Duration::from_secs(60);
@@ -49,7 +49,7 @@ impl Drop for Running {
     }
 }
 
-pub(crate) async fn enabled(pool: &PgPool) -> sqlx::Result<bool> {
+pub async fn enabled(pool: &PgPool) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM config WHERE account_id IS NULL AND key=$1 AND value='true')",
     )
@@ -59,7 +59,7 @@ pub(crate) async fn enabled(pool: &PgPool) -> sqlx::Result<bool> {
 }
 
 /// Turn lookups on for a new server, together with its first administrator.
-pub(crate) async fn start_enabled(conn: &mut sqlx::PgConnection) -> sqlx::Result<()> {
+pub async fn start_enabled(conn: &mut sqlx::PgConnection) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO config(account_id,key,value) VALUES(NULL,$1,'true')
          ON CONFLICT (account_id,key) DO NOTHING",
@@ -116,13 +116,13 @@ pub(super) async fn known(
 
 /// Look the file up when that is due. Wait a short time for the result, then
 /// leave the lookup to finish in the background.
-pub(crate) async fn refresh(pool: &PgPool, file: Uuid) {
+pub async fn refresh(pool: &PgPool, file: Uuid) {
     let (mut done, began) = start(pool, file);
     let _ = tokio::time::timeout_at((began + patience()).into(), done.changed()).await;
 }
 
 /// Look up a file that plays soon, without waiting.
-pub(crate) fn prefetch(pool: &PgPool, file: Uuid) {
+pub fn prefetch(pool: &PgPool, file: Uuid) {
     start(pool, file);
 }
 

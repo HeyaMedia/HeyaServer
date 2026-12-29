@@ -1,50 +1,19 @@
 //! Admin permissions never imply library access. Every operation authenticates
 //! an ordinary session first and checks the account's current role.
-mod accounts;
-mod acoustid;
-mod addresses;
-mod ai;
-mod apps;
-mod cards;
-mod casting;
-mod certificate;
-mod clean_up;
-mod dashboard;
-mod database;
-mod devices;
-mod domain;
-mod engine;
-mod folders;
-mod history;
-mod inventory;
-mod libraries;
-mod metadata;
-mod music_steps;
-mod network;
+pub mod libraries;
+pub mod metadata;
 pub(crate) use metadata::{accept_sure, remember_rule, sort_reviews};
 pub(crate) use system::measure_folders;
-mod operations;
-mod requests;
-mod router;
+pub mod operations;
 pub(crate) use libraries::latest_scans;
 pub(crate) use operations::queue_states;
-mod sample;
-mod secure;
-mod short_songs;
-mod stream_limits;
-mod subtitles;
-mod support;
-mod system;
-mod translation;
-#[cfg(unix)]
-mod trash;
-mod unmeasured_songs;
+pub mod system;
 
 use aide::{
     OperationInput,
     axum::{
         ApiRouter,
-        routing::{delete_with, get_with, patch_with, post_with, put_with},
+        routing::{get_with, patch_with, post_with, put_with},
     },
     transform::TransformOperation,
 };
@@ -64,10 +33,10 @@ use super::{
     client::{Identity, Session, SignedIn, hidden},
 };
 
-pub(super) use system::record_load;
+pub use system::record_load;
 
-type Result<T> = std::result::Result<T, ApiError>;
-pub(super) struct Admin(pub Session);
+pub type Result<T> = std::result::Result<T, ApiError>;
+pub struct Admin(pub Session);
 
 impl OperationInput for Admin {}
 impl FromRequestParts<PgPool> for Admin {
@@ -83,7 +52,7 @@ impl FromRequestParts<PgPool> for Admin {
 
 /// An administrator, or an account that may edit metadata. The routes of one
 /// item take it, and ask [`Editor::item`] for the item first.
-struct Editor(Session);
+pub struct Editor(pub Session);
 
 impl OperationInput for Editor {}
 impl FromRequestParts<PgPool> for Editor {
@@ -99,7 +68,7 @@ impl FromRequestParts<PgPool> for Editor {
 
 impl Editor {
     /// The acting account, once the item is one that it may edit.
-    async fn item(&self, pool: &PgPool, id: uuid::Uuid) -> Result<uuid::Uuid> {
+    pub async fn item(&self, pool: &PgPool, id: uuid::Uuid) -> Result<uuid::Uuid> {
         if !crate::rights::may_edit(pool, &self.0.rights, id).await? {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "not_found"));
         }
@@ -109,7 +78,7 @@ impl Editor {
 
 /// An administrator with a password sign-in. Every account and session route
 /// takes this, so that an API token cannot manage accounts.
-pub(super) struct AccountAdmin(pub(super) Admin);
+pub struct AccountAdmin(pub Admin);
 
 impl OperationInput for AccountAdmin {}
 impl FromRequestParts<PgPool> for AccountAdmin {
@@ -123,14 +92,14 @@ impl FromRequestParts<PgPool> for AccountAdmin {
     }
 }
 
-fn invalid() -> ApiError {
+pub fn invalid() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_input")
 }
-fn conflict(code: &'static str) -> ApiError {
+pub fn conflict(code: &'static str) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, code)
 }
 
-pub(super) fn errors<'a, const N: u16>(
+pub fn errors<'a, const N: u16>(
     op: TransformOperation<'a>,
     codes: &[&str],
 ) -> TransformOperation<'a> {
@@ -142,7 +111,7 @@ pub(super) fn errors<'a, const N: u16>(
     })
 }
 
-pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> TransformOperation<'a> {
+pub fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> TransformOperation<'a> {
     let op = op
         .id(id)
         .security_requirement("session")
@@ -333,7 +302,7 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
     op
 }
 
-pub(super) async fn audit(
+pub async fn audit(
     conn: &mut PgConnection,
     actor: &Admin,
     action: &'static str,
@@ -345,74 +314,26 @@ pub(super) async fn audit(
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "RecordsPage")]
-struct Page {
+pub struct Page {
     /// Return records older than this numeric ID.
-    before: Option<i64>,
-    offset: Option<i64>,
+    pub before: Option<i64>,
+    pub offset: Option<i64>,
     /// Include the filtered total in the X-Total-Count header.
-    include_total: Option<bool>,
+    pub include_total: Option<bool>,
     /// Defaults to 50. Maximum 200.
-    limit: Option<i64>,
+    pub limit: Option<i64>,
 }
 
-fn limit(size: Option<i64>) -> i64 {
+pub fn limit(size: Option<i64>) -> i64 {
     size.unwrap_or(50).clamp(1, 200)
 }
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
-    let routes = ApiRouter::new()
-        .api_route(
-            "/v1/admin/hardware",
-            get_with(hardware, |op| {
-                admin(op, "adminHardware")
-                    .summary("Inspect device candidates, measured pipelines and current load")
-                    .response::<200, Json<crate::accelerator::Diagnostics>>()
-            }),
-        )
-        .merge(dashboard::routes())
-        .merge(database::routes())
-        .merge(engine::routes())
-        .merge(folders::routes())
-        .merge(accounts::routes())
-        .merge(apps::routes())
-        .merge(cards::routes())
-        .merge(history::routes())
-        .merge(inventory::routes())
-        .merge(libraries::routes())
-        .merge(operations::routes())
-        .merge(sample::routes())
-        .merge(clean_up::routes())
-        .merge(short_songs::routes())
-        .merge(unmeasured_songs::routes())
-        .merge(stream_limits::routes())
-        .merge(subtitles::routes())
-        .merge(acoustid::routes())
-        .merge(support::routes())
-        .merge(metadata::routes())
-        .merge(music_steps::routes())
-        .merge(network::routes())
-        .merge(addresses::routes())
-        .merge(casting::routes())
-        .merge(devices::routes())
-        .merge(certificate::routes())
-        .merge(domain::routes())
-        .merge(secure::routes())
-        .merge(router::routes())
-        .merge(system::routes())
-        .merge(translation::routes())
-        .merge(ai::routes())
-        .merge(requests::routes());
-    #[cfg(unix)]
-    let routes = routes.merge(trash::routes());
-    routes
-}
-
-async fn hardware(_: Admin) -> Json<crate::accelerator::Diagnostics> {
+pub async fn hardware(_: Admin) -> Json<crate::accelerator::Diagnostics> {
     Json(crate::accelerator::diagnostics().await)
 }
 
-type List<T> = (axum::http::HeaderMap, Json<Vec<T>>);
-fn page<T>(items: Vec<T>, total: Option<i64>) -> List<T> {
+pub type List<T> = (axum::http::HeaderMap, Json<Vec<T>>);
+pub fn page<T>(items: Vec<T>, total: Option<i64>) -> List<T> {
     let mut headers = axum::http::HeaderMap::new();
     if let Some(total) = total {
         headers.insert("x-total-count", total.into());
@@ -420,14 +341,14 @@ fn page<T>(items: Vec<T>, total: Option<i64>) -> List<T> {
     (headers, Json(items))
 }
 
-fn offset(skip: Option<i64>, before: Option<i64>) -> Result<i64> {
+pub fn offset(skip: Option<i64>, before: Option<i64>) -> Result<i64> {
     let skip = skip.unwrap_or_default();
     if skip < 0 || (skip != 0 && before.is_some()) {
         return Err(invalid());
     }
     Ok(skip)
 }
-fn total_header<T>(
+pub fn total_header<T>(
     mut r: aide::transform::TransformResponse<'_, T>,
 ) -> aide::transform::TransformResponse<'_, T> {
     r.inner().headers.insert("X-Total-Count".into(),serde_json::from_value(serde_json::json!({
@@ -436,3 +357,8 @@ fn total_header<T>(
     })).expect("valid count header"));
     r
 }
+
+pub mod database;
+pub mod history;
+
+pub mod support;

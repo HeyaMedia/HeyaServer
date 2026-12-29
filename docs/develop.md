@@ -65,20 +65,22 @@ The server has three roles: HTTP, worker and scheduler. One process can hold all
 
 | Path | Contents |
 | --- | --- |
-| `src/main.rs`, `src/cli.rs` | Start, shutdown and the command line |
+| `src/main.rs`, `src/areas.rs` | Connect the HTTP areas to the server |
+| `src/engine.rs`, `src/cli.rs` | Start, shutdown and the command line |
 | `crates/base/src/db.rs` | The connection pools and the migrations |
-| `src/keys.rs` | Every setting, with its type and scope |
-| `src/account.rs`, `src/rights.rs` | Accounts, sessions and what an account may do |
-| `src/http/` | The API. Folders such as `admin`, `client`, `playback` and `profile` hold its parts. |
-| `src/http/jellyfin/`, `src/http/subsonic/`, `src/http/mcp.rs` | The APIs for other apps |
+| `crates/base/src/keys.rs` | Every setting, with its type and scope |
+| `crates/media/src/account.rs`, `crates/media/src/rights.rs` | Accounts, sessions and what an account may do |
+| `src/http/` | Shared handlers, middleware and the order of the routes |
+| `crates/admin/`, `crates/browse/`, `crates/play/`, `crates/personal/` | Routes for administration, browsing, playback and personal settings |
+| `crates/compat/`, `crates/assistant/` | Jellyfin, Subsonic, the assistant and MCP |
 | `src/library/` | Folders, scans, file names, tags, books, skip markers, trash and files saved beside the media |
-| `src/smb/` | The saved settings and credentials of SMB shares |
+| `crates/media/src/smb/` | The saved settings and credentials of SMB shares |
 | `src/metadata/` | Matching, and copies of records from the metadata service |
-| `src/accelerator.rs` | The choice of an FFmpeg path for video conversion |
-| `src/sonic/` | Music analysis and its models |
+| `crates/media/src/accelerator.rs` | The choice of an FFmpeg path for video conversion |
+| `crates/analysis/src/sonic/` | Music analysis and its models |
 | `src/jobs.rs`, `src/jobs/` | Workers, queues, their limits and prepared media |
 | `src/scheduler/` | Recurring work, clean-up and daily time windows |
-| `src/scrobble/`, `src/services/` | ListenBrainz, Last.fm, Plex and playlist files |
+| `crates/imports/src/scrobble/`, `crates/imports/src/services/` | ListenBrainz, Last.fm, Plex and playlist files |
 | `crates/base/src/outbound.rs` | The HTTP clients for other machines. `HEYA_OFFLINE` applies here. |
 | `migrations/` | The database schema. See [Database](database.md). |
 | `tests/service/` | Tests that start the server against a real database |
@@ -103,7 +105,8 @@ The other commands never migrate. They refuse a database that lacks a migration.
 
 | Tests | Command |
 | --- | --- |
-| Unit tests | `cargo test --locked -p heya --bin heya` |
+| Unit tests for shared handlers | `cargo test --locked -p heya-engine --lib` |
+| Unit tests for one area | `cargo test --locked -p heya-compat --lib` |
 | One service test | `cargo test --locked -p heya --test service -- --ignored --exact rooms::NAME` |
 | Service tests of one area | `cargo test --locked -p heya --test service -- --ignored rooms::` |
 | Clippy | `cargo clippy --locked -p heya --bin heya --test service` |

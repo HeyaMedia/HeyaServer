@@ -17,7 +17,7 @@ const RELAXED: f32 = 0.55;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(in crate::http) enum GuestDj {
+pub enum GuestDj {
     /// The closest sound by another artist.
     Echo,
     /// Similar songs weighted by the listener's taste.
@@ -42,7 +42,7 @@ async fn track(conn: &mut PgConnection, user: Uuid, id: Uuid) -> Result<search::
 
 impl GuestDj {
     /// The name the queue stores and clients send.
-    pub(in crate::http) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Echo => "echo",
             Self::Flow => "flow",
@@ -56,7 +56,7 @@ impl GuestDj {
 
 /// Up to `limit` songs in a DJ's style to play after `seed`. `toward` is the song
 /// that follows them, for Voyage.
-pub(in crate::http) async fn dj_picks(
+pub async fn dj_picks(
     pool: &PgPool,
     user: Uuid,
     dj: GuestDj,

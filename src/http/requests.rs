@@ -6,10 +6,6 @@ use std::{
     time::Duration,
 };
 
-use aide::axum::{
-    ApiRouter,
-    routing::{delete_with, get_with},
-};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -26,10 +22,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    ApiError, Problem,
-    client::{
-        PreviewQuery, Session, protected, remote_poster, remote_poster_query, remote_poster_source,
-    },
+    ApiError,
+    client::{PreviewQuery, Session, remote_poster, remote_poster_query, remote_poster_source},
 };
 use crate::{
     rights::Named,
@@ -41,84 +35,15 @@ const KEY: &str = "requests_key";
 /// HeyArr may have to ask heya.media about a title first.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new()
-        .api_route(
-            "/v1/requests",
-            get_with(list, |op| {
-                protected(op)
-                    .id("requests")
-                    .tag("Library")
-                    .summary("List what this account requested, newest first")
-                    .description("Only administrators can list the requests of all accounts.")
-                    .response::<200, Json<Requests>>()
-                    .response::<403, Json<Problem>>()
-            })
-            .post_with(ask, |op| {
-                protected(op)
-                    .id("request")
-                    .tag("Library")
-                    .summary("Request a film, a series or an album")
-                    .description("The same title again gives the same request, with the seasons of both. Problem codes include `request_not_allowed`, `requests_not_connected`, `requests_unavailable`, `request_unknown` for a title that nobody can find by this ID yet, and `request_refused` with the reason in `value`.")
-                    .response::<200, Json<Asked>>()
-                    .response::<400, Json<Problem>>()
-                    .response::<403, Json<Problem>>()
-                    .response::<404, Json<Problem>>()
-                    .response::<409, Json<Problem>>()
-                    .response::<503, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/requests/{id}",
-            delete_with(withdraw, |op| {
-                protected(op)
-                    .id("withdrawRequest")
-                    .tag("Library")
-                    .summary("Take a request back")
-                    .description("An account can do this until its request is approved, and an administrator with every request. No file is deleted.")
-                    .response::<204, ()>()
-                    .response::<404, Json<Problem>>()
-                    .response::<503, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/requests/search",
-            get_with(search, |op| {
-                protected(op)
-                    .id("searchRequestable")
-                    .tag("Library")
-                    .summary("Find titles that can be requested and that this account does not have")
-                    .description("The words go through HeyArr to heya.media. It takes an account that may request.")
-                    .response::<200, Json<Requestable>>()
-                    .response::<400, Json<Problem>>()
-                    .response::<403, Json<Problem>>()
-                    .response::<409, Json<Problem>>()
-                    .response::<503, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/requests/pictures/{code}/{source}",
-            get_with(picture, |op| {
-                protected(op)
-                    .id("requestPicture")
-                    .tag("Library")
-                    .summary("Read the poster or cover of a title that can be requested")
-                    .description("The other answers about requests give this address.")
-                    .response::<200, ()>()
-                    .response::<404, Json<Problem>>()
-            }),
-        )
-}
-
 /// HeyArr, as an administrator connected it.
-pub(super) struct Desk {
+pub struct Desk {
     pub address: String,
     key: Password,
 }
 
 /// Why HeyArr gave no answer to use.
 #[derive(Debug, PartialEq)]
-pub(super) enum Fault {
+pub enum Fault {
     Unreachable,
     KeyRefused,
     /// HeyArr does not know the name under which this server calls it.
@@ -129,7 +54,7 @@ pub(super) enum Fault {
 }
 
 impl Fault {
-    pub(super) fn state(&self) -> &'static str {
+    pub fn state(&self) -> &'static str {
         match self {
             Fault::KeyRefused => "key_refused",
             Fault::AddressRefused => "address_refused",
@@ -153,11 +78,11 @@ fn scope(address: &str) -> Vec<u8> {
 }
 
 impl Desk {
-    pub(super) fn new(address: String, key: Password) -> Self {
+    pub fn new(address: String, key: Password) -> Self {
         Self { address, key }
     }
 
-    pub(super) async fn read(pool: &PgPool) -> sqlx::Result<Option<Self>> {
+    pub async fn read(pool: &PgPool) -> sqlx::Result<Option<Self>> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT key,value FROM config WHERE account_id IS NULL AND key IN ($1,$2)",
         )
@@ -181,7 +106,7 @@ impl Desk {
     }
 
     /// The caller commits and audits.
-    pub(super) async fn save(&self, conn: &mut PgConnection) -> anyhow::Result<()> {
+    pub async fn save(&self, conn: &mut PgConnection) -> anyhow::Result<()> {
         let key = self.key.expose().as_bytes();
         let sealed = smb::seal(&scope(&self.address), key, "key of HeyArr")?;
         for (name, value) in [(ADDRESS, &self.address), (KEY, &sealed)] {
@@ -197,7 +122,7 @@ impl Desk {
         Ok(())
     }
 
-    pub(super) async fn forget(conn: &mut PgConnection) -> sqlx::Result<()> {
+    pub async fn forget(conn: &mut PgConnection) -> sqlx::Result<()> {
         sqlx::query("DELETE FROM config WHERE account_id IS NULL AND key IN ($1,$2)")
             .bind(ADDRESS)
             .bind(KEY)
@@ -259,7 +184,7 @@ impl Desk {
     }
 
     /// Whether HeyArr is there, takes the key and knows requests.
-    pub(super) async fn test(&self) -> Result<(), Fault> {
+    pub async fn test(&self) -> Result<(), Fault> {
         self.wishes(Some(Uuid::nil())).await.map(drop)
     }
 }
@@ -387,7 +312,7 @@ enum Step {
 }
 
 #[derive(Serialize, JsonSchema)]
-struct Requests {
+pub struct Requests {
     /// `ready`, `not_connected`, `unreachable`, `key_refused` or
     /// `address_refused`. Only with `ready` can something be requested.
     state: &'static str,
@@ -398,7 +323,7 @@ struct Requests {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "Request")]
-struct Asked {
+pub struct Asked {
     /// 0 when the title was there already. Then no request was made.
     id: i64,
     kind: Kind,
@@ -427,13 +352,13 @@ struct Asked {
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct RequestId {
+pub struct RequestId {
     id: i64,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Listed {
+pub struct Listed {
     /// The requests of all accounts.
     #[serde(default)]
     all: bool,
@@ -442,7 +367,7 @@ struct Listed {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "NewRequest")]
-struct New {
+pub struct New {
     kind: Kind,
     /// Of a film or a series, unless `item_id` is given.
     tmdb_id: Option<u64>,
@@ -468,7 +393,7 @@ async fn desk(pool: &PgPool) -> Result<Desk, ApiError> {
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "requests_not_connected"))
 }
 
-async fn list(
+pub async fn list(
     session: Session,
     State(pool): State<PgPool>,
     Query(which): Query<Listed>,
@@ -539,7 +464,7 @@ async fn shown(
         .collect())
 }
 
-async fn ask(
+pub async fn ask(
     session: Session,
     State(pool): State<PgPool>,
     Json(new): Json<New>,
@@ -607,7 +532,7 @@ async fn ask(
     shown.pop().map(Json).ok_or_else(unknown)
 }
 
-async fn withdraw(
+pub async fn withdraw(
     session: Session,
     State(pool): State<PgPool>,
     Path(RequestId { id }): Path<RequestId>,
@@ -638,7 +563,7 @@ fn sign(source: &str) -> Option<String> {
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct RequestPicture {
+pub struct RequestPicture {
     code: String,
     source: String,
 }
@@ -647,7 +572,7 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
-async fn picture(
+pub async fn picture(
     _: Session,
     Path(RequestPicture { code, source }): Path<RequestPicture>,
     Query(query): Query<PreviewQuery>,
@@ -665,13 +590,13 @@ async fn picture(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Words {
+pub struct Words {
     /// 1 to 200 bytes.
     q: String,
 }
 
 #[derive(Serialize, JsonSchema)]
-struct Requestable {
+pub struct Requestable {
     /// Best first, at most 20.
     titles: Vec<Lacking>,
 }
@@ -704,7 +629,7 @@ struct Card {
     poster: Option<String>,
 }
 
-async fn search(
+pub async fn search(
     session: Session,
     State(pool): State<PgPool>,
     Query(words): Query<Words>,

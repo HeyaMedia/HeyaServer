@@ -1,7 +1,7 @@
 //! Match typed local children against the verified links of their parent edition.
 mod aired;
 mod guard;
-pub(crate) mod parts;
+pub mod parts;
 mod read;
 mod resolve;
 mod sequence;
@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub(super) use guard::{holds as season_holds, names as sidecar_names};
-pub(crate) use read::EditionCache;
+pub use read::EditionCache;
 
 pub(super) async fn same_series_episode(
     pool: &PgPool,
@@ -101,8 +101,8 @@ struct Scope {
 
 #[derive(Default, Serialize, schemars::JsonSchema)]
 pub struct Report {
-    pub(crate) scopes: u64,
-    pub(crate) bound: u64,
+    pub scopes: u64,
+    pub bound: u64,
 }
 
 /// Reuse the parent refresh lane for new children. This runs inside the scan transaction.

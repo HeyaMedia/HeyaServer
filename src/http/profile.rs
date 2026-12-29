@@ -1,29 +1,19 @@
-mod app_passwords;
-mod changes;
-mod covers;
-mod dj;
+pub mod changes;
 mod entry;
-mod history;
+pub mod history;
 mod lists;
 mod media;
-mod ops;
+pub mod ops;
 mod podcasts;
 mod preferences;
 mod queue;
-mod scrobbling;
-mod sessions;
-mod sharing;
-mod tokens;
+pub mod sharing;
 
 use std::collections::{BTreeMap, HashSet};
 
-use aide::axum::{
-    ApiRouter,
-    routing::{delete_with, get_with, post_with, put_with},
-};
 use axum::{
     Json,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
@@ -33,242 +23,26 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::jellyfin::quick;
 use super::{
     ApiError, Problem,
-    client::{Identity, Session, hidden, protected, signed_in},
-    openapi::text_media_type,
+    client::{Session, hidden, protected},
 };
-use entry::Section;
-pub(super) use lists::named_id;
+pub use entry::Section;
+pub use lists::named_id;
 use media::Media;
-pub(super) use ops::{
+pub use ops::{
     PlaylistEdit, create_playlist, delete_playlist, edit_playlist, new_playlist, queue_songs,
     set_loved,
 };
-pub(crate) use sharing::synced as shared_playlist_synced;
-
-pub(super) fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new()
-        .merge(dj::routes())
-        .merge(sharing::routes())
-        .api_route(
-            "/v1/sessions",
-            get_with(sessions::list, |op| {
-                signed_in(op)
-                    .id("listOwnSessions")
-                    .tag("Sessions")
-                    .summary("List the current account's active sign-ins")
-                    .response::<200, Json<Vec<sessions::DeviceSession>>>()
-            }),
-        )
-        .api_route(
-            "/v1/sessions/{id}",
-            delete_with(sessions::revoke, |op| {
-                signed_in(op)
-                    .id("revokeOwnSession")
-                    .tag("Sessions")
-                    .summary("Revoke one session of the current account and its file tickets")
-                    .response::<204, ()>()
-                    .response::<400, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/devices/codes/{code}",
-            get_with(quick::look, |op| {
-                use super::admin::errors;
-                errors::<429>(signed_in(op), &["too_many_attempts"])
-                    .id("waitingDevice")
-                    .tag("Sessions")
-                    .summary("Show the device that waits with this code")
-                    .description("A television shows six digits for five minutes. Show the user what asks before they allow it.")
-                    .response::<200, Json<quick::WaitingDevice>>()
-            })
-            .post_with(quick::allow, |op| {
-                use super::admin::errors;
-                errors::<429>(signed_in(op), &["too_many_attempts"])
-                    .id("allowDevice")
-                    .tag("Sessions")
-                    .summary("Sign the device with this code in to the current account")
-                    .response::<204, ()>()
-            }),
-        )
-        .api_route(
-            "/v1/account/app-passwords",
-            post_with(app_passwords::create, |op| {
-                use super::admin::errors;
-                let op = errors::<400>(signed_in(op), &["invalid_input"]);
-                errors::<409>(op, &["name_taken", "not_ready", "password_limit"])
-                    .id("createAppPassword")
-                    .tag("Sessions")
-                    .summary("Create a password for one music app and return it once")
-                    .response::<201, Json<app_passwords::CreatedAppPassword>>()
-            }),
-        )
-        .api_route(
-            "/v1/account/tokens",
-            get_with(tokens::list, |op| {
-                signed_in(op)
-                    .id("listApiTokens")
-                    .tag("Sessions")
-                    .summary("List the current account's personal API tokens")
-                    .response::<200, Json<Vec<tokens::ApiToken>>>()
-            })
-            .post_with(tokens::create, |op| {
-                use super::admin::errors;
-                let op = errors::<400>(signed_in(op), &["invalid_input"]);
-                errors::<409>(op, &["token_limit"])
-                    .id("createApiToken")
-                    .tag("Sessions")
-                    .summary("Create a personal API token and return its secret once")
-                    .response::<201, Json<tokens::CreatedApiToken>>()
-            }),
-        )
-        .api_route(
-            "/v1/account/tokens/{id}",
-            delete_with(tokens::revoke, |op| {
-                signed_in(op)
-                    .id("revokeApiToken")
-                    .tag("Sessions")
-                    .summary("Revoke one API token of the current account and its file tickets")
-                    .response::<204, ()>()
-                    .response::<400, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/account/scrobbling",
-            get_with(scrobbling::read, |op| {
-                signed_in(op)
-                    .id("readScrobbling")
-                    .tag("Profile")
-                    .summary("Read where the current account's completed songs are sent")
-                    .response::<200, Json<scrobbling::Scrobbling>>()
-            }),
-        )
-        .api_route(
-            "/v1/account/scrobbling/listenbrainz",
-            put_with(scrobbling::connect, |op| {
-                use super::admin::errors;
-                let op = errors::<400>(signed_in(op), &["invalid_input", "token_refused"]);
-                errors::<503>(op, &["service_unavailable"])
-                    .id("connectListenBrainz")
-                    .tag("Profile")
-                    .summary("Store a ListenBrainz token and send songs completed from now on")
-                    .response::<200, Json<scrobbling::Scrobbling>>()
-            })
-            .patch_with(scrobbling::settings, |op| {
-                use super::admin::errors;
-                errors::<409>(signed_in(op), &["not_connected"])
-                    .id("configureListenBrainz")
-                    .tag("Profile")
-                    .summary("Turn the sending of loved songs on or off")
-                    .response::<200, Json<scrobbling::Scrobbling>>()
-            })
-            .delete_with(scrobbling::disconnect, |op| {
-                signed_in(op)
-                    .id("disconnectListenBrainz")
-                    .tag("Profile")
-                    .summary("Forget the ListenBrainz token and stop sending songs")
-                    .response::<204, ()>()
-            }),
-        )
-        .api_route(
-            "/v1/account/scrobbling/listenbrainz/import",
-            get_with(scrobbling::import_status, |op| {
-                signed_in(op)
-                    .id("readListenBrainzImport")
-                    .tag("Profile")
-                    .summary("Read the progress of the ListenBrainz history import")
-                    .response::<200, Json<scrobbling::HistoryImport>>()
-            })
-            .post_with(scrobbling::start_import, |op| {
-                use super::admin::errors;
-                errors::<409>(signed_in(op), &["not_connected"])
-                    .id("startListenBrainzImport")
-                    .tag("Profile")
-                    .summary("Add past ListenBrainz listens of songs here to the play history")
-                    .response::<202, Json<scrobbling::HistoryImport>>()
-            }),
-        )
-        .api_route(
-            "/v1/profile/history",
-            get_with(history::read, |op| {
-                protected(op)
-                    .id("listeningHistory")
-                    .tag("Profile")
-                    .summary("List recent listening progress")
-                    .response::<200, Json<history::History>>()
-                    .response::<400, Json<Problem>>()
-            }),
-        )
-        .api_route(
-            "/v1/profile/changes",
-            get_with(changes::read, |op| {
-                op.security_requirement("session")
-                    .id("profileChanges")
-                    .tag("Profile")
-                    .summary("Read the current profile sections")
-                    .response::<200, Json<changes::Feed>>()
-                    .response::<400, Json<TimedProblem>>()
-                    .response::<401, Json<TimedProblem>>()
-                    .response::<503, Json<TimedProblem>>()
-            }),
-        )
-        .api_route(
-            "/v1/profile/{section}/ops",
-            post_with(ops::apply, |op| {
-                op.security_requirement("session")
-                    .id("applyProfileOperation")
-                    .tag("Profile")
-                    .summary("Apply one guarded edit to a profile section")
-                    .response::<200, Json<ops::Applied>>()
-                    .response::<400, Json<TimedProblem>>()
-                    .response::<401, Json<TimedProblem>>()
-                    .response::<404, Json<TimedProblem>>()
-                    .response::<409, Json<ops::ConflictBody>>()
-                    .response::<410, Json<ops::Expired>>()
-                    .response::<413, Json<TimedProblem>>()
-                    .response::<500, Json<TimedProblem>>()
-                    .response::<503, Json<TimedProblem>>()
-            }),
-        )
-        .api_route(
-            "/v1/profile/{section}",
-            get_with(read, |op| {
-                protected(op)
-                    .id("readProfileSection")
-                    .tag("Profile")
-                    .summary("Read a page of private profile entries")
-                    .response::<200, Json<Page>>()
-                    .response::<400, Json<Problem>>()
-                    .response::<409, Json<Problem>>()
-            })
-            .patch_with(change, |op| {
-                protected(op)
-                    .id("changeProfileSection")
-                    .tag("Profile")
-                    .summary("Apply changes at the supplied section revision")
-                    .response::<200, Json<Revision>>()
-                    .response::<400, Json<Problem>>()
-                    .response::<409, Json<Problem>>()
-                    .response_with::<413, String, _>(|r| {
-                        text_media_type(r, "text/plain").description("Request body too large")
-                    })
-            }),
-        )
-        .layer(DefaultBodyLimit::max(512 * 1024))
-        .merge(covers::routes())
-        .merge(scrobbling::routes())
-}
 
 #[derive(Deserialize, JsonSchema)]
-struct SectionPath {
+pub struct SectionPath {
     section: Section,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct PageQuery {
+pub struct PageQuery {
     after: Option<Uuid>,
     revision: Option<String>,
     limit: Option<i64>,
@@ -283,7 +57,7 @@ enum Format {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "ProfilePage")]
-struct Page {
+pub struct Page {
     revision: String,
     entries: BTreeMap<String, Value>,
     next: Option<Uuid>,
@@ -294,7 +68,7 @@ struct Page {
 }
 
 #[derive(Serialize, JsonSchema)]
-struct TimedProblem {
+pub struct TimedProblem {
     code: &'static str,
     server_time: DateTime<Utc>,
 }
@@ -312,7 +86,7 @@ fn timed_problem(error: ApiError) -> (StatusCode, Json<TimedProblem>) {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Change {
+pub struct Change {
     revision: String,
     #[serde(default)]
     set: BTreeMap<String, Value>,
@@ -322,19 +96,19 @@ struct Change {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "ProfileRevision")]
-struct Revision {
+pub struct Revision {
     revision: String,
 }
 
-fn invalid() -> ApiError {
+pub fn invalid() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_input")
 }
 
-fn conflict() -> ApiError {
+pub fn conflict() -> ApiError {
     ApiError::new(StatusCode::CONFLICT, "conflict")
 }
 
-fn revision(value: &str) -> Result<i64, ApiError> {
+pub fn revision(value: &str) -> Result<i64, ApiError> {
     value
         .parse::<i64>()
         .ok()
@@ -342,7 +116,7 @@ fn revision(value: &str) -> Result<i64, ApiError> {
         .ok_or_else(invalid)
 }
 
-fn limit(value: Option<i64>) -> Result<i64, ApiError> {
+pub fn limit(value: Option<i64>) -> Result<i64, ApiError> {
     let value = value.unwrap_or(30);
     (1..=50)
         .contains(&value)
@@ -350,7 +124,7 @@ fn limit(value: Option<i64>) -> Result<i64, ApiError> {
         .ok_or_else(invalid)
 }
 
-async fn current_revision(
+pub async fn current_revision(
     conn: &mut PgConnection,
     user: Uuid,
     _section: Section,
@@ -363,7 +137,7 @@ async fn current_revision(
     )
 }
 
-async fn lock_revision(
+pub async fn lock_revision(
     conn: &mut PgConnection,
     user: Uuid,
     _section: Section,
@@ -376,7 +150,7 @@ async fn lock_revision(
     .await
 }
 
-async fn bump_revision(
+pub async fn bump_revision(
     conn: &mut PgConnection,
     user: Uuid,
     _section: Section,
@@ -385,13 +159,13 @@ async fn bump_revision(
         .bind(user).fetch_one(conn).await
 }
 
-pub(super) async fn subscriptions_changed(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<()> {
+pub async fn subscriptions_changed(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<()> {
     bump_revision(conn, user, Section::Subscriptions).await?;
     Ok(())
 }
 
 /// Removing plays changes what other devices show, so they read it again.
-pub(super) async fn history_changed(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<()> {
+pub async fn history_changed(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<()> {
     sqlx::query("UPDATE accounts SET profile_revision=profile_revision+1 WHERE id=$1")
         .bind(user)
         .execute(conn)
@@ -399,7 +173,7 @@ pub(super) async fn history_changed(conn: &mut PgConnection, user: Uuid) -> sqlx
     Ok(())
 }
 
-async fn snapshot(pool: &PgPool) -> Result<Transaction<'_, Postgres>, ApiError> {
+pub async fn snapshot(pool: &PgPool) -> Result<Transaction<'_, Postgres>, ApiError> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -413,7 +187,7 @@ async fn snapshot(pool: &PgPool) -> Result<Transaction<'_, Postgres>, ApiError> 
 /// choice of a song in the queue (the queue row's `updated_at`). A play counts
 /// as completed long before its song ends, so ten seconds must be left then.
 /// None when the queue has no current song.
-pub(super) async fn queued_song(
+pub async fn queued_song(
     db: impl sqlx::PgExecutor<'_>,
     user: Uuid,
 ) -> sqlx::Result<Option<(Uuid, i64)>> {
@@ -434,7 +208,7 @@ pub(super) async fn queued_song(
 }
 
 /// The playback sequence uses the same grant-filtered order as queue operations.
-pub(super) async fn playback_queue(
+pub async fn playback_queue(
     pool: &PgPool,
     user: Uuid,
 ) -> Result<(Vec<Uuid>, bool, String, BTreeMap<Uuid, Uuid>), ApiError> {
@@ -456,7 +230,7 @@ async fn read_committed(pool: &PgPool) -> Result<Transaction<'_, Postgres>, ApiE
     Ok(tx)
 }
 
-async fn read(
+pub async fn read(
     session: Session,
     State(pool): State<PgPool>,
     Path(SectionPath { section }): Path<SectionPath>,
@@ -486,7 +260,7 @@ async fn read(
     Ok(Json(page))
 }
 
-async fn page(
+pub async fn page(
     conn: &mut PgConnection,
     user: Uuid,
     section: Section,
@@ -573,12 +347,7 @@ async fn page(
 }
 
 /// Put a title on the account's own list, or take it off.
-pub(super) async fn set_saved(
-    pool: &PgPool,
-    user: Uuid,
-    item: Uuid,
-    saved: bool,
-) -> Result<(), ApiError> {
+pub async fn set_saved(pool: &PgPool, user: Uuid, item: Uuid, saved: bool) -> Result<(), ApiError> {
     let (section, key) = (Section::Saved, item.to_string());
     let mut tx = read_committed(pool).await?;
     lock_revision(&mut tx, user, section).await?;
@@ -595,7 +364,7 @@ pub(super) async fn set_saved(
     Ok(())
 }
 
-async fn change(
+pub async fn change(
     session: Session,
     State(pool): State<PgPool>,
     Path(SectionPath { section }): Path<SectionPath>,
@@ -681,3 +450,5 @@ async fn change(
         revision: revision.to_string(),
     }))
 }
+
+pub mod dj;

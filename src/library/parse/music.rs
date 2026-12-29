@@ -199,13 +199,13 @@ static DISC: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^(?:disc|disk|cd)\
 
 /// Where a song lies: its album folder, the artist folder above it, and the
 /// artist that they name.
-pub(in crate::library) struct Folders {
+pub struct Folders {
     pub album: String,
     pub artist: String,
     pub name: String,
 }
 
-pub(in crate::library) fn folders(path: &str) -> Option<Folders> {
+pub fn folders(path: &str) -> Option<Folders> {
     let path = Path::new(path);
     let mut album = path.parent()?;
     if DISC.is_match(name(album)) {

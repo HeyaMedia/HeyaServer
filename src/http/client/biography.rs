@@ -23,14 +23,14 @@ use crate::http::{ApiError, people::tag};
 static TEXTS: LazyLock<Lazy<Biography, (Uuid, String)>> = LazyLock::new(Lazy::new);
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct BiographyQuery {
+pub struct BiographyQuery {
     /// The reader's language, such as `da`, `pt-BR` or `zh-Hans`.
     language: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 #[schemars(rename = "ArtistBiography")]
-pub(super) struct Biography {
+pub struct Biography {
     /// `ready`, or `pending` when the same request should be sent again.
     state: String,
     /// Null when the text of the artist's page stays: somebody wrote it or it
@@ -42,7 +42,7 @@ pub(super) struct Biography {
     source: Option<Credit>,
 }
 
-pub(super) async fn read(
+pub async fn read(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,

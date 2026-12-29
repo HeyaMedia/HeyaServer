@@ -119,7 +119,7 @@ impl Drop for ActivePermit {
 static CONFIG: RwLock<Option<Arc<ServerConfig>>> = RwLock::new(None);
 
 /// Check that the key fits the certificate, and make them ready.
-pub(super) fn config(
+pub fn config(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<ServerConfig, rustls::Error> {
@@ -133,12 +133,12 @@ pub(super) fn config(
 }
 
 /// Speak HTTPS with this from the next connection on, or no more.
-pub(super) fn use_config(config: Option<ServerConfig>) {
+pub fn use_config(config: Option<ServerConfig>) {
     *CONFIG.write().unwrap_or_else(PoisonError::into_inner) = config.map(Arc::new);
 }
 
 /// The server has a certificate that it can use.
-pub(super) fn has_tls() -> bool {
+pub fn has_tls() -> bool {
     CONFIG
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -147,7 +147,7 @@ pub(super) fn has_tls() -> bool {
 
 /// Marks a request that came over TLS to this server itself.
 #[derive(Clone, Copy)]
-pub(super) struct Tls;
+pub struct Tls;
 
 /// Answer requests at this port until `stop`, and then finish the ones under way.
 pub(crate) async fn serve(socket: TcpListener, pool: PgPool, app: Router, stop: CancellationToken) {

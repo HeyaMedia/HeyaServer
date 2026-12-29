@@ -20,7 +20,7 @@ pub(super) struct SeenCastDevice {
 }
 
 /// The player and sign-in use the same ID in every app of the account.
-pub(in crate::http) fn cast_player_id(account: Uuid, key: &str) -> Uuid {
+pub fn cast_player_id(account: Uuid, key: &str) -> Uuid {
     let mut hash = Sha256::new();
     hash.update(b"heya.cast.player:");
     hash.update(account.as_bytes());
@@ -32,7 +32,7 @@ pub(in crate::http) fn cast_player_id(account: Uuid, key: &str) -> Uuid {
 
 /// Called only for devices accepted from a home report. Manual entries and
 /// other accounts' reports never count as a sighting.
-pub(in crate::http) async fn remember_cast_sightings(
+pub async fn remember_cast_sightings(
     pool: &PgPool,
     account: Uuid,
     keys: &[String],

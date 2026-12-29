@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 // Seed only missing rows. The scanner passes the IDs from a single batch.
 // A backfill may instead specify a library and the remaining work budget.
-pub(crate) async fn queue(
+pub async fn queue(
     conn: &mut PgConnection,
     tracks: Option<&[Uuid]>,
     library: Option<&str>,

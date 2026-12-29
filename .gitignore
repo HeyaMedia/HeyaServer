@@ -58,6 +58,7 @@ id_ed25519
 *.log
 *.log.*
 /.data/
+/crates/*/.data/
 /data/
 /cache/
 /models/

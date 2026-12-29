@@ -16,16 +16,16 @@ mod spellings;
 mod store;
 pub(super) use store::date_titles;
 
-pub(crate) use aired::{UNMATCHED, retry as retry_aired};
-pub(crate) use artist_join::run as join_artist_entries;
-pub(crate) use credit_names::{run as tidy_credit_names, tidy as tidy_credits};
-pub(crate) use joint::{Credited, alike, arrange, credited_songs, is_joint, pieces};
-pub(crate) use order::{absolute_only, place_episodes};
-pub(crate) use owners::mend as mend_album_artists;
-pub(crate) use performers::{Artists, Performed, Performer, perform};
-pub(crate) use plan::{artist_key, namesake_key};
-pub(crate) use project::tidy_artists;
-pub(crate) use song_join::run as join_songs;
+pub use aired::{UNMATCHED, retry as retry_aired};
+pub use artist_join::run as join_artist_entries;
+pub use credit_names::{run as tidy_credit_names, tidy as tidy_credits};
+pub use joint::{Credited, alike, arrange, credited_songs, is_joint, pieces};
+pub use order::{absolute_only, place_episodes};
+pub use owners::mend as mend_album_artists;
+pub use performers::{Artists, Performed, Performer, perform};
+pub use plan::{artist_key, namesake_key};
+pub use project::tidy_artists;
+pub use song_join::run as join_songs;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

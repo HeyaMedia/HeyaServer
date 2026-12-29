@@ -164,7 +164,7 @@ struct SmartRule {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(in crate::http) struct SmartRules {
+pub struct SmartRules {
     /// The titles to pick. Without it the rules pick songs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     media: Option<SmartMedia>,
@@ -361,7 +361,7 @@ impl SmartRules {
         })
     }
 
-    pub(in crate::http) fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         let titles = self.titles_only();
         let sorted = match self.sort {
             Some(SmartSort::Closest) => {
@@ -384,7 +384,7 @@ impl SmartRules {
     }
 
     /// Rules for a list of movies and series, not for a playlist.
-    pub(in crate::http) fn titles_only(&self) -> bool {
+    pub fn titles_only(&self) -> bool {
         self.media.is_some()
     }
 

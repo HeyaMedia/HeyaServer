@@ -33,7 +33,7 @@ use super::{
 use crate::http::client::SmartRules;
 
 #[derive(Deserialize, Serialize, JsonSchema)]
-pub(super) struct Input {
+pub struct Input {
     op_id: Uuid,
     expected_revision: Option<String>,
     #[serde(flatten)]
@@ -319,7 +319,7 @@ impl Action {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct Applied {
+pub struct Applied {
     server_time: DateTime<Utc>,
     section: Section,
     applied_revision: String,
@@ -330,7 +330,7 @@ pub(super) struct Applied {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct OperationConflict {
+pub struct OperationConflict {
     server_time: DateTime<Utc>,
     code: &'static str,
     reason: &'static str,
@@ -342,7 +342,7 @@ pub(super) struct OperationConflict {
 
 #[derive(Serialize, JsonSchema)]
 #[serde(untagged)]
-pub(super) enum ConflictBody {
+pub enum ConflictBody {
     Guard(OperationConflict),
     Problem(TimedProblem),
 }
@@ -356,7 +356,7 @@ enum ExpiryReason {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct Expired {
+pub struct Expired {
     code: &'static str,
     reason: ExpiryReason,
     server_time: DateTime<Utc>,
@@ -390,7 +390,7 @@ fn target_changed() -> Fault {
     Fault::Conflict("target_changed")
 }
 
-pub(super) async fn apply(
+pub async fn apply(
     session: Result<Session, ApiError>,
     State(pool): State<PgPool>,
     section: Result<Path<SectionPath>, PathRejection>,
@@ -417,7 +417,7 @@ pub(super) async fn apply(
 }
 
 /// A new playlist of these tracks, made by the same operation as the app's own.
-pub(in crate::http) async fn create_playlist(
+pub async fn create_playlist(
     pool: &PgPool,
     user: Uuid,
     op_id: Uuid,
@@ -440,13 +440,13 @@ pub(in crate::http) async fn create_playlist(
 
 /// What another API changes in a playlist, all at once or not at all.
 #[derive(Default)]
-pub(in crate::http) struct PlaylistEdit {
-    pub(in crate::http) name: Option<String>,
-    pub(in crate::http) description: Option<String>,
+pub struct PlaylistEdit {
+    pub name: Option<String>,
+    pub description: Option<String>,
     /// Take every song out before `add`.
-    pub(in crate::http) clear: bool,
-    pub(in crate::http) remove: Vec<Uuid>,
-    pub(in crate::http) add: Vec<Uuid>,
+    pub clear: bool,
+    pub remove: Vec<Uuid>,
+    pub add: Vec<Uuid>,
 }
 
 /// One operation of the app, for another API.
@@ -471,7 +471,7 @@ async fn perform(
 }
 
 /// A new playlist of these songs, for the tools. It gives the ID.
-pub(in crate::http) async fn new_playlist(
+pub async fn new_playlist(
     pool: &PgPool,
     user: Uuid,
     name: String,
@@ -496,7 +496,7 @@ pub(in crate::http) async fn new_playlist(
 }
 
 /// Play these songs in place of the queue of the account, or after it, for the tools.
-pub(in crate::http) async fn queue_songs(
+pub async fn queue_songs(
     pool: &PgPool,
     user: Uuid,
     songs: &[Uuid],
@@ -524,7 +524,7 @@ pub(in crate::http) async fn queue_songs(
 }
 
 /// Love a song, an album or an artist, or stop.
-pub(in crate::http) async fn set_loved(
+pub async fn set_loved(
     pool: &PgPool,
     user: Uuid,
     item: Uuid,
@@ -555,11 +555,7 @@ pub(in crate::http) async fn set_loved(
     Ok(())
 }
 
-pub(in crate::http) async fn delete_playlist(
-    pool: &PgPool,
-    user: Uuid,
-    list: Uuid,
-) -> Result<(), ApiError> {
+pub async fn delete_playlist(pool: &PgPool, user: Uuid, list: Uuid) -> Result<(), ApiError> {
     let id = format!("playlist-{list}");
     if perform(pool, user, Section::Playlists, Action::Delete { id })
         .await?
@@ -570,7 +566,7 @@ pub(in crate::http) async fn delete_playlist(
     Ok(())
 }
 
-pub(in crate::http) async fn edit_playlist(
+pub async fn edit_playlist(
     pool: &PgPool,
     user: Uuid,
     list: Uuid,

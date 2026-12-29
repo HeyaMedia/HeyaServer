@@ -30,7 +30,7 @@ enum StationOrder {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct DirectoryStationQuery {
+pub struct DirectoryStationQuery {
     /// Words from a station's names, home page, place or tags.
     q: Option<String>,
     /// A genre of the list, such as "Jazz".
@@ -46,7 +46,7 @@ pub(super) struct DirectoryStationQuery {
 
 /// Which stations a list of countries, languages or genres counts.
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct DirectoryGroupQuery {
+pub struct DirectoryGroupQuery {
     /// A two-letter country code.
     country: Option<String>,
 }
@@ -80,14 +80,14 @@ pub(super) struct DirectoryStation {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct StationDirectory {
+pub struct StationDirectory {
     items: Vec<DirectoryStation>,
     total: i64,
     next_offset: Option<i64>,
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
-pub(super) struct DirectoryCountry {
+pub struct DirectoryCountry {
     code: String,
     name: String,
     stations: i64,
@@ -95,7 +95,7 @@ pub(super) struct DirectoryCountry {
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 #[schemars(rename = "RadioGroup")]
-pub(super) struct Group {
+pub struct Group {
     name: String,
     stations: i64,
 }
@@ -151,7 +151,7 @@ fn filters(
     Ok(())
 }
 
-pub(super) async fn stations(
+pub async fn stations(
     session: Session,
     State(pool): State<PgPool>,
     Query(query): Query<DirectoryStationQuery>,
@@ -239,7 +239,7 @@ pub(super) async fn stations(
     }))
 }
 
-pub(super) async fn countries(
+pub async fn countries(
     _: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<Vec<DirectoryCountry>>> {
@@ -256,7 +256,7 @@ pub(super) async fn countries(
 
 macro_rules! groups {
     ($name:ident, $column:literal) => {
-        pub(super) async fn $name(
+        pub async fn $name(
             _: Session,
             State(pool): State<PgPool>,
             Query(query): Query<DirectoryGroupQuery>,
@@ -282,12 +282,12 @@ groups!(genres, "genres");
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "RadioNameInput")]
-pub(super) struct NameInput {
+pub struct NameInput {
     name: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct StationPath {
+pub struct StationPath {
     id: Uuid,
 }
 
@@ -307,7 +307,7 @@ async fn set_name(pool: &PgPool, id: Uuid, input: NameInput, wanted: bool) -> Re
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn names(
+pub async fn names(
     session: Session,
     State(pool): State<PgPool>,
     Path(StationPath { id }): Path<StationPath>,
@@ -317,7 +317,7 @@ pub(super) async fn names(
     Ok(Json(names.ok_or_else(hidden)?))
 }
 
-pub(super) async fn add_name(
+pub async fn add_name(
     session: Session,
     State(pool): State<PgPool>,
     Path(StationPath { id }): Path<StationPath>,
@@ -327,7 +327,7 @@ pub(super) async fn add_name(
     set_name(&pool, id, input, true).await
 }
 
-pub(super) async fn remove_name(
+pub async fn remove_name(
     session: Session,
     State(pool): State<PgPool>,
     Path(StationPath { id }): Path<StationPath>,

@@ -27,11 +27,7 @@ const MOST: i64 = 50;
 /// playlist, everybody who has that is locked as well: its owner, so that one
 /// change at a time happens, and the others, whose revision grows with it. All
 /// in the order of their IDs, so that two changes never wait for each other.
-pub(super) async fn lock(
-    conn: &mut PgConnection,
-    user: Uuid,
-    list: Option<Uuid>,
-) -> sqlx::Result<i64> {
+pub async fn lock(conn: &mut PgConnection, user: Uuid, list: Option<Uuid>) -> sqlx::Result<i64> {
     if let Some(list) = list {
         sqlx::query(concat!(
             "SELECT FROM accounts WHERE id=$1 OR id IN (
@@ -52,7 +48,7 @@ pub(super) async fn lock(
 
 /// Raise the revision of the others who have a playlist, so that their devices
 /// read it again. Follows [`lock`].
-pub(super) async fn tell(conn: &mut PgConnection, user: Uuid, list: Uuid) -> sqlx::Result<()> {
+pub async fn tell(conn: &mut PgConnection, user: Uuid, list: Uuid) -> sqlx::Result<()> {
     sqlx::query(concat!(
         "UPDATE accounts SET profile_revision=profile_revision+1 WHERE id<>$1 AND id IN (
              SELECT l.account_id FROM lists l WHERE l.id=$2 AND ",
@@ -69,28 +65,9 @@ pub(super) async fn tell(conn: &mut PgConnection, user: Uuid, list: Uuid) -> sql
     Ok(())
 }
 
-/// The same after a sync with another service, which holds the lock of the
-/// owner alone. Who changes the own profile at this moment is passed over: to
-/// wait could end in two changes that wait for each other.
-pub(crate) async fn synced(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE accounts SET profile_revision=profile_revision+1 WHERE id IN (
-             SELECT a.id FROM accounts a JOIN list_members m ON m.account_id=a.id
-             WHERE m.list_id=$1 ORDER BY a.id FOR NO KEY UPDATE OF a SKIP LOCKED)",
-    )
-    .bind(list)
-    .execute(conn)
-    .await?;
-    Ok(())
-}
-
 /// Refuse who was added to listen only. A playlist that the account does not
 /// have at all is left to the caller, which hides it.
-pub(super) async fn may_change(
-    conn: &mut PgConnection,
-    user: Uuid,
-    list: Uuid,
-) -> Result<(), ApiError> {
+pub async fn may_change(conn: &mut PgConnection, user: Uuid, list: Uuid) -> Result<(), ApiError> {
     let listens: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM list_members WHERE list_id=$1 AND account_id=$2 AND NOT may_change)",
     )
@@ -263,7 +240,7 @@ struct FoundPerson {
     name: String,
 }
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/playlists/{id}/people",

@@ -356,13 +356,13 @@ fn spelled_hangul(text: &str) -> String {
 }
 
 /// Whether a title is in another script than the Latin one.
-pub(crate) fn is_foreign(title: &str) -> bool {
+pub fn is_foreign(title: &str) -> bool {
     script(title).is_some_and(|script| script != Script::Latin)
 }
 
 /// The names to show beside these titles. Titles in the script of the language
 /// that the library has its metadata in need none.
-pub(crate) async fn known_as(
+pub async fn known_as(
     pool: &PgPool,
     titles: Vec<(Uuid, String)>,
 ) -> sqlx::Result<Vec<(Uuid, String)>> {

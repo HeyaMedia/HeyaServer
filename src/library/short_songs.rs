@@ -22,7 +22,7 @@ use crate::{
     rounds,
 };
 
-pub(crate) const HIDDEN: &str = "short_hidden";
+pub const HIDDEN: &str = "short_hidden";
 const ENDING: &str = "ending";
 /// When the end of a reachable file could not be read, and of which version.
 const FAILED: &str = "ending_failed";
@@ -35,28 +35,28 @@ const SHORTER_MS: i64 = 20_000;
 
 /// One file of a song that is on the list.
 #[derive(sqlx::FromRow)]
-pub(crate) struct Candidate {
-    pub(crate) id: Uuid,
-    pub(crate) title: String,
+pub struct Candidate {
+    pub id: Uuid,
+    pub title: String,
     local_title: String,
     record_title: Option<String>,
     original_title: Option<String>,
     record_version: Option<String>,
-    pub(crate) artist: String,
-    pub(crate) album: String,
-    pub(crate) album_id: Uuid,
-    pub(crate) file_id: Uuid,
-    pub(crate) library_path_id: Uuid,
-    pub(crate) path: String,
-    pub(crate) duration_ms: i64,
-    pub(crate) record_length_ms: i64,
+    pub artist: String,
+    pub album: String,
+    pub album_id: Uuid,
+    pub file_id: Uuid,
+    pub library_path_id: Uuid,
+    pub path: String,
+    pub duration_ms: i64,
+    pub record_length_ms: i64,
     stamp: String,
     ending: Option<String>,
-    pub(crate) hidden: bool,
+    pub hidden: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Group {
+pub enum Group {
     /// The sound is still loud when the file stops.
     EndsEarly,
     /// The sound fades or is silent at the end.
@@ -65,7 +65,7 @@ pub(crate) enum Group {
 
 impl Candidate {
     /// None while the end of this file version has not been read.
-    pub(crate) fn group(&self) -> Option<Group> {
+    pub fn group(&self) -> Option<Group> {
         match self.ending()? {
             "abrupt" => Some(Group::EndsEarly),
             "quiet" => Some(Group::Shorter),
@@ -140,7 +140,7 @@ fn comparable(title: &str) -> String {
 }
 
 /// Every listed file of one library, or of all libraries.
-pub(crate) async fn candidates(
+pub async fn candidates(
     pool: &PgPool,
     library: Option<Uuid>,
     songs: Option<&[Uuid]>,
@@ -187,7 +187,7 @@ pub(crate) async fn candidates(
 }
 
 /// Read the ends of listed files, one at a time.
-pub(crate) async fn check_endings(pool: &PgPool) -> Result<()> {
+pub async fn check_endings(pool: &PgPool) -> Result<()> {
     // Files that could not be opened wait for the next start of the worker.
     let mut skipped = HashSet::new();
     loop {
@@ -388,7 +388,7 @@ const BATCH: i64 = 50;
 /// Give songs matched before lengths were stored the length from their saved
 /// record. It asks the metadata service for nothing. The server setting
 /// `record_length_fill` holds the last song done, then `done`.
-pub(crate) async fn fill_record_lengths(pool: &PgPool) -> Result<()> {
+pub async fn fill_record_lengths(pool: &PgPool) -> Result<()> {
     loop {
         match fill(pool).await {
             Ok(true) => tokio::time::sleep(Duration::from_millis(200)).await,

@@ -16,11 +16,11 @@ use crate::library::{
 
 #[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
 #[river(kind = "library_identify")]
-pub(crate) struct Identify {
+pub struct Identify {
     id: Uuid,
 }
 
-pub(crate) struct Identifier(pub PgPool);
+pub struct Identifier(pub PgPool);
 
 // Both dispatch and execution use the same test. A linked file no longer
 // needs early publication, even while its technical inspection is pending.

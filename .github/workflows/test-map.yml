@@ -40,7 +40,7 @@ jobs:
         id: models
         with:
           path: ~/heya-models
-          key: sonic-models-${{ hashFiles('src/sonic/manifest.json') }}
+          key: sonic-models-${{ hashFiles('crates/analysis/src/sonic/manifest.json') }}
       - name: Prepare missing models before starting the isolated tests
         if: steps.models.outputs.cache-hit != 'true'
         run: |

@@ -31,7 +31,7 @@ const WAIT: Duration = Duration::from_secs(9);
 type Secret = [u8; 32];
 static CHECK: Mutex<Option<(Secret, Instant)>> = Mutex::new(None);
 
-pub(super) fn routes() -> ApiRouter<PgPool> {
+pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route(
         "/v1/server/reach",
         get_with(answer, |op| {
@@ -48,7 +48,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 
 /// What heya.media says about this server.
 #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub(super) struct Reach {
+pub struct Reach {
     /// The public IPv4 address. Null when heya.media cannot tell.
     address: Option<IpAddr>,
     /// Whether this server answered at the port. Null means that nobody can
@@ -110,14 +110,14 @@ async fn ask(question: &serde_json::Value) -> reqwest::Result<reqwest::Response>
 }
 
 /// The public IPv4 address of this server, as heya.media sees it.
-pub(super) async fn public_address() -> reqwest::Result<Option<IpAddr>> {
+pub async fn public_address() -> reqwest::Result<Option<IpAddr>> {
     let answer = ask(&serde_json::json!({})).await?.error_for_status()?;
     Ok(answer.json::<Reach>().await?.address)
 }
 
 /// Ask heya.media for the public address and to try `port` there, and the
 /// domain too when there is one.
-pub(super) async fn check(port: u16, domain: Option<String>) -> Result<Reach, ApiError> {
+pub async fn check(port: u16, domain: Option<String>) -> Result<Reach, ApiError> {
     if !may_try(port) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_port"));
     }

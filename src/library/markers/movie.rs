@@ -108,7 +108,7 @@ pub(super) async fn library(pool: &PgPool, library: Uuid, run: &Run) -> Result<O
 }
 
 /// Look at one file now, without a job.
-pub(crate) async fn file(pool: &PgPool, file: Uuid) -> Result<Option<(i64, i64)>> {
+pub async fn file(pool: &PgPool, file: Uuid) -> Result<Option<(i64, i64)>> {
     let movie = movies(pool, None, Some(file))
         .await?
         .pop()

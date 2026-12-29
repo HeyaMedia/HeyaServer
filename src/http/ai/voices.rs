@@ -26,7 +26,7 @@ const MOST_WORDS: usize = 300;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "HostVoiceGender")]
-pub(in crate::http) enum Gender {
+pub enum Gender {
     Feminine,
     Masculine,
 }
@@ -35,7 +35,7 @@ pub(in crate::http) enum Gender {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "HostVoiceAccent")]
-pub(in crate::http) enum Accent {
+pub enum Accent {
     Argentine,
     Australian,
     Brazilian,
@@ -125,7 +125,7 @@ const LIVE: [Known; 38] = [
 
 /// The voice for a character when nobody chose one. This is the only place
 /// where a character has a voice.
-pub(in crate::http) fn suggested(character: &str, model: &Model) -> &'static str {
+pub fn suggested(character: &str, model: &Model) -> &'static str {
     if !model.live() {
         return "marin";
     }
@@ -150,23 +150,23 @@ pub(super) fn has(model: &Model, voice: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[schemars(rename = "HostVoice")]
-pub(in crate::http) struct Voice {
+pub struct Voice {
     /// What is chosen and sent.
-    pub(in crate::http) name: String,
+    pub name: String,
     /// The name for people of one that the provider made for this key.
-    pub(in crate::http) title: Option<String>,
+    pub title: Option<String>,
     /// The language it was made for, such as `de`. Null for any. It can speak
     /// the others too, with an accent.
-    pub(in crate::http) language: Option<&'static str>,
+    pub language: Option<&'static str>,
     /// Null when nobody says so, as for an own voice.
-    pub(in crate::http) gender: Option<Gender>,
-    pub(in crate::http) accent: Option<Accent>,
+    pub gender: Option<Gender>,
+    pub accent: Option<Accent>,
 }
 
 /// Why another voice speaks than the one that was chosen.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[schemars(rename = "HostVoiceProblem")]
-pub(in crate::http) struct Problem {
+pub struct Problem {
     voice: String,
     /// `not_in_model` or `refused`.
     reason: &'static str,
@@ -175,7 +175,7 @@ pub(in crate::http) struct Problem {
 }
 
 /// A name that can be sent. It goes nowhere else than into its field.
-pub(in crate::http) fn sound(name: &str) -> bool {
+pub fn sound(name: &str) -> bool {
     (1..=100).contains(&name.chars().count())
         && name.trim() == name
         && !name.chars().any(char::is_control)
@@ -318,7 +318,7 @@ pub(super) fn list(settings: &Settings) -> Vec<Voice> {
 
 /// The same, after the provider was asked for the own voices of the key. That
 /// costs nothing. One without such a list has none.
-pub(in crate::http) async fn ask(settings: &Settings, again: bool) -> Vec<Voice> {
+pub async fn ask(settings: &Settings, again: bool) -> Vec<Voice> {
     let digest = settings.digest();
     let fresh = memory()
         .own

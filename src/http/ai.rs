@@ -1,18 +1,18 @@
 //! What Heya asks an AI provider, with which key, and for how much money. An
 //! administrator turns it on. Nothing is sent before that.
-mod account;
-mod assistant;
+pub mod account;
+pub mod assistant;
 mod facts;
-mod host;
+pub mod host;
 mod live;
 mod models;
-mod pictures;
+pub mod pictures;
 mod provider;
-mod recap;
+pub mod recap;
 mod script;
 mod sound;
-mod titles;
-mod tonight;
+pub mod titles;
+pub mod tonight;
 mod voices;
 mod watch;
 mod weather;
@@ -34,44 +34,34 @@ use crate::{
     smb::{self, Password},
 };
 
-pub(super) use assistant::{Event, events};
-pub(super) use models::{Fit, Offered, attempt};
+pub use assistant::{Event, events};
+pub use models::{Fit, Offered, attempt};
 use provider::ask_whole;
-pub(in crate::http) use provider::{Question, Shaped, ask, ask_shaped};
-pub(super) use script::CHARACTERS;
+pub use provider::{Question, Shaped, ask, ask_shaped};
+pub use script::CHARACTERS;
 
-pub(super) use voices::{Voice, ask as voices, sound as is_voice, suggested};
+pub use voices::{Voice, ask as voices, sound as is_voice, suggested};
 
-pub(super) fn routes() -> aide::axum::ApiRouter<PgPool> {
-    account::routes()
-        .merge(assistant::routes())
-        .merge(host::routes())
-        .merge(pictures::routes())
-        .merge(recap::routes())
-        .merge(titles::routes())
-        .merge(tonight::routes())
-}
-
-pub(super) const ON_SETTING: &str = "ai_enabled";
-pub(super) const ADDRESS_SETTING: &str = "ai_address";
-pub(super) const MONTH_SETTING: &str = "ai_cents_per_month";
+pub const ON_SETTING: &str = "ai_enabled";
+pub const ADDRESS_SETTING: &str = "ai_address";
+pub const MONTH_SETTING: &str = "ai_cents_per_month";
 const KEY_SETTING: &str = "ai_key";
-pub(super) const OPENAI: &str = "https://api.openai.com/v1";
+pub const OPENAI: &str = "https://api.openai.com/v1";
 /// Five dollars.
 const MONTH: i64 = 500;
 /// The most that an administrator can allow: 10,000 dollars.
-pub(super) const MOST_CENTS: i64 = 1_000_000;
+pub const MOST_CENTS: i64 = 1_000_000;
 const MICROS_PER_CENT: i64 = 10_000;
 const VOICE_SETTING: &str = "ai_voice_";
 
 /// Holds the voice of the radio host for a character.
-pub(super) fn voice_setting(character: &str) -> String {
+pub fn voice_setting(character: &str) -> String {
     format!("{VOICE_SETTING}{character}")
 }
 
 /// Something that Heya uses a model for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::http) enum Task {
+pub enum Task {
     Assistant,
     /// Films and shows from a description.
     Titles,
@@ -91,14 +81,14 @@ pub(in crate::http) enum Task {
 
 /// What a model makes. One kind cannot take the place of another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Makes {
+pub enum Makes {
     Text,
     Pictures,
     Speech,
 }
 
 impl Makes {
-    pub(super) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Pictures => "pictures",
@@ -108,7 +98,7 @@ impl Makes {
 }
 
 impl Task {
-    pub(super) const ALL: [Self; 8] = [
+    pub const ALL: [Self; 8] = [
         Self::Assistant,
         Self::Titles,
         Self::Tonight,
@@ -119,7 +109,7 @@ impl Task {
         Self::Tidy,
     ];
 
-    pub(super) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Assistant => "assistant",
             Self::Titles => "titles",
@@ -133,7 +123,7 @@ impl Task {
     }
 
     /// For a client that does not know the task.
-    pub(super) fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
             Self::Assistant => "Assistant",
             Self::Titles => "Find a film or show from a description",
@@ -146,11 +136,11 @@ impl Task {
         }
     }
 
-    pub(super) fn named(name: &str) -> Option<Self> {
+    pub fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|task| task.name() == name)
     }
 
-    pub(super) fn setting(self) -> &'static str {
+    pub fn setting(self) -> &'static str {
         match self {
             Self::Assistant => "ai_model_assistant",
             Self::Titles => "ai_model_titles",
@@ -164,7 +154,7 @@ impl Task {
     }
 
     /// Holds true while an administrator has turned the task off.
-    pub(super) fn off_setting(self) -> &'static str {
+    pub fn off_setting(self) -> &'static str {
         match self {
             Self::Assistant => "ai_off_assistant",
             Self::Titles => "ai_off_titles",
@@ -177,7 +167,7 @@ impl Task {
         }
     }
 
-    pub(super) fn needs(self) -> Makes {
+    pub fn needs(self) -> Makes {
         match self {
             Self::Covers => Makes::Pictures,
             Self::Host => Makes::Speech,
@@ -186,7 +176,7 @@ impl Task {
     }
 
     /// Whether the model can do this. Nobody knows it of one that is not listed.
-    pub(super) fn takes(self, model: &Model) -> bool {
+    pub fn takes(self, model: &Model) -> bool {
         models::listed(&model.id).is_none_or(|known| known.makes == self.needs())
     }
 
@@ -206,18 +196,18 @@ impl Task {
 
 /// Millionths of a dollar for a million tokens, and for a minute.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Prices {
-    pub(super) input: i64,
-    pub(super) cached: i64,
-    pub(super) output: i64,
+pub struct Prices {
+    pub input: i64,
+    pub cached: i64,
+    pub output: i64,
     /// For models that are paid by the time they listen and speak.
-    pub(super) minute: i64,
+    pub minute: i64,
 }
 
-pub(super) struct Known {
-    pub(super) id: &'static str,
-    pub(super) makes: Makes,
-    pub(super) prices: Prices,
+pub struct Known {
+    pub id: &'static str,
+    pub makes: Makes,
+    pub prices: Prices,
 }
 
 impl Known {
@@ -229,7 +219,7 @@ impl Known {
     }
 }
 
-const fn known(id: &'static str, input: i64, cached: i64, output: i64) -> Known {
+pub const fn known(id: &'static str, input: i64, cached: i64, output: i64) -> Known {
     Known {
         id,
         makes: Makes::Text,
@@ -243,7 +233,7 @@ const fn known(id: &'static str, input: i64, cached: i64, output: i64) -> Known 
 }
 
 /// A picture has one price for what is sent, the text.
-const fn paints(id: &'static str) -> Known {
+pub const fn paints(id: &'static str) -> Known {
     Known {
         makes: Makes::Pictures,
         ..known(id, 5_000_000, 1_250_000, 30_000_000)
@@ -251,7 +241,7 @@ const fn paints(id: &'static str) -> Known {
 }
 
 /// The price of speech. The few tokens of its text would cost less.
-const fn speaks(id: &'static str, input: i64, output: i64) -> Known {
+pub const fn speaks(id: &'static str, input: i64, output: i64) -> Known {
     Known {
         makes: Makes::Speech,
         ..known(id, input, input, output)
@@ -259,7 +249,7 @@ const fn speaks(id: &'static str, input: i64, output: i64) -> Known {
 }
 
 /// Talks with a person, and is paid by the minute.
-const fn talks(id: &'static str, minute: i64) -> Known {
+pub const fn talks(id: &'static str, minute: i64) -> Known {
     Known {
         id,
         makes: Makes::Speech,
@@ -274,7 +264,7 @@ const fn talks(id: &'static str, minute: i64) -> Known {
 
 /// The models of OpenAI for this, with the standard prices of 27 December 2026:
 /// <https://developers.openai.com/api/docs/pricing>.
-pub(super) const MODELS: [Known; 9] = [
+pub const MODELS: [Known; 9] = [
     known("gpt-6.3-astra", 8_000_000, 400_000, 40_000_000),
     known("gpt-6.2-sol", 2_000_000, 100_000, 10_000_000),
     known("gpt-6.1-terra", 1_000_000, 50_000, 5_000_000),
@@ -295,14 +285,14 @@ fn named(id: &str) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Model {
-    pub(super) id: String,
-    pub(super) prices: Prices,
+pub struct Model {
+    pub id: String,
+    pub prices: Prices,
 }
 
 impl Model {
     /// A listed model, or one of another provider with its prices.
-    pub(super) fn new(id: &str, prices: Option<Prices>) -> Option<Self> {
+    pub fn new(id: &str, prices: Option<Prices>) -> Option<Self> {
         if let Some(known) = models::listed(id) {
             return Some(known.model());
         }
@@ -318,12 +308,12 @@ impl Model {
     }
 
     /// Whether it is talked with, over a connection that stays open.
-    pub(super) fn live(&self) -> bool {
+    pub fn live(&self) -> bool {
         self.id.starts_with("gpt-live")
     }
 
     /// As it is stored: the name, and the prices of one that is not listed.
-    pub(super) fn stored(&self) -> String {
+    pub fn stored(&self) -> String {
         if models::listed(&self.id).is_some() {
             return self.id.clone();
         }
@@ -389,7 +379,7 @@ struct Tokens {
 
 /// Why there is no answer. The codes are part of the API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::http) enum Trouble {
+pub enum Trouble {
     /// An administrator has not allowed it for the account.
     NotAllowed,
     /// The account turned it off for itself.
@@ -415,7 +405,7 @@ pub(in crate::http) enum Trouble {
 }
 
 impl Trouble {
-    pub(in crate::http) fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         match self {
             Self::NotAllowed => "not_allowed",
             Self::OffForAccount => "off_for_account",
@@ -445,7 +435,7 @@ fn refused(trouble: Trouble) -> ApiError {
 }
 
 /// Where requests go: HTTPS, or a machine of the home network.
-pub(super) fn address(text: &str) -> Option<String> {
+pub fn address(text: &str) -> Option<String> {
     let text = text.trim().trim_end_matches('/');
     let url = Url::parse(text).ok().filter(|_| text.len() <= 300)?;
     let host = url.host_str()?;
@@ -468,17 +458,17 @@ pub(super) fn address(text: &str) -> Option<String> {
     (plain && allowed).then(|| text.to_owned())
 }
 
-pub(super) fn sound(key: &Password) -> bool {
+pub fn sound(key: &Password) -> bool {
     (8..=500).contains(&key.len()) && key.expose().bytes().all(|c| c.is_ascii_graphic())
 }
 
 /// What an administrator chose.
 #[derive(Clone)]
-pub(in crate::http) struct Settings {
-    pub(super) on: bool,
-    pub(super) address: String,
+pub struct Settings {
+    pub on: bool,
+    pub address: String,
     /// In cents.
-    pub(super) month: i64,
+    pub month: i64,
     models: Vec<(Task, Model)>,
     off: Vec<Task>,
     key: Option<Password>,
@@ -492,7 +482,7 @@ fn scope(address: &str) -> Vec<u8> {
 }
 
 impl Settings {
-    pub(in crate::http) async fn read(pool: &PgPool) -> sqlx::Result<Self> {
+    pub async fn read(pool: &PgPool) -> sqlx::Result<Self> {
         let voices = CHARACTERS.each_ref().map(|one| voice_setting(one.code));
         let names: Vec<&str> = [ON_SETTING, ADDRESS_SETTING, MONTH_SETTING, KEY_SETTING]
             .into_iter()
@@ -547,12 +537,12 @@ impl Settings {
     }
 
     /// What an administrator chose for the character.
-    pub(super) fn voice(&self, character: &str) -> Option<&str> {
+    pub fn voice(&self, character: &str) -> Option<&str> {
         let found = self.voices.iter().find(|(of, _)| *of == character);
         found.map(|(_, voice)| voice.as_str())
     }
 
-    pub(super) fn model(&self, task: Task) -> Model {
+    pub fn model(&self, task: Task) -> Model {
         self.models
             .iter()
             .find(|(known, _)| *known == task)
@@ -560,13 +550,13 @@ impl Settings {
     }
 
     /// The same with another model for this task.
-    pub(super) fn with(mut self, task: Task, model: Model) -> Self {
+    pub fn with(mut self, task: Task, model: Model) -> Self {
         self.models.retain(|(of, _)| *of != task);
         self.models.push((task, model));
         self
     }
 
-    pub(super) fn has_key(&self) -> bool {
+    pub fn has_key(&self) -> bool {
         self.key.is_some()
     }
 
@@ -584,16 +574,12 @@ impl Settings {
         }
     }
 
-    pub(super) fn has(&self, task: Task) -> bool {
+    pub fn has(&self, task: Task) -> bool {
         !self.off.contains(&task)
     }
 
     /// Why a question of this task would not be answered now, or nothing.
-    pub(in crate::http) async fn trouble(
-        &self,
-        pool: &PgPool,
-        task: Task,
-    ) -> sqlx::Result<Option<Trouble>> {
+    pub async fn trouble(&self, pool: &PgPool, task: Task) -> sqlx::Result<Option<Trouble>> {
         if !self.has(task) {
             return Ok(Some(Trouble::Off));
         }
@@ -601,7 +587,7 @@ impl Settings {
     }
 
     /// The same, without the switch of the task.
-    pub(super) async fn state(&self, pool: &PgPool, task: Task) -> sqlx::Result<Option<Trouble>> {
+    pub async fn state(&self, pool: &PgPool, task: Task) -> sqlx::Result<Option<Trouble>> {
         if let Err(trouble) = self.ready() {
             return Ok(Some(trouble));
         }
@@ -627,7 +613,7 @@ impl Settings {
 }
 
 /// Store or forget the key. The caller commits and audits.
-pub(super) async fn set_key(
+pub async fn set_key(
     conn: &mut PgConnection,
     address: &str,
     key: Option<&Password>,
@@ -673,7 +659,7 @@ fn rest(settings: &Settings, trouble: Trouble, wait: Option<Duration>) {
 }
 
 /// Another try is wanted, also with the same key.
-pub(super) fn wake() {
+pub fn wake() {
     *REST.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
@@ -688,7 +674,7 @@ async fn used(pool: &PgPool) -> sqlx::Result<i64> {
 }
 
 /// Cents in this month, rounded up.
-pub(super) async fn used_cents(pool: &PgPool) -> sqlx::Result<i64> {
+pub async fn used_cents(pool: &PgPool) -> sqlx::Result<i64> {
     let micros = used(pool).await?;
     Ok(micros / MICROS_PER_CENT + i64::from(micros % MICROS_PER_CENT > 0))
 }
@@ -778,7 +764,7 @@ async fn settle(
 }
 
 /// Tell every account that may use AI to look again whether it can.
-pub(super) async fn tell_accounts(conn: &mut PgConnection) -> sqlx::Result<()> {
+pub async fn tell_accounts(conn: &mut PgConnection) -> sqlx::Result<()> {
     let accounts: Vec<uuid::Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts WHERE NOT disabled AND NOT ai_off AND (is_admin OR may_use_ai) ORDER BY id",
     )

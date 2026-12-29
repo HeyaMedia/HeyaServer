@@ -15,7 +15,7 @@ use crate::{
 /// the later ones serve a file that opens on a long black or plain stretch.
 const POSITIONS: [u64; 5] = [12, 18, 30, 50, 70];
 
-pub(in crate::http) enum StillError {
+pub enum StillError {
     /// The file cannot be read now, or is not inspected yet.
     Unavailable,
     /// FFmpeg made no picture of the file.
@@ -24,11 +24,7 @@ pub(in crate::http) enum StillError {
 
 /// A JPEG frame up to 480 pixels wide, from the frame grabber of the seek
 /// preview. Dark and blank frames are passed over. The caller checks access.
-pub(in crate::http) async fn still(
-    pool: &PgPool,
-    id: Uuid,
-    file: &LocalFile,
-) -> Result<Vec<u8>, StillError> {
+pub async fn still(pool: &PgPool, id: Uuid, file: &LocalFile) -> Result<Vec<u8>, StillError> {
     let unavailable = |_| StillError::Unavailable;
     let mut conn = pool.acquire().await.map_err(unavailable)?;
     let probe = facts::load(&mut conn, &[id])

@@ -29,8 +29,8 @@ const SHORTEST: i64 = 7;
 /// The music is alone again before the song ends.
 const ALONE: i64 = 12;
 
-pub(in crate::http) struct Character {
-    pub(in crate::http) code: &'static str,
+pub struct Character {
+    pub code: &'static str,
     who: &'static str,
     voice: &'static str,
     /// Who the actor is, and where. For a model that can act.
@@ -40,7 +40,7 @@ pub(in crate::http) struct Character {
 }
 
 /// The first one is the usual one.
-pub(in crate::http) const CHARACTERS: [Character; 5] = [
+pub const CHARACTERS: [Character; 5] = [
     Character {
         code: "easy_going",
         who: "Easy-going: a friend with good taste on the sofa next to them. Warm, unhurried, dry little jokes.",

@@ -96,7 +96,7 @@ pub(super) async fn series(
 
 /// A compilation's album artist is not evidence about the performer. Require
 /// one unambiguous performer MBID and an exact credit in the scanned tags.
-pub(crate) async fn performer(pool: &sqlx::PgPool, id: Uuid) -> sqlx::Result<Option<Uuid>> {
+pub async fn performer(pool: &sqlx::PgPool, id: Uuid) -> sqlx::Result<Option<Uuid>> {
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT DISTINCT a.title,artist.value,mb.value FROM music_credits c
          JOIN entities a ON a.id=c.artist_id AND a.available

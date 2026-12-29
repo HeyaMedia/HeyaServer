@@ -12,7 +12,7 @@ const VOLUMES: usize = 3;
 
 /// An album of a series as the source has it, with the albums of the library
 /// that carry its record.
-pub(crate) struct Volume {
+pub struct Volume {
     pub record: Uuid,
     pub title: String,
     pub year: Option<i32>,
@@ -20,7 +20,7 @@ pub(crate) struct Volume {
     pub albums: Vec<Uuid>,
 }
 
-pub(crate) struct Sourced {
+pub struct Sourced {
     /// The series at MusicBrainz.
     pub id: Uuid,
     pub title: String,
@@ -153,7 +153,7 @@ pub(super) async fn titles(
 
 /// Keep a series of a source, when the library has enough of it. One that the
 /// names have found already keeps its ID. Gives whether a page changed.
-pub(crate) async fn save(pool: &PgPool, series: Sourced) -> sqlx::Result<bool> {
+pub async fn save(pool: &PgPool, series: Sourced) -> sqlx::Result<bool> {
     let places = places(series.volumes);
     let owned: Vec<Uuid> = places
         .iter()

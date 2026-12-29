@@ -9,7 +9,7 @@ const STATION_LIMIT: i64 = 128;
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 #[schemars(rename = "RadioStation")]
-pub(super) struct Station {
+pub struct Station {
     id: Uuid,
     title: String,
     stream_url: String,

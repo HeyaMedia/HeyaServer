@@ -383,5 +383,5 @@ Media files stay.
 
 - [Libraries and scans](../src/library/mod.rs)
 - [Names](../src/library/parse/)
-- [Storage](../src/library/volume.rs)
+- [Storage](../crates/media/src/library/volume.rs)
 - [Tests](../tests/service/scanner.rs)

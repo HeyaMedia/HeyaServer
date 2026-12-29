@@ -70,7 +70,7 @@ impl Item {
 }
 
 /// The list behind a public ID: `playlist-<uuid>`, `list-<uuid>`, or the bare UUID.
-pub(in crate::http) fn named_id(key: &str, kind: &str) -> Option<Uuid> {
+pub fn named_id(key: &str, kind: &str) -> Option<Uuid> {
     let raw = key
         .strip_prefix(kind)
         .and_then(|s| s.strip_prefix('-'))

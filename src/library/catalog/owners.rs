@@ -304,7 +304,7 @@ impl Owners {
 
 /// List the albums that belong to their artist folder and stand elsewhere, or
 /// were cut up. With `apply` their songs move, with plays, ratings and lists.
-pub(crate) async fn mend(pool: &PgPool, apply: bool) -> Result<()> {
+pub async fn mend(pool: &PgPool, apply: bool) -> Result<()> {
     let libraries: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id,name FROM libraries WHERE kind='music' AND removed_at IS NULL ORDER BY name",
     )

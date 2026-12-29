@@ -19,7 +19,7 @@ use super::inventory;
 /// The variant order is the list order.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ExtraType {
+pub enum ExtraType {
     Trailer,
     Featurette,
     BehindTheScenes,
@@ -33,9 +33,9 @@ pub(crate) enum ExtraType {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(crate) struct Extra {
+pub struct Extra {
     /// The file to request a playback ticket for.
-    pub(crate) id: Uuid,
+    pub id: Uuid,
     #[serde(rename = "type")]
     kind: ExtraType,
     /// Read from the filename.
@@ -49,12 +49,12 @@ pub(crate) struct Extra {
     extension: String,
     /// A frame of the video, as an artwork path. Null until the server has
     /// made it: reading the item asks for it, so read the item again.
-    pub(crate) picture: Option<String>,
+    pub picture: Option<String>,
 }
 
 impl Extra {
     /// The file and length of a trailer.
-    pub(crate) fn trailer(&self) -> Option<(Uuid, Option<i64>)> {
+    pub fn trailer(&self) -> Option<(Uuid, Option<i64>)> {
         matches!(self.kind, ExtraType::Trailer).then_some((self.id, self.duration_ms))
     }
 }
@@ -73,7 +73,7 @@ struct Row {
 
 /// List the extras of one movie or series. `season` limits a series to one season folder.
 /// The caller must first check that the account can read `item` in `library`.
-pub(crate) async fn list(
+pub async fn list(
     pool: &PgPool,
     library: Uuid,
     item: Uuid,

@@ -162,7 +162,7 @@ pub(super) fn read(
     ))
 }
 
-pub(super) async fn send(Path(name): Path<String>) -> Result<Response, ApiError> {
+pub async fn send(Path(name): Path<String>) -> Result<Response, ApiError> {
     let parts = read(&name).ok_or_else(hidden)?;
     let headers = [
         (header::CONTENT_TYPE, "audio/flac"),

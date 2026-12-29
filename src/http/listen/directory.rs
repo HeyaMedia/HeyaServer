@@ -192,7 +192,7 @@ impl PodcastCategory {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct PodcastQuery {
+pub struct PodcastQuery {
     /// Words from a show's title or publisher. Without them the answer is the chart.
     q: Option<String>,
     /// The chart's category. A search ignores it.
@@ -202,7 +202,7 @@ pub(super) struct PodcastQuery {
 }
 
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
-pub(super) struct DirectoryPodcast {
+pub struct DirectoryPodcast {
     title: String,
     publisher: Option<String>,
     feed_url: String,
@@ -261,7 +261,7 @@ fn chart_ids(value: &Value) -> Vec<String> {
         .collect()
 }
 
-pub(super) async fn podcasts(
+pub async fn podcasts(
     session: Session,
     State(pool): State<PgPool>,
     Query(query): Query<PodcastQuery>,
@@ -326,13 +326,13 @@ pub(super) async fn podcasts(
 static CLICKS: Kept<()> = Kept::new(Duration::from_secs(60), 256);
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct ClickPath {
+pub struct ClickPath {
     stationuuid: Uuid,
 }
 
 /// Report that a station was played. The directory gets the station's ID and
 /// nothing about the account.
-pub(super) async fn click(
+pub async fn click(
     _: Session,
     State(pool): State<PgPool>,
     Path(ClickPath { stationuuid }): Path<ClickPath>,

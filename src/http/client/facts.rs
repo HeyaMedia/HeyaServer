@@ -27,7 +27,7 @@ static FACTS: LazyLock<Lazy<ItemFacts>> = LazyLock::new(Lazy::new);
 /// A group without entries is left out.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 #[schemars(rename = "ItemFacts")]
-pub(super) struct Facts {
+pub struct Facts {
     /// `ready`, or `pending` when the same request should be sent again.
     pub(super) state: &'static str,
     /// Seconds to wait before that.
@@ -157,7 +157,7 @@ struct FactOrder {
     next: Option<FactLink>,
 }
 
-pub(super) async fn read(
+pub async fn read(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -187,7 +187,7 @@ pub(super) async fn read(
     Ok(Json(music::fill(facts, &pool, &session, id, &kind).await?))
 }
 
-pub(super) async fn person(
+pub async fn person(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
@@ -237,7 +237,7 @@ async fn answer(
     }))
 }
 
-pub(in crate::http) async fn watch_places(
+pub async fn watch_places(
     pool: &PgPool,
     session: &Session,
     item: Uuid,
@@ -253,7 +253,7 @@ pub(in crate::http) async fn watch_places(
         .collect())
 }
 
-pub(in crate::http) async fn watch_books(
+pub async fn watch_books(
     pool: &PgPool,
     session: &Session,
     item: Uuid,

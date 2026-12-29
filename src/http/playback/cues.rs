@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "SubtitleCue")]
-pub(super) struct Cue {
+pub struct Cue {
     start_ms: u64,
     end_ms: u64,
     text: String,
@@ -43,7 +43,7 @@ pub(super) async fn read(
     Ok((bytes, live.plan.stream_start_ms))
 }
 
-pub(super) async fn serve(
+pub async fn serve(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
     Query(key): Query<Key>,
@@ -57,7 +57,7 @@ pub(super) async fn serve(
 }
 
 /// The lines of a WebVTT file without markup: start and end in milliseconds, text.
-pub(in crate::http) fn lines(bytes: &[u8]) -> Result<Vec<(u64, u64, String)>> {
+pub fn lines(bytes: &[u8]) -> Result<Vec<(u64, u64, String)>> {
     let cues = parse(bytes)?.into_iter();
     Ok(cues
         .map(|cue| (cue.start_ms, cue.end_ms, cue.text))

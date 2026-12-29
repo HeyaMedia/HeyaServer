@@ -95,8 +95,8 @@ impl From<sqlx::Error> for Trouble {
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
-pub(super) struct Domain {
-    pub(super) name: String,
+pub struct Domain {
+    pub name: String,
     /// There is a valid certificate for the name.
     #[sqlx(skip)]
     ready: bool,
@@ -110,7 +110,7 @@ pub(super) struct Domain {
     next_at: DateTime<Utc>,
 }
 
-pub(super) async fn read(pool: &PgPool) -> sqlx::Result<Option<Domain>> {
+pub async fn read(pool: &PgPool) -> sqlx::Result<Option<Domain>> {
     let domain: Option<Domain> =
         sqlx::query_as("SELECT name,problem,detail,next_at FROM server_domain")
             .fetch_optional(pool)
@@ -133,7 +133,7 @@ async fn current(pool: &PgPool, names: &[String]) -> sqlx::Result<Option<certifi
 
 /// The name in the form that the network uses, or nothing when no authority
 /// can know it.
-pub(super) fn name(text: &str) -> Option<String> {
+pub fn name(text: &str) -> Option<String> {
     let text = text.trim().trim_end_matches('.');
     if text.contains(|c: char| !(c.is_alphanumeric() || c == '-' || c == '.')) {
         return None;
@@ -149,7 +149,7 @@ pub(super) fn name(text: &str) -> Option<String> {
 }
 
 /// The answer to a check of the authority, when this connection is one.
-pub(super) async fn answer(pool: &PgPool, hello: &ClientHello<'_>) -> Option<Option<ServerConfig>> {
+pub async fn answer(pool: &PgPool, hello: &ClientHello<'_>) -> Option<Option<ServerConfig>> {
     if !hello.alpn()?.any(|protocol| protocol == PROTOCOL) {
         return None;
     }

@@ -25,25 +25,25 @@ static IN_USE: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 
 /// What clients see of a certificate.
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
-pub(super) struct Certificate {
+pub struct Certificate {
     /// The names and addresses that it is for, such as `heya.example.com` and
     /// `*.example.com`.
     names: Vec<String>,
     issuer: String,
-    pub(super) from: Timestamp,
-    pub(super) until: Timestamp,
+    pub from: Timestamp,
+    pub until: Timestamp,
 }
 
 impl Certificate {
-    pub(super) fn covers(&self, name: &str) -> bool {
+    pub fn covers(&self, name: &str) -> bool {
         self.names.iter().any(|own| own == name)
     }
 }
 
 /// A chain and its key that fit each other.
-pub(super) struct Pair {
-    pub(super) about: Certificate,
-    pub(super) chain: Vec<CertificateDer<'static>>,
+pub struct Pair {
+    pub about: Certificate,
+    pub chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 }
 
@@ -66,7 +66,7 @@ impl Pair {
 }
 
 /// Read a pair of PEM files. The error is the code of the problem.
-pub(super) fn read(chain: &str, key: &str) -> Result<Pair, &'static str> {
+pub fn read(chain: &str, key: &str) -> Result<Pair, &'static str> {
     const WRONG: &str = "invalid_certificate";
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(chain.as_bytes())
         .collect::<Result<_, _>>()
@@ -111,7 +111,7 @@ pub(super) fn read(chain: &str, key: &str) -> Result<Pair, &'static str> {
     Ok(Pair { about, chain, key })
 }
 
-pub(super) async fn store(
+pub async fn store(
     conn: &mut PgConnection,
     source: &str,
     pair: &Pair,
@@ -132,14 +132,14 @@ pub(super) async fn store(
 }
 
 /// The stored pair, or why it cannot be used.
-pub(super) async fn stored(pool: &PgPool) -> sqlx::Result<Option<Result<Pair, &'static str>>> {
+pub async fn stored(pool: &PgPool) -> sqlx::Result<Option<Result<Pair, &'static str>>> {
     Ok(row(pool)
         .await?
         .map(|(chain, sealed)| open(&chain, &sealed)))
 }
 
 /// The certificate that Let's Encrypt gave, unless it cannot be read.
-pub(super) async fn from_authority(pool: &PgPool) -> sqlx::Result<Option<Pair>> {
+pub async fn from_authority(pool: &PgPool) -> sqlx::Result<Option<Pair>> {
     let row: Option<(String, String)> =
         sqlx::query_as("SELECT chain,sealed_key FROM server_certificates WHERE source='acme'")
             .fetch_optional(pool)
@@ -174,7 +174,7 @@ fn ends(chain: &str) -> Option<Timestamp> {
 
 /// When the certificate in use runs out, if that is soon. Let's Encrypt's are
 /// renewed long before, so then the renewal does not work.
-pub(super) async fn ending(pool: &PgPool) -> sqlx::Result<Option<Timestamp>> {
+pub async fn ending(pool: &PgPool) -> sqlx::Result<Option<Timestamp>> {
     let end = row(pool).await?.and_then(|(chain, _)| ends(&chain));
     Ok(end.filter(|end| *end - Utc::now() < chrono::Duration::days(14)))
 }
@@ -188,7 +188,7 @@ fn open(chain: &str, sealed: &str) -> Result<Pair, &'static str> {
 }
 
 /// Use what is stored, when it is not in use yet.
-pub(super) async fn load(pool: &PgPool) -> sqlx::Result<()> {
+pub async fn load(pool: &PgPool) -> sqlx::Result<()> {
     let row = row(pool).await?;
     let digest = row.as_ref().map(|(chain, sealed)| {
         let mut hash = Sha256::new();

@@ -31,7 +31,7 @@ pub(in crate::http::client) struct Listen {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(in crate::http::client) struct Listens {
+pub struct Listens {
     /// At most 100 plays.
     listens: Vec<Listen>,
 }
@@ -48,7 +48,7 @@ pub(in crate::http::client) struct ListenResult {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(in crate::http::client) struct ListenResults {
+pub struct ListenResults {
     results: Vec<ListenResult>,
 }
 
@@ -63,7 +63,7 @@ impl From<sqlx::Error> for Refused {
     }
 }
 
-pub(in crate::http::client) async fn save(
+pub async fn save(
     session: Session,
     State(pool): State<PgPool>,
     Json(input): Json<Listens>,

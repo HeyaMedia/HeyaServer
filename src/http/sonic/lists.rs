@@ -254,7 +254,7 @@ pub(super) async fn queue(pool: &PgPool, user: Uuid, id: &str) -> Result<Vec<Uui
 }
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct MixPage {
+pub struct MixPage {
     id: String,
     /// The `mix` value of its queue. `made` also takes `mix_id`.
     mix: Mix,
@@ -284,13 +284,13 @@ pub(super) struct MixPage {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct MixPath {
+pub struct MixPath {
     /// The `id` of a listed mix.
     id: String,
 }
 
 /// One mix with the songs that its queue plays.
-pub(super) async fn page(
+pub async fn page(
     session: Session,
     State(pool): State<PgPool>,
     Path(MixPath { id }): Path<MixPath>,
