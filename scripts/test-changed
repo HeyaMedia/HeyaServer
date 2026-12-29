@@ -2,6 +2,7 @@
 """Check this checkout against origin/main. All heavy tests still run on GitHub."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -55,7 +56,6 @@ def names(program):
 
 def guards(paths):
     run("git", "diff", "--check", BASE, "--")
-    run("cargo", "fmt", "--all", "--check")
     migrations = sorted(p for p in paths if p.startswith("migrations/") and p.endswith(".sql"))
     frozen = set(git("ls-tree", "-r", "--name-only", BASE, "--", "migrations").splitlines())
     if frozen.intersection(migrations):
@@ -67,6 +67,14 @@ def guards(paths):
             raise ValueError(f"{path} needs a new, unique migration number above {highest}")
         highest = number
     run("scripts/check-song-keys", ".", *migrations)
+
+
+def formatting(paths):
+    files = sorted(p for p in paths if p.endswith(".rs") and Path(p).is_file())
+    if paths.intersection({"rustfmt.toml", ".rustfmt.toml", "Cargo.toml"}):
+        run("cargo", "fmt", "--all", "--check")
+    elif files:
+        run("rustfmt", "--edition", "2024", "--check", "--", *files)
 
 
 def client():
@@ -135,6 +143,7 @@ def main():
         raise ValueError(f"outdated scripts/test-part entries: {', '.join(sorted(missing))}")
     eligible = service - left - {t for t in service if t.startswith(("hardware::", "share::"))}
     if args.record or args.publish:
+        run("cargo", "fmt", "--all", "--check")
         publish(args.publish or record(eligible, alone), MAP, eligible)
         print(f"Recorded {len(eligible)} service tests in {MAP} ({MAP.stat().st_size} bytes)")
         return
@@ -147,17 +156,25 @@ def main():
             print(notes, file=sys.stderr)
         print("\n".join(sorted(selected | units)))
         return
-    run("scripts/check-client-types", client(), env=dict(os.environ, HEYA=progs["server"], HEYA_FROM_CARGO="1"))
-    testing = time.monotonic()
-    if units:
-        test(progs["heya"], units)
-    test(progs["service"], selected)
+    # Formatting and the pinned client use no test state. Start both
+    # once Cargo has produced the server and require both results.
+    with ThreadPoolExecutor(max_workers=2) as checks:
+        formatted = checks.submit(formatting, paths)
+        api = checks.submit(run, "scripts/check-client-types", client(),
+                            env=dict(os.environ, HEYA=progs["server"], HEYA_FROM_CARGO="1"))
+        testing = time.monotonic()
+        if units:
+            test(progs["heya"], units)
+        test(progs["service"], selected)
+        duration = time.monotonic() - testing
+        formatted.result()
+        api.result()
     end = time.monotonic()
     rest = "remaining unit tests" if unit else "all unit tests (unit build skipped)"
     print(f"Passed {len(selected)} service and {len(units)} unit tests plus guards "
-          f"in {end-start:.1f}s (build {elapsed:.1f}s, tests {end-testing:.1f}s, {reason}, module matches). "
+          f"in {end-start:.1f}s (build {elapsed:.1f}s, tests {duration:.1f}s, {reason}, module matches). "
           f"GitHub runs the other {len(eligible-selected)} service tests, {rest}, "
-          f"upgrade from the last release and Clippy. {notes}".rstrip())
+          f"upgrade from the last release, full formatting and Clippy. {notes}".rstrip())
 
 
 if __name__ == "__main__":
