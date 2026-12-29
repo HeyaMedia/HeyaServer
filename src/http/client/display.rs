@@ -19,7 +19,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(super) mod extras;
+pub mod extras;
 
 #[derive(Default, Serialize, JsonSchema)]
 pub struct Display {
@@ -73,7 +73,7 @@ pub struct Display {
     #[serde(skip_serializing_if = "Option::is_none")]
     quality: Option<String>,
     #[serde(skip)]
-    pub(super) best_audio: Option<Uuid>,
+    pub best_audio: Option<Uuid>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     has_lyrics: bool,
 }
@@ -763,7 +763,7 @@ struct PersonCredit {
     job: Option<String>,
 }
 
-pub(super) async fn detail_credits(pool: &PgPool, item: &mut Item) -> sqlx::Result<()> {
+pub async fn detail_credits(pool: &PgPool, item: &mut Item) -> sqlx::Result<()> {
     if !matches!(item.kind.as_str(), "movie" | "tv" | "anime" | "episode") {
         return Ok(());
     }
@@ -968,10 +968,7 @@ fn local(item: &mut Item, source: &Source, art: &Artwork) {
     }
 }
 
-pub(super) async fn load_facts(
-    pool: &PgPool,
-    ids: &[Uuid],
-) -> sqlx::Result<HashMap<Uuid, FileFacts>> {
+pub async fn load_facts(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uuid, FileFacts>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1256,7 +1253,7 @@ async fn music_creators(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) -> 
     Ok(())
 }
 
-pub(super) async fn decorate(
+pub async fn decorate(
     pool: &PgPool,
     user: Uuid,
     items: &mut [Item],

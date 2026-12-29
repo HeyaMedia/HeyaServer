@@ -5,6 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
+hex = "0.4"
+sha2 = "0.11"
 aide = { version = "=0.16.0-alpha.4", features = ["axum", "axum-json", "axum-query", "axum-ws"] }
 axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }

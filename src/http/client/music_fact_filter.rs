@@ -5,9 +5,9 @@ use uuid::Uuid;
 
 #[derive(Default)]
 pub struct Filter {
-    pub(super) kind: Option<&'static str>,
-    pub(super) id: Option<Uuid>,
-    pub(super) role: Option<String>,
+    pub kind: Option<&'static str>,
+    pub id: Option<Uuid>,
+    pub role: Option<String>,
 }
 
 impl Filter {

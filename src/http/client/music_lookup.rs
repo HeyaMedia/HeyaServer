@@ -20,7 +20,7 @@ const KEPT: usize = 512;
 
 /// Answers of one kind by metadata artist, and the lookups under way. A text
 /// also has its language in the key.
-pub(super) struct Lazy<T, K = Uuid> {
+pub struct Lazy<T, K = Uuid> {
     kept: Mutex<HashMap<K, (Instant, Arc<T>)>>,
     asking: Mutex<HashSet<K>>,
 }
@@ -44,7 +44,7 @@ where
     T: Default + Send + Sync + 'static,
     K: Clone + Eq + Hash + Send + 'static,
 {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             kept: Default::default(),
             asking: Default::default(),
@@ -67,7 +67,7 @@ where
 
     /// The kept answer, or a new one. None means the lookup still runs. Without
     /// `lookups` nothing is asked and the answer is empty.
-    pub(super) async fn get<F>(
+    pub async fn get<F>(
         &'static self,
         artist: K,
         lookups: bool,
@@ -80,7 +80,7 @@ where
     }
 
     /// The same, and an answer that is not settled yet is not kept.
-    pub(super) async fn get_when<F>(
+    pub async fn get_when<F>(
         &'static self,
         artist: K,
         lookups: bool,
@@ -132,11 +132,7 @@ where
 
 /// The metadata ID of a library artist the account can read, and whether its
 /// library allows lookups. No ID without a metadata match.
-pub(super) async fn known(
-    pool: &PgPool,
-    user: Uuid,
-    id: Uuid,
-) -> Result<(Option<Uuid>, bool), ApiError> {
+pub async fn known(pool: &PgPool, user: Uuid, id: Uuid) -> Result<(Option<Uuid>, bool), ApiError> {
     sqlx::query_as(
         "SELECT m.provider_entity_key,EXISTS(SELECT FROM libraries_config c
              WHERE c.library_id=l.id AND c.library_path_id IS NULL

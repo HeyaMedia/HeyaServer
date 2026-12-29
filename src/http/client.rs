@@ -35,7 +35,6 @@ pub fn resume_floor_ms(duration: Option<i64>) -> i64 {
 }
 
 pub mod artwork;
-use artwork::extra_pictures;
 pub use artwork::person_portrait;
 #[cfg(unix)]
 pub(crate) use artwork::shown as shown_pictures;
@@ -56,12 +55,11 @@ pub use lyrics::{
     service_names as lyrics_services, translation as lyrics_translation,
     words_first as lyrics_words_first,
 };
-pub mod biography;
 pub mod concerts;
 pub mod facts;
 pub use facts::{watch_books, watch_places};
 pub mod music_artist;
-mod music_detail;
+pub mod music_detail;
 pub mod music_fact_filter;
 pub mod music_files;
 pub mod music_lookup;
@@ -73,8 +71,7 @@ pub use music_lookup::{LineUp, line_up};
 pub use waveform::{Audible, audible, audible_of};
 pub mod music_people;
 pub(crate) use music_people::lists::{edited as credits_edited, follow as list_credits};
-mod recording;
-pub mod share;
+pub mod recording;
 use aide::{
     OperationInput,
     axum::{ApiRouter, routing::get_with},
@@ -547,23 +544,6 @@ async fn counted_libraries(
     .map_err(ApiError::unavailable)
 }
 
-#[derive(Deserialize, JsonSchema, Default)]
-pub struct Filter {
-    /// Include all levels and compact playback sources for native catalog browsing.
-    flat: Option<bool>,
-    library_id: Option<Uuid>,
-    parent_id: Option<Uuid>,
-    kind: Option<String>,
-    /// Music facts: `label:<id>`, `place:<id>`, `person:<id>:<role>` or `covers:owned`.
-    fact: Option<String>,
-    /// Case-insensitive title and creator search, including children.
-    q: Option<String>,
-    /// Only unfinished items with saved progress.
-    continuing: Option<bool>,
-    limit: Option<i64>,
-    offset: Option<i64>,
-}
-
 /// The newest addition to a show: the files that arrived together.
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 pub struct RecentlyAdded {
@@ -662,12 +642,12 @@ pub struct Item {
     pub resume_position: Option<i64>,
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    previous_id: Option<Uuid>,
+    pub previous_id: Option<Uuid>,
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    next_id: Option<Uuid>,
+    pub next_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    season: Option<i32>,
+    pub season: Option<i32>,
     /// An episode's position across all regular seasons, where one is known.
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -690,7 +670,7 @@ pub struct Item {
     #[serde(skip)]
     reading_state: Option<sqlx::types::Json<reading::ReadingState>>,
     pub id: Uuid,
-    library_id: Uuid,
+    pub library_id: Uuid,
     pub parent_id: Option<Uuid>,
     pub kind: String,
     pub title: String,
@@ -702,7 +682,7 @@ pub struct Item {
     performers: Vec<SongPerformer>,
     pub year: Option<i32>,
     disc: Option<i32>,
-    number: Option<i32>,
+    pub number: Option<i32>,
     children: i64,
     position: Option<i64>,
     continue_hidden: bool,
@@ -710,7 +690,7 @@ pub struct Item {
     finished: Option<bool>,
     metadata_state: Option<String>,
     parent_title: Option<String>,
-    series_title: Option<String>,
+    pub series_title: Option<String>,
     /// Length of the first usable source or the known runtime.
     pub duration_ms: Option<i64>,
     /// Whether a media item has a non-retired, successfully inspected source.
@@ -924,301 +904,4 @@ pub async fn video_neighbors(pool: &PgPool, account: Uuid, item: &mut Item) -> s
     .bind(account).bind(item.parent_id).bind(item.id).fetch_optional(pool).await?;
     (item.previous_id, item.next_id) = neighbors.unwrap_or_default();
     Ok(())
-}
-
-pub async fn items(
-    session: Session,
-    State(pool): State<PgPool>,
-    Query(f): Query<Filter>,
-) -> Result<Json<Vec<Item>>, ApiError> {
-    let q = f.q.as_deref().unwrap_or("").trim();
-    if q.len() > 256 {
-        return Err(invalid());
-    }
-    let fact = f
-        .fact
-        .as_deref()
-        .map(music_fact_filter::Filter::parse)
-        .transpose()?
-        .unwrap_or_default();
-    // A list of one kind by title is picked first and built after: building
-    // every song of a large library to keep fifty takes many seconds.
-    if f.parent_id.is_none()
-        && fact.kind.is_none()
-        && q.is_empty()
-        && !f.continuing.unwrap_or(false)
-        && let Some(kind) = f.kind.as_deref()
-    {
-        let ids = titled(&pool, session.user, &f, kind).await?;
-        let mut rows: Vec<Item> =
-            sqlx::query_as(visible!("AND i.id=ANY($2) ORDER BY i.sort_title,i.id"))
-                .bind(session.user)
-                .bind(ids)
-                .fetch_all(&pool)
-                .await?;
-        display::decorate(&pool, session.user, &mut rows, f.flat.unwrap_or(false)).await?;
-        return Ok(Json(rows));
-    }
-    let sql=visible!("
-        AND ($2::uuid IS NULL OR i.library_id=$2)
-        AND (CASE WHEN $3::uuid IS NOT NULL THEN i.parent_id=$3
-              ELSE i.parent_id IS NULL OR $4<>'' OR $5::text IS NOT NULL OR $6 OR $9 OR $10::text IS NOT NULL END)
-        AND ($4='' OR i.search_terms ILIKE $4 ESCAPE '!' OR i.display_title ILIKE $4 ESCAPE '!')
-        AND ($5 IS NULL OR CASE WHEN i.kind='series'
-            THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END=$5)
-        AND ($10::text IS NULL OR i.id IN (
-            WITH fact_input(account,kind,id,role) AS (VALUES ($1::uuid,$10::text,$11::uuid,$12::text)) ",
-        include_str!("client/music_fact_items.sql"),
-        "))
-        AND (NOT $6 OR ((p.position>0 OR p.reading_progression>0) AND i.kind<>'track'
-            AND NOT p.finished AND NOT p.continue_hidden
-            AND (i.kind NOT IN ('movie','episode') OR p.position>=",
-            resume_floor!("coalesce(source.duration_ms,i.duration_ms)"),
-            ")))
-        ORDER BY CASE WHEN $6 THEN p.updated_at END DESC NULLS LAST,
-            CASE WHEN $3 IS NOT NULL AND i.kind='album' THEN i.year END DESC NULLS LAST,
-            CASE WHEN $3 IS NOT NULL THEN tr.disc_number END,
-            CASE WHEN $3 IS NOT NULL THEN coalesce(tr.track_number,ep.episode_number,se.season_number) END,
-            i.sort_title,i.id LIMIT $7 OFFSET $8");
-    let flat = f.flat.unwrap_or(false);
-    let pattern = if q.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "%{}%",
-            q.replace('!', "!!").replace('%', "!%").replace('_', "!_")
-        )
-    };
-    let mut rows: Vec<Item> = sqlx::query_as(sql)
-        .bind(session.user)
-        .bind(f.library_id)
-        .bind(f.parent_id)
-        .bind(pattern)
-        .bind(f.kind)
-        .bind(f.continuing.unwrap_or(false))
-        .bind(f.limit.unwrap_or(50).clamp(1, 200))
-        .bind(f.offset.unwrap_or_default().max(0))
-        .bind(flat)
-        .bind(fact.kind)
-        .bind(fact.id)
-        .bind(fact.role)
-        .fetch_all(&pool)
-        .await?;
-    display::decorate(&pool, session.user, &mut rows, flat).await?;
-    Ok(Json(rows))
-}
-
-/// The IDs of one page of a kind, by title: each library's own first ones from
-/// its title index, then merged.
-async fn titled(pool: &PgPool, account: Uuid, f: &Filter, kind: &str) -> sqlx::Result<Vec<Uuid>> {
-    let limit = f.limit.unwrap_or(50).clamp(1, 200);
-    let offset = f.offset.unwrap_or_default().clamp(0, i64::MAX / 2);
-    sqlx::query_scalar(concat!(
-        "SELECT x.id FROM libraries lib
-         JOIN library_access a ON a.library_id=lib.id AND a.account_id=$1
-         CROSS JOIN LATERAL (
-            SELECT i.id,i.sort_title FROM entities i
-            WHERE i.library_id=lib.id AND i.available
-                AND i.kind=CASE WHEN $3 IN ('tv','anime') THEN 'series' ELSE $3 END
-                -- A series is asked for as `tv` or `anime`. No join, so that
-                -- the rows keep the order of the index.
-                AND $3<>'series' AND (i.kind<>'series' OR $3=CASE WHEN
-                    (SELECT tv.anime FROM tv_series tv WHERE tv.id=i.id)
-                    THEN 'anime' ELSE 'tv' END) ",
-        age_open!("i", "$1"),
-        " ORDER BY i.sort_title,i.id LIMIT $4+$5
-         ) x
-         WHERE lib.removed_at IS NULL AND ($2::uuid IS NULL OR lib.id=$2)
-         ORDER BY x.sort_title,x.id LIMIT $4 OFFSET $5"
-    ))
-    .bind(account)
-    .bind(f.library_id)
-    .bind(kind)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await
-}
-
-#[derive(Serialize, JsonSchema, sqlx::FromRow)]
-struct Source {
-    #[sqlx(skip)]
-    markers: Vec<crate::library::markers::Marker>,
-    id: Uuid,
-    position: i32,
-    size_bytes: i64,
-    extension: String,
-    /// Full format, stream and chapter information, or document inspection results.
-    #[sqlx(skip)]
-    probe: Option<Value>,
-    available: bool,
-}
-#[derive(Serialize, JsonSchema)]
-pub struct Detail {
-    item: Item,
-    sources: Vec<Source>,
-    /// Trailers and other extra videos of a movie, series or season. They are not playback
-    /// sources. Play one with `POST /v1/files/{id}/ticket`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    extras: Vec<crate::library::extras::Extra>,
-    /// Song credits, release tags and recording identifiers. Only present for tracks.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    recording: Option<recording::RecordingInfo>,
-    /// Album credits and per-track credits and works. Only expanded on music detail pages.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    music: Option<music_detail::MusicDetail>,
-    metadata: Option<Value>,
-    local_edits: Value,
-}
-
-pub async fn detail(
-    session: Session,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-) -> Result<Json<Detail>, ApiError> {
-    let mut item: Item = sqlx::query_as(visible!("AND i.id=$2"))
-        .bind(session.user)
-        .bind(id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(ApiError::unavailable)?
-        .ok_or_else(hidden)?;
-    let mut sources: Vec<Source> = if matches!(
-        item.kind.as_str(),
-        "tv" | "anime" | "season" | "artist" | "album"
-    ) {
-        Vec::new()
-    } else {
-        sqlx::query_as(concat!(
-            "SELECT f.id,s.part_number AS position,f.size_bytes,
-                    coalesce(lower(substring(f.path from '[.]([^/.]+)$')),'') AS extension,",
-            available_source!("$3::text"),
-            " AS available
-             FROM entity_files s JOIN library_files f ON f.id=s.file_id
-             JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=$2
-             WHERE s.entity_id=$1 AND f.status<>'missing'
-             ORDER BY s.part_number,(f.probed_at IS NOT NULL) DESC,f.id",
-        ))
-        .bind(id)
-        .bind(item.library_id)
-        .bind(&item.kind)
-        .fetch_all(&pool)
-        .await
-        .map_err(ApiError::unavailable)?
-    };
-    let source_ids: Vec<_> = sources.iter().map(|source| source.id).collect();
-    let mut facts = display::load_facts(&pool, &source_ids).await?;
-    for source in &mut sources {
-        source.probe = facts.remove(&source.id).map(|facts| facts.probe);
-    }
-    if matches!(item.kind.as_str(), "episode" | "movie") {
-        for src in sources.iter_mut().filter(|s| s.available) {
-            if let Some(probe) = &src.probe {
-                src.markers = crate::library::markers::for_file(&pool, src.id, probe).await?;
-            }
-        }
-    }
-    let document_key = sqlx::query_scalar::<_, String>(
-        "SELECT document_key FROM entity_metadata WHERE entity_id=$1 AND document_key IS NOT NULL",
-    )
-    .bind(id)
-    .fetch_optional(&pool)
-    .await?;
-    let mut metadata = match document_key {
-        Some(key) => Some(
-            crate::metadata::document(&key)
-                .await
-                .map_err(ApiError::unavailable)?,
-        ),
-        None => None,
-    };
-    let links = metadata
-        .as_mut()
-        .and_then(Value::as_object_mut)
-        .and_then(|edition| edition.remove("display_links"));
-    let edits = sqlx::query_as::<_, (String, String)>(
-        "SELECT key,value FROM entity_overrides WHERE entity_id=$1 ORDER BY key",
-    )
-    .bind(id)
-    .fetch_all(&pool)
-    .await?;
-    let local_edits = Value::Object(
-        edits
-            .into_iter()
-            .map(|(key, value)| {
-                let value = if key == "year" {
-                    value
-                        .parse::<i32>()
-                        .map(Value::from)
-                        .unwrap_or_else(|_| Value::String(value))
-                } else {
-                    Value::String(value)
-                };
-                (key, value)
-            })
-            .collect(),
-    );
-    display::decorate(&pool, session.user, std::slice::from_mut(&mut item), false).await?;
-    let record = metadata
-        .as_ref()
-        .and_then(|edition| edition.get("record"))
-        .unwrap_or(&Value::Null);
-    display::apply(&mut item, record, &local_edits);
-    display::extras::add(&mut item, record, &local_edits);
-    display::detail_credits(&pool, &mut item).await?;
-    if let Some(Value::Object(links)) = links
-        && let Some(details) = item.display.details.as_object_mut()
-    {
-        for (key, value) in links {
-            details.entry(key).or_insert(value);
-        }
-    }
-    video_neighbors(&pool, session.user, &mut item).await?;
-    if item.kind == "track"
-        && let Some(file) = item.display.best_audio
-    {
-        sources.sort_by_key(|src| src.id != file);
-    }
-    let recording = (item.kind == "track").then(|| {
-        let probe = sources
-            .iter()
-            .find(|src| src.available)
-            .and_then(|src| src.probe.as_ref())
-            .unwrap_or(&Value::Null);
-        recording::RecordingInfo::new(probe, record)
-    });
-    let music = music_detail::load(&pool, session.user, id, item.library_id, &item.kind).await?;
-    let extras_of = match item.kind.as_str() {
-        "movie" => Some((item.id, false, None)),
-        "tv" | "anime" => Some((item.id, true, None)),
-        "season" => item
-            .parent_id
-            .zip(item.number)
-            .map(|(series, number)| (series, true, Some(number))),
-        _ => None,
-    };
-    let extras = match extras_of {
-        Some((owner, series, season)) => {
-            let mut extras =
-                crate::library::extras::list(&pool, item.library_id, owner, series, season).await?;
-            if !extras.is_empty() {
-                let ids: Vec<_> = extras.iter().map(|extra| extra.id).collect();
-                let mut pictures = extra_pictures(&pool, session.user, owner, &ids).await?;
-                for extra in &mut extras {
-                    extra.picture = pictures.remove(&extra.id);
-                }
-            }
-            extras
-        }
-        None => Vec::new(),
-    };
-    Ok(Json(Detail {
-        item,
-        sources,
-        extras,
-        recording,
-        music,
-        metadata,
-        local_edits,
-    }))
 }

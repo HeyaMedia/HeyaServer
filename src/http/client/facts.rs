@@ -15,10 +15,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{Identity, Session, music_lookup::Lazy};
-use crate::{
-    http::{ApiError, people},
-    rights::Age,
-};
+use crate::{http::ApiError, rights::Age};
 
 mod music;
 
@@ -187,18 +184,7 @@ pub async fn read(
     Ok(Json(music::fill(facts, &pool, &session, id, &kind).await?))
 }
 
-pub async fn person(
-    session: Session,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-) -> Result<Json<Facts>, ApiError> {
-    let id = people::kept(&pool, id).await?;
-    let record = people::record_of(&pool, session.user, id).await?;
-    let lookups = people::language(&pool, session.user, id).await?.is_some();
-    answer(&session, &pool, record, lookups).await
-}
-
-async fn answer(
+pub async fn answer(
     session: &Session,
     pool: &PgPool,
     record: Option<Uuid>,

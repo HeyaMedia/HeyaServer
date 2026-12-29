@@ -128,7 +128,7 @@ struct AlbumEdition {
 }
 
 #[derive(Debug, Default, Serialize, JsonSchema)]
-pub(super) struct MusicDetail {
+pub struct MusicDetail {
     credits: Vec<Contributor>,
     /// Album pages only. The preferred playable edition comes first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -208,7 +208,7 @@ pub async fn preferred_file(
     .await
 }
 
-pub(super) async fn load(
+pub async fn load(
     pool: &PgPool,
     account: Uuid,
     id: Uuid,

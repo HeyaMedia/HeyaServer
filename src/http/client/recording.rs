@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 #[derive(Serialize, JsonSchema)]
-pub(super) struct RecordingInfo {
+pub struct RecordingInfo {
     artists: Vec<String>,
     album_artists: Vec<String>,
     performers: Vec<String>,
@@ -55,7 +55,7 @@ pub(super) fn add_isrc(codes: &mut Vec<String>, value: &str) {
 }
 
 impl RecordingInfo {
-    pub(super) fn new(probe: &Value, record: &Value) -> Self {
+    pub fn new(probe: &Value, record: &Value) -> Self {
         let tags = &probe["music"]["tags"];
         let tag = |key: &str| values(&tags[key]).into_iter().next();
         let mut isrcs = Vec::new();

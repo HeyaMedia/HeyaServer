@@ -8,7 +8,7 @@ use super::{Item, JsonSchema, image_url, text};
 /// Who gave a picture. Its terms ask for the name and a link.
 #[derive(Serialize, JsonSchema, Clone, Debug, PartialEq)]
 #[schemars(rename = "PictureSource")]
-pub(in crate::http::client) struct Credit {
+pub struct Credit {
     name: String,
     url: String,
     /// The license to name beside it, when its terms ask for that.
@@ -19,7 +19,7 @@ pub(in crate::http::client) struct Credit {
 }
 
 /// The source to name for the text of a record.
-pub(in crate::http::client) fn text_credit(record: &Value) -> Option<Credit> {
+pub fn text_credit(record: &Value) -> Option<Credit> {
     match record["evidence"]["overview"]["source"].as_str()? {
         "audiodb" => Some(audiodb(record)),
         "wikipedia" => {
@@ -125,7 +125,7 @@ pub fn automatic(record: &Value, slot: &str) -> Option<String> {
 
 /// Add them to the page of an item, after its own choices are made. A file of
 /// the item's folder goes before the pictures of others.
-pub(in crate::http::client) fn add(item: &mut Item, record: &Value, edits: &Value) {
+pub fn add(item: &mut Item, record: &Value, edits: &Value) {
     if !has(&item.kind, "banner") {
         return;
     }

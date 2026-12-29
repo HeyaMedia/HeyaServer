@@ -211,7 +211,7 @@ async fn browse(
     if matches!(f.view, View::Person)
         && let Some(id) = f.person.as_deref().and_then(|id| Uuid::parse_str(id).ok())
     {
-        f.person = Some(::server::http::people::kept(&pool, id).await?.to_string());
+        f.person = Some(crate::http::people::kept(&pool, id).await?.to_string());
     }
     // The rules say which copies to merge.
     if matches!(f.view, View::Smart) {

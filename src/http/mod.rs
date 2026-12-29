@@ -50,7 +50,6 @@ pub mod music_collections;
 pub mod network;
 pub use heya_server_media::http::openapi;
 pub(crate) use network::follow as follow_networks;
-pub mod people;
 pub mod playback;
 pub mod players;
 pub mod profile;
