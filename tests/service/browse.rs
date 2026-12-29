@@ -23,14 +23,14 @@ async fn assets(db: &PgPool, library: Uuid, count: i32) {
       (md5('artist')::uuid,$1,'artist','Dr. Peacock','dr peacock','Dr. Peacock','dr peacock','artist',NULL),
       (md5('album')::uuid,$1,'album','Un été à Paris','un ete a paris','Un été à Paris','un ete a paris','album',md5('artist')::uuid)")
         .bind(library).execute(db).await.unwrap();
-    sqlx::raw_sql("INSERT INTO music_artists(id) VALUES(md5('artist')::uuid);
-      INSERT INTO music_albums(id,primary_artist_id) VALUES(md5('album')::uuid,md5('artist')::uuid)")
+    sqlx::raw_sql("INSERT INTO entity_specs(kind,id) VALUES('artist',md5('artist')::uuid);
+      INSERT INTO entity_specs(kind,id,primary_artist_id) VALUES('album',md5('album')::uuid,md5('artist')::uuid)")
         .execute(db).await.unwrap();
     sqlx::query("INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,search_terms,kind,parent_id)
       SELECT md5(n::text)::uuid,$1,n::text,title,lower(title),title,lower(title),'track',md5('album')::uuid
       FROM generate_series(1,$2) n CROSS JOIN LATERAL (SELECT 'Song '||lpad(n::text,7,'0') AS title) t")
         .bind(library).bind(count).execute(db).await.unwrap();
-    sqlx::query("INSERT INTO music_tracks(id,track_number) SELECT md5(n::text)::uuid,n FROM generate_series(1,$1) n")
+    sqlx::query("INSERT INTO entity_specs(kind,disc_number,id,track_number) SELECT 'track',1,md5(n::text)::uuid,n FROM generate_series(1,$1) n")
         .bind(count).execute(db).await.unwrap();
     sqlx::query("INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,status,inspection_pending,last_error,library_id)
       SELECT e.id,p.id,e.entity_key||'.flac','primary',123,now(),e.entity_key,
@@ -41,7 +41,7 @@ async fn assets(db: &PgPool, library: Uuid, count: i32) {
     sqlx::query("INSERT INTO entity_files(entity_id,file_id,part_number,library_id) SELECT id,id,1,library_id FROM entities WHERE library_id=$1 AND kind='track'")
         .bind(library).execute(db).await.unwrap();
     sqlx::raw_sql(
-        "ANALYZE entities; ANALYZE entity_files; ANALYZE library_files; ANALYZE music_tracks",
+        "ANALYZE entities; ANALYZE entity_files; ANALYZE library_files; ANALYZE entity_specs",
     )
     .execute(db)
     .await
@@ -66,15 +66,13 @@ async fn tempo_counts(api: &Api<'_>, db: &PgPool) {
         sqlx::raw_sql(sql).execute(db).await.unwrap();
     };
     let band = |id: &str| (id.to_owned(), 1);
-    run(
-        "INSERT INTO library_files_details(file_id,key,ordinal,value)
-        VALUES(md5('3')::uuid,'probe_music_tag_bpm',0,'120.4')",
-    )
+    run("INSERT INTO file_details(file_id,key,ordinal,value)
+        VALUES(md5('3')::uuid,'probe_music_tag_bpm',0,'120.4')")
     .await;
     assert_eq!(bands().await, [band("120-139")]);
-    run("UPDATE library_files_details SET value='0' WHERE key='probe_music_tag_bpm'").await;
+    run("UPDATE file_details SET value='0' WHERE key='probe_music_tag_bpm'").await;
     assert_eq!(bands().await, []);
-    run("UPDATE library_files_details SET value='150' WHERE key='probe_music_tag_bpm'").await;
+    run("UPDATE file_details SET value='150' WHERE key='probe_music_tag_bpm'").await;
     assert_eq!(bands().await, [band("140-159")]);
     // A second file of the same song, with another tempo.
     run("INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,status,inspection_pending,library_id)
@@ -82,19 +80,19 @@ async fn tempo_counts(api: &Api<'_>, db: &PgPool) {
           FROM library_files WHERE id=md5('3')::uuid;
         INSERT INTO entity_files(entity_id,file_id,part_number,library_id)
           SELECT entity_id,md5('3b')::uuid,part_number,library_id FROM entity_files WHERE file_id=md5('3')::uuid;
-        INSERT INTO library_files_details(file_id,key,ordinal,value)
+        INSERT INTO file_details(file_id,key,ordinal,value)
           VALUES(md5('3b')::uuid,'probe_music_tag_bpm',0,'90')")
     .await;
     assert_eq!(bands().await, [band("30-99"), band("140-159")]);
     // Steady beats go before the tag. A song without them keeps that of the tag.
     run(
-        "INSERT INTO song_beats(file_id,tempo_bpm,end_beat_ms,end_bar_ms,end_to_ms,end_low,end_all)
-          VALUES(md5('3b')::uuid,180,333.3,0,0,'\\x01','\\x01'),
-              (md5('3')::uuid,75,NULL,NULL,NULL,NULL,NULL)",
+        "INSERT INTO file_mix(has_beats,file_id,tempo_bpm,end_beat_ms,end_bar_ms,end_to_ms,end_low,end_all)
+          VALUES(true,md5('3b')::uuid,180,333.3,0,0,'\\x01','\\x01'),
+              (true,md5('3')::uuid,75,NULL,NULL,NULL,NULL,NULL)",
     )
     .await;
     assert_eq!(bands().await, [band("140-159"), band("160-300")]);
-    run("DELETE FROM song_beats").await;
+    run("DELETE FROM file_mix WHERE has_beats AND length_ms IS NULL").await;
     // A broken file and a hidden song are not counted.
     run("UPDATE library_files SET status='error' WHERE id=md5('3b')::uuid").await;
     assert_eq!(bands().await, [band("140-159")]);
@@ -107,7 +105,7 @@ async fn tempo_counts(api: &Api<'_>, db: &PgPool) {
     .await;
     run("DELETE FROM library_files WHERE id=md5('3b')::uuid").await;
     assert_eq!(bands().await, [band("140-159")]);
-    run("DELETE FROM library_files_details WHERE key='probe_music_tag_bpm'").await;
+    run("DELETE FROM file_details WHERE key='probe_music_tag_bpm'").await;
     assert_eq!(bands().await, []);
 }
 
@@ -115,8 +113,8 @@ async fn tempo_counts(api: &Api<'_>, db: &PgPool) {
 async fn genre_counts(api: &Api<'_>, db: &PgPool, count: i32) {
     // Every song is "Zouk", the first two are also "Ambient".
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-        SELECT md5(n::text)::uuid,'genre',g.ordinal,g.value FROM generate_series(1,$1) n
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+        SELECT 'detail',md5(n::text)::uuid,'genre',g.ordinal,g.value FROM generate_series(1,$1) n
         CROSS JOIN (VALUES(0,'Zouk'),(1,'Ambient')) g(ordinal,value) WHERE g.ordinal=0 OR n<=2",
     )
     .bind(count)
@@ -154,8 +152,8 @@ async fn genre_counts(api: &Api<'_>, db: &PgPool, count: i32) {
         panic!("the genre {key} got no name");
     };
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-        VALUES(md5('album')::uuid,'genre',0,'Nu-Disco')",
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+        VALUES('detail',md5('album')::uuid,'genre',0,'Nu-Disco')",
     )
     .execute(db)
     .await
@@ -164,15 +162,15 @@ async fn genre_counts(api: &Api<'_>, db: &PgPool, count: i32) {
     named("nu disco").await;
     // One value can hold several genres, or none.
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-        VALUES(md5('1')::uuid,'genre',2,'zouk'),(md5('artist')::uuid,'genre',0,'nu disco; 52 |#zouk'),
-              (md5('2')::uuid,'genre',3,'[00:22.92] oh')",
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+        VALUES('detail',md5('1')::uuid,'genre',2,'zouk'),('detail',md5('artist')::uuid,'genre',0,'nu disco; 52 |#zouk'),
+              ('detail',md5('2')::uuid,'genre',3,'[00:22.92] oh')",
     )
     .execute(db)
     .await
     .unwrap();
     let stored: Vec<String> = sqlx::query_scalar(
-        "SELECT value FROM entities_details WHERE key='genre' AND entity_id IN
+        "SELECT value FROM entity_fields WHERE field_type='detail' AND key='genre' AND entity_id IN
             (md5('1')::uuid,md5('2')::uuid,md5('album')::uuid,md5('artist')::uuid)
          ORDER BY value COLLATE \"C\"",
     )
@@ -187,7 +185,7 @@ async fn genre_counts(api: &Api<'_>, db: &PgPool, count: i32) {
     );
     let found = page(api, "?view=library&group=albums&genre=NU%20DISCO").await;
     assert_eq!(rows(&found["items"]).len(), 2);
-    sqlx::query("DELETE FROM entities_details WHERE key='genre'")
+    sqlx::query("DELETE FROM entity_fields WHERE field_type='detail' AND key='genre'")
         .execute(db)
         .await
         .unwrap();
@@ -376,11 +374,12 @@ async fn music(
         children.iter().map(|id| text(id).to_owned()).collect()
     );
     assert!(playable(&one).is_empty());
-    let bad: Vec<String> =
-        sqlx::query_scalar("SELECT id::text FROM music_tracks WHERE track_number IN (1,2)")
-            .fetch_all(db)
-            .await
-            .unwrap();
+    let bad: Vec<String> = sqlx::query_scalar(
+        "SELECT id::text FROM entity_specs WHERE kind='track' AND track_number IN (1,2)",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
     let shuffled = ids(&page(api, "?view=shuffle&group=songs&limit=100").await);
     assert_eq!(shuffled.len(), 100);
     assert!(bad.iter().all(|id| !shuffled.contains(id)));
@@ -397,11 +396,12 @@ async fn music(
         .await;
         assert!(!playable(&album_order).is_empty());
         assert!(playable(&artist_order).is_empty());
-        let first: String =
-            sqlx::query_scalar("SELECT id::text FROM music_tracks WHERE track_number=3")
-                .fetch_one(db)
-                .await
-                .unwrap();
+        let first: String = sqlx::query_scalar(
+            "SELECT id::text FROM entity_specs WHERE kind='track' AND track_number=3",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
         assert_eq!(artist_order["shelves"]["results"][0], first);
     }
     api.request(Method::GET, "/v1/browse?view=library&sort=bogus", None, 400)
@@ -436,7 +436,7 @@ async fn credits_and_progress(
             .await
             .unwrap();
     sqlx::query(
-        "INSERT INTO credits(entity_id,person_id,role,character) VALUES($1,$2,'cast','Captain')",
+        "INSERT INTO item_credits(credit_type,ordinal,entity_id,person_id,role,character) VALUES('person',0,$1,$2,'cast','Captain')",
     )
     .bind(film)
     .bind(person)
@@ -541,7 +541,7 @@ async fn credits_and_progress(
         json!([film])
     );
     assert!(rows(&page(api, "?view=saved").await["shelves"]["results"]).is_empty());
-    sqlx::query("DELETE FROM credits WHERE entity_id=$1")
+    sqlx::query("DELETE FROM item_credits WHERE credit_type='person' AND entity_id=$1")
         .bind(film)
         .execute(db)
         .await
@@ -651,17 +651,17 @@ async fn the_picks_of_the_day_follow_the_taste_of_today() {
          SELECT md5(k.name||' song')::uuid,l.id,k.name||' song','Song','song','Song','track',
              md5(k.name)::uuid
          FROM made,libraries l,generate_series(1,4) n,LATERAL (SELECT artist||' album '||n) k(name);
-         INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT md5(artist)::uuid,'genre',0,genre FROM made",
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',md5(artist)::uuid,'genre',0,genre FROM made",
     )
     .execute(&mut *db.acquire().await.unwrap())
     .await
     .unwrap();
     let viewer = service.account("viewer", "Music").await;
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count,last_played_at,
+        "INSERT INTO account_items(position,continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,account_id,entity_id,position_unit,play_count,last_played_at,
              finished)
-         SELECT a.id,e.id,'ms',CASE WHEN e.entity_key LIKE 'Old%' THEN 50 ELSE 5 END,
+         SELECT 0,false,now(),now(),false,false,a.id,e.id,'ms',CASE WHEN e.entity_key LIKE 'Old%' THEN 50 ELSE 5 END,
              now()-CASE WHEN e.entity_key LIKE 'Old%' THEN interval '3 years'
                  ELSE interval '2 days' END,true
          FROM accounts a,entities e WHERE a.username='viewer' AND e.kind='track'",
@@ -672,9 +672,9 @@ async fn the_picks_of_the_day_follow_the_taste_of_today() {
     // The other account has played the old ones alone, and lately.
     let other = service.account("other", "Music").await;
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count,last_played_at,
+        "INSERT INTO account_items(position,continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,account_id,entity_id,position_unit,play_count,last_played_at,
              finished)
-         SELECT a.id,e.id,'ms',5,now()-interval '2 days',true
+         SELECT 0,false,now(),now(),false,false,a.id,e.id,'ms',5,now()-interval '2 days',true
          FROM accounts a,entities e
          WHERE a.username='other' AND e.kind='track' AND e.entity_key LIKE 'Old%'",
     )
@@ -735,11 +735,11 @@ async fn titles_come_before_their_count() {
              now()-n%7*interval '1 day'
              FROM libraries,generate_series(0,399) n
              CROSS JOIN LATERAL (SELECT 'song '||lpad((n/2)::text,3,'0') AS t) title;
-         INSERT INTO item_audio_codecs(entity_id,codec)
-           SELECT md5('s'||n)::uuid,CASE WHEN n%40 IN (0,21) THEN 'mp3' ELSE 'flac' END
+         INSERT INTO entity_facets(facet,entity_id,codec)
+           SELECT 'codec',md5('s'||n)::uuid,CASE WHEN n%40 IN (0,21) THEN 'mp3' ELSE 'flac' END
              FROM generate_series(0,399) n;
-         INSERT INTO entities_details(entity_id,key,ordinal,value)
-           SELECT md5('a'||a)::uuid,'genre',0,'Zouk' FROM generate_series(0,7) a;
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+           SELECT 'detail',md5('a'||a)::uuid,'genre',0,'Zouk' FROM generate_series(0,7) a;
          INSERT INTO entity_copies(entity_id,group_id,library_id,kind)
            SELECT md5('s'||n)::uuid,md5('g'||n/2)::uuid,id,'track'
              FROM libraries,generate_series(0,399) n WHERE n/2%10=0;
@@ -753,8 +753,8 @@ async fn titles_come_before_their_count() {
            SELECT md5('t'||n)::uuid,l.id,'t'||n,t,t,t,'track',md5('b')::uuid FROM libraries l,generate_series(0,9) n
              CROSS JOIN LATERAL (SELECT 'song '||lpad((n*3)::text,3,'0')||'b' AS t) title
              WHERE l.name='Singles';
-         INSERT INTO item_audio_codecs(entity_id,codec)
-           SELECT md5('t'||n)::uuid,'flac' FROM generate_series(0,9) n;",
+         INSERT INTO entity_facets(facet,entity_id,codec)
+           SELECT 'codec',md5('t'||n)::uuid,'flac' FROM generate_series(0,9) n;",
     )
     .execute(&db)
     .await
@@ -764,8 +764,8 @@ async fn titles_come_before_their_count() {
         service.cli(&["user", "grant", "listener", library]).await;
     }
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count)
-         SELECT a.id,md5('s'||n)::uuid,'ms',2 FROM accounts a,generate_series(0,399,9) n
+        "INSERT INTO account_items(position,finished,continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,account_id,entity_id,position_unit,play_count)
+         SELECT 0,false,false,now(),now(),false,false,a.id,md5('s'||n)::uuid,'ms',2 FROM accounts a,generate_series(0,399,9) n
          WHERE a.username='listener'",
     )
     .execute(&db)
@@ -848,20 +848,20 @@ async fn music_takes_several_filters_at_once() {
              ('Dawn','album','Ann',1994),('Dusk','album','Bob',2003),
              ('one','track','Dawn',NULL),('two','track','Dawn',NULL),('three','track','Dusk',NULL)
            ) AS s(k,kind,parent,year);
-         INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES
-           (md5('Dawn')::uuid,'genre',0,'Zouk'),(md5('three')::uuid,'genre',0,'Ambient');
-         INSERT INTO item_audio_codecs(entity_id,codec) VALUES
-           (md5('one')::uuid,'flac'),(md5('two')::uuid,'mp3'),(md5('three')::uuid,'mp3'),
-           (md5('Dawn')::uuid,'flac'),(md5('Dawn')::uuid,'mp3'),(md5('Dusk')::uuid,'mp3'),
-           (md5('Ann')::uuid,'flac'),(md5('Ann')::uuid,'mp3'),(md5('Bob')::uuid,'mp3');",
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value) VALUES
+           ('detail',md5('Dawn')::uuid,'genre',0,'Zouk'),('detail',md5('three')::uuid,'genre',0,'Ambient');
+         INSERT INTO entity_facets(facet,entity_id,codec) VALUES
+           ('codec',md5('one')::uuid,'flac'),('codec',md5('two')::uuid,'mp3'),('codec',md5('three')::uuid,'mp3'),
+           ('codec',md5('Dawn')::uuid,'flac'),('codec',md5('Dawn')::uuid,'mp3'),('codec',md5('Dusk')::uuid,'mp3'),
+           ('codec',md5('Ann')::uuid,'flac'),('codec',md5('Ann')::uuid,'mp3'),('codec',md5('Bob')::uuid,'mp3');",
     )
     .execute(&db)
     .await
     .unwrap();
     let listener = service.account("listener", "Records").await;
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count)
-         SELECT id,md5('one')::uuid,'ms',2 FROM accounts WHERE username='listener'",
+        "INSERT INTO account_items(position,finished,continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,account_id,entity_id,position_unit,play_count)
+         SELECT 0,false,false,now(),now(),false,false,id,md5('one')::uuid,'ms',2 FROM accounts WHERE username='listener'",
     )
     .execute(&db)
     .await

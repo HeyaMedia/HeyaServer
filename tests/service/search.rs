@@ -39,33 +39,33 @@ async fn seed(service: &Service, db: &PgPool, folder: &Path) -> (Value, BTreeMap
           JOIN libraries l USING(name) CROSS JOIN LATERAL generate_series(1,t.total) n
         ) INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,search_terms,kind,year)
           SELECT md5(entity_key)::uuid,library_id,entity_key,title,lower(title),title,lower(title),kind,year FROM seeds;
-        INSERT INTO tv_series(id,anime) VALUES (md5('tv1')::uuid,false),(md5('anime1')::uuid,true);
+        INSERT INTO entity_specs(kind,id,anime) VALUES ('series',md5('tv1')::uuid,false),('series',md5('anime1')::uuid,true);
         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,search_terms,kind,parent_id)
           SELECT md5('season')::uuid,library_id,'season','Season 1','season 1','Season 1','season 1','season',id
             FROM entities WHERE entity_key='tv1';
-        INSERT INTO tv_seasons(id,season_number) VALUES (md5('season')::uuid,1);
+        INSERT INTO entity_specs(kind,id,season_number) VALUES ('season',md5('season')::uuid,1);
         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,search_terms,kind,parent_id)
           SELECT md5('episode'||n)::uuid,library_id,'episode'||n,'Avalanche Episode '||n,'avalanche episode '||n,
                  'Avalanche Episode '||n,'avalanche episode '||n,'episode',id
             FROM entities CROSS JOIN generate_series(1,63) n WHERE entity_key='season';
-        INSERT INTO tv_episodes(id,episode_number) SELECT md5('episode'||n)::uuid,n FROM generate_series(1,63) n;
-        INSERT INTO music_artists(id) VALUES (md5('music1')::uuid);
+        INSERT INTO entity_specs(kind,id,episode_number) SELECT 'episode',md5('episode'||n)::uuid,n FROM generate_series(1,63) n;
+        INSERT INTO entity_specs(kind,id) VALUES ('artist',md5('music1')::uuid);
         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,search_terms,kind,parent_id)
           SELECT md5('album'||n)::uuid,library_id,'album'||n,'Avalanche Été '||n,'avalanche ete '||n,
                  'Avalanche Été '||n,'avalanche ete '||n,'album',id
             FROM entities CROSS JOIN generate_series(1,13) n WHERE entity_key='music1';
-        INSERT INTO music_albums(id,primary_artist_id) SELECT md5('album'||n)::uuid,md5('music1')::uuid FROM generate_series(1,13) n;
+        INSERT INTO entity_specs(kind,id,primary_artist_id) SELECT 'album',md5('album'||n)::uuid,md5('music1')::uuid FROM generate_series(1,13) n;
         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,search_terms,kind,parent_id)
           SELECT md5('song'||n)::uuid,library_id,'song'||n,'Avalanche Song '||n,'avalanche song '||n,
                  'Avalanche Song '||n,'avalanche song '||n,'track',id
             FROM entities CROSS JOIN generate_series(1,61) n WHERE entity_key='album1';
-        INSERT INTO music_tracks(id,track_number) SELECT md5('song'||n)::uuid,n FROM generate_series(1,61) n;
+        INSERT INTO entity_specs(kind,disc_number,id,track_number) SELECT 'track',1,md5('song'||n)::uuid,n FROM generate_series(1,61) n;
         INSERT INTO people(id,name) SELECT md5('actor'||n)::uuid,'Avalanche Performer '||n FROM generate_series(1,65) n;
-        INSERT INTO credits(entity_id,person_id,role,ordinal)
-          SELECT id,md5('actor'||n)::uuid,'cast',n-1
+        INSERT INTO item_credits(credit_type,entity_id,person_id,role,ordinal)
+          SELECT 'person',id,md5('actor'||n)::uuid,'cast',n-1
           FROM entities CROSS JOIN LATERAL generate_series(1,CASE WHEN entity_key='private1' THEN 65 ELSE 64 END) n
           WHERE entity_key IN ('private1','movies1','movies2');
-        INSERT INTO entities_details(entity_id,key,value) VALUES (md5('movies1')::uuid,'genre','Drama');
+        INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value) VALUES ('detail',0,md5('movies1')::uuid,'genre','Drama');
     "#).execute(db).await.unwrap();
     let libraries = sqlx::query_as::<_, (String, Uuid)>("SELECT name,id FROM libraries")
         .fetch_all(db)
@@ -332,8 +332,8 @@ async fn a_full_page_of_starting_titles_counts_up_to_a_cap() {
             FROM entities a CROSS JOIN (VALUES ('The Gamma Ray',600),('Cold Gamma',30),('Zebra',5),
                 ('Night Zebra',20)) t(name,total) CROSS JOIN LATERAL generate_series(1,t.total) n
             WHERE a.entity_key='album1';
-        INSERT INTO music_tracks(id,track_number) SELECT id,row_number() OVER ()+100 FROM entities e
-            WHERE kind='track' AND NOT EXISTS (SELECT FROM music_tracks m WHERE m.id=e.id);"#,
+        INSERT INTO entity_specs(kind,disc_number,id,track_number) SELECT 'track',1,id,row_number() OVER ()+100 FROM entities e
+            WHERE kind='track' AND NOT EXISTS (SELECT FROM entity_specs m WHERE m.kind='track' AND m.id=e.id);"#,
     )
     .execute(&db)
     .await

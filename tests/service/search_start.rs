@@ -47,9 +47,9 @@ async fn the_empty_search_page_shows_only_what_the_account_may_see() {
             .await
             .unwrap();
             sqlx::query(
-                "INSERT INTO entities_details(entity_id,key,ordinal,value)
-                 VALUES($1,'genre',0,$2),($1,'artwork_poster',0,'/'||$1::text||'.jpg'),
-                       ($1,'artwork_backdrop',0,'/wide'||$1::text||'.jpg')",
+                "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+                 VALUES('detail',$1,'genre',0,$2),('detail',$1,'artwork_poster',0,'/'||$1::text||'.jpg'),
+                       ('detail',$1,'artwork_backdrop',0,'/wide'||$1::text||'.jpg')",
             )
             .bind(id)
             .bind(genre)
@@ -63,7 +63,7 @@ async fn the_empty_search_page_shows_only_what_the_account_may_see() {
                 .execute(&db)
                 .await
                 .unwrap();
-            sqlx::query("INSERT INTO credits(entity_id,person_id,role) VALUES($1,$2,'cast')")
+            sqlx::query("INSERT INTO item_credits(credit_type,ordinal,entity_id,person_id,role) VALUES('person',0,$1,$2,'cast')")
                 .bind(id)
                 .bind(actor)
                 .execute(&db)

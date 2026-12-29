@@ -158,8 +158,8 @@ async fn missing_collection_films_follow_grants_and_the_metadata_service() {
         (None, "Handmade"),
     ] {
         sqlx::query(
-            "INSERT INTO lists(id,type,name,collection_key)
-             VALUES(md5($1)::uuid,'collection',$1,$2)",
+            "INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,id,type,name,collection_key)
+             VALUES('saved',false,'off',false,now(),ARRAY[]::text[],false,md5($1)::uuid,'collection',$1,$2)",
         )
         .bind(name)
         .bind(key)
@@ -227,8 +227,8 @@ async fn missing_collection_films_follow_grants_and_the_metadata_service() {
         .unwrap();
         if let Some(tmdb) = tmdb {
             sqlx::query(
-                "INSERT INTO entities_details(entity_id,key,ordinal,value)
-                 VALUES(md5($1)::uuid,'tmdb',0,$2)",
+                "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+                 VALUES('detail',md5($1)::uuid,'tmdb',0,$2)",
             )
             .bind(film)
             .bind(i32::to_string(&tmdb))
@@ -249,9 +249,9 @@ async fn missing_collection_films_follow_grants_and_the_metadata_service() {
         }
         if let Some(list) = list {
             sqlx::query(
-                "INSERT INTO list_items(id,list_id,entity_id,position)
-                 VALUES(gen_random_uuid(),md5($1)::uuid,md5($2)::uuid,
-                        (SELECT count(*) FROM list_items WHERE list_id=md5($1)::uuid))",
+                "INSERT INTO list_items(origin,queue_removed,queue_shuffle_added,queue_dj_added,id,list_id,entity_id,position)
+                 VALUES('saved',false,false,false,gen_random_uuid(),md5($1)::uuid,md5($2)::uuid,
+                        (SELECT count(*) FROM list_items WHERE origin='saved' AND list_id=md5($1)::uuid))",
             )
             .bind(list)
             .bind(film)

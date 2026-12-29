@@ -23,23 +23,23 @@ async fn fixtures(db: &PgPool, films: Uuid, private: Uuid, shows: Uuid, count: i
         ('show','The Show','series',NULL),('season','Season 1','season','show'),
         ('episode1','Episode 1','episode','season'),('episode2','Episode 2','episode','season')) show(key,title,kind,parent)")
         .bind(shows).execute(db).await.unwrap();
-    sqlx::raw_sql("INSERT INTO tv_series(id) VALUES(md5('show')::uuid);
-        INSERT INTO tv_seasons(id,season_number) VALUES(md5('season')::uuid,1);
-        INSERT INTO tv_episodes(id,episode_number) VALUES(md5('episode1')::uuid,1),(md5('episode2')::uuid,2);
+    sqlx::raw_sql("INSERT INTO entity_specs(kind,anime,id) VALUES('series',false,md5('show')::uuid);
+        INSERT INTO entity_specs(kind,id,season_number) VALUES('season',md5('season')::uuid,1);
+        INSERT INTO entity_specs(kind,id,episode_number) VALUES('episode',md5('episode1')::uuid,1),('episode',md5('episode2')::uuid,2);
         INSERT INTO entity_metadata(entity_id,match_state) VALUES (md5('zoo')::uuid,'no_match');
         UPDATE entities SET release_date='1999-03-31',rating=87,critic_rating=73,duration_ms=8160125,uhd=true,hdr=true,dolby_vision=true,hdr10_plus=true,atmos=true,several_files=true WHERE entity_key='matrix';
         UPDATE entities SET release_date='2001-02-04' WHERE entity_key='eclair';
-        INSERT INTO entities_details(entity_id,key,ordinal,value) SELECT md5(film)::uuid,key,n,value FROM (VALUES
+        INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value) SELECT 'detail',md5(film)::uuid,key,n,value FROM (VALUES
            ('matrix','genre',0,'Action'),('matrix','genre',1,'Science Fiction'),('matrix','country',0,'US'),('matrix','country',1,'AU'),
            ('matrix','content_rating',0,'R'),('matrix','studio',0,'Warner Bros.'),('eclair','genre',0,'Comédie'),('eclair','country',0,'FR')) d(film,key,n,value);
         INSERT INTO people(id,name) VALUES (md5('zoe')::uuid,'Zoë Smith'),(md5('amy')::uuid,'Amy A'),
            (md5('lana')::uuid,'Lana'),(md5('lilly')::uuid,'Lilly');
-        INSERT INTO credits(entity_id,person_id,role,character,job,ordinal) SELECT md5(film)::uuid,md5(person)::uuid,role,character,job,n FROM (VALUES
+        INSERT INTO item_credits(credit_type,entity_id,person_id,role,character,job,ordinal) SELECT 'person',md5(film)::uuid,md5(person)::uuid,role,character,job,n FROM (VALUES
            ('matrix','zoe','cast','Trinity',NULL,0),('matrix','zoe','cast','Other',NULL,1),('matrix','amy','cast','Oracle',NULL,2),
            ('matrix','lana','crew',NULL,'Director',0),('matrix','lana','crew',NULL,'Screenplay',1),
            ('matrix','lilly','crew',NULL,'Executive Producer',2),('eclair','zoe','cast',NULL,NULL,0)) c(film,person,role,character,job,n);
-        INSERT INTO lists(id,type,name,collection_key) VALUES(md5('matrix-collection')::uuid,'collection','The Matrix Collection','tmdb:collection:2344');
-        INSERT INTO list_items(list_id,entity_id,position) VALUES(md5('matrix-collection')::uuid,md5('matrix')::uuid,1);
+        INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,id,type,name,collection_key) VALUES('saved',false,'off',false,now(),ARRAY[]::text[],false,md5('matrix-collection')::uuid,'collection','The Matrix Collection','tmdb:collection:2344');
+        INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,list_id,entity_id,position) VALUES('saved',uuidv7(),false,false,false,md5('matrix-collection')::uuid,md5('matrix')::uuid,1);
         INSERT INTO library_files(id,library_id,library_path_id,path,class,size_bytes,modified_at,content_stamp,duration_ms,probed_at,inspection_pending)
         SELECT md5(file)::uuid,e.library_id,p.id,file||'.mkv','primary',123,now(),file,duration,CASE WHEN playable THEN now() END,NOT playable
         FROM (VALUES ('matrix','matrixmain',8160125,true),('matrix','matrixother',NULL,false),('episode1','episode1',60000,true),('episode2','episode2',60000,true)) f(entity,file,duration,playable)
@@ -49,15 +49,15 @@ async fn fixtures(db: &PgPool, films: Uuid, private: Uuid, shows: Uuid, count: i
            (md5('matrixmain')::uuid,'audio','truehd',1,NULL,NULL,false,NULL),
            (md5('episode1')::uuid,'video','h264',0,1280,720,false,NULL),
            (md5('episode2')::uuid,'video','h264',0,1280,720,false,NULL);
-        INSERT INTO library_files_details(file_id,key,ordinal,value) VALUES
-           (md5('matrixmain')::uuid,'probe_format_bit_rate',0,'45000000'),
-           (md5('matrixmain')::uuid,'probe_stream_dv_profile',0,'8'),
-           (md5('matrixmain')::uuid,'probe_stream_hdr10plus',0,'true'),
-           (md5('matrixmain')::uuid,'probe_stream_profile',1,'Dolby TrueHD + Dolby Atmos');
+        INSERT INTO file_details(file_id,key,ordinal,value) VALUES
+           (md5('matrixmain')::uuid,'probe_format_bit_rate',0,'45000000');
+        INSERT INTO file_stream_facts(file_id,ordinal,dv_profile,hdr10plus,profile) VALUES
+           (md5('matrixmain')::uuid,0,'8','true',NULL),
+           (md5('matrixmain')::uuid,1,NULL,NULL,'Dolby TrueHD + Dolby Atmos');
         INSERT INTO entity_files(entity_id,file_id,part_number,library_id)
         SELECT e.id,md5(file)::uuid,1,e.library_id FROM (VALUES ('matrix','matrixmain'),('matrix','matrixother'),
            ('episode1','episode1'),('episode2','episode2')) f(entity,file) JOIN entities e ON e.id=md5(entity)::uuid;
-        ANALYZE entities; ANALYZE entity_files; ANALYZE credits;")
+        ANALYZE entities; ANALYZE entity_files; ANALYZE item_credits;")
         .execute(db).await.unwrap();
 }
 
@@ -267,11 +267,13 @@ async fn streams(db: &PgPool, api: &Api<'_>) {
     };
     let idle = async || {
         crate::support::eventually("the kept streams follow", async || {
-            sqlx::query_scalar::<_, bool>("SELECT NOT EXISTS(SELECT FROM title_streams_due)")
-                .fetch_one(db)
-                .await
-                .unwrap()
-                .then_some(())
+            sqlx::query_scalar::<_, bool>(
+                "SELECT NOT EXISTS(SELECT FROM work WHERE queue='streams')",
+            )
+            .fetch_one(db)
+            .await
+            .unwrap()
+            .then_some(())
         })
         .await;
     };
@@ -369,7 +371,7 @@ async fn arrivals(db: &PgPool, api: &Api<'_>) {
     // The second episode as a season of its own.
     sqlx::raw_sql("INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
         SELECT md5('season2')::uuid,library_id,'season2','Season 2','season 2','Season 2','season',id FROM entities WHERE entity_key='show';
-        INSERT INTO tv_seasons(id,season_number) VALUES(md5('season2')::uuid,2);
+        INSERT INTO entity_specs(kind,id,season_number) VALUES('season',md5('season2')::uuid,2);
         UPDATE entities SET parent_id=md5('season2')::uuid WHERE entity_key='episode2'")
         .execute(db).await.unwrap();
     assert_eq!(
@@ -390,9 +392,9 @@ async fn arrivals(db: &PgPool, api: &Api<'_>) {
          FROM entities e CROSS JOIN (VALUES ('other','series',NULL),('other season','season','other'),
              ('other episode','episode','other season')) k(key,kind,parent)
          WHERE e.entity_key='show';
-         INSERT INTO tv_series(id) VALUES(md5('other')::uuid);
-         INSERT INTO tv_seasons(id,season_number) VALUES(md5('other season')::uuid,1);
-         INSERT INTO tv_episodes(id,episode_number) VALUES(md5('other episode')::uuid,1);
+         INSERT INTO entity_specs(kind,anime,id) VALUES('series',false,md5('other')::uuid);
+         INSERT INTO entity_specs(kind,id,season_number) VALUES('season',md5('other season')::uuid,1);
+         INSERT INTO entity_specs(kind,id,episode_number) VALUES('episode',md5('other episode')::uuid,1);
          UPDATE entities SET added_at='2026-01-15' WHERE entity_key='other episode'",
     )
     .execute(db)
@@ -430,12 +432,12 @@ async fn sections(
     films: &Films<'_>,
     ids: &BTreeMap<String, String>,
 ) {
-    sqlx::raw_sql("INSERT INTO list_items(list_id,entity_id,position) VALUES
-         (md5('matrix-collection')::uuid,md5('eclair')::uuid,2),(md5('matrix-collection')::uuid,md5('hidden-film')::uuid,3);
-         INSERT INTO credits(entity_id,person_id,role,job) VALUES
-         (md5('eclair')::uuid,md5('lana')::uuid,'crew','Director'),(md5('hidden-film')::uuid,md5('lana')::uuid,'crew','Director');
-         INSERT INTO entities_details(entity_id,key,value) VALUES
-         (md5('beacon')::uuid,'genre','Action'),(md5('hidden-film')::uuid,'genre','Action')")
+    sqlx::raw_sql("INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,list_id,entity_id,position) VALUES
+         ('saved',uuidv7(),false,false,false,md5('matrix-collection')::uuid,md5('eclair')::uuid,2),('saved',uuidv7(),false,false,false,md5('matrix-collection')::uuid,md5('hidden-film')::uuid,3);
+         INSERT INTO item_credits(credit_type,ordinal,entity_id,person_id,role,job) VALUES
+         ('person',0,md5('eclair')::uuid,md5('lana')::uuid,'crew','Director'),('person',0,md5('hidden-film')::uuid,md5('lana')::uuid,'crew','Director');
+         INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value) VALUES
+         ('detail',0,md5('beacon')::uuid,'genre','Action'),('detail',0,md5('hidden-film')::uuid,'genre','Action')")
         .execute(db).await.unwrap();
     let matrix = &ids["matrix"];
     let check = |data: Value, scoped: Option<Uuid>| async move {

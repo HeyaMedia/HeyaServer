@@ -82,9 +82,9 @@ async fn upcoming_episodes_follow_grants_and_files() {
             .unwrap();
         }
         for statement in [
-            "INSERT INTO tv_series(id,status) SELECT md5($1)::uuid,$2 WHERE $3<>''",
-            "INSERT INTO tv_seasons(id,season_number) SELECT md5($1||'/s')::uuid,1 WHERE $2<>$3",
-            "INSERT INTO tv_episodes(id,episode_number) SELECT md5($1||'/e')::uuid,1 WHERE $2<>$3",
+            "INSERT INTO entity_specs(kind,anime,id,status) SELECT 'series',false,md5($1)::uuid,$2 WHERE $3<>''",
+            "INSERT INTO entity_specs(kind,id,season_number) SELECT 'season',md5($1||'/s')::uuid,1 WHERE $2<>$3",
+            "INSERT INTO entity_specs(kind,id,episode_number) SELECT 'episode',md5($1||'/e')::uuid,1 WHERE $2<>$3",
             "INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key,document_key)
              SELECT md5($1)::uuid,'ready',gen_random_uuid(),$3 WHERE $2<>''
              ON CONFLICT(entity_id) DO UPDATE SET match_state='ready',
@@ -102,8 +102,8 @@ async fn upcoming_episodes_follow_grants_and_files() {
     listed_only(&db, data.path(), episode(-3, 2), episode(8, 3)).await;
     let viewer = service.account("viewer", "TV").await;
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position,position_unit)
-         SELECT id,md5('Running/e')::uuid,5,'ms' FROM accounts WHERE username='viewer'",
+        "INSERT INTO account_items(finished,play_count,continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,account_id,entity_id,position,position_unit)
+         SELECT false,0,false,now(),now(),false,false,id,md5('Running/e')::uuid,5,'ms' FROM accounts WHERE username='viewer'",
     )
     .execute(&db)
     .await
@@ -160,7 +160,7 @@ async fn listed_only(db: &sqlx::PgPool, data: &std::path::Path, aired: Value, co
         "INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
          SELECT md5('Listed')::uuid,id,'Listed','Listed','listed','Listed','series'
          FROM libraries WHERE name='TV' AND $1<>''",
-        "INSERT INTO tv_series(id,status) SELECT md5('Listed')::uuid,'Returning Series' WHERE $1<>''",
+        "INSERT INTO entity_specs(kind,anime,id,status) SELECT 'series',false,md5('Listed')::uuid,'Returning Series' WHERE $1<>''",
         "INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key,document_key)
          SELECT md5('Listed')::uuid,'ready',gen_random_uuid(),$1",
     ] {

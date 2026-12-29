@@ -230,8 +230,8 @@ async fn accounts_request_what_the_libraries_lack() {
     let scanned =
         async || -> Vec<String> { sqlx::query_scalar(scans).fetch_all(&db).await.unwrap() };
     let told = async || -> i64 {
-        let mark = "SELECT coalesce(max(revision),0)::bigint FROM change_marks
-             WHERE account_id=$1::text::uuid";
+        let mark = "SELECT coalesce(max(revision),0)::bigint FROM revisions
+             WHERE scope='changes' AND account_id=$1::text::uuid";
         sqlx::query_scalar(mark)
             .bind(me)
             .fetch_one(&db)

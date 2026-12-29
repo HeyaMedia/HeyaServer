@@ -18,20 +18,20 @@ async fn seed(pool: &PgPool, library: &str, artist: &str, album: &str, song: &st
          FROM libraries l CROSS JOIN (VALUES ($2,'artist',NULL),($3,'album',$2),($4,'track',$3))
              x(title,kind,parent) WHERE l.name=$1",
     ).bind(library).bind(artist).bind(album).bind(song).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO music_artists(id) VALUES(md5($1)::uuid)")
+    sqlx::query("INSERT INTO entity_specs(kind,id) VALUES('artist',md5($1)::uuid)")
         .bind(artist)
         .execute(pool)
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO music_albums(id,primary_artist_id) VALUES(md5($1)::uuid,md5($2)::uuid)",
+        "INSERT INTO entity_specs(kind,id,primary_artist_id) VALUES('album',md5($1)::uuid,md5($2)::uuid)",
     )
     .bind(album)
     .bind(artist)
     .execute(pool)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO music_tracks(id,track_number) VALUES(md5($1)::uuid,1)")
+    sqlx::query("INSERT INTO entity_specs(kind,disc_number,id,track_number) VALUES('track',1,md5($1)::uuid,1)")
         .bind(song)
         .execute(pool)
         .await

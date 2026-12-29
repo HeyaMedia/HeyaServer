@@ -82,9 +82,9 @@ async fn new_releases_are_those_of_the_artists_of_the_account() {
          INSERT INTO account_album_plays(account_id,album_id,plays,taste)
          SELECT id,md5('here')::uuid,5,1 FROM accounts WHERE username='viewer'
          ON CONFLICT (account_id,album_id) DO UPDATE SET plays=5;
-         WITH l AS (INSERT INTO lists(account_id,type) SELECT id,'loved' FROM accounts
+         WITH l AS (INSERT INTO lists(origin,id,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,account_id,type) SELECT 'saved',uuidv7(),false,'off',false,now(),ARRAY[]::text[],false,id,'loved' FROM accounts
                     WHERE username='viewer' RETURNING id)
-         INSERT INTO list_items(list_id,entity_id,position) SELECT id,md5('bo')::uuid,0 FROM l",
+         INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,list_id,entity_id,position) SELECT 'saved',uuidv7(),false,false,false,id,md5('bo')::uuid,0 FROM l",
         key("aa"),
         key("bb"),
         key("cc")
@@ -95,7 +95,7 @@ async fn new_releases_are_those_of_the_artists_of_the_account() {
 
     let worker = service.start("worker").await;
     eventually("all three artists are read", async || {
-        sqlx::query_scalar::<_, bool>("SELECT count(*)=3 FROM artist_releases_read")
+        sqlx::query_scalar::<_, bool>("SELECT count(*)=3 FROM steps WHERE family='releases'")
             .fetch_one(&db)
             .await
             .unwrap()

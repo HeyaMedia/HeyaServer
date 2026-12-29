@@ -9,11 +9,13 @@ use super::support::{Api, Postgres, Service, eventually};
 
 async fn settled(db: &sqlx::PgPool) {
     eventually("the series are known", async || {
-        sqlx::query_scalar::<_, bool>("SELECT NOT EXISTS(SELECT FROM music_collections_due)")
-            .fetch_one(db)
-            .await
-            .unwrap()
-            .then_some(())
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS(SELECT FROM work WHERE queue='collections')",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+        .then_some(())
     })
     .await;
 }
@@ -126,9 +128,9 @@ async fn a_series_follows_the_library_and_the_rights() {
     // A volume that a source names and no library has stands in its place, but
     // one that is only closed to the account does not.
     sqlx::raw_sql(
-        "UPDATE music_collections SET musicbrainz_id=md5('x')::uuid;
-         INSERT INTO music_collection_places(collection_id,place,position,label,title,year)
-         SELECT id,9,4,'Vol. 4','Night Trains, Vol. 4',2000 FROM music_collections",
+        "UPDATE collection_orders SET musicbrainz_id=md5('x')::uuid WHERE category='series';
+         INSERT INTO collection_slots(category,special,collection_id,place,volume_number,label,title,year)
+         SELECT 'series',false,id,9,4,'Vol. 4','Night Trains, Vol. 4',2000 FROM collection_orders WHERE category='series'",
     )
     .execute(&db)
     .await
@@ -210,8 +212,8 @@ async fn musicbrainz_adds_the_missing_volumes_and_keeps_the_id() {
          INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
          SELECT md5(a.entity_key||n)::uuid,a.library_id,a.entity_key||n,'s','s','s','track',a.id
          FROM entities a CROSS JOIN generate_series(1,2) n WHERE a.kind='album';
-         INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT md5(k)::uuid,'musicbrainz',0,'12345678-9abc-4def-8123-456789abcd'||r FROM (VALUES
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',md5(k)::uuid,'musicbrainz',0,'12345678-9abc-4def-8123-456789abcd'||r FROM (VALUES
              ('one','0b'),('two','0c'),('three','0b'),('dawn','1f'),('noon','20'),('dusk','21')) v(k,r)",
     )
     .execute(&db)
@@ -221,7 +223,7 @@ async fn musicbrainz_adds_the_missing_volumes_and_keeps_the_id() {
     let worker = service.start("worker").await;
     settled(&db).await;
     worker.stop().await;
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM music_collections")
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM collection_orders WHERE category='series'")
         .fetch_one(&db)
         .await
         .unwrap();
@@ -237,7 +239,7 @@ async fn musicbrainz_adds_the_missing_volumes_and_keeps_the_id() {
     let worker = service.start("worker").await;
     eventually("both series are known", async || {
         let known: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM music_collections WHERE musicbrainz_id IS NOT NULL",
+            "SELECT count(*) FROM collection_orders WHERE category='series' AND musicbrainz_id IS NOT NULL",
         )
         .fetch_one(&db)
         .await

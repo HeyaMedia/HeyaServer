@@ -427,7 +427,7 @@ async fn setup(service: &Service, db: &PgPool, directory: &Path) -> Items {
             "https://image.tmdb.org/t/p/w1280/backdrop.jpg",
         ),
     ] {
-        sqlx::query("INSERT INTO entities_details(entity_id,key,value) VALUES($1,$2,$3)")
+        sqlx::query("INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value) VALUES('detail',0,$1,$2,$3)")
             .bind(movie)
             .bind(key)
             .bind(value)
@@ -436,7 +436,7 @@ async fn setup(service: &Service, db: &PgPool, directory: &Path) -> Items {
             .unwrap();
     }
     // This movie has no still of its own, so the provider is asked for one.
-    sqlx::query("INSERT INTO entities_details(entity_id,key,value) VALUES($1,'artwork_still',$2)")
+    sqlx::query("INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value) VALUES('detail',0,$1,'artwork_still',$2)")
         .bind(text)
         .bind("https://image.tmdb.org/t/p/w780/redirect.jpg")
         .execute(db)
@@ -746,10 +746,11 @@ async fn verify(
 async fn tracks(http: &Http, db: &PgPool, art: &Path, token: Option<&str>) {
     let album = media_id(db, "SELECT id FROM entities WHERE kind='album'").await;
     let artist = media_id(db, "SELECT id FROM entities WHERE kind='artist'").await;
-    let tracks: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM music_tracks ORDER BY track_number")
-        .fetch_all(db)
-        .await
-        .unwrap();
+    let tracks: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM entity_specs WHERE kind='track' ORDER BY track_number")
+            .fetch_all(db)
+            .await
+            .unwrap();
     let [one, two]: [Uuid; 2] = tracks.try_into().unwrap();
     let cover = async |id| {
         http.get(
@@ -892,12 +893,12 @@ async fn judged_cover(service: &Service, db: &PgPool, directory: &Path, ids: &It
     fs::write(&file, png(900, 900)).unwrap();
     service.cli(&["library", "scan", "songs"]).await;
     let judged_against = "https://image.tmdb.org/t/p/w500/photo.jpg";
-    sqlx::query("DELETE FROM entities_details WHERE entity_id=$1 AND key='artwork_cover'")
+    sqlx::query("DELETE FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND key='artwork_cover'")
         .bind(album)
         .execute(db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO entities_details(entity_id,key,value) VALUES($1,'artwork_cover',$2)")
+    sqlx::query("INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value) VALUES('detail',0,$1,'artwork_cover',$2)")
         .bind(album)
         .bind(judged_against)
         .execute(db)
@@ -995,7 +996,7 @@ async fn judged_cover(service: &Service, db: &PgPool, directory: &Path, ids: &It
         "https://image.tmdb.org/t/p/w500/square.jpg",
     ] {
         sqlx::query(
-            "UPDATE entities_details SET value=$2 WHERE entity_id=$1 AND key='artwork_cover'",
+            "UPDATE entity_fields SET value=$2 WHERE field_type='detail' AND entity_id=$1 AND key='artwork_cover'",
         )
         .bind(album)
         .bind(newer)

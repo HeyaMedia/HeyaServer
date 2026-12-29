@@ -192,7 +192,7 @@ async fn an_age_limit_hides_titles_everywhere() {
             .unwrap();
     }
     for (title, person) in [(young, both), (grown, both), (grown, hidden_person)] {
-        sqlx::query("INSERT INTO credits(entity_id,person_id,role) VALUES($1,$2,'cast')")
+        sqlx::query("INSERT INTO item_credits(credit_type,ordinal,entity_id,person_id,role) VALUES('person',0,$1,$2,'cast')")
             .bind(title)
             .bind(person)
             .execute(&db)
@@ -203,15 +203,15 @@ async fn an_age_limit_hides_titles_everywhere() {
     // A collection with a viewing order, which names titles by their records.
     let collection = Uuid::from_u128(0xc1);
     let order = Uuid::from_u128(0xc2);
-    sqlx::query("INSERT INTO lists(id,type,name) VALUES($1,'collection','Both Ages')")
+    sqlx::query("INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,id,type,name) VALUES('saved',false,'off',false,now(),ARRAY[]::text[],false,$1,'collection','Both Ages')")
         .bind(collection)
         .execute(&db)
         .await
         .unwrap();
     for (position, film) in [young, grown].into_iter().enumerate() {
         sqlx::query(
-            "INSERT INTO list_items(id,list_id,entity_id,position)
-             VALUES(gen_random_uuid(),$1,$2,$3)",
+            "INSERT INTO list_items(origin,queue_removed,queue_shuffle_added,queue_dj_added,id,list_id,entity_id,position)
+             VALUES('saved',false,false,false,gen_random_uuid(),$1,$2,$3)",
         )
         .bind(collection)
         .bind(film)
@@ -220,7 +220,7 @@ async fn an_age_limit_hides_titles_everywhere() {
         .await
         .unwrap();
     }
-    sqlx::query("INSERT INTO list_orders(id,list_id,position,name) VALUES($1,$2,0,'In order')")
+    sqlx::query("INSERT INTO collection_orders(category,id,list_id,position,name) VALUES('viewing',$1,$2,0,'In order')")
         .bind(order)
         .bind(collection)
         .execute(&db)
@@ -228,8 +228,8 @@ async fn an_age_limit_hides_titles_everywhere() {
         .unwrap();
     for (position, film, title) in [(0, record(1), "Young"), (1, record(2), "Grown")] {
         sqlx::query(
-            "INSERT INTO list_order_items(order_id,position,record,kind,title)
-             VALUES($1,$2,$3,'movie',$4)",
+            "INSERT INTO collection_slots(category,view_order_id,position,record,kind,title)
+             VALUES('viewing',$1,$2,$3,'movie',$4)",
         )
         .bind(order)
         .bind(position)
@@ -582,12 +582,12 @@ async fn an_age_limit_holds_while_playing() {
     // films.
     let collection = Uuid::from_u128(0xc1);
     let order = Uuid::from_u128(0xc2);
-    sqlx::query("INSERT INTO lists(id,type,name) VALUES($1,'collection','All Ages')")
+    sqlx::query("INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,id,type,name) VALUES('saved',false,'off',false,now(),ARRAY[]::text[],false,$1,'collection','All Ages')")
         .bind(collection)
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO list_orders(id,list_id,position,name) VALUES($1,$2,0,'In order')")
+    sqlx::query("INSERT INTO collection_orders(category,id,list_id,position,name) VALUES('viewing',$1,$2,0,'In order')")
         .bind(order)
         .bind(collection)
         .execute(&db)
@@ -615,8 +615,8 @@ async fn an_age_limit_holds_while_playing() {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO list_items(id,list_id,entity_id,position)
-             VALUES(gen_random_uuid(),$1,$2,$3)",
+            "INSERT INTO list_items(origin,queue_removed,queue_shuffle_added,queue_dj_added,id,list_id,entity_id,position)
+             VALUES('saved',false,false,false,gen_random_uuid(),$1,$2,$3)",
         )
         .bind(collection)
         .bind(id)
@@ -625,8 +625,8 @@ async fn an_age_limit_holds_while_playing() {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO list_order_items(order_id,position,record,kind,title)
-             VALUES($1,$2,$3,$4,'Entry')",
+            "INSERT INTO collection_slots(category,view_order_id,position,record,kind,title)
+             VALUES('viewing',$1,$2,$3,$4,'Entry')",
         )
         .bind(order)
         .bind(position as i32)
@@ -681,8 +681,8 @@ async fn an_age_limit_holds_while_playing() {
 
     // A season says its show and number apart, also when no library has it.
     sqlx::query(
-        "INSERT INTO list_order_items(order_id,position,record,kind,title)
-         VALUES($1,99,gen_random_uuid(),'season','Lost: Found: Season 12')",
+        "INSERT INTO collection_slots(category,view_order_id,position,record,kind,title)
+         VALUES('viewing',$1,99,gen_random_uuid(),'season','Lost: Found: Season 12')",
     )
     .bind(order)
     .execute(&db)
@@ -695,7 +695,7 @@ async fn an_age_limit_holds_while_playing() {
     assert_eq!(items[4]["show_title"], "Lost: Found");
     assert_eq!(items[4]["season_number"], 12);
     assert_eq!(items[0]["season_number"], Value::Null);
-    sqlx::query("DELETE FROM list_order_items WHERE order_id=$1 AND position=99")
+    sqlx::query("DELETE FROM collection_slots WHERE category='viewing' AND view_order_id=$1 AND position=99")
         .bind(order)
         .execute(&db)
         .await
@@ -791,8 +791,8 @@ async fn an_age_limit_holds_while_playing() {
         .unwrap();
     for id in [young, grown] {
         sqlx::query(
-            "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,shelf_changed_at)
-             VALUES($1,$2,2000,'ms',now())
+            "INSERT INTO account_items(finished,play_count,continue_hidden,updated_at,position_unknown,of_song,account_id,entity_id,position,position_unit,shelf_changed_at)
+             VALUES(false,0,false,now(),false,false,$1,$2,2000,'ms',now())
              ON CONFLICT(account_id,entity_id) DO UPDATE SET position=2000,
                updated_at=now(),shelf_changed_at=now()",
         )
@@ -938,7 +938,7 @@ async fn a_closed_title_is_as_one_that_does_not_exist() {
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO credits(entity_id,person_id,role) VALUES($1,$2,'cast')")
+    sqlx::query("INSERT INTO item_credits(credit_type,ordinal,entity_id,person_id,role) VALUES('person',0,$1,$2,'cast')")
         .bind(grown)
         .bind(person)
         .execute(&db)
@@ -1147,8 +1147,8 @@ async fn an_age_limit_holds_for_provider_titles() {
     // account can open, and the server knows its rating. No library has Gone.
     let collection = Uuid::from_u128(0xc1);
     sqlx::query(
-        "INSERT INTO lists(id,type,name,collection_key)
-         VALUES($1,'collection','Set','tmdb:collection:645')",
+        "INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,id,type,name,collection_key)
+         VALUES('saved',false,'off',false,now(),ARRAY[]::text[],false,$1,'collection','Set','tmdb:collection:645')",
     )
     .bind(collection)
     .execute(&db)
@@ -1178,7 +1178,7 @@ async fn an_age_limit_holds_for_provider_titles() {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES($1,'tmdb',0,$2)",
+            "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value) VALUES('detail',$1,'tmdb',0,$2)",
         )
         .bind(id)
         .bind(n.to_string())
@@ -1196,8 +1196,8 @@ async fn an_age_limit_holds_for_provider_titles() {
         .unwrap();
         if library == "films" {
             sqlx::query(
-                "INSERT INTO list_items(id,list_id,entity_id,position)
-                 VALUES(gen_random_uuid(),$1,$2,$3)",
+                "INSERT INTO list_items(origin,queue_removed,queue_shuffle_added,queue_dj_added,id,list_id,entity_id,position)
+                 VALUES('saved',false,false,false,gen_random_uuid(),$1,$2,$3)",
             )
             .bind(collection)
             .bind(id)
@@ -1224,7 +1224,7 @@ async fn an_age_limit_holds_for_provider_titles() {
         .await
         .unwrap();
     for (source, number) in [("tmdb", "6"), ("tvdb", "77"), ("imdb", "tt9")] {
-        sqlx::query("INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES($1,$2,0,$3)")
+        sqlx::query("INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value) VALUES('detail',$1,$2,0,$3)")
             .bind(show)
             .bind(source)
             .bind(number)
@@ -1293,14 +1293,14 @@ async fn an_age_limit_holds_for_provider_titles() {
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO credits(entity_id,person_id,role) VALUES($1,$2,'cast')")
+    sqlx::query("INSERT INTO item_credits(credit_type,ordinal,entity_id,person_id,role) VALUES('person',0,$1,$2,'cast')")
         .bind(young)
         .bind(person)
         .execute(&db)
         .await
         .unwrap();
     let order = Uuid::from_u128(0xc2);
-    sqlx::query("INSERT INTO list_orders(id,list_id,position,name) VALUES($1,$2,0,'In order')")
+    sqlx::query("INSERT INTO collection_orders(category,id,list_id,position,name) VALUES('viewing',$1,$2,0,'In order')")
         .bind(order)
         .bind(collection)
         .execute(&db)
@@ -1313,8 +1313,8 @@ async fn an_age_limit_holds_for_provider_titles() {
         (4, "Order Gone"),
     ] {
         sqlx::query(
-            "INSERT INTO list_order_items(order_id,position,record,kind,title)
-             VALUES($1,$2,$3,'movie',$4)",
+            "INSERT INTO collection_slots(category,view_order_id,position,record,kind,title)
+             VALUES('viewing',$1,$2,$3,'movie',$4)",
         )
         .bind(order)
         .bind(n)

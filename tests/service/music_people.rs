@@ -104,7 +104,7 @@ async fn music_people_and_works_follow_identity_and_grants() {
         ("hidden", "Ghost", &[("Secret", &["s"][..])][..]),
     ] {
         entity(&db, library, artist, "artist", None).await;
-        sqlx::query("INSERT INTO music_artists(id) VALUES(md5($1)::uuid)")
+        sqlx::query("INSERT INTO entity_specs(kind,id) VALUES('artist',md5($1)::uuid)")
             .bind(artist)
             .execute(&db)
             .await
@@ -112,7 +112,7 @@ async fn music_people_and_works_follow_identity_and_grants() {
         for (album, tracks) in albums {
             entity(&db, library, album, "album", Some(artist)).await;
             sqlx::query(
-                "INSERT INTO music_albums(id,primary_artist_id) VALUES(md5($1)::uuid,md5($2)::uuid)",
+                "INSERT INTO entity_specs(kind,id,primary_artist_id) VALUES('album',md5($1)::uuid,md5($2)::uuid)",
             )
             .bind(album)
             .bind(artist)
@@ -121,7 +121,7 @@ async fn music_people_and_works_follow_identity_and_grants() {
             .unwrap();
             for (number, track) in tracks.iter().enumerate() {
                 entity(&db, library, track, "track", Some(album)).await;
-                sqlx::query("INSERT INTO music_tracks(id,track_number) VALUES(md5($1)::uuid,$2)")
+                sqlx::query("INSERT INTO entity_specs(kind,disc_number,id,track_number) VALUES('track',1,md5($1)::uuid,$2)")
                     .bind(track)
                     .bind(number as i32 + 1)
                     .execute(&db)
@@ -515,13 +515,13 @@ async fn a_name_without_an_id_follows_the_credits_of_its_album_artist() {
     // person keeps its songs when a song under either spelling comes.
     entity(&db, "Music", "Doc", "artist", None).await;
     sqlx::query(
-        "INSERT INTO entities_details(entity_id,key,value) VALUES(md5('Doc')::uuid,'musicbrainz',$1)",
+        "INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value) VALUES('detail',0,md5('Doc')::uuid,'musicbrainz',$1)",
     )
     .bind(DOC)
     .execute(&db)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO music_artists(id) VALUES(md5('Doc')::uuid) ON CONFLICT DO NOTHING")
+    sqlx::query("INSERT INTO entity_specs(kind,id) VALUES('artist',md5('Doc')::uuid) ON CONFLICT DO NOTHING")
         .execute(&db)
         .await
         .unwrap();
@@ -542,7 +542,7 @@ async fn a_name_without_an_id_follows_the_credits_of_its_album_artist() {
         let mut last = None;
         for _ in 0..900 {
             last = sqlx::query_scalar::<_, i32>(
-                "SELECT tracks FROM music_role_people WHERE role='composer' AND key='mbid:'||$1",
+                "SELECT tracks FROM credit_totals WHERE entry_type='person' AND role='composer' AND key='mbid:'||$1",
             )
             .bind(DOC)
             .fetch_optional(&db)

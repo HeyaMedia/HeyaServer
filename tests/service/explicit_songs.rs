@@ -20,13 +20,13 @@ async fn seed(db: &PgPool) {
             (4,'cleansong','track','mixed'),(5,'filth one','track','mixed'),
             (6,'filth two','track','dirty'),(7,'filth three','track','dirty')
         ) x(n,k,kind,above) JOIN libraries l ON l.name='music' ORDER BY n;
-        INSERT INTO music_artists(id) SELECT id FROM entities WHERE kind='artist' ON CONFLICT DO NOTHING;
-        INSERT INTO music_albums(id,primary_artist_id)
-        SELECT id,parent_id FROM entities WHERE kind='album' ON CONFLICT DO NOTHING;
-        INSERT INTO music_tracks(id,disc_number,track_number)
-        SELECT id,1,row_number() OVER () FROM entities WHERE kind='track' ON CONFLICT DO NOTHING;
-        INSERT INTO entities_details(entity_id,key,ordinal,value)
-        SELECT id,'genre',0,'Jazz' FROM entities;
+        INSERT INTO entity_specs(kind,id) SELECT 'artist',id FROM entities WHERE kind='artist' ON CONFLICT DO NOTHING;
+        INSERT INTO entity_specs(kind,id,primary_artist_id)
+        SELECT 'album',id,parent_id FROM entities WHERE kind='album' ON CONFLICT DO NOTHING;
+        INSERT INTO entity_specs(kind,id,disc_number,track_number)
+        SELECT 'track',id,1,row_number() OVER () FROM entities WHERE kind='track' ON CONFLICT DO NOTHING;
+        INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+        SELECT 'detail',id,'genre',0,'Jazz' FROM entities;
         INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,duration_ms,probed_at,library_id)
         SELECT e.id,p.id,md5(e.entity_key)||'.flac','primary',123,now(),e.entity_key,100000,now(),e.library_id
         FROM entities e JOIN library_paths p ON p.library_id=e.library_id WHERE e.kind='track';
