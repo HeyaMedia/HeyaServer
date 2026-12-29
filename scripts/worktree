@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+common=$(git -C "$(dirname "$0")/.." rev-parse --path-format=absolute --git-common-dir)
+exec python3 "$common/../../dev/worktree.py" "$common/.." "$@"

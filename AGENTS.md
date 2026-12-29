@@ -1,6 +1,7 @@
 # Contribute to Heya Server
 
 These rules are for everyone who changes this repository, people and coding agents alike.
+If your change would break the shared build, follow [Worktrees and cleaning up](../AGENTS.md#worktrees-and-cleaning-up).
 [Develop](docs/develop.md) says how to build, run and test a checkout, and where the code is.
 
 ## Code
