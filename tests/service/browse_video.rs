@@ -184,6 +184,22 @@ async fn run(pg: Postgres, count: i32) {
             .iter()
             .all(|key| film[key] == true)
     );
+    let flat = api.get("/v1/items?kind=movie&flat=true&limit=6").await;
+    let entry = rows(&flat).iter().find(|row| row["id"] == *matrix).unwrap();
+    assert_eq!(entry["resolution"], "2160p");
+    for flag in ["dolby_vision", "hdr10_plus", "atmos"] {
+        assert_eq!(entry[flag], true, "{flag}");
+    }
+    let embedded = rows(&entry["files"])
+        .iter()
+        .find_map(|file| {
+            file["probe"]["streams"]
+                .as_array()
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap();
+    assert_eq!(embedded[0]["codec_type"], "video");
+    assert_eq!(embedded[1]["codec_type"], "audio");
     assert_eq!(
         browse.detail(matrix).await["detail"]["primary"]["action"],
         "play"

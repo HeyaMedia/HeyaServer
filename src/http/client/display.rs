@@ -1292,7 +1292,10 @@ impl Facts {
 struct StreamRow {
     file_id: Uuid,
     duration_ms: Option<i64>,
-    kind: String,
+    kind: Option<String>,
+    attached_pic: bool,
+    channel_layout: Option<String>,
+    color_transfer: Option<String>,
     codec: Option<String>,
     width: Option<i32>,
     height: Option<i32>,
@@ -1309,43 +1312,59 @@ struct StreamRow {
     sample_rate: Option<String>,
 }
 
-/// What a card shows of these files, in the shape of a probe.
-async fn card_facts(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid, Value>> {
+/// Read the streams used for quality flags and file cards. Full item lists also
+/// return embedded subtitles, channel layouts and the recorded cover flag.
+async fn card_facts(
+    pool: &PgPool,
+    files: &[Uuid],
+    all: bool,
+) -> sqlx::Result<HashMap<Uuid, Value>> {
     let mut cards = HashMap::<Uuid, (Option<i64>, Vec<Value>)>::new();
     if files.is_empty() {
         return Ok(HashMap::new());
     }
     let rows: Vec<StreamRow> = sqlx::query_as(concat!(
-        "SELECT s.file_id,f.duration_ms::bigint AS duration_ms,s.kind,s.codec,s.width,s.height,
-                s.channels,s.language,s.title,s.hdr,s.bitrate_bps,
+        "SELECT f.id AS file_id,f.duration_ms::bigint AS duration_ms,s.kind,s.codec,s.width,s.height,
+                s.channels,s.language,s.bitrate_bps,
+                CASE WHEN $2 THEN coalesce(d.tag_title,s.title) ELSE s.title END AS title,
+                CASE WHEN $2 THEN s.color_transfer END AS color_transfer,
+                CASE WHEN $2 THEN d.channel_layout END AS channel_layout,
+                (NOT $2 AND s.hdr) IS TRUE AS hdr,(d.attached_pic='true') IS TRUE AS attached_pic,
                 d.bits_per_raw_sample,d.bits_per_sample,d.sample_rate,
-                d.dv_profile IS NOT NULL OR (d.codec_tag_string IN ",
+                d.dv_profile IS NOT NULL OR ($2 AND d.dv_level IS NOT NULL) OR (d.codec_tag_string IN ",
         crate::library::probe::dolby_vision_tags!(),
         ") IS TRUE AS dolby,(d.hdr10plus='true') IS TRUE AS plus,
                 (d.profile ILIKE '%atmos%') IS TRUE AS atmos
-         FROM library_files f JOIN file_streams s ON s.file_id=f.id
+         FROM library_files f LEFT JOIN file_streams s ON s.file_id=f.id AND s.source='embedded'
          LEFT JOIN file_stream_facts d ON d.file_id=s.file_id AND d.ordinal=s.stream_index
-         WHERE f.id=ANY($1) AND s.source='embedded' AND s.kind<>'subtitle'
-         ORDER BY s.file_id,s.stream_index"
+         WHERE f.id=ANY($1) AND ($2 OR s.kind<>'subtitle')
+         ORDER BY f.id,s.stream_index"
     ))
     .bind(files)
+    .bind(all)
     .fetch_all(pool)
     .await?;
     for row in rows {
-        let cover = row.kind == "video"
-            && matches!(
-                row.codec.as_deref(),
-                Some("mjpeg" | "png" | "bmp" | "gif" | "webp" | "tiff")
-            );
         let card = cards.entry(row.file_id).or_default();
         card.0 = row.duration_ms;
+        let Some(kind) = row.kind else { continue };
+        let cover = if all {
+            row.attached_pic
+        } else {
+            kind == "video"
+                && matches!(
+                    row.codec.as_deref(),
+                    Some("mjpeg" | "png" | "bmp" | "gif" | "webp" | "tiff")
+                )
+        };
         card.1.push(json!({
             "codec_tag_string": row.dolby.then_some("dvh1"),
             "side_data_list": row.plus.then_some([json!({"side_data_type": "HDR10+"})]),
             "profile": row.atmos.then_some("Atmos"),
             "bit_rate": row.bitrate_bps, "sample_rate": row.sample_rate,
             "bits_per_raw_sample": row.bits_per_raw_sample, "bits_per_sample": row.bits_per_sample,
-            "codec_type": row.kind, "codec_name": row.codec, "width": row.width,
+            "codec_type": kind, "codec_name": row.codec, "width": row.width,
+            "channel_layout": row.channel_layout, "color_transfer": row.color_transfer,
             "height": row.height, "channels": row.channels, "hdr": row.hdr,
             "tags": {"language": row.language, "title": row.title},
             "disposition": {"attached_pic": i32::from(cover)},
@@ -1511,6 +1530,8 @@ pub async fn decorate_selection(
             if src.available && wanted.wanted(item) {
                 cards.insert(src.id);
             }
+        } else if video && matches!(wanted, Facts::All) {
+            cards.insert(src.id);
         } else if wanted.wanted(item) {
             whole.insert(src.id);
         } else if listed && !pictures {
@@ -1519,7 +1540,14 @@ pub async fn decorate_selection(
     }
     let (facts, cards) = tokio::try_join!(
         async { load_facts(pool, &whole.iter().copied().collect::<Vec<_>>()).await },
-        async { card_facts(pool, &cards.difference(&whole).copied().collect::<Vec<_>>()).await },
+        async {
+            card_facts(
+                pool,
+                &cards.difference(&whole).copied().collect::<Vec<_>>(),
+                matches!(wanted, Facts::All),
+            )
+            .await
+        },
     )?;
     let mut best_audio = HashMap::<Uuid, AudioQuality<'_>>::new();
     for mut src in sources {
