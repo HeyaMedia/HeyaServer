@@ -112,6 +112,8 @@ pub enum Command {
     },
     /// Apply embedded database and River migrations.
     Migrate,
+    /// Copy the stopped 0217 database into the new server schema.
+    Transfer,
     /// Inspect the service, queue and recurring jobs.
     Stats {
         /// Print machine-readable results.

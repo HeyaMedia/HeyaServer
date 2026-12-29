@@ -1,5 +1,5 @@
 -- Verification only. Reconstruct the old rows, including generated fields, for the hash checks.
--- Legacy playlist_links must be empty. River stays in public.
+-- Legacy playlist_links must be empty. The transfer checks River separately.
 CREATE SCHEMA check_0217;
 
 CREATE VIEW check_0217.accounts AS

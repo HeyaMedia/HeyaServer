@@ -69,7 +69,7 @@ pub fn stdout(output: Output, description: &str, success: bool) -> String {
 static SHARED: OnceCell<Arc<Server>> = OnceCell::const_new();
 
 /// The database with every migration that the others are copied from.
-const TEMPLATE: &str = "migrated";
+const TEMPLATE: &str = "heya_layout";
 
 /// PostgreSQL runs until its standard input closes. That happens at the end of
 /// the test program too, however it ends, so no container stays behind.
@@ -247,6 +247,10 @@ impl Server {
                 let mut db = PgConnection::connect(&format!("{}/{TEMPLATE}", self.base))
                     .await
                     .expect("connect to the template");
+                sqlx::query("SET search_path=heya_next")
+                    .execute(&mut db)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 let migrated = heya_base::migrations().run(&mut db).await;
                 db.close().await.expect("leave the template");
                 migrated.map_err(|error| error.to_string())?;
@@ -336,7 +340,10 @@ impl Postgres {
         self.server
             .run(&[format!("CREATE DATABASE \"{name}\" TEMPLATE {template}")])
             .await;
-        let url = format!("{}/{name}", self.server.base);
+        let url = format!(
+            "{}/{name}?options%5Bsearch_path%5D=heya_next",
+            self.server.base
+        );
         self.databases.lock().unwrap().push(name);
         let pool = PgPoolOptions::new()
             .max_connections(4)

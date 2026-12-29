@@ -458,7 +458,11 @@ async fn listenbrainz_playlist_sync() {
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn old_playlist_links_move() {
     let pg = Postgres::start().await;
-    let (_, db) = pg.empty_database("backend").await;
+    let (url, _) = pg.empty_database("backend").await;
+    // Exercise the original public migration, before the schema transfer.
+    let db = sqlx::PgPool::connect(url.split('?').next().unwrap())
+        .await
+        .unwrap();
     let folder = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"));
     let mut migrator = sqlx::migrate::Migrator::new(folder).await.unwrap();
     let all = migrator.migrations.to_vec();

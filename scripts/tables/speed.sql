@@ -1,12 +1,13 @@
--- Run this file only on the disposable restore after transfer.py.
+-- Run this file only on the disposable restore after heya transfer, with psql -X -v ON_ERROR_STOP=1.
 -- Use the read side of the server statements. Keep parameters out of reports.
 BEGIN;
 SET LOCAL search_path = public, pg_catalog;
 DO $$ BEGIN
-    IF current_database() <> 'rehearsal' OR to_regnamespace('check_0217') IS NULL THEN
+    IF current_database() <> 'rehearsal' OR to_regnamespace('heya_next') IS NULL THEN
         RAISE EXCEPTION 'This test requires the isolated rehearsal database';
     END IF;
 END $$;
+\ir compare.sql
 CREATE INDEX tempo_trial ON heya_next.file_details (file_id, heya_next.tag_bpm(value))
     INCLUDE (value) WHERE key='probe_music_tag_bpm' AND ordinal=0 AND heya_next.tag_bpm(value) IS NOT NULL;
 SET LOCAL plan_cache_mode = force_generic_plan;

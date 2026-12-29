@@ -14,6 +14,13 @@ use sqlx::{
 };
 use uuid::Uuid;
 
+mod transfer;
+
+/// No public fallback. Only extension objects are qualified with public.
+pub const SCHEMA: &str = "heya_next";
+
+static HISTORY: LazyLock<Migrator> = LazyLock::new(crate::history);
+
 /// A newer server can have migrated the database already. Its tables are there
 /// in addition, so an older one goes on, and can start again, until its update.
 static MIGRATIONS: LazyLock<Migrator> = LazyLock::new(|| {
@@ -21,6 +28,12 @@ static MIGRATIONS: LazyLock<Migrator> = LazyLock::new(|| {
     known.set_ignore_missing(true);
     known
 });
+
+/// One writer plus the detached guard. Any other session prevents the transfer.
+pub async fn transfer_stopped() -> Result<()> {
+    let pool = connect_up_to(1, 0, 0, Commit::OnDisk).await?;
+    transfer::transfer(&pool).await
+}
 
 pub async fn connect() -> Result<PgPool> {
     connect_up_to(limit("HEYA_DB_MAX_CONNS", 56)?, 0, 100, Commit::OnDisk).await
@@ -57,7 +70,7 @@ pub fn below_18(pages: &PgPool) -> PgPool {
         .after_connect(|conn, _| {
             Box::pin(async move {
                 sqlx::raw_sql(
-                    "CREATE TEMP VIEW entities AS SELECT * FROM public.entities
+                    "CREATE TEMP VIEW entities AS SELECT * FROM heya_next.entities
                      WHERE min_age IS NULL OR min_age<18 OR kind NOT IN ('track','album')",
                 )
                 .execute(conn)
@@ -157,7 +170,11 @@ async fn connect_up_to(most: u32, open: u32, statements: usize, commit: Commit) 
         .context("read HEYA_DATABASE_URL")?
         // A server that was stopped waits for no answer. Without the check a
         // long query goes on until its end.
-        .options([("jit", "off"), ("client_connection_check_interval", "10s")])
+        .options([
+            ("search_path", SCHEMA),
+            ("jit", "off"),
+            ("client_connection_check_interval", "10s"),
+        ])
         // The pages use more statements than the 100 a connection keeps by
         // default, and a dropped one is planned anew: a third of a second for
         // Home. A plan takes about 120 KB in PostgreSQL, so only the
@@ -294,36 +311,62 @@ async fn sort_jobs_at_once(pool: &PgPool) -> Result<()> {
 }
 
 pub async fn migrate(pool: &PgPool) -> Result<()> {
-    // Only bootstrap an empty schema. SQLx checks the embedded baseline checksum
-    // before applying later migrations to an existing Heya installation.
-    let (managed, occupied): (bool, bool) = sqlx::query_as(
-        "SELECT to_regclass('_sqlx_migrations') IS NOT NULL,
-                EXISTS (SELECT FROM pg_tables WHERE schemaname = current_schema()
-                        AND tablename <> '_sqlx_migrations')",
-    )
-    .fetch_one(pool)
-    .await?;
-    if occupied {
-        ensure!(managed, "refusing to migrate a nonempty unmanaged schema");
-        let baseline = MIGRATIONS
-            .iter()
-            .next()
-            .context("missing server baseline")?;
-        let owned: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM _sqlx_migrations
-                            WHERE version = $1 AND checksum = $2 AND success)",
-        )
-        .bind(baseline.version)
-        .bind(baseline.checksum.as_ref())
+    migrate_with(pool, &MIGRATIONS).await
+}
+
+async fn check_path(pool: &PgPool) -> Result<()> {
+    let path: String = sqlx::query_scalar("SHOW search_path")
         .fetch_one(pool)
         .await?;
-        ensure!(owned, "database does not have the Heya server baseline");
+    ensure!(
+        path == SCHEMA,
+        "refusing a database connection with a different search path"
+    );
+    Ok(())
+}
+
+fn validate_history(rows: &HashMap<i64, (Vec<u8>, bool)>) -> Result<()> {
+    let valid = |m: &sqlx::migrate::Migration| {
+        rows.get(&m.version)
+            .is_some_and(|(checksum, ok)| *ok && checksum.as_slice() == m.checksum.as_ref())
+    };
+    ensure!(
+        rows.values().all(|(_, ok)| *ok) && MIGRATIONS.iter().all(valid),
+        "database migrations differ from this binary"
+    );
+    if rows.keys().any(|v| (1..=217).contains(v)) {
+        ensure!(
+            HISTORY.iter().all(valid)
+                && rows.keys().filter(|v| (1..=217).contains(*v)).count() == HISTORY.iter().count(),
+            "incomplete or altered transfer history"
+        );
     }
+    Ok(())
+}
+
+async fn migrate_with(pool: &PgPool, migrations: &Migrator) -> Result<()> {
+    check_path(pool).await?;
+    let (managed, occupied, legacy, copying): (bool,bool,bool,bool) = sqlx::query_as(
+        "SELECT to_regclass('heya_next._sqlx_migrations') IS NOT NULL,
+                EXISTS (SELECT FROM pg_class WHERE relnamespace=to_regnamespace('heya_next')
+                        AND relkind IN ('r','p','v','S','m','f') AND relname <> '_sqlx_migrations'),
+                EXISTS (SELECT FROM pg_tables WHERE schemaname='public' AND tablename NOT LIKE 'river_%'),
+                to_regnamespace('heya_transfer') IS NOT NULL",
+    ).fetch_one(pool).await?;
+    ensure!(!copying, "the offline transfer is incomplete");
     let before = if managed {
         installed(pool).await?
     } else {
         HashMap::new()
     };
+    if before.is_empty() {
+        ensure!(
+            !occupied && !legacy,
+            "refusing an occupied database without the new baseline. Stop all servers and run heya transfer"
+        );
+    } else {
+        validate_history(&before)?;
+    }
     if crate::environment::development() {
         // One that is still being written would become final.
         let last: i64 = env::var("HEYA_DEVELOPMENT_MIGRATIONS")
@@ -343,8 +386,8 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
     // SQLx keeps its lock on the connection when it refuses a migration, so the
     // connection ends here and does not go back to the pool.
     let mut own = pool.acquire().await?.detach();
-    drop_half_made(&mut own, &before).await?;
-    let done = MIGRATIONS.run(&mut own).await;
+    drop_half_made(&mut own, &before, migrations).await?;
+    let done = migrations.run(&mut own).await;
     own.close().await?;
     done?;
     for new in MIGRATIONS
@@ -365,8 +408,9 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
 async fn drop_half_made(
     conn: &mut PgConnection,
     before: &HashMap<i64, (Vec<u8>, bool)>,
+    migrations: &Migrator,
 ) -> sqlx::Result<()> {
-    let waiting: Vec<&str> = MIGRATIONS
+    let waiting: Vec<&str> = migrations
         .iter()
         .filter(|m| m.no_tx && !before.contains_key(&m.version))
         .map(|m| m.sql.as_str())
@@ -399,7 +443,7 @@ async fn drop_half_made(
 /// The checksum of every applied migration, and whether it succeeded.
 async fn installed(pool: &PgPool) -> sqlx::Result<HashMap<i64, (Vec<u8>, bool)>> {
     let rows: Vec<(i64, Vec<u8>, bool)> =
-        sqlx::query_as("SELECT version, checksum, success FROM _sqlx_migrations")
+        sqlx::query_as("SELECT version, checksum, success FROM heya_next._sqlx_migrations")
             .fetch_all(pool)
             .await?;
     Ok(rows
@@ -410,7 +454,11 @@ async fn installed(pool: &PgPool) -> sqlx::Result<HashMap<i64, (Vec<u8>, bool)>>
 
 /// The applied migrations that this program does not know.
 async fn newer(pool: &PgPool) -> sqlx::Result<Vec<String>> {
-    let known: Vec<i64> = MIGRATIONS.iter().map(|m| m.version).collect();
+    let known: Vec<i64> = MIGRATIONS
+        .iter()
+        .chain(HISTORY.iter())
+        .map(|m| m.version)
+        .collect();
     sqlx::query_scalar(
         "SELECT lpad(version::text,4,'0')||' '||description FROM _sqlx_migrations
          WHERE version<>ALL($1) ORDER BY version",
@@ -433,17 +481,17 @@ pub async fn name_newer(pool: &PgPool) -> Result<()> {
 }
 
 pub async fn ready(pool: &PgPool) -> Result<()> {
-    // The checksums also identify the service owning this database.
-    let installed = installed(pool).await?;
-    ensure!(
-        installed.values().all(|(_, success)| *success)
-            && MIGRATIONS.iter().all(|m| {
-                installed
-                    .get(&m.version)
-                    .is_some_and(|(checksum, _)| checksum.as_slice() == m.checksum.as_ref())
-            }),
-        "database migrations differ from this binary"
-    );
+    check_path(pool).await?;
+    validate_history(&installed(pool).await?)?;
+    let complete: bool = sqlx::query_scalar(
+        "SELECT to_regnamespace('heya_transfer') IS NULL
+            AND to_regclass('heya_next.work') IS NOT NULL
+            AND to_regclass('heya_next.account_items') IS NOT NULL
+            AND to_regclass('heya_next.file_details') IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(complete, "the server layout is incomplete");
     let river = PostgresMigrator::new(pool.clone()).validate(None).await?;
     ensure!(river.is_valid(), "River migrations pending");
     Ok(())
@@ -551,15 +599,19 @@ mod tests {
     async fn an_index_that_was_cut_off_is_built_again() -> Result<()> {
         let postgres = crate::test_postgres::Postgres::start().await;
         let (_, pool) = postgres.database("cut_off_test").await;
-        // The migration of the first one waits again, that of the second not.
+        // Exercise the real historical concurrent statement as a pending
+        // upgrade on the new baseline. Neither index has a separate receipt now.
+        let mut pending = crate::migrations();
+        let mut index = HISTORY.iter().find(|m| m.version == 179).unwrap().clone();
+        index.version = 10000;
+        pending.migrations.to_mut().push(index);
         sqlx::raw_sql(
             "UPDATE pg_index SET indisvalid=false
-             WHERE indexrelid IN ('entities_atmos'::regclass,'entities_hdr10_plus'::regclass);
-             DELETE FROM _sqlx_migrations WHERE version=179",
+             WHERE indexrelid IN ('entities_atmos'::regclass,'entities_hdr10_plus'::regclass);",
         )
         .execute(&pool)
         .await?;
-        migrate(&pool).await?;
+        migrate_with(&pool, &pending).await?;
         let valid: Vec<bool> = sqlx::query_scalar(
             "SELECT indisvalid FROM pg_index
              WHERE indexrelid IN ('entities_atmos'::regclass,'entities_hdr10_plus'::regclass)
@@ -633,6 +685,65 @@ mod tests {
             .fetch_all(&pool)
             .await?;
         assert_eq!(rows, [1]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn fresh_schema_hides_legacy_rows_and_defers_age_changes() -> Result<()> {
+        let pg = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = pg.database("private_schema").await;
+        migrate(&pool).await?;
+        let versions: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
+            .fetch_all(&pool)
+            .await?;
+        assert_eq!(versions, [0]);
+        sqlx::raw_sql(
+            "CREATE TABLE public.entities (id uuid);
+             CREATE TABLE public.entities_details (value text);
+             INSERT INTO accounts(username,password_hash,max_age) VALUES ('sample','x',12);
+             INSERT INTO libraries(id,name,kind) VALUES (md5('video')::uuid,'Example','movies');
+             INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,available)
+             VALUES (md5('movie')::uuid, md5('video')::uuid,'one','One','One','One','movie',true);
+             INSERT INTO entity_fields(entity_id,field_type,key,ordinal,value)
+             VALUES(md5('movie')::uuid,'detail','content_rating',0,'18');"
+        ).execute(&pool).await?;
+        assert!(
+            sqlx::query("SELECT value FROM entities_details")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        let age = || sqlx::query_scalar::<_, i16>("SELECT min_age FROM entities").fetch_one(&pool);
+        assert_eq!(age().await?, 18);
+        let restricted = below_18(&pool);
+        assert_eq!(
+            sqlx::query_scalar::<_, i16>("SELECT min_age FROM entities")
+                .fetch_one(&restricted)
+                .await?,
+            18
+        );
+        restricted.close().await;
+        sqlx::query(
+            "INSERT INTO entity_fields(entity_id,field_type,key,value)
+                     VALUES(md5('movie')::uuid,'edit','content_rating','10')",
+        )
+        .execute(&pool)
+        .await?;
+        assert_eq!(age().await?, 10);
+        sqlx::query("DELETE FROM entity_fields WHERE field_type='edit'")
+            .execute(&pool)
+            .await?;
+        assert_eq!(age().await?, 18);
+        let counts: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM age_due),
+                    (SELECT count(*) FROM profile_pending),
+                    (SELECT count(*) FROM revisions WHERE scope='profile' AND revision=3),
+                    (SELECT count(*) FROM public.entities)",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (0, 0, 12, 0));
         Ok(())
     }
 }

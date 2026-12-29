@@ -41,11 +41,14 @@ def postgres(*args, output=subprocess.PIPE, database=None):
 
 
 def identity(database):
-    baseline = Path(__file__).resolve().parents[1] / "migrations" / "0001_heya.sql"
-    expected = hashlib.sha384(baseline.read_bytes()).hexdigest().encode("ascii")
+    folder = Path(__file__).resolve().parent / "tables"
+    expected = hashlib.sha384(b"\n".join(
+        (folder / file).read_bytes() for file in ("schema.sql", "functions.sql", "2a.sql", "2b.sql", "2c.sql", "2d.sql")
+    )).hexdigest().encode("ascii")
     result = postgres("psql", "-XAtw", "-v", "ON_ERROR_STOP=1", "-c",
-                      "SELECT encode(checksum, 'hex') FROM public._sqlx_migrations "
-                      "WHERE version = 1 AND success", database=database)
+                      "SELECT encode(checksum, 'hex') FROM heya_next._sqlx_migrations "
+                      "WHERE version = 0 AND success AND to_regnamespace('heya_transfer') IS NULL",
+                      database=database)
     require(result.strip() == expected, "Unexpected database identity.")
 
 
@@ -53,19 +56,19 @@ def backup(root):
     database = os.environ.get("PGDATABASE", "")
     require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", database), "Set PGDATABASE to a database name.")
     identity(database)
-    estimate = int(postgres("psql", "-XAtw", "-c", "SELECT pg_database_size(current_database())",
+    estimate = int(postgres("psql", "-XAtw", "-c", "SELECT sum(pg_total_relation_size(oid)) FROM pg_class WHERE relnamespace='heya_next'::regnamespace AND relkind='r'",
                             database=database))
     require(shutil.disk_usage(root).free > estimate + 1024**3, "Insufficient archive space.")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     destination = root / f"heya-{stamp}-{secrets.token_hex(8)}.dump"
     with tempfile.NamedTemporaryFile(dir=root, suffix=".partial") as archive:
-        postgres("pg_dump", "-w", "-Fc", "--no-owner", "--no-acl", output=archive, database=database)
+        postgres("pg_dump", "-w", "-Fc", "--schema=heya_next", "--no-owner", "--no-acl", output=archive, database=database)
         archive.flush()
         os.fsync(archive.fileno())
         postgres("pg_restore", "--list", archive.name, output=subprocess.DEVNULL)
         os.link(archive.name, destination)
     # Administration warns when the last report is older than two days.
-    postgres("psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-c", "INSERT INTO backups DEFAULT VALUES",
+    postgres("psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-c", "INSERT INTO heya_next.task_runs(record_type,finished_at) VALUES ('backup',now())",
              database=database)
     print(destination.name)
 
@@ -80,6 +83,13 @@ def restore(root, name):
     postgres("createdb", "-w", "--maintenance-db=postgres", "--template=template0", destination,
              database="postgres")
     print(f"Created {destination}. Keep it isolated until review.", flush=True)
+    # Schema-only selection excludes extensions. Install them before the
+    # indexes that reference their operator classes.
+    postgres("psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-c",
+             "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public; "
+             "DO $$ BEGIN IF EXISTS(SELECT FROM pg_available_extensions WHERE name='vector') "
+             "THEN CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public; END IF; END $$;",
+             database=destination)
     postgres("pg_restore", "-w", "--single-transaction", "--no-owner", "--no-acl",
              "--dbname", destination, str(archive), database=destination)
     identity(destination)

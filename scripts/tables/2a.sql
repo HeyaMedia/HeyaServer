@@ -1,0 +1,2 @@
+-- 2A. Files, measurements and inventory.
+-- Add the remaining writers for this group here. Shared guards are in functions.sql.

@@ -56,6 +56,9 @@ async fn start() -> Result<()> {
         };
     }
 
+    if let Command::Transfer = cli.command {
+        return db::transfer_stopped().await;
+    }
     let serves = matches!(
         cli.command,
         Command::Serve { .. } | Command::Worker { .. } | Command::Cron { action: None }
@@ -123,6 +126,7 @@ async fn start() -> Result<()> {
             }
         }
         Command::Sonic { .. }
+        | Command::Transfer
         | Command::Migrate
         | Command::Openapi
         | Command::Clock { .. }

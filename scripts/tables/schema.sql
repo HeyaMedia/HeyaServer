@@ -1,10 +1,10 @@
 -- part tables
--- Media server storage at 0217. Run with psql in an empty database.
+-- The server embeds this layout and functions.sql as one starting migration.
 -- The transfer loads tables before building indexes and checking references.
--- Install River with its own migrator. Its five tables remain in public.
+-- River installs its own objects in the same private search path.
 CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
-CREATE SCHEMA heya_next;
-SET search_path = heya_next, public;
+CREATE SCHEMA IF NOT EXISTS heya_next;
+SET LOCAL search_path = heya_next;
 
 
 CREATE FUNCTION heya_next.heya_audio_codec(codec text) RETURNS text
@@ -2594,8 +2594,8 @@ CREATE TABLE server_dns_records (
 );
 
 -- Existing installations must keep their applied checksums.
-CREATE TABLE _sqlx_migrations (
-    version bigint NOT NULL,
+CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+    version bigint PRIMARY KEY,
     description text NOT NULL,
     installed_on timestamptz DEFAULT now() NOT NULL,
     success boolean NOT NULL,
@@ -2969,7 +2969,7 @@ ALTER TABLE scan_missing ADD PRIMARY KEY (file_id);
 ALTER TABLE preview_names ADD PRIMARY KEY (file_id);
 ALTER TABLE trickplay_sets ADD PRIMARY KEY (file_id);
 CREATE INDEX entities_album_year ON entities (library_id, COALESCE((EXTRACT(year FROM release_date))::integer, year) DESC NULLS LAST, id) WHERE (available AND (kind = 'album'::text));
-CREATE INDEX entities_search_title ON entities USING gin (search_title gin_trgm_ops) WHERE available;
+CREATE INDEX entities_search_title ON entities USING gin (search_title public.gin_trgm_ops) WHERE available;
 CREATE INDEX entities_sort_year ON entities (library_id, kind, year DESC NULLS LAST, id) WHERE available;
 CREATE INDEX entities_sort_critic ON entities (library_id, kind, critic_rating DESC NULLS LAST, id) WHERE (available AND (critic_rating IS NOT NULL));
 CREATE INDEX entities_renamed ON entities (library_id, kind, parent_id, id) WHERE (lower(title) <> lower(display_title));
@@ -2996,15 +2996,15 @@ CREATE INDEX entities_playable_rating ON entities (rating DESC NULLS LAST, year 
 CREATE INDEX entities_episode_arrival ON entities (parent_id, id) INCLUDE (added_at) WHERE ((kind = 'episode'::text) AND available);
 CREATE INDEX entities_foreign_titles ON entities (id) WHERE ((kind = ANY (ARRAY['track'::text, 'album'::text])) AND available AND (display_title ~ '[^\u0001-\u024f\u2000-\u206f]'::text));
 CREATE INDEX entities_search_start ON entities (kind, heya_search_squashed(search_title) text_pattern_ops) WHERE available;
-CREATE INDEX entities_music_words ON entities USING gin (((' '::text || replace(lower(display_title), '.'::text, ''::text))) gin_trgm_ops) WHERE (available AND (kind = ANY (ARRAY['artist'::text, 'album'::text])));
+CREATE INDEX entities_music_words ON entities USING gin (((' '::text || replace(lower(display_title), '.'::text, ''::text))) public.gin_trgm_ops) WHERE (available AND (kind = ANY (ARRAY['artist'::text, 'album'::text])));
 CREATE INDEX entities_sort_title ON entities (library_id, kind, sort_title, id) WHERE available;
 CREATE INDEX entities_several_files ON entities (library_id, kind, id) WHERE (available AND several_files);
-CREATE INDEX entities_search ON entities USING gin (search_terms gin_trgm_ops) WHERE available;
+CREATE INDEX entities_search ON entities USING gin (search_terms public.gin_trgm_ops) WHERE available;
 CREATE INDEX entities_uhd ON entities (library_id, kind, id) WHERE (available AND uhd);
 CREATE INDEX entities_artist_name_key ON entities (library_id, regexp_replace(lower(NORMALIZE(title, NFKC)), '[^[:alnum:]]'::text, ''::text, 'g'::text)) WHERE ((kind = 'artist'::text) AND available AND (octet_length(title) <= 2000));
 CREATE INDEX entities_newest_releases ON entities (release_date DESC NULLS LAST, year DESC NULLS LAST, id) WHERE ((kind = 'album'::text) AND available);
 CREATE INDEX entities_hdr10_plus ON entities (library_id, kind, id) WHERE (available AND hdr10_plus);
-CREATE INDEX entities_search_loose ON entities USING gin (search_loose gin_trgm_ops) WHERE available;
+CREATE INDEX entities_search_loose ON entities USING gin (search_loose public.gin_trgm_ops) WHERE available;
 CREATE INDEX entities_artist_name ON entities (lower(btrim(title)), library_id) WHERE (kind = 'artist'::text);
 CREATE INDEX entities_unavailable ON entities (kind, id) WHERE (NOT available);
 ALTER TABLE entities ADD UNIQUE (id, kind);
@@ -3068,7 +3068,7 @@ ALTER TABLE library_deltas ADD PRIMARY KEY (measure, id);
 ALTER TABLE season_counts ADD PRIMARY KEY (season_id);
 ALTER TABLE video_embeddings ADD PRIMARY KEY (entity_id);
 ALTER TABLE artwork_colors ADD PRIMARY KEY (version);
-CREATE INDEX people_search_name ON people USING gin (search_name gin_trgm_ops);
+CREATE INDEX people_search_name ON people USING gin (search_name public.gin_trgm_ops);
 CREATE INDEX people_external_keys ON people USING gin (external_keys) WITH (fastupdate=off);
 ALTER TABLE people ADD PRIMARY KEY (id);
 CREATE UNIQUE INDEX credits_entity_id_person_id_role_character_job_department_o_key ON item_credits (entity_id, person_id, role, "character", job, department, ordinal) NULLS NOT DISTINCT WHERE credit_type = 'person';
@@ -3310,7 +3310,7 @@ CREATE INDEX radio_catalog_wanted ON radio_catalog (clicks DESC, id) WHERE https
 CREATE INDEX radio_catalog_asked ON radio_catalog (https_asked_at) WHERE (https_asked_at IS NOT NULL);
 CREATE INDEX radio_catalog_same ON radio_catalog (same_as) WHERE (same_as IS NOT NULL);
 CREATE INDEX radio_catalog_country ON radio_catalog (country, clicks DESC, votes DESC, id) WHERE (working AND (same_as IS NULL));
-CREATE INDEX radio_catalog_search ON radio_catalog USING gin (search gin_trgm_ops) WHERE (working AND (same_as IS NULL));
+CREATE INDEX radio_catalog_search ON radio_catalog USING gin (search public.gin_trgm_ops) WHERE (working AND (same_as IS NULL));
 ALTER TABLE radio_catalog ADD PRIMARY KEY (id);
 ALTER TABLE radio_icons ADD PRIMARY KEY (homepage);
 ALTER TABLE radio_names ADD PRIMARY KEY (station_id, name);
@@ -3322,7 +3322,7 @@ ALTER TABLE radio_stations ADD UNIQUE (account_id, stream_url);
 ALTER TABLE radio_stations ADD PRIMARY KEY (id);
 CREATE INDEX podcast_feeds_due ON podcast_feeds (due_at);
 ALTER TABLE podcast_feeds ADD PRIMARY KEY (feed_key);
-CREATE INDEX podcast_episodes_words ON podcast_episodes USING gin ((((title || ' '::text) || summary)) gin_trgm_ops);
+CREATE INDEX podcast_episodes_words ON podcast_episodes USING gin ((((title || ' '::text) || summary)) public.gin_trgm_ops);
 CREATE INDEX podcast_episodes_found ON podcast_episodes (feed_key, found_at) WHERE (found_at IS NOT NULL);
 CREATE INDEX podcast_episodes_newest ON podcast_episodes (feed_key, published_at DESC NULLS LAST, id);
 ALTER TABLE podcast_episodes ADD UNIQUE (feed_key, episode_key);
@@ -3354,7 +3354,6 @@ ALTER TABLE server_certificates ADD PRIMARY KEY (source);
 ALTER TABLE server_domain ADD PRIMARY KEY (only_one);
 ALTER TABLE server_cloudflare ADD PRIMARY KEY (only_one);
 ALTER TABLE server_dns_records ADD PRIMARY KEY (name, kind);
-ALTER TABLE _sqlx_migrations ADD PRIMARY KEY (version);
 CREATE INDEX saved_list_entries ON list_items (list_id) INCLUDE (entity_id) WHERE origin = 'saved';
 CREATE INDEX roles_sorted ON credit_totals (role, key, library_id) WHERE entry_type = 'person';
 CREATE INDEX work_totals_read ON credit_totals (library_id, key) WHERE entry_type = 'work';
@@ -3694,6 +3693,6 @@ CREATE FUNCTION heya_next.unlearned_albums(account uuid) RETURNS SETOF uuid
 $$;
 -- part vectors
 DO $$ BEGIN IF EXISTS (SELECT FROM pg_extension WHERE extname = 'vector') THEN
-CREATE INDEX sonic_analysis_neighbors ON sonic_analysis USING hnsw (((embedding)::halfvec(1280)) halfvec_cosine_ops) WHERE ((embedding IS NOT NULL) AND (cardinality(embedding) = 1280));
-CREATE INDEX sonic_analysis_sound ON sonic_analysis USING hnsw (((clap_embedding)::halfvec(512)) halfvec_cosine_ops) WHERE (clap_embedding IS NOT NULL);
+CREATE INDEX sonic_analysis_neighbors ON sonic_analysis USING hnsw (((embedding)::public.halfvec(1280)) public.halfvec_cosine_ops) WHERE ((embedding IS NOT NULL) AND (cardinality(embedding) = 1280));
+CREATE INDEX sonic_analysis_sound ON sonic_analysis USING hnsw (((clap_embedding)::public.halfvec(512)) public.halfvec_cosine_ops) WHERE (clap_embedding IS NOT NULL);
 END IF; END $$;

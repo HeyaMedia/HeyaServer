@@ -69,6 +69,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
 COPY crates/ crates/
 COPY migrations/ migrations/
+COPY scripts/tables/ scripts/tables/
 # WebGPU's library is linked at start. ONNX Runtime looks for its CUDA and
 # OpenVINO providers beside the executable.
 RUN if [ -n "$HEYA_ORT" ]; then export RUSTFLAGS="--cfg heya_ort=\"$HEYA_ORT\""; fi \
