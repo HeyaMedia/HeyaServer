@@ -14,7 +14,9 @@ if [[ -z "$program" ]]; then
 fi
 [[ -x "$program" ]] || { echo "No program at $program. Build it first." >&2; exit 1; }
 built=$(stat -c %Y "$program" 2>/dev/null || stat -f %m "$program")
-if ((built < $(git log -1 --format=%ct -- src))); then
+# test-changed takes the executable from this run of Cargo. A commit can
+# be newer than that binary when none of its inputs has changed since building.
+if [[ -z "${HEYA:-}" || "${HEYA_FROM_CARGO:-}" != 1 ]] && ((built < $(git log -1 --format=%ct -- src))); then
     echo "$program is older than the last commit to src. Build it first." >&2
     exit 1
 fi

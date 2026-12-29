@@ -36,6 +36,7 @@ AREAS = {
     "main": {"first_start", "admin", "scanner"},
     "library": {"scanner"},
     "http": {"admin"},
+    "cast": {"casting"},
     "catalog": {"browse", "hierarchy"},
     "music": {"music_people", "music_facts"},
     "operations": {"admin", "work"},
@@ -113,18 +114,16 @@ def modules(path):
     return names | {alias for name in names for alias in AREAS.get(name, ())}
 
 
-def select(paths, names, files, service):
+def select(paths, names, files):
     selected = set()
     for path in paths:
-        if path in ("Cargo.toml", "Cargo.lock", "web-client.ref", "build.rs") and service:
+        if path in ("Cargo.toml", "Cargo.lock", "web-client.ref", "build.rs"):
             selected.update(n for n in names if n.startswith(("first_start::", "admin::")))
         if not path.startswith(("src/", "tests/", "migrations/", ".sqlx/")):
             continue
-        if not service and not path.startswith(("src/", "migrations/")):
-            continue
         # Test harness and crate-root sentinels occur even in tests that never
         # run the changed branch. Use the module checks for those files.
-        if service and path not in {"src/main.rs", "tests/service.rs",
+        if path not in {"src/main.rs", "tests/service.rs",
                                    "tests/service/postgres.rs", "tests/service/support.rs"}:
             selected.update(set(files.get(path, ())) & names)
         areas = modules(path)
@@ -136,20 +135,47 @@ def select(paths, names, files, service):
             parts = name.split("::")[:-1]
             if any(part in areas for part in parts) or "_".join(parts) in areas:
                 selected.add(name)
-    if service:
-        if GUARD not in names:
-            raise ValueError(f"missing guard {GUARD}")
-        selected.add(GUARD)
+    if GUARD not in names:
+        raise ValueError(f"missing guard {GUARD}")
+    selected.add(GUARD)
     return selected
 
 
-def local_plan(paths, service, unit, files, excluded):
+TEST = re.compile(r"(?m)^\s*#\[\s*(?:tokio::)?test\s*(?:\(|\])")
+
+
+def unit_modules(paths):
+    """Check Rust sources before asking Cargo for a second build of the server."""
+    found = {}
+    for value in paths:
+        path = Path(value)
+        if not value.startswith("src/"):
+            continue
+        direct = path.with_suffix(".rs")
+        module = path.parent if path.name == "mod.rs" else path.with_suffix("")
+        prefix = "::".join(module.parts[1:])
+        candidates = {direct: prefix}
+        if module.is_dir() and module != Path("src"):
+            candidates.update((f, prefix) for f in module.rglob("*.rs"))
+        if path.name == "main.rs":
+            candidates[direct] = "tests"
+        # A separate tests module may exercise a sibling without inline tests.
+        parent = path.parent
+        for tests in (parent / "tests.rs", parent / "tests" / "mod.rs"):
+            candidates[tests] = "::".join((*parent.parts[1:], "tests"))
+        for f, name in candidates.items():
+            if f.is_file() and TEST.search(f.read_text()):
+                found.setdefault(value, set()).add(name + "::")
+    return found
+
+
+def local_plan(paths, service, unit, files, excluded, prefixes):
     """Report each gap even if another file selected plenty of tests."""
-    picked = select([], service, files, True)
+    picked = select([], service, files)
     units, skipped, uncovered = set(), set(), set()
     for path in paths:
-        candidates = select([path], service, files, True)
-        unit_tests = select([path], unit, {}, False)
+        candidates = select([path], service, files)
+        unit_tests = {t for t in unit if t.startswith(tuple(prefixes.get(path, ())))}
         private = {t for t in unit_tests if "compare_clap_reference" in t}
         skipped.update((candidates & excluded) | private)
         local = candidates - excluded

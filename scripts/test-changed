@@ -12,7 +12,7 @@ import sys
 import time
 import tempfile
 
-from test_selection import BASE, CACHE, changes, git, groups, local_plan, publish, recording
+from test_selection import BASE, CACHE, changes, git, groups, local_plan, publish, recording, unit_modules
 
 ROOT = Path(__file__).resolve().parents[1]
 MAP = CACHE / "heya-service.json.gz"
@@ -120,11 +120,11 @@ def main():
     os.environ["RUST_TEST_THREADS"] = "6"
     start = time.monotonic()
     paths = changes()
-    unit = not (args.publish or args.record) and any(p.startswith(("src/", "migrations/")) for p in paths)
+    unit = {} if args.publish or args.record else unit_modules(paths)
     if not args.list:
         guards(paths)
     build = time.monotonic()
-    progs = artifacts(unit)
+    progs = artifacts(bool(unit))
     elapsed = time.monotonic() - build
     service = names(progs["service"])
     alone, left, slow = groups()
@@ -138,22 +138,23 @@ def main():
         return
     files, reason = recording(MAP)
     selected, units, notes = local_plan(
-        paths, service, names(progs["heya"]) if unit else set(), files, alone | (service - eligible)
+        paths, service, names(progs["heya"]) if unit else set(), files, alone | (service - eligible), unit
     )
     if args.list:
         if notes:
             print(notes, file=sys.stderr)
         print("\n".join(sorted(selected | units)))
         return
-    run("scripts/check-client-types", client(), env=dict(os.environ, HEYA=progs["server"]))
+    run("scripts/check-client-types", client(), env=dict(os.environ, HEYA=progs["server"], HEYA_FROM_CARGO="1"))
     testing = time.monotonic()
     if units:
         test(progs["heya"], units)
     test(progs["service"], selected)
     end = time.monotonic()
+    rest = "remaining unit tests" if unit else "all unit tests (unit build skipped)"
     print(f"Passed {len(selected)} service and {len(units)} unit tests plus guards "
           f"in {end-start:.1f}s (build {elapsed:.1f}s, tests {end-testing:.1f}s, {reason}, module matches). "
-          f"GitHub runs the other {len(eligible-selected)} service tests, remaining units, "
+          f"GitHub runs the other {len(eligible-selected)} service tests, {rest}, "
           f"upgrade from the last release and Clippy. {notes}".rstrip())
 
 
