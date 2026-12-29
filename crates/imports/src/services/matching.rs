@@ -220,7 +220,7 @@ async fn by_path(
                 AND f.status<>'missing'
              JOIN entity_files m ON m.file_id=f.id
              JOIN entities e ON e.id=m.entity_id
-             LEFT JOIN tv_episodes t ON t.id=e.id",
+             LEFT JOIN entity_specs t ON t.kind='episode' AND t.id=e.id",
             visible!()
         ))
         .bind(account)
@@ -309,7 +309,7 @@ async fn by_detail(
         _ => ("d.value", "d.key='tvdb' AND octet_length(d.value)<=2500"),
     };
     let rows: Vec<(String, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {column},e.id FROM entities_details d JOIN entities e ON e.id=d.entity_id{}
+        "SELECT {column},e.id FROM entity_fields d JOIN entities e ON d.field_type='detail' AND e.id=d.entity_id{}
            AND {filter} AND {column}=ANY($2) AND e.kind=$3 ORDER BY e.id",
         visible!()
     )))
@@ -557,8 +557,8 @@ async fn by_text(
             .collect();
         let rows: Vec<(String, i32, i32, Uuid)> = sqlx::query_as(concat!(
             "SELECT lower(show.display_title),s.season_number,t.episode_number,e.id
-             FROM entities e JOIN tv_episodes t ON t.id=e.id
-             JOIN tv_seasons s ON s.id=e.parent_id
+             FROM entities e JOIN entity_specs t ON t.kind='episode' AND t.id=e.id
+             JOIN entity_specs s ON s.kind='season' AND s.id=e.parent_id
              JOIN entities season ON season.id=e.parent_id
              JOIN entities show ON show.id=season.parent_id",
             visible!(),

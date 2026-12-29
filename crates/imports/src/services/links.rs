@@ -315,10 +315,12 @@ pub(super) async fn save_items(
 }
 
 pub(super) async fn members(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar("SELECT entity_id FROM list_items WHERE list_id=$1 ORDER BY position,id")
-        .bind(list)
-        .fetch_all(conn)
-        .await
+    sqlx::query_scalar(
+        "SELECT entity_id FROM list_items WHERE origin='saved' AND list_id=$1 ORDER BY position,id",
+    )
+    .bind(list)
+    .fetch_all(conn)
+    .await
 }
 
 /// Write the songs of a list, if they differ from what it holds.
@@ -332,19 +334,19 @@ pub(super) async fn write_songs(
     if before == songs {
         return Ok(());
     }
-    sqlx::query("DELETE FROM list_items WHERE list_id=$1")
+    sqlx::query("DELETE FROM list_items WHERE origin='saved' AND list_id=$1")
         .bind(list)
         .execute(&mut *conn)
         .await?;
     sqlx::query(
-        "INSERT INTO list_items (list_id,entity_id,position)
-         SELECT $1,song,ordinality-1 FROM unnest($2::uuid[]) WITH ORDINALITY AS w(song,ordinality)",
+        "INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,list_id,entity_id,position)
+         SELECT 'saved',uuidv7(),false,false,false,$1,song,ordinality-1 FROM unnest($2::uuid[]) WITH ORDINALITY AS w(song,ordinality)",
     )
     .bind(list)
     .bind(songs)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE id=$1")
+    sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE origin='saved' AND id=$1")
         .bind(list)
         .execute(&mut *conn)
         .await?;
@@ -470,7 +472,7 @@ macro_rules! link {
                 k.remote_name,k.synced_at,k.attempted_at,k.error,k.waiting,k.waiting_token,
                 k.waiting_added,k.waiting_removed,c.service
              FROM list_links k JOIN service_connections c ON c.id=k.connection_id
-             JOIN lists owned ON owned.id=k.list_id ",
+             JOIN lists owned ON owned.origin='saved' AND owned.id=k.list_id ",
             $condition
         )
     };
@@ -486,7 +488,7 @@ async fn link_of(conn: &mut PgConnection, account: Uuid, list: Uuid) -> sqlx::Re
 
 /// Whether a write of this link stopped halfway.
 pub(super) async fn unfinished(conn: impl sqlx::PgExecutor<'_>, link: Uuid) -> sqlx::Result<bool> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT FROM service_writes WHERE link_id=$1)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT FROM list_links WHERE id=$1 AND plan IS NOT NULL)")
         .bind(link)
         .fetch_one(conn)
         .await
@@ -536,7 +538,7 @@ pub(super) async fn wait(
 async fn owned(conn: &mut PgConnection, account: Uuid, list: Uuid) -> anyhow::Result<bool> {
     let smart: Option<bool> = sqlx::query_scalar(
         "SELECT rules IS NOT NULL FROM lists
-         WHERE id=$1 AND account_id=$2 AND type IN ('playlist','list')",
+         WHERE origin='saved' AND id=$1 AND account_id=$2 AND type IN ('playlist','list')",
     )
     .bind(list)
     .bind(account)
@@ -568,7 +570,7 @@ async fn free_name(
     let mut name = base.clone();
     for number in 2.. {
         let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM lists WHERE account_id=$1 AND type=$2 AND lower(name)=lower($3))",
+            "SELECT EXISTS (SELECT FROM lists WHERE origin='saved' AND account_id=$1 AND type=$2 AND lower(name)=lower($3))",
         )
         .bind(account)
         .bind(kind)
@@ -638,7 +640,7 @@ async fn target_list(
             let name =
                 free_name(conn, account, kind, name.as_deref().unwrap_or(&remote.name)).await?;
             let created = sqlx::query(
-                "INSERT INTO lists (id,account_id,type,name) VALUES ($1,$2,$3,$4)
+                "INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,id,account_id,type,name) VALUES ('saved',false,'off',false,now(),'{}',false,$1,$2,$3,$4)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(op_id)
@@ -963,10 +965,12 @@ pub async fn status(pool: &PgPool, account: Uuid, list: Uuid) -> anyhow::Result<
             token,
             added: link.waiting_added.unwrap_or(0),
             removed: link.waiting_removed.unwrap_or(0),
-            entries: sqlx::query_scalar("SELECT count(*) FROM list_items WHERE list_id=$1")
-                .bind(list)
-                .fetch_one(pool)
-                .await?,
+            entries: sqlx::query_scalar(
+                "SELECT count(*) FROM list_items WHERE origin='saved' AND list_id=$1",
+            )
+            .bind(list)
+            .fetch_one(pool)
+            .await?,
         }),
         _ => None,
     };
@@ -1168,7 +1172,7 @@ pub async fn fill_missing(pool: &PgPool) -> anyhow::Result<()> {
     let links: Vec<Link> = sqlx::query_as(link!(
         "JOIN accounts a ON a.id=owned.account_id AND NOT a.disabled
          WHERE c.service IN ('plex','file') AND k.waiting IS NULL
-           AND NOT EXISTS (SELECT FROM service_writes w WHERE w.link_id=k.id)
+           AND k.plan IS NULL
            AND EXISTS (SELECT FROM list_link_items i WHERE i.link_id=k.id
              AND (i.state='missing' OR (i.state='found' AND i.entity_id IS NULL)))"
     ))
@@ -1177,10 +1181,11 @@ pub async fn fill_missing(pool: &PgPool) -> anyhow::Result<()> {
     // The songs that are new since the last look, read once for each account.
     let mut looks: HashMap<Uuid, (Option<Catalog>, Look)> = HashMap::new();
     for link in links {
-        let account: Uuid = sqlx::query_scalar("SELECT account_id FROM lists WHERE id=$1")
-            .bind(link.list_id)
-            .fetch_one(pool)
-            .await?;
+        let account: Uuid =
+            sqlx::query_scalar("SELECT account_id FROM lists WHERE origin='saved' AND id=$1")
+                .bind(link.list_id)
+                .fetch_one(pool)
+                .await?;
         let catalog = match looks.entry(account) {
             std::collections::hash_map::Entry::Occupied(look) => &mut look.into_mut().0,
             std::collections::hash_map::Entry::Vacant(look) => {

@@ -508,8 +508,8 @@ async fn send(pool: &PgPool, account: Uuid) -> Result<WorkOutcome> {
         "SELECT c.key,c.value,t.display_title,
                 -- As the plays of the song name them.
                 coalesce((SELECT string_agg(a.display_title,', ' ORDER BY a.sort_title,a.id)
-                          FROM music_credits p JOIN entities a ON a.id=p.artist_id
-                          WHERE p.entity_id=t.id AND p.role='performer'),ar.display_title)
+                          FROM item_credits p JOIN entities a ON a.id=p.artist_id
+                          WHERE p.credit_type='artist' AND p.entity_id=t.id AND p.role='performer'),ar.display_title)
          FROM config c
          LEFT JOIN entities t ON t.id::text=substr(c.key,length($2)+1)
          LEFT JOIN entities al ON al.id=t.parent_id

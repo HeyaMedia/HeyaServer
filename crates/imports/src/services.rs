@@ -50,10 +50,11 @@ pub async fn maintain(pool: &PgPool) -> anyhow::Result<()> {
     let mut followed: Option<Instant> = None;
     loop {
         timer.tick().await;
-        let newest: Result<Option<DateTime<Utc>>, _> =
-            sqlx::query_scalar("SELECT max(finished_at) FROM task_runs WHERE added_count>0")
-                .fetch_one(pool)
-                .await;
+        let newest: Result<Option<DateTime<Utc>>, _> = sqlx::query_scalar(
+            "SELECT max(finished_at) FROM task_runs WHERE record_type='task' AND added_count>0",
+        )
+        .fetch_one(pool)
+        .await;
         match newest {
             Ok(newest) if added != Some(newest) => match links::fill_missing(pool).await {
                 Ok(()) => added = Some(newest),
@@ -110,7 +111,7 @@ async fn follow(pool: &PgPool) -> anyhow::Result<()> {
         let linked: Vec<Followed> = sqlx::query_as(
             "SELECT list_id,remote_id,remote_changed_at,generated,synced_at,
                     direction='both'
-                        OR EXISTS (SELECT FROM service_writes w WHERE w.link_id=list_links.id)
+                        OR plan IS NOT NULL
                  FROM list_links
                  WHERE connection_id=$1",
         )

@@ -257,12 +257,12 @@ async fn listens(
     let sql = format!(
         "SELECT p.id,p.started_at,t.display_title AS track,al.display_title AS release,
                 coalesce(credit.names,ar.display_title) AS artist,
-                (SELECT value FROM entities_details WHERE entity_id=t.id AND key='musicbrainz'
+                (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=t.id AND key='musicbrainz'
                  ORDER BY ordinal LIMIT 1) AS recording,
-                (SELECT value FROM entities_details WHERE entity_id=al.id
+                (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=al.id
                  AND key='musicbrainz_release' ORDER BY ordinal LIMIT 1) AS release_id,
-                CASE WHEN credit.names IS NULL THEN ARRAY(SELECT value FROM entities_details
-                         WHERE entity_id=ar.id AND key='musicbrainz' ORDER BY ordinal LIMIT 1)
+                CASE WHEN credit.names IS NULL THEN ARRAY(SELECT value FROM entity_fields
+                         WHERE field_type='detail' AND entity_id=ar.id AND key='musicbrainz' ORDER BY ordinal LIMIT 1)
                      ELSE coalesce(credit.ids,'{{}}') END AS artist_ids,
                 (SELECT max(f.duration_ms) FROM entity_files m
                  JOIN library_files f ON f.id=m.file_id AND f.status='ok' AND f.class='primary'
@@ -275,9 +275,9 @@ async fn listens(
              SELECT string_agg(a.display_title,', ' ORDER BY a.sort_title,a.id) AS names,
                     array_agg(d.value ORDER BY a.sort_title,a.id)
                         FILTER (WHERE d.value IS NOT NULL) AS ids
-             FROM music_credits c JOIN entities a ON a.id=c.artist_id
-             LEFT JOIN LATERAL (SELECT value FROM entities_details
-                 WHERE entity_id=a.id AND key='musicbrainz' ORDER BY ordinal LIMIT 1) d ON true
+             FROM item_credits c JOIN entities a ON c.credit_type='artist' AND a.id=c.artist_id
+             LEFT JOIN LATERAL (SELECT value FROM entity_fields
+                 WHERE field_type='detail' AND entity_id=a.id AND key='musicbrainz' ORDER BY ordinal LIMIT 1) d ON true
              WHERE c.entity_id=t.id AND c.role='performer'
          ) credit ON true
          WHERE {filter}
@@ -584,16 +584,16 @@ pub async fn queue_loves(
     // The songs of the account's loved list, with the names each service uses.
     let songs: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(
         "SELECT t.id,
-                (SELECT value FROM entities_details WHERE entity_id=t.id AND key='musicbrainz'
+                (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=t.id AND key='musicbrainz'
                  ORDER BY ordinal LIMIT 1),
                 ar.id IS NOT NULL
-         FROM lists l JOIN list_items i ON i.list_id=l.id
+         FROM lists l JOIN list_items i ON i.origin='saved' AND i.list_id=l.id
          JOIN entities t ON t.id=i.entity_id AND t.kind='track'
          JOIN libraries r ON r.id=t.library_id AND r.removed_at IS NULL
          JOIN library_access a ON a.account_id=l.account_id AND a.library_id=r.id
          LEFT JOIN entities al ON al.id=t.parent_id
          LEFT JOIN entities ar ON ar.id=al.parent_id
-         WHERE l.account_id=$1 AND l.type='loved'
+         WHERE l.origin='saved' AND l.account_id=$1 AND l.type='loved'
          ORDER BY i.position",
     )
     .bind(account)
@@ -667,8 +667,8 @@ async fn feedback(
 ) -> Result<Option<WorkOutcome>> {
     // A song without a MusicBrainz recording ID has nothing to send.
     let waiting: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT c.key,c.value,(SELECT d.value FROM entities_details d
-             WHERE d.entity_id::text=substr(c.key,length($2)+1) AND d.key='musicbrainz'
+        "SELECT c.key,c.value,(SELECT d.value FROM entity_fields d
+             WHERE d.field_type='detail' AND d.entity_id::text=substr(c.key,length($2)+1) AND d.key='musicbrainz'
              ORDER BY d.ordinal LIMIT 1)
          FROM config c WHERE c.account_id=$1 AND starts_with(c.key,$2)
          ORDER BY c.updated_at,c.key LIMIT $3",

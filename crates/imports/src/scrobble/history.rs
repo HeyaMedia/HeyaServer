@@ -340,9 +340,9 @@ impl Catalog {
             let songs: Vec<Song> = sqlx::query_as(concat!(
                 "SELECT t.id,t.display_title AS title,t.duration_ms,
                     array_remove(ARRAY[ar.display_title]||ARRAY(SELECT a.display_title
-                        FROM music_credits c JOIN entities a ON a.id=c.artist_id
+                        FROM item_credits c JOIN entities a ON c.credit_type='artist' AND a.id=c.artist_id
                         WHERE c.entity_id=t.id AND c.role='performer'),NULL) AS artists,
-                    (SELECT value FROM entities_details WHERE entity_id=t.id AND key='musicbrainz'
+                    (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=t.id AND key='musicbrainz'
                      ORDER BY ordinal LIMIT 1) AS recording
                  FROM entities t
                  JOIN library_access g ON g.library_id=t.library_id AND g.account_id=$1
@@ -624,11 +624,13 @@ async fn add(
                 clock_timestamp(),clock_timestamp() FROM fresh
             RETURNING entity_id,started_at
          ), counted AS (
-            INSERT INTO entity_progress AS p(account_id,entity_id,position_unit,play_count,
+            INSERT INTO account_items AS p(account_id,entity_id,position_unit,play_count,
                 last_played_at,finished)
             SELECT $1,entity_id,'ms',count(*),max(started_at),true FROM inserted GROUP BY entity_id
             ON CONFLICT(account_id,entity_id) DO UPDATE SET
-                play_count=p.play_count+excluded.play_count,
+                position_unit=coalesce(p.position_unit,excluded.position_unit),
+                finished=coalesce(p.finished,excluded.finished),
+                play_count=coalesce(p.play_count,0)+excluded.play_count,
                 last_played_at=greatest(p.last_played_at,excluded.last_played_at)
          ) SELECT count(*) FROM inserted",
     )

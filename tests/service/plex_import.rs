@@ -502,14 +502,14 @@ fn writes(shared: &Shared) -> usize {
 
 /// Put songs into the list here as its owner would.
 async fn arrange(db: &PgPool, list: Uuid, titles: &[&str]) {
-    sqlx::query("DELETE FROM list_items WHERE list_id=$1")
+    sqlx::query("DELETE FROM list_items WHERE origin='saved' AND list_id=$1")
         .bind(list)
         .execute(db)
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO list_items(list_id,entity_id,position)
-         SELECT $1,e.id,w.at-1 FROM unnest($2::text[]) WITH ORDINALITY w(title,at)
+        "INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,list_id,entity_id,position)
+         SELECT 'saved',uuidv7(),false,false,false,$1,e.id,w.at-1 FROM unnest($2::text[]) WITH ORDINALITY w(title,at)
          JOIN entities e ON e.kind='track' AND e.display_title=w.title",
     )
     .bind(list)
@@ -581,7 +581,7 @@ pub(super) async fn song(folder: &FilePath, number: u8) {
 pub(super) async fn here(db: &PgPool, list: Uuid) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT e.display_title FROM list_items i JOIN entities e ON e.id=i.entity_id
-         WHERE i.list_id=$1 ORDER BY i.position",
+         WHERE i.origin='saved' AND i.list_id=$1 ORDER BY i.position",
     )
     .bind(list)
     .fetch_all(db)
@@ -858,7 +858,7 @@ async fn plex_playlist_import() {
         states(&rows),
         ["found", "missing", "found", "found", "found", "missing"]
     );
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM lists")
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM lists WHERE origin='saved'")
         .fetch_one(&db)
         .await
         .unwrap();
@@ -893,10 +893,11 @@ async fn plex_playlist_import() {
     )
     .await;
     assert_eq!(done["state"], "done", "{done}");
-    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM lists ORDER BY id")
-        .fetch_all(&db)
-        .await
-        .unwrap();
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM lists WHERE origin='saved' ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
     assert_eq!(names, ["Road", "Road (2)"]);
     assert_eq!(
         here(&db, road).await,
@@ -1090,7 +1091,7 @@ async fn plex_playlist_import() {
 
 /// Writes that stopped halfway.
 async fn unfinished(db: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM service_writes")
+    sqlx::query_scalar("SELECT count(*) FROM list_links WHERE plan IS NOT NULL")
         .fetch_one(db)
         .await
         .unwrap()
@@ -1576,7 +1577,7 @@ async fn plex_playlist_write() {
 
     // A plan of another version is not guessed at.
     let version = async |version: i32| {
-        sqlx::query("UPDATE service_writes SET plan=jsonb_set(plan,'{version}',to_jsonb($1))")
+        sqlx::query("UPDATE list_links SET plan=jsonb_set(plan,'{version}',to_jsonb($1)) WHERE plan IS NOT NULL")
             .bind(version)
             .execute(&db)
             .await
@@ -1925,7 +1926,7 @@ async fn plex_reads_the_songs_once_for_a_run() {
             .execute(&db)
             .await
             .unwrap();
-        sqlx::query("UPDATE task_runs SET finished_at=clock_timestamp() WHERE added_count>0")
+        sqlx::query("UPDATE task_runs SET finished_at=clock_timestamp() WHERE record_type='task' AND added_count>0")
             .execute(&db)
             .await
             .unwrap();
@@ -1979,7 +1980,7 @@ async fn plex_reads_the_songs_once_for_a_run() {
     };
     let five = || -> Vec<Value> { (1..=5).map(|list| new_list(list, Uuid::now_v7())).collect() };
     let lists_here = async || -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM lists")
+        sqlx::query_scalar("SELECT count(*) FROM lists WHERE origin='saved'")
             .fetch_one(&db)
             .await
             .unwrap()
@@ -2257,7 +2258,7 @@ async fn plex_play_state() {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count,finished,
+        "INSERT INTO account_items(account_id,entity_id,position_unit,play_count,finished,
              last_played_at)
          SELECT $1,id,'ms',1,true,to_timestamp($2) FROM entities
          WHERE kind='track' AND display_title='Song 1'",
@@ -2269,7 +2270,7 @@ async fn plex_play_state() {
     .unwrap();
     // Song 2 was marked unwatched here after its last play in Plex.
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count,finished)
+        "INSERT INTO account_items(account_id,entity_id,position_unit,play_count,finished)
          SELECT $1,id,'ms',0,false FROM entities WHERE kind='track' AND display_title='Song 2'",
     )
     .bind(account)
@@ -2280,8 +2281,8 @@ async fn plex_play_state() {
     let state = async || {
         sqlx::query_as::<_, (String, i64, bool, i32)>(
             "SELECT e.display_title,p.position,p.finished,p.play_count
-             FROM entity_progress p JOIN entities e ON e.id=p.entity_id
-             WHERE p.account_id=$1 ORDER BY 1",
+             FROM account_items p JOIN entities e ON e.id=p.entity_id
+             WHERE p.position_unit IS NOT NULL AND p.account_id=$1 ORDER BY 1",
         )
         .bind(account)
         .fetch_all(&db)
@@ -2321,11 +2322,13 @@ async fn plex_play_state() {
         .execute(&mut *saving)
         .await
         .unwrap();
-    sqlx::query("SELECT FROM entity_progress WHERE account_id=$1 FOR UPDATE")
-        .bind(account)
-        .execute(&mut *saving)
-        .await
-        .unwrap();
+    sqlx::query(
+        "SELECT FROM account_items WHERE position_unit IS NOT NULL AND account_id=$1 FOR UPDATE",
+    )
+    .bind(account)
+    .execute(&mut *saving)
+    .await
+    .unwrap();
     let (job, read) = preview().await;
     saving.rollback().await.unwrap();
     assert_eq!(read["state"], "ready", "{read}");
@@ -2394,8 +2397,8 @@ async fn plex_play_state() {
     );
     // The resume point keeps the date of Plex.
     let dated: i64 = sqlx::query_scalar(
-        "SELECT extract(epoch FROM p.updated_at)::bigint FROM entity_progress p
-         JOIN entities e ON e.id=p.entity_id WHERE e.kind='movie' AND p.account_id=$1",
+        "SELECT extract(epoch FROM p.updated_at)::bigint FROM account_items p
+         JOIN entities e ON e.id=p.entity_id WHERE p.position_unit IS NOT NULL AND e.kind='movie' AND p.account_id=$1",
     )
     .bind(account)
     .fetch_one(&db)
@@ -2413,8 +2416,8 @@ async fn plex_play_state() {
 
     // A title that was changed here since keeps its state.
     sqlx::query(
-        "UPDATE entity_progress p SET play_count=play_count+1 FROM entities e
-         WHERE e.id=p.entity_id AND e.display_title='Song 3' AND p.account_id=$1",
+        "UPDATE account_items p SET play_count=play_count+1 FROM entities e
+         WHERE p.position_unit IS NOT NULL AND e.id=p.entity_id AND e.display_title='Song 3' AND p.account_id=$1",
     )
     .bind(account)
     .execute(&db)

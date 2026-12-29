@@ -772,7 +772,7 @@ impl Chain {
 /// cannot read.
 async fn pending(pool: &PgPool, link: Uuid) -> sqlx::Result<Option<Option<Journal>>> {
     let stored: Option<Json<serde_json::Value>> =
-        sqlx::query_scalar("SELECT plan FROM service_writes WHERE link_id=$1")
+        sqlx::query_scalar("SELECT plan FROM list_links WHERE id=$1 AND plan IS NOT NULL")
             .bind(link)
             .fetch_optional(pool)
             .await?;
@@ -810,11 +810,13 @@ async fn carry_out(
         keep(pool, account, &state).await?;
     }
     let journal = Journal::new(&state, restore);
-    sqlx::query("INSERT INTO service_writes (link_id,plan) VALUES($1,$2)")
-        .bind(state.link.id)
-        .bind(Json(&journal))
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE list_links SET plan=$2,started_at=now() WHERE id=$1 AND plan IS NULL RETURNING id",
+    )
+    .bind(state.link.id)
+    .bind(Json(&journal))
+    .fetch_one(pool)
+    .await?;
     finish(
         pool,
         account,
@@ -845,10 +847,12 @@ async fn finish(
     let Some(mut done) = requests.done(&now) else {
         // Someone changed the playlist. Nothing more is written.
         if fresh {
-            sqlx::query("DELETE FROM service_writes WHERE link_id=$1")
-                .bind(link.id)
-                .execute(pool)
-                .await?;
+            sqlx::query(
+                "UPDATE list_links SET plan=NULL,started_at=NULL WHERE id=$1 AND plan IS NOT NULL",
+            )
+            .bind(link.id)
+            .execute(pool)
+            .await?;
         } else {
             links::wait(
                 pool,
@@ -968,7 +972,7 @@ async fn finish(
     .bind(remote.changed_at)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM service_writes WHERE link_id=$1")
+    sqlx::query("UPDATE list_links SET plan=NULL,started_at=NULL WHERE id=$1 AND plan IS NOT NULL")
         .bind(link.id)
         .execute(&mut *tx)
         .await?;
@@ -1197,11 +1201,13 @@ pub async fn stop(pool: &PgPool, account: Uuid, list: Uuid) -> anyhow::Result<()
         return Err(Stop("unsupported").into());
     }
     let mut tx = pool.begin().await?;
-    let unfinished = sqlx::query("DELETE FROM service_writes WHERE link_id=$1")
-        .bind(link.id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
+    let unfinished = sqlx::query(
+        "UPDATE list_links SET plan=NULL,started_at=NULL WHERE id=$1 AND plan IS NOT NULL",
+    )
+    .bind(link.id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
         > 0;
     if unfinished {
         links::save_items(&mut tx, link.id, &[]).await?;

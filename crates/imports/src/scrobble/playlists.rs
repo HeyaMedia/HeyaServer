@@ -401,9 +401,9 @@ struct Member {
 
 async fn members(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<Vec<Member>> {
     sqlx::query_as(
-        "SELECT i.entity_id,(SELECT value FROM entities_details d
-            WHERE d.entity_id=i.entity_id AND d.key='musicbrainz' ORDER BY d.ordinal LIMIT 1) AS recording
-         FROM list_items i WHERE i.list_id=$1 ORDER BY i.position,i.id",
+        "SELECT i.entity_id,(SELECT value FROM entity_fields d
+            WHERE d.field_type='detail' AND d.entity_id=i.entity_id AND d.key='musicbrainz' ORDER BY d.ordinal LIMIT 1) AS recording
+         FROM list_items i WHERE i.origin='saved' AND i.list_id=$1 ORDER BY i.position,i.id",
     )
     .bind(list)
     .fetch_all(conn)
@@ -532,7 +532,7 @@ async fn name_taken(
     }
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM lists
-         WHERE account_id=$1 AND type='playlist' AND id<>$2 AND lower(name)=lower($3))",
+         WHERE origin='saved' AND account_id=$1 AND type='playlist' AND id<>$2 AND lower(name)=lower($3))",
     )
     .bind(account)
     .bind(list)
@@ -632,7 +632,7 @@ async fn reconcile(
         .fetch_one(pool)
         .await?;
     let local: Local = sqlx::query_as(
-        "SELECT name,description,rules IS NOT NULL AS smart FROM lists WHERE id=$1 AND account_id=$2",
+        "SELECT name,description,rules IS NOT NULL AS smart FROM lists WHERE origin='saved' AND id=$1 AND account_id=$2",
     )
     .bind(list)
     .bind(account)
@@ -739,13 +739,13 @@ async fn reconcile(
         if !same {
             return Err(Stop("local_changed").into());
         }
-        sqlx::query("DELETE FROM list_items WHERE list_id=$1")
+        sqlx::query("DELETE FROM list_items WHERE origin='saved' AND list_id=$1")
             .bind(list)
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "INSERT INTO list_items (list_id,entity_id,position)
-             SELECT $1,song,ordinality-1 FROM unnest($2::uuid[]) WITH ORDINALITY AS w(song,ordinality)",
+            "INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,list_id,entity_id,position)
+             SELECT 'saved',uuidv7(),false,false,false,$1,song,ordinality-1 FROM unnest($2::uuid[]) WITH ORDINALITY AS w(song,ordinality)",
         )
         .bind(list)
         .bind(&wanted)
@@ -753,7 +753,7 @@ async fn reconcile(
         .await?;
         synced_at = sqlx::query_scalar(
             "UPDATE lists SET name=$2,description=nullif($3,''),updated_at=clock_timestamp()
-             WHERE id=$1 RETURNING updated_at",
+             WHERE origin='saved' AND id=$1 RETURNING updated_at",
         )
         .bind(list)
         .bind(&name)
@@ -795,7 +795,7 @@ pub(super) async fn sync_due(pool: &PgPool) -> Result<()> {
     let due: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT l.account_id,l.id FROM list_links k
          JOIN service_connections c ON c.id=k.connection_id AND c.service='listenbrainz'
-         JOIN lists l ON l.id=k.list_id
+         JOIN lists l ON l.origin='saved' AND l.id=k.list_id
          JOIN accounts a ON a.id=l.account_id AND NOT a.disabled
          WHERE EXISTS (SELECT FROM config WHERE account_id=l.account_id AND key=$1)
            AND (k.attempted_at IS NULL
@@ -839,7 +839,7 @@ pub struct Status {
 /// The playlist of the account, and whether rules pick its songs.
 async fn owned(pool: &PgPool, account: Uuid, list: Uuid) -> Result<(String, bool)> {
     sqlx::query_as(
-        "SELECT name,rules IS NOT NULL FROM lists WHERE id=$1 AND account_id=$2 AND type='playlist'",
+        "SELECT name,rules IS NOT NULL FROM lists WHERE origin='saved' AND id=$1 AND account_id=$2 AND type='playlist'",
     )
     .bind(list)
     .bind(account)
@@ -1164,7 +1164,7 @@ pub async fn import(pool: &PgPool, account: Uuid, remote_id: Uuid, op_id: Uuid) 
         name = format!("{base} ({number})");
     }
     let created = sqlx::query(
-        "INSERT INTO lists (id,account_id,type,name,description) VALUES ($1,$2,'playlist',$3,nullif($4,''))
+        "INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,id,account_id,type,name,description) VALUES ('saved',false,'off',false,now(),'{}',false,$1,$2,'playlist',$3,nullif($4,''))
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(op_id)

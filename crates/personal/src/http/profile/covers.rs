@@ -66,7 +66,7 @@ async fn open(
 ) -> Result<(Uuid, Option<String>), ApiError> {
     let id = Uuid::parse_str(key.strip_prefix("playlist-").unwrap_or(key)).map_err(|_| hidden())?;
     sqlx::query_as(concat!(
-        "SELECT l.id,l.cover FROM lists l WHERE l.id=$1 AND l.type='playlist' AND ",
+        "SELECT l.id,l.cover FROM lists l WHERE l.origin='saved' AND l.id=$1 AND l.type='playlist' AND ",
         crate::rights::list_open!("$2")
     ))
     .bind(id)
@@ -97,7 +97,7 @@ async fn save(pool: &PgPool, user: Uuid, id: Uuid, cover: Option<&str>) -> Resul
     sharing::may_change(&mut tx, user, id).await?;
     let changed = sqlx::query(
         "UPDATE lists l SET cover=$2,updated_at=clock_timestamp()
-         WHERE l.id=$1 AND l.cover IS DISTINCT FROM $2
+         WHERE l.origin='saved' AND l.id=$1 AND l.cover IS DISTINCT FROM $2
            AND (l.account_id=$3 OR EXISTS (
                SELECT FROM list_members m
                WHERE m.list_id=l.id AND m.account_id=$3 AND m.may_change

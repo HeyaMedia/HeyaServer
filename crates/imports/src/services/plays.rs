@@ -546,7 +546,7 @@ async fn plan(
     let ids: Vec<Uuid> = here.keys().copied().collect();
     let states = format!(
         "SELECT entity_id,position,position_unit,finished,play_count,last_played_at,updated_at
-         FROM entity_progress WHERE account_id=$1 AND entity_id=ANY($2){}",
+         FROM account_items WHERE position_unit IS NOT NULL AND account_id=$1 AND entity_id=ANY($2){}",
         if lock { " FOR UPDATE" } else { "" }
     );
     let before: HashMap<Uuid, Progress> =
@@ -769,7 +769,7 @@ async fn write(tx: &mut PgConnection, account: Uuid, plan: &Plan) -> anyhow::Res
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,
+            "INSERT INTO account_items(account_id,entity_id,position,position_unit,finished,
                 play_count,last_played_at,updated_at,shelf_changed_at)
              SELECT $1,id,position,unit,finished,count,last,updated,updated
              FROM unnest($2::uuid[],$3::bigint[],$4::text[],$5::boolean[],$6::integer[],
@@ -778,8 +778,8 @@ async fn write(tx: &mut PgConnection, account: Uuid, plan: &Plan) -> anyhow::Res
                 position_unit=excluded.position_unit,finished=excluded.finished,
                 play_count=excluded.play_count,last_played_at=excluded.last_played_at,
                 updated_at=excluded.updated_at,
-                shelf_changed_at=CASE WHEN entity_progress.updated_at=excluded.updated_at
-                    THEN entity_progress.shelf_changed_at ELSE excluded.shelf_changed_at END",
+                shelf_changed_at=CASE WHEN account_items.updated_at=excluded.updated_at
+                    THEN account_items.shelf_changed_at ELSE excluded.shelf_changed_at END",
         )
         .bind(account)
         .bind(&ids)
@@ -1004,19 +1004,23 @@ pub async fn undo(pool: &PgPool, account: Uuid) -> anyhow::Result<Undone> {
     const UNCHANGED: &str = "i.account_id=$1 AND p.account_id=$1 AND p.entity_id=i.entity_id
         AND p.position=i.after_position AND p.position_unit=i.after_unit
         AND p.finished=i.after_finished AND p.play_count=i.after_count";
-    let removed = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DELETE FROM entity_progress p USING play_import_items i
-         WHERE NOT i.had_row AND {UNCHANGED}"
+    let removed: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "WITH cleared AS (
+            UPDATE account_items p SET position_unit=NULL FROM play_import_items i
+            WHERE p.position_unit IS NOT NULL AND NOT i.had_row AND p.shift_ms IS NOT NULL AND {UNCHANGED} RETURNING 1
+         ), removed AS (
+            DELETE FROM account_items p USING play_import_items i
+            WHERE p.position_unit IS NOT NULL AND NOT i.had_row AND p.shift_ms IS NULL AND {UNCHANGED} RETURNING 1
+         ) SELECT (SELECT count(*) FROM cleared)+(SELECT count(*) FROM removed)"
     )))
     .bind(account)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected() as i64;
+    .fetch_one(&mut *tx)
+    .await?;
     let restored = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "UPDATE entity_progress p SET position=i.before_position,position_unit=i.before_unit,
+        "UPDATE account_items p SET position=i.before_position,position_unit=i.before_unit,
             finished=i.before_finished,play_count=i.before_count,last_played_at=i.before_last,
             updated_at=i.before_updated,shelf_changed_at=now()
-         FROM play_import_items i WHERE i.had_row AND {UNCHANGED}"
+         FROM play_import_items i WHERE p.position_unit IS NOT NULL AND i.had_row AND {UNCHANGED}"
     )))
     .bind(account)
     .execute(&mut *tx)

@@ -149,7 +149,7 @@ fn remote(shared: &Shared, id: &str) -> Vec<String> {
 async fn here(db: &PgPool, list: Uuid) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT e.display_title FROM list_items i JOIN entities e ON e.id=i.entity_id
-         WHERE i.list_id=$1 ORDER BY i.position",
+         WHERE i.origin='saved' AND i.list_id=$1 ORDER BY i.position",
     )
     .bind(list)
     .fetch_all(db)
@@ -159,21 +159,21 @@ async fn here(db: &PgPool, list: Uuid) -> Vec<String> {
 
 /// Replace the songs of the list, as an edit of its owner does.
 async fn arrange(db: &PgPool, list: Uuid, songs: &[Uuid]) {
-    sqlx::query("DELETE FROM list_items WHERE list_id=$1")
+    sqlx::query("DELETE FROM list_items WHERE origin='saved' AND list_id=$1")
         .bind(list)
         .execute(db)
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO list_items(list_id,entity_id,position)
-         SELECT $1,song,n-1 FROM unnest($2::uuid[]) WITH ORDINALITY w(song,n)",
+        "INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,list_id,entity_id,position)
+         SELECT 'saved',uuidv7(),false,false,false,$1,song,n-1 FROM unnest($2::uuid[]) WITH ORDINALITY w(song,n)",
     )
     .bind(list)
     .bind(songs)
     .execute(db)
     .await
     .unwrap();
-    sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE id=$1")
+    sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE origin='saved' AND id=$1")
         .bind(list)
         .execute(db)
         .await
@@ -312,7 +312,7 @@ async fn listenbrainz_playlist_sync() {
         .await
         .unwrap();
     let list = Uuid::now_v7();
-    sqlx::query("INSERT INTO lists(id,account_id,type,name) VALUES($1,$2,'playlist','Road')")
+    sqlx::query("INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,id,account_id,type,name) VALUES('saved',false,'off',false,now(),'{}',false,$1,$2,'playlist','Road')")
         .bind(list)
         .bind(account)
         .execute(&db)

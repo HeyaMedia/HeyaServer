@@ -270,7 +270,7 @@ async fn remote_lists(
     let remote = remote.map_err(|stop| failed(stop.into()))?;
     let links: Vec<LinkRow> = sqlx::query_as(
         "SELECT k.remote_id,l.id,l.name,k.direction,k.synced_at,k.error,k.waiting
-         FROM list_links k JOIN lists l ON l.id=k.list_id
+         FROM list_links k JOIN lists l ON l.origin='saved' AND l.id=k.list_id
          WHERE k.connection_id=$1 AND l.account_id=$2",
     )
     .bind(opened.id)
