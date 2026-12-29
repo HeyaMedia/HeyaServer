@@ -118,7 +118,7 @@ struct Version {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "OnScreenState")]
-enum Progress {
+pub(in crate::http) enum Progress {
     /// The whole file was looked at. `people` can still be empty.
     Ready,
     /// Somebody started the title and it is being looked at. `people` holds
@@ -183,27 +183,7 @@ async fn read(
     Query(version): Query<Version>,
 ) -> super::Result<Json<OnScreen>> {
     let file_id = tracks::item::file(&pool, session.user, id, version.file_id).await?;
-    // What was found stays when the library is switched off, for when it is
-    // switched on again.
-    let (on, ready, working): (bool, bool, bool) = sqlx::query_as(concat!(
-        "SELECT",
-        switched_on!(),
-        ",EXISTS (SELECT FROM on_screen_files o WHERE o.file_id=f.id
-                    AND o.stamp=f.content_stamp AND o.state='ready'),
-                EXISTS (SELECT FROM river_job j WHERE j.kind='on_screen'
-                    AND j.state IN ('available','scheduled','running','retryable','pending')
-                    AND j.args @> jsonb_build_object('item_id',f.id,'stamp',f.content_stamp))
-         FROM library_files f WHERE f.id=$1"
-    ))
-    .bind(file_id)
-    .fetch_one(&pool)
-    .await?;
-    let state = match (ready, working) {
-        _ if !on => Progress::None,
-        (true, _) => Progress::Ready,
-        (_, true) => Progress::Working,
-        _ => Progress::None,
-    };
+    let state = progress(&pool, file_id).await?;
     let rows: Vec<Row> = if state == Progress::None {
         Vec::new()
     } else {
@@ -229,6 +209,30 @@ async fn read(
         state,
         people: people(rows),
     }))
+}
+
+pub(in crate::http) async fn progress(pool: &PgPool, file_id: Uuid) -> sqlx::Result<Progress> {
+    // What was found stays when the library is switched off, for when it is
+    // switched on again.
+    let (on, ready, working): (bool, bool, bool) = sqlx::query_as(concat!(
+        "SELECT",
+        switched_on!(),
+        ",EXISTS (SELECT FROM on_screen_files o WHERE o.file_id=f.id
+                    AND o.stamp=f.content_stamp AND o.state='ready'),
+                EXISTS (SELECT FROM river_job j WHERE j.kind='on_screen'
+                    AND j.state IN ('available','scheduled','running','retryable','pending')
+                    AND j.args @> jsonb_build_object('item_id',f.id,'stamp',f.content_stamp))
+         FROM library_files f WHERE f.id=$1"
+    ))
+    .bind(file_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(match (ready, working) {
+        _ if !on => Progress::None,
+        (true, _) => Progress::Ready,
+        (_, true) => Progress::Working,
+        _ => Progress::None,
+    })
 }
 
 async fn correct(

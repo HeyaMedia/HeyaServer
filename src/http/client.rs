@@ -58,7 +58,7 @@ pub(in crate::http) use lyrics::{
 mod biography;
 mod concerts;
 mod facts;
-pub(in crate::http) use facts::watch_places;
+pub(in crate::http) use facts::{watch_books, watch_places};
 mod music_artist;
 mod music_detail;
 pub(in crate::http) mod music_fact_filter;

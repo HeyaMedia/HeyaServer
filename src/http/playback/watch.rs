@@ -9,6 +9,7 @@ pub(in crate::http) struct Context {
     pub file: Uuid,
     pub title: String,
     pub series: Option<String>,
+    pub series_id: Option<Uuid>,
     pub season: Option<i32>,
     pub episode: Option<i32>,
     pub year: Option<i32>,
@@ -75,7 +76,7 @@ pub(in crate::http) async fn load(
     playback: Uuid,
 ) -> Result<Context> {
     let found = sqlx::query_as::<_, Context>(files::active_ticket!(
-        "SELECT e.id AS item,f.id AS file,e.title,show.title AS series,
+        "SELECT e.id AS item,f.id AS file,e.title,show.title AS series,show.id AS series_id,
             number.season_number AS season,episode.episode_number AS episode,e.year,
             au.language AS audio,sub.language AS subtitles,
             coalesce(sub.source<>'embedded' OR sub.codec IN ('subrip','ass','ssa','webvtt','mov_text','text'),false) AS subtitle_text,

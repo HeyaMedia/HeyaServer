@@ -253,6 +253,23 @@ pub(in crate::http) async fn watch_places(
         .collect())
 }
 
+pub(in crate::http) async fn watch_books(
+    pool: &PgPool,
+    session: &Session,
+    item: Uuid,
+) -> Result<Vec<String>, ApiError> {
+    let (record, lookups) = known(pool, session.user, session.rights.age, item).await?;
+    let Json(facts) = answer(session, pool, record, lookups).await?;
+    Ok(facts
+        .based_on
+        .into_iter()
+        .flat_map(|list| list.items)
+        .filter(|item| matches!(item.kind, "book" | "comic"))
+        .take(8)
+        .map(|item| item.name)
+        .collect())
+}
+
 /// The record of an item that the account can open, and whether its library
 /// allows lookups.
 async fn known(

@@ -7,7 +7,7 @@ use super::{
     profile::ops::{event, socket},
     video_made::drawn,
 };
-use crate::support::{Api, Postgres, Service};
+use crate::support::{Api, Postgres, Service, eventually};
 
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL and FFmpeg"]
@@ -48,13 +48,47 @@ async fn watching_answers_locally_and_sends_only_finished_dialogue() {
     sqlx::query(
         "WITH person AS (INSERT INTO people(name) VALUES('Avery Finch') RETURNING id),
          credit AS (INSERT INTO credits(entity_id,person_id,role,character,ordinal)
-             SELECT $1,id,'cast','Gatekeeper',0 FROM person),
+             SELECT $1,id,'cast','Captain Finch',0 FROM person),
          watched AS (INSERT INTO on_screen_files(file_id,stamp,state)
-             SELECT f.id,f.content_stamp,'ready' FROM library_files f JOIN entity_files x ON x.file_id=f.id
+             SELECT f.id,f.content_stamp,'working' FROM library_files f JOIN entity_files x ON x.file_id=f.id
              WHERE x.entity_id=$1 RETURNING file_id)
          INSERT INTO on_screen_times(file_id,person_id,from_ms,to_ms,x,face_group)
          SELECT file_id,id,4000,6000,200,0 FROM watched,person"
     ).bind(film).execute(&db).await.unwrap();
+    sqlx::query(
+        "WITH other AS (
+            INSERT INTO entities(library_id,entity_key,title,sort_title,display_title,kind)
+            SELECT library_id,'Tin Compass','Tin Compass','Tin Compass','Tin Compass','movie'
+            FROM entities WHERE id=$1 RETURNING id
+         ) INSERT INTO credits(entity_id,person_id,role,character,ordinal)
+         SELECT other.id,c.person_id,'cast','Pilot',0 FROM other,credits c WHERE c.entity_id=$1",
+    )
+    .bind(film)
+    .execute(&db)
+    .await
+    .unwrap();
+    let record = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO entity_metadata(entity_id,provider_entity_key,match_state)
+                 VALUES($1,$2,'ready') ON CONFLICT(entity_id) DO UPDATE
+                 SET provider_entity_key=$2,match_state='ready'",
+    )
+    .bind(film)
+    .bind(record)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO libraries_config(library_id,key,value)
+                 SELECT library_id,'metadata_lookups','true' FROM entities WHERE id=$1
+                 ON CONFLICT(library_id,library_path_id,key) DO UPDATE SET value='true'",
+    )
+    .bind(film)
+    .execute(&db)
+    .await
+    .unwrap();
+    let (metadata, upstream) = book_record(record).await;
+    service.setting("HEYA_METADATA_URL", metadata);
     let owner = service.create_account("owner", true).await;
     service.cli(&["user", "grant", "owner", "films"]).await;
     let running = service.start("serve").await;
@@ -103,7 +137,74 @@ async fn watching_answers_locally_and_sends_only_finished_dialogue() {
         .await;
     let known = result(&mut live, &scene["answer_id"]).await;
     assert_eq!(known["people"][0]["name"], "Avery Finch");
-    assert_eq!(known["people"][0]["role"], "Gatekeeper");
+    assert_eq!(known["people"][0]["role"], "Captain Finch");
+    assert!(told.lock().unwrap().asked.is_empty());
+    let mut before_face = question("scene");
+    before_face["watch"]["position_ms"] = json!(1000);
+    eventually("on-screen analysis queued by playback", async || {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM river_job WHERE kind='on_screen')")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+            .then_some(())
+    })
+    .await;
+    let scene = api
+        .request(Method::POST, ask, Some(&before_face), 202)
+        .await;
+    let learning = result(&mut live, &scene["answer_id"]).await;
+    assert_eq!(learning["status"], "scene_learning");
+    assert_eq!(learning["people"][0]["role"], "Captain Finch");
+    let typed = |text, consent| {
+        json!({"question":text,"watch":{
+            "playback_id":id,"position_ms":5500,"share_dialogue":consent
+        }})
+    };
+    let role = api
+        .request(
+            Method::POST,
+            ask,
+            Some(&typed(
+                "Who plays the captain and what else has she been in?",
+                false,
+            )),
+            202,
+        )
+        .await;
+    let role = result(&mut live, &role["answer_id"]).await;
+    assert_eq!(role["status"], "role");
+    assert_eq!(role["people"][0]["name"], "Avery Finch");
+    assert_eq!(role["people"][0]["titles"][0]["title"], "Tin Compass");
+    let book = api
+        .request(
+            Method::POST,
+            ask,
+            Some(&typed("Is this based on a book?", false)),
+            202,
+        )
+        .await;
+    let book = result(&mut live, &book["answer_id"]).await;
+    assert_eq!(book["status"], "book");
+    assert_eq!(book["lines"], json!(["The Copper Map"]));
+    let wait = api
+        .request(
+            Method::POST,
+            ask,
+            Some(&typed("Why is he angry with her?", false)),
+            202,
+        )
+        .await;
+    assert_eq!(
+        result(&mut live, &wait["answer_id"]).await["status"],
+        "dialogue_permission"
+    );
+    let mut without = question("catch_up");
+    without["watch"]["share_dialogue"] = json!(false);
+    let wait = api.request(Method::POST, ask, Some(&without), 202).await;
+    assert_eq!(
+        result(&mut live, &wait["answer_id"]).await["status"],
+        "recap_permission"
+    );
     assert!(told.lock().unwrap().asked.is_empty());
     let ending = api
         .request(Method::POST, ask, Some(&question("ending")), 202)
@@ -142,7 +243,67 @@ async fn watching_answers_locally_and_sends_only_finished_dialogue() {
             assert!(!serialized.contains(forbidden));
         }
     }
+    told.lock().unwrap().says =
+        Some(r#"{"answer":"He wants the gate opened.","evidence":[0]}"#.into());
+    let reply = api
+        .request(
+            Method::POST,
+            ask,
+            Some(&typed("Why is he angry with her?", true)),
+            202,
+        )
+        .await;
+    let reply = result(&mut live, &reply["answer_id"]).await;
+    assert_eq!(reply["status"], "answered");
+    assert_eq!(reply["lines"], json!(["He wants the gate opened."]));
+    {
+        let log = told.lock().unwrap();
+        assert_eq!(log.asked.len(), 2);
+        let sent = log.asked[1].1.to_string();
+        assert!(sent.contains("Why is he angry with her?"));
+        assert!(sent.contains("Open the gate."));
+        for forbidden in [
+            "ends later",
+            "lighthouse",
+            "Harbor Signal",
+            "Avery Finch",
+            "The Copper Map",
+        ] {
+            assert!(!sent.contains(forbidden));
+        }
+        assert!(log.asked[1].1.get("tools").is_none());
+    }
+    told.lock().unwrap().says = Some(r#"{"answer":null,"evidence":[]}"#.into());
+    let uncertain = api
+        .request(
+            Method::POST,
+            ask,
+            Some(&typed("Which person locked the gate?", true)),
+            202,
+        )
+        .await;
+    assert_eq!(
+        result(&mut live, &uncertain["answer_id"]).await["status"],
+        "dialogue_insufficient"
+    );
     provider.abort();
+    upstream.abort();
+}
+
+async fn book_record(record: uuid::Uuid) -> (String, tokio::task::JoinHandle<()>) {
+    let app = axum::Router::new().route(
+        "/v1/items/{id}/facts",
+        axum::routing::get(move || async move {
+            axum::Json(json!({
+                "item_id": record,
+                "based_on": [{"title":"The Copper Map","kind":"book","openlibrary_work":"OL991309W"}]
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, task)
 }
 
 async fn result(live: &mut reqwest::Upgraded, id: &Value) -> Value {
