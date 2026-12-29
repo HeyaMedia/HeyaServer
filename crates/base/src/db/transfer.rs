@@ -340,11 +340,47 @@ pub async fn transfer(pool: &PgPool) -> Result<()> {
             .bind(SCHEMA)
             .fetch_all(&mut conn)
             .await?;
+    // A freshly copied heap has no visibility map. Let the first browse,
+    // credit and library counts read their covering indexes immediately.
+    // No page needs to vacuum the large out-of-line values for this.
+    let stats = Instant::now();
     for target in targets {
-        sqlx::raw_sql(AssertSqlSafe(format!("ANALYZE heya_next.{target}")))
+        let covering = matches!(
+            target.as_str(),
+            "credit_totals"
+                | "entities"
+                | "entity_copies"
+                | "entity_fields"
+                | "entity_files"
+                | "entity_metadata"
+                | "entity_specs"
+                | "file_mix"
+                | "file_steps"
+                | "item_credits"
+                | "library_deltas"
+                | "library_files"
+                | "list_items"
+        );
+        let operation = if covering {
+            "VACUUM (ANALYZE, PROCESS_TOAST FALSE)"
+        } else {
+            "ANALYZE"
+        };
+        let timer = Instant::now();
+        sqlx::raw_sql(AssertSqlSafe(format!("{operation} heya_next.{target}")))
             .execute(&mut conn)
             .await?;
+        if covering {
+            println!(
+                "Vacuumed {target} in {:.2} s",
+                timer.elapsed().as_secs_f64()
+            );
+        }
     }
+    println!(
+        "Updated statistics in {:.2} s",
+        stats.elapsed().as_secs_f64()
+    );
     alone(&mut conn, pid).await?;
     let start = MIGRATIONS.iter().next().context("missing baseline")?;
     let mut tx = conn.begin().await?;
@@ -386,6 +422,9 @@ mod tests {
         sqlx::raw_sql(
             "INSERT INTO accounts(username,password_hash) VALUES('sample','test');
             INSERT INTO river_job(kind,args,max_attempts) VALUES('example','{}',1);
+            INSERT INTO libraries(name,kind) VALUES ('Records','music');
+            INSERT INTO music_role_people(library_id,fingerprint,role,key,name,spellings,tracks,albums)
+              SELECT id,uuidv7(),'composer','river','River','River',1,1 FROM libraries;
             INSERT INTO backups DEFAULT VALUES;",
         )
         .execute(&old)
@@ -422,6 +461,16 @@ mod tests {
         .fetch_one(&next)
         .await?;
         assert_eq!(counts, (1, 1, 1, 208));
+        let visible: bool = sqlx::query_scalar(
+            "SELECT relpages > 0 AND relallvisible = relpages FROM pg_class
+             WHERE oid='heya_next.credit_totals'::regclass",
+        )
+        .fetch_one(&next)
+        .await?;
+        assert!(
+            visible,
+            "the people index must be usable without heap reads"
+        );
         assert!(
             sqlx::query("SELECT * FROM entity_progress")
                 .execute(&next)
