@@ -217,13 +217,25 @@ async fn ended_playbacks(owner: &Api<'_>, tv: &Api<'_>, db: &PgPool, files: [&st
     assert_eq!(connected["reason"], "connected");
     let tells = connected["tells"].as_array().unwrap();
     assert!(tells.contains(&json!("playback_ended")));
-    // The socket looks every two seconds.
-    let seen = || tokio::time::sleep(std::time::Duration::from_secs(3));
+    // The socket reads the profile revision and open playbacks in the same
+    // sample. Wait for a sample after the play began, even on a busy server.
+    async fn seen(db: &PgPool, events: &mut reqwest::Upgraded, playback: &str) {
+        let revision: String = sqlx::query_scalar(
+            "UPDATE accounts SET profile_revision=profile_revision+1
+             WHERE id=(SELECT account_id FROM playbacks WHERE id=$1::uuid)
+             RETURNING profile_revision::text",
+        )
+        .bind(playback)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        while event(events, "profile").await["edit_revision"] != revision {}
+    }
     let ended =
         |id: &str, why: &str| json!({"type":"playback_ended","playback_id":id,"reason":why});
 
     let stopped = play(tv, files[0]).await;
-    seen().await;
+    seen(db, &mut events, &stopped).await;
     end(owner, &stopped).await;
     assert_eq!(
         event(&mut events, "playback_ended").await,
@@ -233,7 +245,7 @@ async fn ended_playbacks(owner: &Api<'_>, tv: &Api<'_>, db: &PgPool, files: [&st
     // Its own end is no news. A row that something else deletes is.
     let own = play(tv, files[0]).await;
     let withdrawn = play(tv, files[1]).await;
-    seen().await;
+    seen(db, &mut events, &withdrawn).await;
     tv.request(Method::DELETE, &format!("/v1/playback/{own}"), None, 204)
         .await;
     sqlx::query("DELETE FROM playbacks WHERE id=$1::uuid")
@@ -248,7 +260,7 @@ async fn ended_playbacks(owner: &Api<'_>, tv: &Api<'_>, db: &PgPool, files: [&st
 
     // A library that the account may no longer open ends its playbacks.
     let closed = play(tv, files[0]).await;
-    seen().await;
+    seen(db, &mut events, &closed).await;
     let access: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
         "DELETE FROM library_access g USING playbacks p
          WHERE p.id=$1::uuid AND g.account_id=p.account_id RETURNING g.account_id,g.library_id",
@@ -274,7 +286,7 @@ async fn ended_playbacks(owner: &Api<'_>, tv: &Api<'_>, db: &PgPool, files: [&st
     // paused for less goes on.
     let long = play(tv, files[0]).await;
     let short = play(tv, files[1]).await;
-    seen().await;
+    seen(db, &mut events, &short).await;
     sqlx::query(
         "UPDATE playbacks SET paused=true,heard_at=clock_timestamp(),
              paused_at=now()-CASE WHEN id=$1::uuid THEN interval '6 minutes' ELSE interval '4 minutes' END
@@ -301,7 +313,7 @@ async fn ended_playbacks(owner: &Api<'_>, tv: &Api<'_>, db: &PgPool, files: [&st
 
     // The end of the sign-in is told before the socket closes.
     let last = play(tv, files[0]).await;
-    seen().await;
+    seen(db, &mut events, &last).await;
     sqlx::query(
         "UPDATE account_sessions SET revoked_at=now()
          WHERE id=(SELECT account_session_id FROM playbacks WHERE id=$1::uuid)",
