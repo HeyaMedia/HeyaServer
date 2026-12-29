@@ -15,7 +15,10 @@ const STYLES: Styles = Styles::styled()
 
 #[derive(Parser)]
 #[command(
-    version, about, styles = STYLES,
+    name = "heya",
+    version = crate::VERSION,
+    about = "Heya media server",
+    styles = STYLES,
     after_help = "Set HEYA_DATABASE_URL for database commands. Run migrate once before starting the service."
 )]
 pub struct Cli {

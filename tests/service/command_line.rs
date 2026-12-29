@@ -6,6 +6,15 @@ use sqlx::PgPool;
 
 use super::support::{Postgres, Service};
 
+#[tokio::test]
+async fn help_and_version_identify_the_server() {
+    let service = Service::new("postgres://127.0.0.1:1/unreachable".into());
+    let version = service.cli(&["--version"]).await;
+    assert_eq!(version.trim(), concat!("heya ", env!("CARGO_PKG_VERSION")));
+    let help = service.cli(&["--help"]).await;
+    assert_eq!(help.lines().next(), Some(env!("CARGO_PKG_DESCRIPTION")));
+}
+
 async fn marked(db: &PgPool) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM library_files WHERE status='missing'")
         .fetch_one(db)
