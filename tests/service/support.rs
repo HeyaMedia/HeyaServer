@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{Client, Response};
 use serde_json::Value;
@@ -52,7 +52,13 @@ impl Service {
     fn command(&self, data: &Path) -> Command {
         let mut command = Command::new(self.binary);
         command.env_clear();
-        for key in ["PATH", "DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH", "TMPDIR"] {
+        for key in [
+            "PATH",
+            "DYLD_LIBRARY_PATH",
+            "LD_LIBRARY_PATH",
+            "TMPDIR",
+            "LLVM_PROFILE_FILE",
+        ] {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }
@@ -503,7 +509,14 @@ impl RunningService {
         fs::read_to_string(self.data.path().join("service.log")).unwrap_or_default()
     }
 
+    /// Only for recovery tests that must interrupt a write in progress.
+    pub fn crash(mut self) {
+        self.child.kill().expect("kill service for recovery test");
+        self.child.wait().expect("reap killed service");
+    }
+
     pub async fn stop(mut self) {
+        let began = Instant::now();
         let mut signal = tokio::process::Command::new("kill");
         signal.args(["-TERM", &self.child.id().to_string()]);
         stdout(
@@ -511,16 +524,24 @@ impl RunningService {
             "signal service shutdown",
             true,
         );
-        let status = timeout(WAIT, async {
+        let status = timeout(DRAIN, async {
             loop {
                 if let Some(status) = self.child.try_wait().unwrap() {
                     return status;
                 }
-                sleep(POLL).await;
+                sleep(CHECK_EXIT).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("Service did not stop:\n{}", self.log()));
+        .unwrap_or_else(|_| {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            panic!(
+                "Service did not stop in {DRAIN:?}, killed it:\n{}",
+                self.log()
+            );
+        });
+        record_stop(began);
         assert!(status.success(), "{status}\n{}", self.log());
         assert!(
             !self.log().contains("could not dispatch deferred sources"),
@@ -530,12 +551,40 @@ impl RunningService {
     }
 }
 
+const DRAIN: Duration = Duration::from_secs(3);
+const CHECK_EXIT: Duration = Duration::from_millis(10);
+
+fn record_stop(began: Instant) {
+    if began.elapsed() >= Duration::from_secs(1) || std::env::var_os("HEYA_TEST_TIMINGS").is_some()
+    {
+        eprintln!("service stopped in {} ms", began.elapsed().as_millis());
+    }
+}
+
 impl Drop for RunningService {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
         }
+        let began = Instant::now();
+        // Drop also runs during unwinding. Reap only our own child and never panic.
+        let pid = self.child.id().to_string();
+        if Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            while began.elapsed() < DRAIN {
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    record_stop(began);
+                    return;
+                }
+                std::thread::sleep(CHECK_EXIT);
+            }
+        }
+        eprintln!("service {pid} did not stop after SIGTERM, killing it");
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

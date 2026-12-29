@@ -1534,7 +1534,7 @@ async fn plex_playlist_write() {
                 killed!(&request, &token, at, api);
                 (list, path)
             };
-            drop(server);
+            server.crash();
             shared.lock().unwrap().hang_at = None;
             server = service.start("serve").await;
             let api = Api::login(&service, &server, &listener_login).await;
@@ -1566,7 +1566,7 @@ async fn plex_playlist_write() {
         killed!(&request, &token, 1, api);
         (list, path)
     };
-    drop(server);
+    server.crash();
     shared.lock().unwrap().hang_at = None;
     let server = service.start("serve").await;
     let api = Api::login(&service, &server, &listener_login).await;
@@ -1997,7 +1997,7 @@ async fn plex_reads_the_songs_once_for_a_run() {
     held_at(&api, &run).await;
     drop(api);
     drop(owner);
-    drop(server);
+    server.crash();
     shared.lock().unwrap().hold = None;
     let server = service.start("serve").await;
     let api = Api::login(&service, &server, &listener_login).await;
@@ -2019,7 +2019,7 @@ async fn plex_reads_the_songs_once_for_a_run() {
     let run = start(&api, json!({"preview": true, "lists": lists})).await;
     held_at(&api, &run).await;
     drop(api);
-    drop(server);
+    server.crash();
     shared.lock().unwrap().hold = None;
     let server = service.start("serve").await;
     let api = Api::login(&service, &server, &listener_login).await;
@@ -2081,7 +2081,7 @@ async fn plex_reads_the_songs_once_for_a_run() {
     )
     .await;
     drop(api);
-    drop(server);
+    server.crash();
     // The statement that waits would still be kept by the database.
     sqlx::query(
         "SELECT pg_terminate_backend(pid) FROM pg_locks

@@ -186,7 +186,7 @@ async fn history_import_goes_on_after_a_kill() {
     })
     .await;
     drop(api);
-    drop(first);
+    first.crash();
     blocked.rollback().await.unwrap();
 
     let api = Api::login(&service, &second, &broken).await;
