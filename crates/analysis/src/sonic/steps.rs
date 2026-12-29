@@ -11,7 +11,7 @@ use anyhow::Result;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-pub use fill::{filled_to, learn, old_columns, ready, run as fill};
+pub use fill::{filled_to, learn, ready, run as fill};
 
 /// The sound that a step reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

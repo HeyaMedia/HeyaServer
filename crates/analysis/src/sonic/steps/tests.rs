@@ -65,7 +65,7 @@ async fn the_list_is_filled_from_what_was_there() -> Result<()> {
     // 5 cannot be read, 6 and 7 wait for AcoustID, 8 was replaced since, and 9
     // has nothing.
     sqlx::raw_sql(
-        "UPDATE file_steps_fill SET done_at=NULL;
+        "UPDATE passes SET done_at=NULL WHERE pass_type='fill';
          INSERT INTO sonic_analysis(file_id,model_version,embedding,clap_version,clap_embedding,
                  analyzed_ms,loudness_lufs,true_peak_dbtp,loudness_blocks,fingerprint)
              SELECT md5('f'||n)::uuid,CASE n WHEN 1 THEN 'discogs-1-mel96-v1' ELSE 'earlier' END,
@@ -74,14 +74,13 @@ async fn the_list_is_filled_from_what_was_there() -> Result<()> {
              FROM unnest(ARRAY[1,3]) n;
          INSERT INTO sonic_analysis(file_id,loudness_lufs,true_peak_dbtp,loudness_blocks,fingerprint)
              SELECT md5('f'||n)::uuid,-9,-1,'{1}','\\x01' FROM unnest(ARRAY[2,6,7,8]) n;
-         INSERT INTO song_edges(file_id,length_ms,sound_start_ms,sound_end_ms,opening,ending,
-                 ending_start_ms) VALUES (md5('f1')::uuid,200000,0,200000,'\\x01','\\x01',0);
-         INSERT INTO song_beats(file_id) VALUES (md5('f1')::uuid);
+         INSERT INTO file_mix(file_id,has_beats,length_ms,sound_start_ms,sound_end_ms,opening,ending,
+                 ending_start_ms) VALUES (md5('f1')::uuid,true,200000,0,200000,'\\x01','\\x01',0);
          UPDATE library_files SET duration_ms=30000 WHERE id=md5('f2')::uuid;
-         INSERT INTO unmeasured_songs(file_id,stamp,result,parts,decoded_ms) VALUES
-             (md5('f4')::uuid,'s4','silent','{loudness}',0),
-             (md5('f5')::uuid,'s5','unreadable','{fingerprint}',0),
-             (md5('f8')::uuid,'other','unreadable','{analysis}',0);
+         INSERT INTO steps(family,done_at,file_id,stamp,result,parts,decoded_ms) VALUES
+             ('diagnosis',now(),md5('f4')::uuid,'s4','silent','{loudness}',0),
+             ('diagnosis',now(),md5('f5')::uuid,'s5','unreadable','{fingerprint}',0),
+             ('diagnosis',now(),md5('f8')::uuid,'other','unreadable','{analysis}',0);
          UPDATE sonic_analysis SET acoustid_stamp='s2',acoustid_outcome='no_match'
              WHERE file_id=md5('f2')::uuid;
          UPDATE sonic_analysis SET acoustid_stamp='s6',acoustid_error='pending',
@@ -106,6 +105,19 @@ async fn the_list_is_filled_from_what_was_there() -> Result<()> {
         (&before[4]["missing"], &before[4]["unknown"]),
         (&0.into(), &9.into())
     );
+    // A transfer brings the existing receipts with it. An empty beat answer
+    // has its own receipt. A model in the measurements can disagree with it.
+    sqlx::raw_sql(
+        "INSERT INTO file_steps(file_id,step,version,stamp,state,done_at)
+         SELECT f.id,s.step,s.version,f.content_stamp,s.state,now()
+         FROM library_files f CROSS JOIN (VALUES
+             ('loudness','1','done'), ('levels','1','done'), ('fingerprint','1','done'),
+             ('styles','discogs-1-mel96-v1','done'), ('clap','clap2-small-audioxl-v1','done'),
+             ('edges','1','done'), ('beats','1','nothing')
+         ) s(step,version,state) WHERE f.id=md5('f1')::uuid",
+    )
+    .execute(&pool)
+    .await?;
     // Asking for one song fills in that one, so that nothing is done twice.
     assert!(
         missing(&pool, file(&pool, 1).await?, &ALL[..6])
@@ -114,6 +126,13 @@ async fn the_list_is_filled_from_what_was_there() -> Result<()> {
     );
     assert_eq!(count().await?, 7);
 
+    sqlx::raw_sql(
+        "INSERT INTO file_steps(file_id,step,version,stamp,state)
+         SELECT id,'loudness','1',content_stamp,'done' FROM library_files WHERE id=md5('f2')::uuid
+         UNION ALL SELECT id,'styles','earlier',content_stamp,'done' FROM library_files WHERE id=md5('f3')::uuid;
+         UPDATE sonic_analysis SET model_version='different' WHERE file_id=md5('f3')::uuid;
+         UPDATE sonic_analysis SET embedding=array_fill(0.1::real,ARRAY[1280]) WHERE file_id=md5('f2')::uuid",
+    ).execute(&pool).await?;
     fill(&pool).await?;
     assert!(ready(&pool).await?);
     let all = count().await?;
@@ -141,7 +160,7 @@ async fn the_list_is_filled_from_what_was_there() -> Result<()> {
         assert_eq!(found.as_deref(), wanted, "{n} {step}");
     }
     // Another run adds nothing, and what is noted since stays.
-    sqlx::query("UPDATE file_steps_fill SET filled_to=$1")
+    sqlx::query("UPDATE passes SET filled_to=$1 WHERE pass_type='fill'")
         .bind(Uuid::nil())
         .execute(&pool)
         .await?;

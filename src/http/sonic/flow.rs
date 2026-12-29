@@ -105,7 +105,7 @@ impl Flow {
                 ",p.musical_key
              FROM unnest($1::uuid[]) x(id)
              LEFT JOIN file_tempo t ON t.file_id=x.id
-             LEFT JOIN song_beats b ON b.file_id=x.id
+             LEFT JOIN file_mix b ON b.has_beats AND b.file_id=x.id
              LEFT JOIN sonic_analysis p ON p.file_id=x.id"
             ))
             .bind(files)

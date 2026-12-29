@@ -1292,8 +1292,7 @@ async fn write_changes(
             .execute(&mut *conn)
             .await?;
         for query in [
-            "DELETE FROM song_edges WHERE file_id=ANY($1)",
-            "DELETE FROM song_beats WHERE file_id=ANY($1)",
+            "DELETE FROM file_mix WHERE file_id=ANY($1)",
             "DELETE FROM file_steps WHERE file_id=ANY($1)",
         ] {
             sqlx::query(query).bind(&reset).execute(&mut *conn).await?;

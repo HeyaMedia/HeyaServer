@@ -96,7 +96,7 @@ async fn songs_that_cannot_be_measured_are_noted_once() {
     let noted: Vec<(String, String, Vec<String>)> = sqlx::query_as(
         "SELECT substr(split_part(f.path,'/',3),6,5),u.result,
              ARRAY(SELECT s.step FROM file_steps s WHERE s.file_id=f.id AND s.state='unfit' ORDER BY 1)
-         FROM unmeasured_songs u JOIN library_files f ON f.id=u.file_id ORDER BY f.path",
+         FROM steps u JOIN library_files f ON u.family='diagnosis' AND f.id=u.file_id ORDER BY f.path",
     )
     .fetch_all(&db)
     .await

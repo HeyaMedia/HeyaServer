@@ -662,7 +662,6 @@ async fn store(
         ended.push((&FINGERPRINT, State::Done));
     }
     steps::note(tx, file_id, &ended).await?;
-    steps::old_columns(tx, file_id, true).await?;
     Ok(())
 }
 
@@ -945,7 +944,6 @@ async fn process(
                 .execute(&mut *tx)
                 .await?;
             steps::note(&mut tx, file_id, &[(&CLAP, State::Done)]).await?;
-            steps::old_columns(&mut tx, file_id, false).await?;
         }
         if let Some(mix) = mix {
             super::basics::Measurement {

@@ -177,7 +177,7 @@ pub async fn details(
          JOIN library_files f ON f.id = s.file_id
          JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = t.library_id
          JOIN sonic_analysis p ON p.file_id = f.id AND p.embedding IS NOT NULL
-         LEFT JOIN song_beats b ON b.file_id = f.id
+         LEFT JOIN file_mix b ON b.has_beats AND b.file_id = f.id
          LEFT JOIN file_tempo w ON w.file_id = f.id
          WHERE t.id = $1 AND t.kind = 'track' AND t.available
            AND p.analyzed_ms IS NOT NULL AND p.active_start_ms IS NOT NULL AND p.active_end_ms IS NOT NULL

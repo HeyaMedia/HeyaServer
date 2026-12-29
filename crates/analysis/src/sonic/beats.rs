@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 pub use heya_audio::beats::{Beats, End, SHORTEST_MS, Sound, VERSION, WINDOW, loud, read};
 
-/// The tempo of a song, from its rows in `song_beats`, `file_tempo` and
+/// The tempo of a song, from its rows in `file_mix`, `file_tempo` and
 /// `sonic_analysis`, which may all be missing. Steady beats are right more often
 /// than a tag, which often counts them twice as fast. The analysis comes last:
 /// it can say half or two thirds.
@@ -37,11 +37,11 @@ pub use crate::tempo;
 pub(super) async fn save(found: &Beats, conn: &mut PgConnection, file: Uuid) -> sqlx::Result<()> {
     let (start, end) = (found.start.as_ref(), found.end.as_ref());
     sqlx::query(
-        "INSERT INTO song_beats(file_id,tempo_bpm,
+        "INSERT INTO file_mix(file_id,has_beats,tempo_bpm,
              start_beat_ms,start_bar_ms,start_from_ms,start_low,start_all,
              end_beat_ms,end_bar_ms,end_to_ms,end_low,end_all)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(file_id) DO UPDATE SET
-             tempo_bpm=excluded.tempo_bpm,measured_at=now(),
+         VALUES($1,true,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(file_id) DO UPDATE SET
+             has_beats=true,tempo_bpm=excluded.tempo_bpm,
              start_beat_ms=excluded.start_beat_ms,start_bar_ms=excluded.start_bar_ms,
              start_from_ms=excluded.start_from_ms,
              start_low=excluded.start_low,start_all=excluded.start_all,
@@ -118,7 +118,7 @@ pub async fn known(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid, 
     let rows = sqlx::query(
         "SELECT file_id,start_beat_ms,start_bar_ms,start_low,start_all,start_from_ms,
                 end_beat_ms,end_bar_ms,end_low,end_all,end_to_ms
-         FROM song_beats WHERE file_id=ANY($1)
+         FROM file_mix WHERE has_beats AND file_id=ANY($1)
            AND (start_beat_ms IS NOT NULL OR end_beat_ms IS NOT NULL)",
     )
     .bind(files)

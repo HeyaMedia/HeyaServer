@@ -168,9 +168,9 @@ impl Edges {
 
     pub(super) async fn save(&self, conn: &mut PgConnection, file_id: Uuid) -> sqlx::Result<()> {
         sqlx::query(
-            "INSERT INTO song_edges(file_id,length_ms,sound_start_ms,sound_end_ms,
+            "INSERT INTO file_mix(file_id,has_beats,length_ms,sound_start_ms,sound_end_ms,
                  fade_in_end_ms,fade_out_start_ms,opening,ending,ending_start_ms)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(file_id) DO UPDATE SET
+             VALUES($1,false,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(file_id) DO UPDATE SET
                  length_ms=excluded.length_ms,
                  sound_start_ms=excluded.sound_start_ms,sound_end_ms=excluded.sound_end_ms,
                  fade_in_end_ms=excluded.fade_in_end_ms,
@@ -241,7 +241,7 @@ pub async fn known(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid, 
     let rows: Vec<Known> = sqlx::query_as(
         "SELECT file_id,length_ms,sound_start_ms,sound_end_ms,fade_in_end_ms,fade_out_start_ms,
                 opening,ending,ending_start_ms
-         FROM song_edges WHERE file_id=ANY($1)",
+         FROM file_mix WHERE length_ms IS NOT NULL AND file_id=ANY($1)",
     )
     .bind(files)
     .fetch_all(pool)

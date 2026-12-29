@@ -106,11 +106,11 @@ pub async fn explains(
         .flatten();
     let mut tx = pool.begin().await?;
     let noted = sqlx::query(
-        "INSERT INTO unmeasured_songs (file_id,stamp,result,decoded_ms,reason)
-         SELECT id,content_stamp,$3,$4,$5 FROM library_files
+        "INSERT INTO steps (family,parts,done_at,file_id,stamp,result,decoded_ms,reason)
+         SELECT 'diagnosis','{}',now(),id,content_stamp,$3,$4,$5 FROM library_files
          WHERE id=$1 AND content_stamp=$2
-         ON CONFLICT (file_id) DO UPDATE SET stamp=excluded.stamp,result=excluded.result,
-             decoded_ms=excluded.decoded_ms,reason=excluded.reason,noted_at=now()",
+         ON CONFLICT (file_id) WHERE family='diagnosis' DO UPDATE SET stamp=excluded.stamp,result=excluded.result,
+             decoded_ms=excluded.decoded_ms,reason=excluded.reason,done_at=now()",
     )
     .bind(file)
     .bind(stamp)

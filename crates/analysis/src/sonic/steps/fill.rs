@@ -1,6 +1,5 @@
-//! The list is filled once from what the tables said before it: version columns,
-//! empty columns and the notes on songs that cannot be measured. Nothing else
-//! reads those for this. It goes in the release that drops the columns.
+//! Resume an unfinished transfer of diagnostics and outstanding requests.
+//! Measurements alone do not prove which steps finished or which model ran.
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -28,7 +27,7 @@ pub async fn filled_to(pool: &PgPool) -> sqlx::Result<Uuid> {
         return Ok(Uuid::max());
     }
     let (file, done): (Uuid, bool) =
-        sqlx::query_as("SELECT filled_to,done_at IS NOT NULL FROM file_steps_fill")
+        sqlx::query_as("SELECT filled_to,done_at IS NOT NULL FROM passes WHERE pass_type='fill'")
             .fetch_one(pool)
             .await?;
     if done {
@@ -58,17 +57,17 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     while !ready(pool).await? {
         let mut tx = pool.begin().await?;
         let files: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT f.id FROM file_steps_fill p JOIN LATERAL (
+            "SELECT f.id FROM passes p JOIN LATERAL (
                  SELECT id FROM library_files WHERE id>p.filled_to ORDER BY id LIMIT $1) f ON true
-             ORDER BY f.id",
+             WHERE p.pass_type='fill' ORDER BY f.id",
         )
         .bind(PORTION)
         .fetch_all(&mut *tx)
         .await?;
         rows += portion(&mut tx, &files).await?;
         sqlx::query(
-            "UPDATE file_steps_fill SET filled_to=coalesce($1,filled_to),
-                 done_at=CASE WHEN $1 IS NULL THEN now() END",
+            "UPDATE passes SET filled_to=coalesce($1,filled_to),
+                 done_at=CASE WHEN $1 IS NULL THEN now() END WHERE pass_type='fill'",
         )
         .bind(files.last())
         .execute(&mut *tx)
@@ -84,50 +83,29 @@ pub async fn run(pool: &PgPool) -> Result<()> {
 async fn portion(conn: &mut PgConnection, files: &[Uuid]) -> sqlx::Result<u64> {
     let done = sqlx::query(
         "WITH known AS MATERIALIZED (
-             SELECT f.id,f.content_stamp,a.analyzed_at,a.model_version,a.clap_version,
-                 a.loudness_blocks IS NOT NULL AND a.loudness_lufs IS NOT NULL
-                     AND a.true_peak_dbtp IS NOT NULL AS loudness,
-                 a.analyzed_ms IS NOT NULL AS levels,
-                 coalesce(octet_length(a.fingerprint)>0,false) AS fingerprint,
-                 a.embedding IS NOT NULL AS styles,
-                 a.clap_embedding IS NOT NULL AND a.clap_version IS NOT NULL AS clap,
-                 e.version::text AS edges,
-                 b.version::text AS beats,b.measured_at,
-                 b.start_beat_ms IS NOT NULL OR b.end_beat_ms IS NOT NULL AS steady,
-                 coalesce(e.length_ms,f.duration_ms)<$2 AS short,
+             SELECT f.id,f.content_stamp,coalesce(m.length_ms,f.duration_ms)<$2 AS short,
                  coalesce(u.result='unreadable',false) AS unreadable,
-                 coalesce(u.parts,'{}') AS parts,u.noted_at,
+                 coalesce(u.parts,'{}') AS parts,u.done_at AS noted_at,
                  CASE WHEN a.acoustid_stamp=f.content_stamp THEN a.acoustid_outcome END AS outcome,
                  a.acoustid_checked_at
              FROM library_files f JOIN libraries l ON l.id=f.library_id AND l.kind='music'
              LEFT JOIN sonic_analysis a ON a.file_id=f.id
-             LEFT JOIN song_edges e ON e.file_id=f.id
-             LEFT JOIN song_beats b ON b.file_id=f.id
-             LEFT JOIN unmeasured_songs u ON u.file_id=f.id AND u.stamp=f.content_stamp
+             LEFT JOIN file_mix m ON m.file_id=f.id AND m.length_ms IS NOT NULL
+             LEFT JOIN steps u ON u.family='diagnosis' AND u.file_id=f.id AND u.stamp=f.content_stamp
              WHERE f.id=ANY($1) AND f.class='primary'
          )
          INSERT INTO file_steps(file_id,step,version,stamp,state,done_at)
-         SELECT k.id,s.step,s.version,k.content_stamp,s.state,
-             CASE WHEN s.state='unfit' THEN coalesce(k.noted_at,s.at) ELSE s.at END
+         SELECT k.id,s.step,s.version,k.content_stamp,'unfit',k.noted_at
          FROM known k CROSS JOIN LATERAL (VALUES
-             ('loudness','1',CASE WHEN k.loudness THEN 'done'
-                 WHEN k.unreadable OR 'loudness'=ANY(k.parts) THEN 'unfit' END,k.analyzed_at),
-             ('levels','1',CASE WHEN k.levels THEN 'done'
-                 WHEN k.unreadable OR 'analysis'=ANY(k.parts) THEN 'unfit' END,k.analyzed_at),
-             ('fingerprint','1',CASE WHEN k.fingerprint THEN 'done'
-                 WHEN k.unreadable OR 'fingerprint'=ANY(k.parts) THEN 'unfit' END,k.analyzed_at),
-             ('styles',CASE WHEN k.styles THEN k.model_version ELSE $3 END,
-                 CASE WHEN k.styles THEN 'done'
-                 WHEN k.unreadable OR 'analysis'=ANY(k.parts) THEN 'unfit' END,k.analyzed_at),
-             ('clap',CASE WHEN k.clap THEN k.clap_version ELSE $4 END,
-                 CASE WHEN k.clap THEN 'done'
-                 WHEN k.unreadable OR 'analysis'=ANY(k.parts) THEN 'unfit' END,k.analyzed_at),
-             ('edges',coalesce(k.edges,'1'),CASE WHEN k.edges IS NOT NULL THEN 'done'
-                 WHEN k.unreadable OR 'loudness'=ANY(k.parts) THEN 'unfit' END,NULL),
-             ('beats',coalesce(k.beats,$5),CASE WHEN k.steady THEN 'done'
-                 WHEN k.short OR k.unreadable OR 'loudness'=ANY(k.parts) THEN 'unfit'
-                 WHEN k.beats IS NOT NULL THEN 'nothing' END,k.measured_at)
-         ) s(step,version,state,at) WHERE s.state IS NOT NULL
+             ('loudness','1','loudness'),
+             ('levels','1','analysis'),
+             ('fingerprint','1','fingerprint'),
+             ('styles',$3,'analysis'),
+             ('clap',$4,'analysis'),
+             ('edges','1','loudness'),
+             ('beats',$5,'loudness')
+         ) s(step,version,part)
+         WHERE k.unreadable OR s.part=ANY(k.parts) OR (s.step='beats' AND k.short)
          UNION ALL
          SELECT k.id,'acoustid','1',k.content_stamp,
              CASE WHEN k.outcome='no_match' THEN 'nothing' ELSE 'done' END,k.acoustid_checked_at
@@ -158,28 +136,4 @@ async fn portion(conn: &mut PgConnection, files: &[Uuid]) -> sqlx::Result<u64> {
     .execute(conn)
     .await?;
     Ok(done.rows_affected() + asked.rows_affected())
-}
-
-/// The server before this one reads which model made a vector from the row of
-/// the vector. Written for it as long as the columns are there.
-pub async fn old_columns(conn: &mut PgConnection, file: Uuid, styles: bool) -> sqlx::Result<()> {
-    let there: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid='sonic_analysis'::regclass
-             AND attname='model_version' AND NOT attisdropped)",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
-    if there {
-        sqlx::query(
-            "UPDATE sonic_analysis SET clap_version=$2,
-                 model_version=CASE WHEN $3 THEN $4 ELSE model_version END WHERE file_id=$1",
-        )
-        .bind(file)
-        .bind(super::super::CLAP_VERSION)
-        .bind(styles)
-        .bind(super::super::VERSION)
-        .execute(conn)
-        .await?;
-    }
-    Ok(())
 }

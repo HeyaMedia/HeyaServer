@@ -20,7 +20,7 @@ async fn stored(db: &PgPool) -> BTreeMap<String, Value> {
              'end',e.sound_end_ms,'in',e.fade_in_end_ms,'out',e.fade_out_start_ms,
              'ending_start',e.ending_start_ms,'opening',encode(e.opening,'hex'),
              'ending',encode(e.ending,'hex'))
-         FROM song_edges e JOIN library_files f ON f.id=e.file_id",
+         FROM file_mix e JOIN library_files f ON e.length_ms IS NOT NULL AND f.id=e.file_id",
     )
     .fetch_all(db)
     .await
@@ -115,7 +115,10 @@ async fn two_minutes_of_a_song_show_its_ends() {
     let forget = async || {
         for wish in [
             "DELETE FROM river_job WHERE queue='sonic'",
-            "DELETE FROM song_edges",
+            "DELETE FROM file_mix WHERE NOT has_beats",
+            "UPDATE file_mix SET length_ms=NULL,sound_start_ms=NULL,sound_end_ms=NULL,
+                fade_in_end_ms=NULL,fade_out_start_ms=NULL,opening=NULL,ending=NULL,
+                ending_start_ms=NULL WHERE has_beats AND length_ms IS NOT NULL",
             "DELETE FROM file_steps WHERE step='edges'",
         ] {
             sqlx::query(wish).execute(&db).await.unwrap();
@@ -289,7 +292,7 @@ async fn real_beats_of_a_song() {
             let rows = sqlx::query_as(
                 "SELECT f.container,b.tempo_bpm,b.start_bar_ms,b.end_bar_ms,b.start_from_ms,
                         b.end_to_ms,octet_length(b.end_low)
-                 FROM song_beats b JOIN library_files f ON f.id=b.file_id",
+                 FROM file_mix b JOIN library_files f ON b.has_beats AND f.id=b.file_id",
             )
             .fetch_all(&db)
             .await
