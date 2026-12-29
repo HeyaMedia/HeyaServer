@@ -3019,6 +3019,7 @@ ALTER TABLE entities ADD UNIQUE (library_id, entity_key);
 ALTER TABLE entities ADD PRIMARY KEY (id);
 CREATE INDEX music_albums_primary_artist ON entity_specs (primary_artist_id, id) WHERE kind = 'album';
 ALTER TABLE entity_specs ADD PRIMARY KEY (id);
+CREATE INDEX series_anime ON entity_specs (id) INCLUDE (anime) WHERE kind = 'series';
 CREATE UNIQUE INDEX entities_details_pkey ON entity_fields (entity_id, key, ordinal) WHERE field_type = 'detail';
 CREATE INDEX entities_details_key ON entity_fields (key, entity_id) WHERE field_type = 'detail';
 CREATE INDEX entities_details_lookup ON entity_fields (key, value, entity_id) WHERE (((key = ANY (ARRAY['genre'::text, 'tmdb'::text, 'imdb'::text])) AND (octet_length(value) <= 2500))) AND field_type = 'detail';
