@@ -17,7 +17,7 @@ use uuid::Uuid;
 /// A newer server can have migrated the database already. Its tables are there
 /// in addition, so an older one goes on, and can start again, until its update.
 static MIGRATIONS: LazyLock<Migrator> = LazyLock::new(|| {
-    let mut known = heya::migrations();
+    let mut known = crate::migrations();
     known.set_ignore_missing(true);
     known
 });
@@ -45,7 +45,7 @@ pub async fn connect_for_pages() -> Result<PgPool> {
 /// place of the table `entities`, without explicit songs and without albums that
 /// have no other ones. So no list, search, radio or count of such an account can
 /// name one, and no query has to ask. They open when somebody needs them.
-pub(crate) fn below_18(pages: &PgPool) -> PgPool {
+pub fn below_18(pages: &PgPool) -> PgPool {
     let options = (*pages.connect_options())
         .clone()
         .application_name(BELOW_18);
@@ -71,7 +71,7 @@ pub(crate) fn below_18(pages: &PgPool) -> PgPool {
 const BELOW_18: &str = "heya-below-18";
 
 /// Whether this pool leaves explicit songs out.
-pub(crate) fn is_below_18(pool: &PgPool) -> bool {
+pub fn is_below_18(pool: &PgPool) -> bool {
     pool.connect_options().get_application_name() == Some(BELOW_18)
 }
 
@@ -90,7 +90,7 @@ fn limit(variable: &str, default: u32) -> Result<u32> {
         return Ok(default);
     };
     // A development server has no background work.
-    let least = if heya_base::environment::development() {
+    let least = if crate::environment::development() {
         2
     } else {
         8
@@ -137,7 +137,7 @@ async fn reach(options: &PgConnectOptions) -> Result<()> {
             );
         }
         if !told {
-            tracing::warn!(
+            tracing::warn!(target: "heya::db",
                 "PostgreSQL at {place} does not answer yet. Heya waits for up to 30 seconds."
             );
             told = true;
@@ -147,7 +147,7 @@ async fn reach(options: &PgConnectOptions) -> Result<()> {
 }
 
 async fn connect_up_to(most: u32, open: u32, statements: usize, commit: Commit) -> Result<PgPool> {
-    let url = heya_base::environment::secret("HEYA_DATABASE_URL")?.context(
+    let url = crate::environment::secret("HEYA_DATABASE_URL")?.context(
         "Set HEYA_DATABASE_URL to the address of a PostgreSQL database of Heya's own, such as postgres://heya:PASSWORD@db:5432/heya.",
     )?;
     // JIT compiles a statement on every run. Planner overestimates trigger it on
@@ -186,7 +186,7 @@ async fn connect_up_to(most: u32, open: u32, statements: usize, commit: Commit) 
 
 /// Check that a development server leaves the running one enough connections,
 /// and say in the log whose database it uses.
-pub(crate) async fn share(pool: &PgPool) -> Result<()> {
+pub async fn share(pool: &PgPool) -> Result<()> {
     const ROOM: i64 = 12;
     let free: i64 = sqlx::query_scalar(
         "SELECT current_setting('max_connections')::bigint-count(*)
@@ -199,7 +199,7 @@ pub(crate) async fn share(pool: &PgPool) -> Result<()> {
         "only {free} connections of the database are free, and the running server needs them"
     );
     let options = pool.connect_options();
-    tracing::warn!(
+    tracing::warn!(target: "heya::db",
         host = options.get_host(),
         port = options.get_port(),
         database = options.get_database().unwrap_or_default(),
@@ -212,9 +212,7 @@ pub(crate) async fn share(pool: &PgPool) -> Result<()> {
 /// A transaction whose commit does not wait for the disk. Only for signs of life
 /// that nobody misses: a crash of PostgreSQL can lose the last second of them.
 /// The setting ends with the transaction, so the connection keeps none of it.
-pub(crate) async fn begin_unsynced(
-    pool: &PgPool,
-) -> sqlx::Result<Transaction<'static, sqlx::Postgres>> {
+pub async fn begin_unsynced(pool: &PgPool) -> sqlx::Result<Transaction<'static, sqlx::Postgres>> {
     pool.begin_with("BEGIN; SET LOCAL synchronous_commit=off")
         .await
 }
@@ -222,7 +220,7 @@ pub(crate) async fn begin_unsynced(
 /// The same on a connection, for what a scan reads from the storage. The next
 /// scan finds what a crash loses of it. Later commits of anybody else carry
 /// this one to the disk too, so nothing is ever saved without it.
-pub(crate) async fn begin_found(
+pub async fn begin_found(
     conn: &mut sqlx::PgConnection,
 ) -> sqlx::Result<Transaction<'_, sqlx::Postgres>> {
     sqlx::Connection::begin_with(conn, "BEGIN; SET LOCAL synchronous_commit=off").await
@@ -231,16 +229,14 @@ pub(crate) async fn begin_found(
 /// A transaction that is on the disk when it ends, also on a connection for
 /// background work. For a note that must outlive a crash, such as the one about
 /// a file that Heya is going to write beside the media.
-pub(crate) async fn begin_kept(
-    pool: &PgPool,
-) -> sqlx::Result<Transaction<'static, sqlx::Postgres>> {
+pub async fn begin_kept(pool: &PgPool) -> sqlx::Result<Transaction<'static, sqlx::Postgres>> {
     pool.begin_with("BEGIN; SET LOCAL synchronous_commit=on")
         .await
 }
 
 /// Let the commit of a transaction that began in the usual way not wait for the
 /// disk, once it shows that it holds only signs of life.
-pub(crate) async fn unsynced(tx: &mut sqlx::PgConnection) -> sqlx::Result<()> {
+pub async fn unsynced(tx: &mut sqlx::PgConnection) -> sqlx::Result<()> {
     sqlx::query("SET LOCAL synchronous_commit=off")
         .execute(tx)
         .await?;
@@ -251,7 +247,7 @@ pub(crate) async fn unsynced(tx: &mut sqlx::PgConnection) -> sqlx::Result<()> {
 /// time, and give back the space of deleted rows. PostgreSQL does this by itself
 /// only after a tenth of a table has changed, so a big import can plan with old
 /// numbers for weeks. Reading and writing go on meanwhile.
-pub(crate) async fn tidy(pool: &PgPool) -> Result<()> {
+pub async fn tidy(pool: &PgPool) -> Result<()> {
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT relid::regclass::text FROM pg_stat_user_tables
          WHERE schemaname=current_schema() AND (
@@ -271,7 +267,7 @@ pub(crate) async fn tidy(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await
         {
-            tracing::warn!(%table,%error,"could not refresh a table's statistics");
+            tracing::warn!(target: "heya::db", %table,%error,"could not refresh a table's statistics");
         }
     }
     Ok(())
@@ -328,7 +324,7 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
     } else {
         HashMap::new()
     };
-    if heya_base::environment::development() {
+    if crate::environment::development() {
         // One that is still being written would become final.
         let last: i64 = env::var("HEYA_DEVELOPMENT_MIGRATIONS")
             .ok()
@@ -355,7 +351,7 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
         .iter()
         .filter(|m| managed && !before.contains_key(&m.version))
     {
-        tracing::info!("applied migration {:04} {}", new.version, new.description);
+        tracing::info!(target: "heya::db", "applied migration {:04} {}", new.version, new.description);
     }
     PostgresMigrator::new(pool.clone()).migrate_up().await?;
     sort_jobs_at_once(pool).await?;
@@ -391,7 +387,7 @@ async fn drop_half_made(
     for (name, statement) in broken {
         let begins = format!("CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ");
         if waiting.iter().any(|sql| sql.contains(&begins)) {
-            tracing::info!(name, "removing an index that was not finished");
+            tracing::info!(target: "heya::db", name, "removing an index that was not finished");
             sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
                 .execute(&mut *conn)
                 .await?;
@@ -428,7 +424,7 @@ async fn newer(pool: &PgPool) -> sqlx::Result<Vec<String>> {
 pub async fn name_newer(pool: &PgPool) -> Result<()> {
     let newer = newer(pool).await?;
     if !newer.is_empty() {
-        tracing::warn!(
+        tracing::warn!(target: "heya::db",
             migrations = newer.join(", "),
             "the database is newer than this server: update the server soon"
         );
@@ -455,14 +451,14 @@ pub async fn ready(pool: &PgPool) -> Result<()> {
 
 /// Who did an audited action.
 #[derive(Clone, Copy)]
-pub(crate) enum By<'a> {
+pub enum By<'a> {
     Account(Uuid),
     /// A command at the machine, with the name the activity list shows.
     CommandLine(&'a str),
 }
 
 /// Record an action that a route and a command share.
-pub(crate) async fn audit_by(
+pub async fn audit_by(
     conn: &mut PgConnection,
     by: By<'_>,
     action: &'static str,
@@ -488,7 +484,7 @@ pub(crate) async fn audit_by(
 }
 
 /// Record an administrative action. Commands run from the CLI have no actor.
-pub(crate) async fn audit(
+pub async fn audit(
     conn: &mut PgConnection,
     actor: Option<Uuid>,
     action: &'static str,

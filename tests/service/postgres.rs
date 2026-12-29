@@ -247,7 +247,7 @@ impl Server {
                 let mut db = PgConnection::connect(&format!("{}/{TEMPLATE}", self.base))
                     .await
                     .expect("connect to the template");
-                let migrated = heya::migrations().run(&mut db).await;
+                let migrated = heya_base::migrations().run(&mut db).await;
                 db.close().await.expect("leave the template");
                 migrated.map_err(|error| error.to_string())?;
                 self.run(&[format!(
@@ -301,6 +301,7 @@ impl Postgres {
 
     /// Start a server for this test alone, for amounts of data that would
     /// crowd out the others.
+    #[allow(dead_code, reason = "only the Sonic tests request a storage limit")]
     pub async fn with_storage(size: &str) -> Self {
         Self::on(Arc::new(Server::start(size).await))
     }

@@ -10,6 +10,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 hex = "0.4"
 heya-metadata-client = { path = "../../vendor/metadata/client" }
 reqwest = { version = "0.13", default-features = false, features = ["form", "rustls"] }
+riverqueue = { version = "=0.6.0", default-features = false, features = ["postgres"] }
 schemars = { version = "1", features = ["uuid1", "chrono04"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"

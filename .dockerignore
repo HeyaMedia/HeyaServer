@@ -4,7 +4,7 @@
 !crates/*/Cargo.toml
 !crates/*/src/**/*.rs
 !crates/*/src/**/*.sql
-!build.rs
+!crates/*/build.rs
 !LICENSE
 !LICENSES.md
 !src/**/*.rs

@@ -3,7 +3,7 @@ mod account;
 use heya_base::addresses;
 mod background;
 mod cli;
-mod db;
+use heya_base::db;
 mod diagnostics;
 mod faces;
 mod first_start;

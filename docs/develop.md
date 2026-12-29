@@ -66,7 +66,7 @@ The server has three roles: HTTP, worker and scheduler. One process can hold all
 | Path | Contents |
 | --- | --- |
 | `src/main.rs`, `src/cli.rs` | Start, shutdown and the command line |
-| `src/db.rs` | The connection pools and the migrations |
+| `crates/base/src/db.rs` | The connection pools and the migrations |
 | `src/keys.rs` | Every setting, with its type and scope |
 | `src/account.rs`, `src/rights.rs` | Accounts, sessions and what an account may do |
 | `src/http/` | The API. Folders such as `admin`, `client`, `playback` and `profile` hold its parts. |

@@ -53,7 +53,7 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs \
 FROM dependencies AS build
 ARG TARGETARCH
 ARG HEYA_ORT
-COPY Cargo.toml Cargo.lock build.rs ./
+COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
 COPY crates/ crates/
 COPY migrations/ migrations/
