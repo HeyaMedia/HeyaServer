@@ -746,3 +746,114 @@ async fn document_inspection_and_reader_selection() {
     sign_out(&reader).await;
     running.stop().await;
 }
+
+/// Two available songs in one library. Only one is open to the younger listener.
+async fn music_for_apps() -> (Postgres, Service, Value, Value) {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    sqlx::raw_sql(
+        "INSERT INTO libraries(id,name,kind) VALUES(md5('music')::uuid,'music','music');
+         INSERT INTO entities(id,library_id,entity_key,kind,title,sort_title,display_title,parent_id)
+         SELECT md5(k)::uuid,md5('music')::uuid,k,kind,k,k,k,md5(parent)::uuid FROM (VALUES
+             ('band','artist',NULL),('record','album','band'),
+             ('one','track','record'),('two','track','record')) AS x(k,kind,parent);
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',id,'genre',0,CASE WHEN title='one' THEN 'Jazz' ELSE 'Folk' END
+         FROM entities WHERE kind='track';
+         SELECT set_explicit(ARRAY[md5('two')::uuid],ARRAY[md5('two')::uuid],'record');
+         INSERT INTO config(key,value) VALUES ('subsonic_api','true'),('jellyfin_api','true')",
+    ).execute(&db).await.unwrap();
+    let grown = service.account("grown", "music").await;
+    let child = service.account("child", "music").await;
+    sqlx::query("UPDATE accounts SET max_age=16,show_unrated=true WHERE username='child'")
+        .execute(&db)
+        .await
+        .unwrap();
+    (pg, service, grown, child)
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn subsonic_counts_only_songs_the_listener_can_open() {
+    let (_pg, service, grown, child) = music_for_apps().await;
+    let server = service.start("serve").await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (credentials, expected) in [(&grown, 2), (&child, 1)] {
+        let api = Api::login(&service, &server, credentials).await;
+        let key = api
+            .request(
+                Method::POST,
+                "/v1/account/app-passwords",
+                Some(&json!({"name":"phone"})),
+                201,
+            )
+            .await;
+        for call in ["getScanStatus", "startScan"] {
+            let response = http
+                .post(server.url(&format!("/rest/{call}?v=1.16.1&c=test&f=json")))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(format!("apiKey={}", text(&key["password"])))
+                .send()
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            assert_eq!(
+                body["subsonic-response"]["scanStatus"]["count"], expected,
+                "{call}"
+            );
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn jellyfin_names_only_genres_the_listener_can_open() {
+    let (_pg, service, grown, child) = music_for_apps().await;
+    let server = service.start("serve").await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (credentials, expected) in [(&grown, vec!["Folk", "Jazz"]), (&child, vec!["Jazz"])] {
+        let signed: Value = http
+            .post(server.url("/Users/AuthenticateByName"))
+            .header(
+                "X-Emby-Authorization",
+                r#"MediaBrowser Client="test", Device="test", DeviceId="genres", Version="1""#,
+            )
+            .header("content-type", "application/json")
+            .body(
+                json!({"Username":credentials["username"],"Pw":credentials["password"]})
+                    .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .map(|b| serde_json::from_slice(&b).unwrap())
+            .unwrap();
+        for path in ["/MusicGenres", "/Genres?includeItemTypes=Audio"] {
+            let found: Value = serde_json::from_slice(
+                &http
+                    .get(server.url(path))
+                    .header("X-Emby-Token", text(&signed["AccessToken"]))
+                    .send()
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let names: Vec<_> = found["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|genre| genre["Name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, expected, "{path}");
+        }
+    }
+    server.stop().await;
+}
