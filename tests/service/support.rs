@@ -65,6 +65,7 @@ impl Service {
         }
         command
             .env("RUST_LOG", "info")
+            .env("HEYA_TEST_LOOPBACK", "1")
             .env("HEYA_DATA_DIR", data)
             .env("HEYA_METADATA_DATA_DIR", data)
             // No test asks the real services: libraries may look up from the start.
@@ -567,8 +568,16 @@ fn record_stop(began: Instant) {
 
 impl Drop for RunningService {
     fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(None)) {
-            return;
+        match self.child.try_wait() {
+            Ok(None) => (),
+            Ok(Some(status)) if status.code() == Some(86) => {
+                if std::thread::panicking() {
+                    eprintln!("{}", self.log());
+                    return;
+                }
+                panic!("{}", self.log());
+            }
+            _ => return,
         }
         let began = Instant::now();
         // Drop also runs during unwinding. Reap only our own child and never panic.

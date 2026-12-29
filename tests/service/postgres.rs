@@ -45,6 +45,12 @@ pub async fn command_output(mut command: tokio::process::Command, limit: Duratio
 }
 
 pub fn stdout(output: Output, description: &str, success: bool) -> String {
+    assert_ne!(
+        output.status.code(),
+        Some(86),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         output.status.success(),
         success,

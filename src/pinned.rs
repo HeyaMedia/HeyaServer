@@ -48,6 +48,8 @@ pub async fn fetch(
     if tokio::task::spawn_blocking(check.clone()).await?.is_ok() {
         return Ok(());
     }
+    // A test that needs a model supplies it in the local cache.
+    ensure!(!crate::outbound::testing(), "missing test fixture");
     let mut response = client.get(url).send().await?.error_for_status()?;
     let folder = dest.parent().context("a file needs a folder")?;
     let (file, temp) = tempfile::NamedTempFile::new_in(folder)?.into_parts();

@@ -37,7 +37,29 @@ pub(crate) fn direct() -> ClientBuilder {
     limit(Client::builder().no_proxy(), offline())
 }
 
+/// Only the test runner sets this. Release binaries never read it.
+pub(crate) fn testing() -> bool {
+    cfg!(debug_assertions) && std::env::var("HEYA_TEST_LOOPBACK").as_deref() == Ok("1")
+}
+
+fn check_test_host(host: &str) {
+    if !this_computer(host) {
+        // A background task can swallow an ordinary network error or panic.
+        // Name only the host. A URL may contain a password or a signed query.
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "Test refused a connection to {host}");
+        std::process::exit(86);
+    }
+}
+
 fn limit(builder: ClientBuilder, offline: bool) -> ClientBuilder {
+    if !offline && testing() {
+        // Check redirects too, before resolving a name.
+        return builder.proxy(Proxy::custom(|url: &Url| {
+            check_test_host(url.host_str().unwrap_or_default());
+            None::<&'static str>
+        }));
+    }
     if !offline {
         return builder;
     }
@@ -51,6 +73,11 @@ pub(crate) fn metadata(
     root: &str,
 ) -> Result<heya_metadata_client::Client, heya_metadata_client::Error> {
     let host = Url::parse(root).ok();
+    if testing()
+        && let Some(host) = host.as_ref().and_then(Url::host_str)
+    {
+        check_test_host(host);
+    }
     if host.as_ref().and_then(Url::host_str).is_some_and(blocked) {
         return Err(heya_metadata_client::Error::Base);
     }
@@ -77,6 +104,34 @@ mod tests {
         ] {
             assert!(!this_computer(host), "{host}");
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn a_test_refuses_other_hosts_before_connecting() {
+        if std::env::var_os("HEYA_TEST_OUTBOUND_PROBE").is_some() {
+            // Even a broken guard can only connect to a loopback address here.
+            let client = direct()
+                .resolve("outside.invalid", "127.0.0.1:1".parse().unwrap())
+                .build()
+                .unwrap();
+            let _ = client.get("http://outside.invalid:1/private").send().await;
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "outbound::tests::a_test_refuses_other_hosts_before_connecting",
+            ])
+            .env_remove("HEYA_OFFLINE")
+            .env("HEYA_TEST_LOOPBACK", "1")
+            .env("HEYA_TEST_OUTBOUND_PROBE", "1")
+            .output()
+            .unwrap();
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(86), "{message}");
+        assert!(message.contains("outside.invalid"));
+        assert!(!message.contains("/private"));
     }
 
     #[tokio::test]
