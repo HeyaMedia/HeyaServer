@@ -5,6 +5,15 @@ version = "0.1.44"
 edition = "2024"
 publish = false
 
+# Coverage does not record data compiled into the binary or read by a test.
+[[package.metadata.affected.rule]]
+globs = ["migrations/**", ".sqlx/**", "**/*.sql", "src/**/*.json", "src/**/*.txt", "tests/fixtures/**", "testdata/**"]
+filterset = "all()"
+
+[[package.metadata.affected.rule]]
+globs = ["src/library/catalog/song_join.rs"]
+filterset = "test(/^song_join::/)"
+
 [dependencies]
 heya-metadata-client = { path = "vendor/metadata/client", version = "=0.1.65" }
 aes-gcm = "0.11"
