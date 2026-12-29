@@ -245,6 +245,38 @@ impl Task {
         if !video && !crate::sonic::steps::ready(pool).await? {
             return Ok(Vec::new());
         }
+        if !video && library.is_none() && item.is_none() && after.is_nil() {
+            // The first page of the regular walk is usually empty. Compare
+            // the ready index with the finished steps in one pass. The two
+            // offsets keep the planner from looking up a step, a probe and
+            // streams for every file. Later pages still seek from the cursor.
+            return Ok(sqlx::query_as(
+                "SELECT missing.* FROM (
+                   SELECT f.library_id,f.id item_id,f.content_stamp stamp
+                   FROM libraries l JOIN libraries_config c ON c.library_id=l.id
+                     AND c.key='share_type' AND c.library_path_id IS NOT NULL
+                   JOIN library_files f ON f.library_id=l.id AND f.library_path_id=c.library_path_id
+                   WHERE l.removed_at IS NULL AND l.kind='music'
+                     AND f.id>$1 AND f.status='ok' AND f.class='primary'
+                     AND NOT f.rescan_needed AND NOT f.inspection_pending AND NOT f.verification_needed
+                     AND NOT EXISTS (
+                       SELECT FROM (SELECT file_id,stamp FROM file_steps
+                         WHERE step=$2 AND version=$3 AND state<>'failed' OFFSET 0) d
+                       WHERE d.file_id=f.id AND d.stamp=f.content_stamp)
+                   OFFSET 0
+                 ) missing
+                 JOIN library_files p ON p.id=missing.item_id AND p.probed_at IS NOT NULL
+                 WHERE EXISTS (SELECT FROM file_streams s WHERE s.file_id=missing.item_id
+                   AND s.source='embedded' AND s.kind='audio')
+                 ORDER BY missing.item_id LIMIT $4",
+            )
+            .bind(after)
+            .bind(step.name)
+            .bind(step.version())
+            .bind(limit)
+            .fetch_all(pool)
+            .await?);
+        }
         let mut tx = pool.begin().await?;
         // The planner expects few files and would sort every unfinished one.
         // Walk them in ID order and stop at the limit. A read of all of them
