@@ -527,7 +527,7 @@ impl RunningService {
             "signal service shutdown",
             true,
         );
-        let status = timeout(DRAIN, async {
+        let status = timeout(WAIT, async {
             loop {
                 if let Some(status) = self.child.try_wait().unwrap() {
                     return status;
@@ -540,7 +540,7 @@ impl RunningService {
             let _ = self.child.kill();
             let _ = self.child.wait();
             panic!(
-                "Service did not stop in {DRAIN:?}, killed it:\n{}",
+                "Service did not stop in {WAIT:?}, killed it:\n{}",
                 self.log()
             );
         });
@@ -554,6 +554,7 @@ impl RunningService {
     }
 }
 
+// Explicit stop allows the worker to finish its jobs. Drop may run during unwinding.
 const DRAIN: Duration = Duration::from_secs(3);
 const CHECK_EXIT: Duration = Duration::from_millis(10);
 
