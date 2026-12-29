@@ -3002,6 +3002,7 @@ CREATE INDEX entities_foreign_titles ON entities (id) WHERE ((kind = ANY (ARRAY[
 CREATE INDEX entities_search_start ON entities (kind, heya_search_squashed(search_title) text_pattern_ops) WHERE available;
 CREATE INDEX entities_music_words ON entities USING gin (((' '::text || replace(lower(display_title), '.'::text, ''::text))) public.gin_trgm_ops) WHERE (available AND (kind = ANY (ARRAY['artist'::text, 'album'::text])));
 CREATE INDEX entities_sort_title ON entities (library_id, kind, sort_title, id) WHERE available;
+CREATE INDEX entities_root_titles ON entities (library_id, sort_title, id) INCLUDE (min_age) WHERE available AND parent_id IS NULL;
 CREATE INDEX entities_several_files ON entities (library_id, kind, id) WHERE (available AND several_files);
 CREATE INDEX entities_search ON entities USING gin (search_terms public.gin_trgm_ops) WHERE available;
 CREATE INDEX entities_uhd ON entities (library_id, kind, id) WHERE (available AND uhd);
