@@ -1,7 +1,7 @@
 -- 2B. Keep catalog counts and pending work in the transaction that changed the item.
 
-CREATE FUNCTION heya_next.entity_copies_note() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.entity_copies_note() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO work(queue, changed_id)
     VALUES ('copies', (to_jsonb(CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END) ->> TG_ARGV[0])::uuid)
@@ -9,8 +9,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.entity_copies_refresh(changed uuid[]) RETURNS void LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.entity_copies_refresh(changed uuid[]) RETURNS void LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 DECLARE
     affected uuid[];
     records uuid[];
@@ -50,8 +50,8 @@ BEGIN
         WHERE c.group_id <> excluded.group_id;
 END $$;
 
-CREATE FUNCTION heya_next.entity_copies_fill() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.entity_copies_fill() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     SELECT e.library_id, e.kind, e.available, e.lossless,
            EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id = e.id AND m.document_key IS NOT NULL)
@@ -60,23 +60,23 @@ BEGIN
     RETURN NEW;
 END $$;
 
-CREATE FUNCTION heya_next.entity_copies_follow_item() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.entity_copies_follow_item() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     UPDATE entity_copies SET library_id = NEW.library_id, kind = NEW.kind,
         available = NEW.available, lossless = NEW.lossless WHERE entity_id = NEW.id;
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.entity_copies_follow_record() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.entity_copies_follow_record() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     UPDATE entity_copies SET documented = NEW.document_key IS NOT NULL WHERE entity_id = NEW.entity_id;
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.library_counts_note() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.library_counts_note() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     IF TG_OP <> 'INSERT' AND OLD.available THEN
         INSERT INTO library_deltas(measure, library_id, kind, items, roots)
@@ -91,8 +91,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.barcode_due_note() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.barcode_due_note() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO work(queue, entity_id)
     SELECT 'barcode', entity_id FROM changed
@@ -103,8 +103,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.music_credits_note() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.music_credits_note() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO work(queue, entity_id)
     SELECT 'credits', e.id FROM (SELECT DISTINCT entity_id FROM changed) c
@@ -116,8 +116,8 @@ END $$;
 
 -- A credit can move between items. Rebuild both and let the deletion
 -- triggers on credit_entries retain the old spellings for the recount.
-CREATE FUNCTION heya_next.music_credits_reassigned() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.music_credits_reassigned() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO work(queue, entity_id)
     SELECT 'credits', e.id FROM (
@@ -128,8 +128,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.music_credits_moved() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.music_credits_moved() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO work(queue, entity_id)
     WITH moved AS (
@@ -147,8 +147,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.music_credits_artist_id() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.music_credits_artist_id() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO work(queue, entity_id)
     SELECT 'credits', e.id FROM (SELECT DISTINCT entity_id FROM changed WHERE field_type = 'detail' AND key = 'musicbrainz') c
@@ -159,8 +159,8 @@ BEGIN
 END $$;
 
 -- Moving or replacing a MusicBrainz detail also changes the artist that lost it.
-CREATE FUNCTION heya_next.music_credits_artist_changed() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.music_credits_artist_changed() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO work(queue, entity_id)
     SELECT 'credits', e.id FROM (
@@ -173,8 +173,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.music_person_credits_gone() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.music_person_credits_gone() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO work(queue, work, folded, mbid)
     SELECT DISTINCT 'credit_names', false, folded, mbid FROM removed WHERE entry_type = 'person';
@@ -183,16 +183,16 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.music_work_credits_gone() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.music_work_credits_gone() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO work(queue, work, folded, mbid)
     SELECT DISTINCT 'credit_names', true, folded, mbid FROM removed WHERE entry_type = 'work';
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.music_credits_library() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.music_credits_library() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     IF NEW.removed_at IS NULL THEN
         INSERT INTO work(queue, entity_id)
@@ -206,8 +206,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.genre_counts_detail() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.genre_counts_detail() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     IF TG_OP <> 'INSERT' AND (OLD.field_type = 'detail' AND OLD.key = 'genre') AND octet_length(OLD.value) <= 2500 THEN
         INSERT INTO library_deltas(measure, library_id, kind, genre, items)
@@ -222,8 +222,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.genre_counts_item() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.genre_counts_item() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     IF OLD.available THEN
         INSERT INTO library_deltas(measure, library_id, kind, genre, items)
@@ -240,9 +240,9 @@ BEGIN
     RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
 END $$;
 
-CREATE FUNCTION heya_next.genre_spelled() RETURNS trigger LANGUAGE plpgsql
+CREATE FUNCTION heya_server.genre_spelled() RETURNS trigger LANGUAGE plpgsql
 SET enable_seqscan = off
-SET search_path = heya_next, pg_temp AS $$
+SET search_path = heya_server, pg_temp AS $$
 DECLARE
     parts text[];
 BEGIN
@@ -280,8 +280,8 @@ BEGIN
     RETURN NEW;
 END $$;
 
-CREATE FUNCTION heya_next.album_labels_song() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.album_labels_song() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO work(queue, album_id)
         SELECT 'labels', a.id FROM (SELECT OLD.parent_id AS id
@@ -290,8 +290,8 @@ BEGIN
     RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
 END $$;
 
-CREATE FUNCTION heya_next.album_labels_fold() RETURNS void LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.album_labels_fold() RETURNS void LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 DECLARE
     albums uuid[];
 BEGIN
@@ -316,23 +316,23 @@ BEGIN
         ) tag;
 END $$;
 
-CREATE FUNCTION heya_next.entities_unlisted_new() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.entities_unlisted_new() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO work(queue, entity_id) SELECT 'unlisted', id FROM added ORDER BY id
         ON CONFLICT DO NOTHING;
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.entities_unlisted_listed() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.entities_unlisted_listed() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     DELETE FROM work u USING added a WHERE u.queue = 'unlisted' AND u.entity_id = a.entity_id;
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.entities_unlisted_again() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.entities_unlisted_again() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     -- The title itself can be on its way out.
     INSERT INTO work(queue, entity_id)
@@ -341,8 +341,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.letter_counts_added() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.letter_counts_added() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO library_deltas(measure, library_id, kind, first, items)
         SELECT 'letter', library_id, kind, left(sort_title, 1), count(*) FROM added
@@ -350,8 +350,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.letter_counts_removed() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.letter_counts_removed() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO library_deltas(measure, library_id, kind, first, items)
         SELECT 'letter', library_id, kind, left(sort_title, 1), -count(*) FROM removed
@@ -360,8 +360,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.letter_counts_changed() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.letter_counts_changed() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     IF OLD.available THEN
         INSERT INTO library_deltas(measure, library_id, kind, first, items)
@@ -374,8 +374,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.season_counts_refresh(seasons uuid[]) RETURNS void LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.season_counts_refresh(seasons uuid[]) RETURNS void LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO season_counts AS c (season_id)
         SELECT id FROM entities WHERE id = ANY(seasons) AND kind = 'season' ORDER BY id
@@ -388,8 +388,8 @@ BEGIN
         WHERE c.season_id = s.id AND (c.episodes, c.newest_at) IS DISTINCT FROM (n.episodes, n.newest_at);
 END $$;
 
-CREATE FUNCTION heya_next.season_counts_added() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.season_counts_added() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 DECLARE seasons uuid[];
 BEGIN
     -- A season can come after its episodes.
@@ -399,8 +399,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.season_counts_removed() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.season_counts_removed() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 DECLARE seasons uuid[];
 BEGIN
     SELECT array_agg(DISTINCT parent_id) INTO seasons FROM removed WHERE kind = 'episode';
@@ -408,8 +408,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.season_counts_changed() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.season_counts_changed() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 DECLARE seasons uuid[];
 BEGIN
     SELECT array_agg(DISTINCT s.id) INTO seasons
@@ -422,8 +422,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.title_streams_item() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.title_streams_item() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     IF TG_OP = 'UPDATE' THEN
         INSERT INTO work(queue, changed_id) VALUES ('streams', NEW.id);
@@ -435,8 +435,8 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.music_collections_album() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.music_collections_album() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     IF TG_OP <> 'DELETE' AND NEW.parent_id IS NOT NULL THEN
         INSERT INTO work(queue, artist_id) VALUES ('collections', NEW.parent_id);
@@ -448,210 +448,210 @@ BEGIN
     RETURN NULL;
 END $$;
 
-CREATE FUNCTION heya_next.music_collections_artist() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.music_collections_artist() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO work(queue, artist_id) VALUES ('collections', NEW.id);
     RETURN NULL;
 END $$;
 
-CREATE TRIGGER entity_metadata_copies_added AFTER INSERT ON heya_next.entity_metadata
+CREATE TRIGGER entity_metadata_copies_added AFTER INSERT ON heya_server.entity_metadata
     FOR EACH ROW WHEN (NEW.match_state = 'ready') EXECUTE FUNCTION entity_copies_note('entity_id');
 
-CREATE TRIGGER entity_metadata_copies_changed AFTER UPDATE OF match_state, provider_entity_key ON heya_next.entity_metadata
+CREATE TRIGGER entity_metadata_copies_changed AFTER UPDATE OF match_state, provider_entity_key ON heya_server.entity_metadata
     FOR EACH ROW WHEN ((OLD.match_state = 'ready' OR NEW.match_state = 'ready')
         AND (OLD.match_state, OLD.provider_entity_key) IS DISTINCT FROM (NEW.match_state, NEW.provider_entity_key))
     EXECUTE FUNCTION entity_copies_note('entity_id');
 
-CREATE TRIGGER entity_metadata_copies_removed AFTER DELETE ON heya_next.entity_metadata
+CREATE TRIGGER entity_metadata_copies_removed AFTER DELETE ON heya_server.entity_metadata
     FOR EACH ROW WHEN (OLD.match_state = 'ready') EXECUTE FUNCTION entity_copies_note('entity_id');
 
-CREATE TRIGGER entities_copies_moved AFTER UPDATE OF parent_id ON heya_next.entities
+CREATE TRIGGER entities_copies_moved AFTER UPDATE OF parent_id ON heya_server.entities
     FOR EACH ROW WHEN (OLD.parent_id IS DISTINCT FROM NEW.parent_id) EXECUTE FUNCTION entity_copies_note('id');
 
-CREATE TRIGGER music_tracks_copies AFTER UPDATE OF disc_number, track_number ON heya_next.entity_specs
+CREATE TRIGGER music_tracks_copies AFTER UPDATE OF disc_number, track_number ON heya_server.entity_specs
     FOR EACH ROW WHEN (NEW.kind = 'track' AND (OLD.disc_number, OLD.track_number) IS DISTINCT FROM (NEW.disc_number, NEW.track_number))
     EXECUTE FUNCTION entity_copies_note('id');
 
-CREATE TRIGGER tv_seasons_copies AFTER UPDATE OF season_number ON heya_next.entity_specs
+CREATE TRIGGER tv_seasons_copies AFTER UPDATE OF season_number ON heya_server.entity_specs
     FOR EACH ROW WHEN (NEW.kind = 'season' AND OLD.season_number IS DISTINCT FROM NEW.season_number) EXECUTE FUNCTION entity_copies_note('id');
 
-CREATE TRIGGER tv_episodes_copies AFTER UPDATE OF episode_number ON heya_next.entity_specs
+CREATE TRIGGER tv_episodes_copies AFTER UPDATE OF episode_number ON heya_server.entity_specs
     FOR EACH ROW WHEN (NEW.kind = 'episode' AND OLD.episode_number IS DISTINCT FROM NEW.episode_number) EXECUTE FUNCTION entity_copies_note('id');
 
-CREATE TRIGGER entity_copies_filled BEFORE INSERT ON heya_next.entity_copies
+CREATE TRIGGER entity_copies_filled BEFORE INSERT ON heya_server.entity_copies
     FOR EACH ROW EXECUTE FUNCTION entity_copies_fill();
 
-CREATE TRIGGER entities_copies_follow AFTER UPDATE OF library_id, kind, available, lossless ON heya_next.entities
+CREATE TRIGGER entities_copies_follow AFTER UPDATE OF library_id, kind, available, lossless ON heya_server.entities
     FOR EACH ROW WHEN ((OLD.library_id, OLD.kind, OLD.available, OLD.lossless)
         IS DISTINCT FROM (NEW.library_id, NEW.kind, NEW.available, NEW.lossless))
     EXECUTE FUNCTION entity_copies_follow_item();
 
-CREATE TRIGGER entity_metadata_copies_follow AFTER UPDATE OF document_key ON heya_next.entity_metadata
+CREATE TRIGGER entity_metadata_copies_follow AFTER UPDATE OF document_key ON heya_server.entity_metadata
     FOR EACH ROW WHEN ((OLD.document_key IS NULL) <> (NEW.document_key IS NULL))
     EXECUTE FUNCTION entity_copies_follow_record();
 
-CREATE TRIGGER entities_counted AFTER INSERT OR DELETE ON heya_next.entities
+CREATE TRIGGER entities_counted AFTER INSERT OR DELETE ON heya_server.entities
     FOR EACH ROW EXECUTE FUNCTION library_counts_note();
 
-CREATE TRIGGER entities_recounted AFTER UPDATE OF available, kind, library_id, parent_id ON heya_next.entities
+CREATE TRIGGER entities_recounted AFTER UPDATE OF available, kind, library_id, parent_id ON heya_server.entities
     FOR EACH ROW WHEN ((OLD.available, OLD.kind, OLD.library_id, OLD.parent_id IS NULL)
         IS DISTINCT FROM (NEW.available, NEW.kind, NEW.library_id, NEW.parent_id IS NULL))
     EXECUTE FUNCTION library_counts_note();
 
-CREATE TRIGGER entity_metadata_barcode_added AFTER INSERT ON heya_next.entity_metadata
+CREATE TRIGGER entity_metadata_barcode_added AFTER INSERT ON heya_server.entity_metadata
     REFERENCING NEW TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION barcode_due_note();
 
-CREATE TRIGGER entity_metadata_barcode_changed AFTER UPDATE ON heya_next.entity_metadata
+CREATE TRIGGER entity_metadata_barcode_changed AFTER UPDATE ON heya_server.entity_metadata
     REFERENCING NEW TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION barcode_due_note();
 
-CREATE TRIGGER music_contributors_due_added AFTER INSERT ON heya_next.music_contributors
+CREATE TRIGGER music_contributors_due_added AFTER INSERT ON heya_server.music_contributors
     REFERENCING NEW TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION music_credits_note();
 
-CREATE TRIGGER music_contributors_due_changed AFTER UPDATE ON heya_next.music_contributors
+CREATE TRIGGER music_contributors_due_changed AFTER UPDATE ON heya_server.music_contributors
     REFERENCING OLD TABLE AS previous NEW TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION music_credits_reassigned();
 
-CREATE TRIGGER music_contributors_due_removed AFTER DELETE ON heya_next.music_contributors
+CREATE TRIGGER music_contributors_due_removed AFTER DELETE ON heya_server.music_contributors
     REFERENCING OLD TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION music_credits_note();
 
-CREATE TRIGGER music_works_due_added AFTER INSERT ON heya_next.music_works
+CREATE TRIGGER music_works_due_added AFTER INSERT ON heya_server.music_works
     REFERENCING NEW TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION music_credits_note();
 
-CREATE TRIGGER music_works_due_changed AFTER UPDATE ON heya_next.music_works
+CREATE TRIGGER music_works_due_changed AFTER UPDATE ON heya_server.music_works
     REFERENCING OLD TABLE AS previous NEW TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION music_credits_reassigned();
 
-CREATE TRIGGER music_works_due_removed AFTER DELETE ON heya_next.music_works
+CREATE TRIGGER music_works_due_removed AFTER DELETE ON heya_server.music_works
     REFERENCING OLD TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION music_credits_note();
 
-CREATE TRIGGER entities_credits_moved AFTER UPDATE ON heya_next.entities
+CREATE TRIGGER entities_credits_moved AFTER UPDATE ON heya_server.entities
     REFERENCING OLD TABLE AS previous NEW TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION music_credits_moved();
 
-CREATE TRIGGER entities_details_credits_added AFTER INSERT ON heya_next.entity_fields
+CREATE TRIGGER entities_details_credits_added AFTER INSERT ON heya_server.entity_fields
     REFERENCING NEW TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION music_credits_artist_id();
 
-CREATE TRIGGER entities_details_credits_changed AFTER UPDATE ON heya_next.entity_fields
+CREATE TRIGGER entities_details_credits_changed AFTER UPDATE ON heya_server.entity_fields
     REFERENCING OLD TABLE AS previous NEW TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION music_credits_artist_changed();
 
-CREATE TRIGGER entities_details_credits_removed AFTER DELETE ON heya_next.entity_fields
+CREATE TRIGGER entities_details_credits_removed AFTER DELETE ON heya_server.entity_fields
     REFERENCING OLD TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION music_credits_artist_id();
 
-CREATE TRIGGER music_person_credits_removed AFTER DELETE ON heya_next.credit_entries
+CREATE TRIGGER music_person_credits_removed AFTER DELETE ON heya_server.credit_entries
     REFERENCING OLD TABLE AS removed
     FOR EACH STATEMENT EXECUTE FUNCTION music_person_credits_gone();
 
-CREATE TRIGGER music_work_credits_removed AFTER DELETE ON heya_next.credit_entries
+CREATE TRIGGER music_work_credits_removed AFTER DELETE ON heya_server.credit_entries
     REFERENCING OLD TABLE AS removed
     FOR EACH STATEMENT EXECUTE FUNCTION music_work_credits_gone();
 
-CREATE TRIGGER libraries_credits_removed AFTER UPDATE OF removed_at ON heya_next.libraries
+CREATE TRIGGER libraries_credits_removed AFTER UPDATE OF removed_at ON heya_server.libraries
     FOR EACH ROW WHEN ((OLD.removed_at IS NULL) <> (NEW.removed_at IS NULL))
     EXECUTE FUNCTION music_credits_library();
 
-CREATE TRIGGER genre_counted AFTER INSERT ON heya_next.entity_fields
+CREATE TRIGGER genre_counted AFTER INSERT ON heya_server.entity_fields
     FOR EACH ROW WHEN ((NEW.field_type = 'detail' AND NEW.key = 'genre')) EXECUTE FUNCTION genre_counts_detail();
 
-CREATE TRIGGER genre_uncounted AFTER DELETE ON heya_next.entity_fields
+CREATE TRIGGER genre_uncounted AFTER DELETE ON heya_server.entity_fields
     FOR EACH ROW WHEN ((OLD.field_type = 'detail' AND OLD.key = 'genre')) EXECUTE FUNCTION genre_counts_detail();
 
-CREATE TRIGGER genre_recounted AFTER UPDATE ON heya_next.entity_fields
+CREATE TRIGGER genre_recounted AFTER UPDATE ON heya_server.entity_fields
     FOR EACH ROW WHEN (((OLD.field_type = 'detail' AND OLD.key = 'genre') OR (NEW.field_type = 'detail' AND NEW.key = 'genre'))
         AND (OLD.field_type, OLD.entity_id, OLD.key, OLD.value) IS DISTINCT FROM (NEW.field_type, NEW.entity_id, NEW.key, NEW.value))
     EXECUTE FUNCTION genre_counts_detail();
 
-CREATE TRIGGER entities_genres_gone BEFORE DELETE ON heya_next.entities
+CREATE TRIGGER entities_genres_gone BEFORE DELETE ON heya_server.entities
     FOR EACH ROW EXECUTE FUNCTION genre_counts_item();
 
-CREATE TRIGGER entities_genres_moved AFTER UPDATE OF available, kind, library_id ON heya_next.entities
+CREATE TRIGGER entities_genres_moved AFTER UPDATE OF available, kind, library_id ON heya_server.entities
     FOR EACH ROW WHEN ((OLD.available, OLD.kind, OLD.library_id)
         IS DISTINCT FROM (NEW.available, NEW.kind, NEW.library_id))
     EXECUTE FUNCTION genre_counts_item();
 
-CREATE TRIGGER genre_spelled BEFORE INSERT OR UPDATE ON heya_next.entity_fields
+CREATE TRIGGER genre_spelled BEFORE INSERT OR UPDATE ON heya_server.entity_fields
     FOR EACH ROW WHEN ((NEW.field_type = 'detail' AND NEW.key = 'genre')) EXECUTE FUNCTION genre_spelled();
 
-CREATE TRIGGER album_labels_song_gone BEFORE DELETE ON heya_next.entities
+CREATE TRIGGER album_labels_song_gone BEFORE DELETE ON heya_server.entities
     FOR EACH ROW WHEN (OLD.kind = 'track') EXECUTE FUNCTION album_labels_song();
 
-CREATE TRIGGER album_labels_song_moved AFTER UPDATE OF available, parent_id, kind ON heya_next.entities
+CREATE TRIGGER album_labels_song_moved AFTER UPDATE OF available, parent_id, kind ON heya_server.entities
     FOR EACH ROW WHEN ((OLD.kind = 'track' OR NEW.kind = 'track')
         AND (OLD.available, OLD.parent_id, OLD.kind)
             IS DISTINCT FROM (NEW.available, NEW.parent_id, NEW.kind))
     EXECUTE FUNCTION album_labels_song();
 
-CREATE TRIGGER entities_unlisted_new AFTER INSERT ON heya_next.entities
+CREATE TRIGGER entities_unlisted_new AFTER INSERT ON heya_server.entities
     REFERENCING NEW TABLE AS added
     FOR EACH STATEMENT EXECUTE FUNCTION entities_unlisted_new();
 
-CREATE TRIGGER entity_metadata_listed AFTER INSERT ON heya_next.entity_metadata
+CREATE TRIGGER entity_metadata_listed AFTER INSERT ON heya_server.entity_metadata
     REFERENCING NEW TABLE AS added
     FOR EACH STATEMENT EXECUTE FUNCTION entities_unlisted_listed();
 
-CREATE TRIGGER entity_metadata_unlisted AFTER DELETE ON heya_next.entity_metadata
+CREATE TRIGGER entity_metadata_unlisted AFTER DELETE ON heya_server.entity_metadata
     REFERENCING OLD TABLE AS removed
     FOR EACH STATEMENT EXECUTE FUNCTION entities_unlisted_again();
 
-CREATE TRIGGER entities_letters_added AFTER INSERT ON heya_next.entities
+CREATE TRIGGER entities_letters_added AFTER INSERT ON heya_server.entities
     REFERENCING NEW TABLE AS added
     FOR EACH STATEMENT EXECUTE FUNCTION letter_counts_added();
 
-CREATE TRIGGER entities_letters_removed AFTER DELETE ON heya_next.entities
+CREATE TRIGGER entities_letters_removed AFTER DELETE ON heya_server.entities
     REFERENCING OLD TABLE AS removed
     FOR EACH STATEMENT EXECUTE FUNCTION letter_counts_removed();
 
 CREATE TRIGGER entities_letters_changed
-    AFTER UPDATE OF sort_title, available, kind, library_id ON heya_next.entities
+    AFTER UPDATE OF sort_title, available, kind, library_id ON heya_server.entities
     FOR EACH ROW WHEN ((OLD.available, OLD.kind, OLD.library_id, left(OLD.sort_title, 1))
         IS DISTINCT FROM (NEW.available, NEW.kind, NEW.library_id, left(NEW.sort_title, 1)))
     EXECUTE FUNCTION letter_counts_changed();
 
-CREATE TRIGGER entities_season_added AFTER INSERT ON heya_next.entities
+CREATE TRIGGER entities_season_added AFTER INSERT ON heya_server.entities
     REFERENCING NEW TABLE AS added
     FOR EACH STATEMENT EXECUTE FUNCTION season_counts_added();
 
-CREATE TRIGGER entities_season_removed AFTER DELETE ON heya_next.entities
+CREATE TRIGGER entities_season_removed AFTER DELETE ON heya_server.entities
     REFERENCING OLD TABLE AS removed
     FOR EACH STATEMENT EXECUTE FUNCTION season_counts_removed();
 
-CREATE TRIGGER entities_season_changed AFTER UPDATE ON heya_next.entities
+CREATE TRIGGER entities_season_changed AFTER UPDATE ON heya_server.entities
     REFERENCING OLD TABLE AS previous NEW TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION season_counts_changed();
 
 CREATE TRIGGER title_streams_item_changed
-    AFTER UPDATE OF available, parent_id, kind, dolby_vision, hdr10_plus, atmos ON heya_next.entities
+    AFTER UPDATE OF available, parent_id, kind, dolby_vision, hdr10_plus, atmos ON heya_server.entities
     FOR EACH ROW WHEN (NEW.kind IN ('movie', 'series', 'season', 'episode')
         AND (OLD.available, OLD.parent_id, OLD.kind, OLD.dolby_vision, OLD.hdr10_plus, OLD.atmos)
         IS DISTINCT FROM (NEW.available, NEW.parent_id, NEW.kind, NEW.dolby_vision, NEW.hdr10_plus, NEW.atmos))
     EXECUTE FUNCTION title_streams_item();
 
-CREATE TRIGGER title_streams_item_removed AFTER DELETE ON heya_next.entities
+CREATE TRIGGER title_streams_item_removed AFTER DELETE ON heya_server.entities
     FOR EACH ROW WHEN (OLD.kind IN ('season', 'episode')) EXECUTE FUNCTION title_streams_item();
 
-CREATE TRIGGER music_collections_added AFTER INSERT ON heya_next.entities
+CREATE TRIGGER music_collections_added AFTER INSERT ON heya_server.entities
     FOR EACH ROW WHEN (NEW.kind = 'album') EXECUTE FUNCTION music_collections_album();
 
-CREATE TRIGGER music_collections_removed AFTER DELETE ON heya_next.entities
+CREATE TRIGGER music_collections_removed AFTER DELETE ON heya_server.entities
     FOR EACH ROW WHEN (OLD.kind = 'album') EXECUTE FUNCTION music_collections_album();
 
 CREATE TRIGGER music_collections_changed
-    AFTER UPDATE OF display_title, parent_id, available, year, release_date, min_age ON heya_next.entities
+    AFTER UPDATE OF display_title, parent_id, available, year, release_date, min_age ON heya_server.entities
     FOR EACH ROW WHEN (NEW.kind = 'album'
         AND (OLD.display_title, OLD.parent_id, OLD.available, OLD.year, OLD.release_date, OLD.min_age)
         IS DISTINCT FROM (NEW.display_title, NEW.parent_id, NEW.available, NEW.year, NEW.release_date, NEW.min_age))
     EXECUTE FUNCTION music_collections_album();
 
-CREATE TRIGGER music_collections_renamed AFTER UPDATE OF title, display_title ON heya_next.entities
+CREATE TRIGGER music_collections_renamed AFTER UPDATE OF title, display_title ON heya_server.entities
     FOR EACH ROW WHEN (NEW.kind = 'artist'
         AND (OLD.title, OLD.display_title) IS DISTINCT FROM (NEW.title, NEW.display_title))
     EXECUTE FUNCTION music_collections_artist();

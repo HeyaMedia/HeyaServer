@@ -4,10 +4,10 @@
 
 -- 2A. Files, measurements and inventory. Additional writers go in 2a.sql.
 
-CREATE FUNCTION heya_next.derive_file_library_scope()
+CREATE FUNCTION heya_server.derive_file_library_scope()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     IF TG_TABLE_NAME = 'library_files' THEN
@@ -21,10 +21,10 @@ BEGIN
 END;
 $function$;
 
-CREATE FUNCTION heya_next.file_tempo_follows_tags()
+CREATE FUNCTION heya_server.file_tempo_follows_tags()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     IF TG_OP <> 'INSERT' AND OLD.key = 'probe_music_tag_bpm' AND OLD.ordinal = 0 THEN
@@ -38,10 +38,10 @@ BEGIN
     RETURN NULL;
 END $function$;
 
-CREATE FUNCTION heya_next.forget_marker_check()
+CREATE FUNCTION heya_server.forget_marker_check()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     NEW.markers_checked_at := NULL;
@@ -49,25 +49,25 @@ BEGIN
     RETURN NEW;
 END $function$;
 
-CREATE TRIGGER entity_files_derive_scope BEFORE INSERT OR UPDATE OF file_id, library_id ON heya_next.entity_files FOR EACH ROW EXECUTE FUNCTION derive_file_library_scope();
+CREATE TRIGGER entity_files_derive_scope BEFORE INSERT OR UPDATE OF file_id, library_id ON heya_server.entity_files FOR EACH ROW EXECUTE FUNCTION derive_file_library_scope();
 
-CREATE TRIGGER library_files_derive_scope BEFORE INSERT OR UPDATE OF library_path_id, library_id ON heya_next.library_files FOR EACH ROW EXECUTE FUNCTION derive_file_library_scope();
+CREATE TRIGGER library_files_derive_scope BEFORE INSERT OR UPDATE OF library_path_id, library_id ON heya_server.library_files FOR EACH ROW EXECUTE FUNCTION derive_file_library_scope();
 
-CREATE TRIGGER file_details_bpm_added AFTER INSERT ON heya_next.file_details FOR EACH ROW WHEN ((new.key = 'probe_music_tag_bpm'::text)) EXECUTE FUNCTION file_tempo_follows_tags();
+CREATE TRIGGER file_details_bpm_added AFTER INSERT ON heya_server.file_details FOR EACH ROW WHEN ((new.key = 'probe_music_tag_bpm'::text)) EXECUTE FUNCTION file_tempo_follows_tags();
 
-CREATE TRIGGER file_details_bpm_changed AFTER UPDATE ON heya_next.file_details FOR EACH ROW WHEN (((new.key = 'probe_music_tag_bpm'::text) OR (old.key = 'probe_music_tag_bpm'::text))) EXECUTE FUNCTION file_tempo_follows_tags();
+CREATE TRIGGER file_details_bpm_changed AFTER UPDATE ON heya_server.file_details FOR EACH ROW WHEN (((new.key = 'probe_music_tag_bpm'::text) OR (old.key = 'probe_music_tag_bpm'::text))) EXECUTE FUNCTION file_tempo_follows_tags();
 
-CREATE TRIGGER file_details_bpm_removed AFTER DELETE ON heya_next.file_details FOR EACH ROW WHEN ((old.key = 'probe_music_tag_bpm'::text)) EXECUTE FUNCTION file_tempo_follows_tags();
+CREATE TRIGGER file_details_bpm_removed AFTER DELETE ON heya_server.file_details FOR EACH ROW WHEN ((old.key = 'probe_music_tag_bpm'::text)) EXECUTE FUNCTION file_tempo_follows_tags();
 
-CREATE TRIGGER library_files_forget_marker_check BEFORE UPDATE OF content_stamp ON heya_next.library_files FOR EACH ROW WHEN ((old.content_stamp IS DISTINCT FROM new.content_stamp)) EXECUTE FUNCTION forget_marker_check();
+CREATE TRIGGER library_files_forget_marker_check BEFORE UPDATE OF content_stamp ON heya_server.library_files FOR EACH ROW WHEN ((old.content_stamp IS DISTINCT FROM new.content_stamp)) EXECUTE FUNCTION forget_marker_check();
 
 
 -- 2B. Catalog, ages, credits, matching and counts. Additional writers go in 2b.sql.
 
-CREATE FUNCTION heya_next.entity_metadata_kind()
+CREATE FUNCTION heya_server.entity_metadata_kind()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     -- An item never changes its kind.
@@ -75,14 +75,14 @@ BEGIN
     RETURN NEW;
 END $function$;
 
-CREATE TRIGGER entity_metadata_kind BEFORE INSERT ON heya_next.entity_metadata FOR EACH ROW EXECUTE FUNCTION entity_metadata_kind();
+CREATE TRIGGER entity_metadata_kind BEFORE INSERT ON heya_server.entity_metadata FOR EACH ROW EXECUTE FUNCTION entity_metadata_kind();
 
 
 -- Age limits are resolved inside the writing transaction.
-CREATE FUNCTION heya_next.age_due_resolve()
+CREATE FUNCTION heya_server.age_due_resolve()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     PERFORM set_title_ages(ARRAY[NEW.entity_id]);
@@ -90,34 +90,34 @@ BEGIN
     RETURN NULL;
 END $function$;
 
-CREATE FUNCTION heya_next.album_age_on_song()
+CREATE FUNCTION heya_server.album_age_on_song()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     IF TG_OP = 'INSERT' THEN
-        UPDATE heya_next.entities SET min_age = 0 WHERE id = NEW.parent_id AND min_age = 18;
+        UPDATE heya_server.entities SET min_age = 0 WHERE id = NEW.parent_id AND min_age = 18;
     ELSE
         PERFORM set_album_ages(ARRAY[OLD.parent_id, NEW.parent_id]);
     END IF;
     RETURN NULL;
 END $function$;
 
-CREATE FUNCTION heya_next.all_title_ages()
+CREATE FUNCTION heya_server.all_title_ages()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     PERFORM set_title_ages(ARRAY(SELECT id FROM entities WHERE kind IN ('movie','series')));
     RETURN NULL;
 END $function$;
 
-CREATE FUNCTION heya_next.entity_age_due()
+CREATE FUNCTION heya_server.entity_age_due()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     INSERT INTO age_due(entity_id)
@@ -126,10 +126,10 @@ BEGIN
     RETURN NULL;
 END $function$;
 
-CREATE FUNCTION heya_next.entity_age_on_write()
+CREATE FUNCTION heya_server.entity_age_on_write()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     IF NEW.kind IN ('season','episode') THEN
@@ -149,10 +149,10 @@ BEGIN
     RETURN NEW;
 END $function$;
 
-CREATE FUNCTION heya_next.entity_ratings_added()
+CREATE FUNCTION heya_server.entity_ratings_added()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     INSERT INTO age_due(entity_id)
@@ -164,10 +164,10 @@ BEGIN
     RETURN NULL;
 END $function$;
 
-CREATE FUNCTION heya_next.entity_ratings_removed()
+CREATE FUNCTION heya_server.entity_ratings_removed()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     INSERT INTO age_due(entity_id)
@@ -178,24 +178,24 @@ BEGIN
     RETURN NULL;
 END $function$;
 
-CREATE FUNCTION heya_next.set_album_ages(albums uuid[])
+CREATE FUNCTION heya_server.set_album_ages(albums uuid[])
  RETURNS void
  LANGUAGE sql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
-    UPDATE heya_next.entities a SET min_age = n.age
+    UPDATE heya_server.entities a SET min_age = n.age
     FROM (SELECT b.id, (CASE WHEN count(t.id) > 0 AND bool_and(coalesce(t.min_age, 0) >= 18)
                              THEN 18 ELSE 0 END)::smallint AS age
-          FROM heya_next.entities b
-          LEFT JOIN heya_next.entities t ON t.parent_id = b.id AND t.kind = 'track'
+          FROM heya_server.entities b
+          LEFT JOIN heya_server.entities t ON t.parent_id = b.id AND t.kind = 'track'
           WHERE b.id = ANY(albums) AND b.kind = 'album' GROUP BY b.id) n
     WHERE a.id = n.id AND a.min_age IS DISTINCT FROM n.age
 $function$;
 
-CREATE FUNCTION heya_next.set_explicit(songs uuid[], marked uuid[], who text)
+CREATE FUNCTION heya_server.set_explicit(songs uuid[], marked uuid[], who text)
  RETURNS void
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 DECLARE
     albums uuid[];
@@ -203,16 +203,16 @@ BEGIN
     DELETE FROM explicit_songs x
     WHERE x.entity_id = ANY(songs) AND x.source = who AND NOT x.entity_id = ANY(marked);
     INSERT INTO explicit_songs(entity_id, source)
-    SELECT e.id, who FROM heya_next.entities e
+    SELECT e.id, who FROM heya_server.entities e
     WHERE e.id = ANY(songs) AND e.id = ANY(marked) AND e.kind = 'track'
     ORDER BY e.id
     ON CONFLICT DO NOTHING;
     WITH wanted AS (
         SELECT e.id, (CASE WHEN EXISTS (SELECT FROM explicit_songs x WHERE x.entity_id = e.id)
                            THEN 18 ELSE 0 END)::smallint AS age
-        FROM heya_next.entities e WHERE e.id = ANY(songs) AND e.kind = 'track'
+        FROM heya_server.entities e WHERE e.id = ANY(songs) AND e.kind = 'track'
     ), changed AS (
-        UPDATE heya_next.entities e SET min_age = w.age FROM wanted w
+        UPDATE heya_server.entities e SET min_age = w.age FROM wanted w
         WHERE e.id = w.id AND e.min_age IS DISTINCT FROM w.age
         RETURNING e.parent_id
     )
@@ -222,10 +222,10 @@ BEGIN
     END IF;
 END $function$;
 
-CREATE FUNCTION heya_next.set_title_ages(titles uuid[])
+CREATE FUNCTION heya_server.set_title_ages(titles uuid[])
  RETURNS void
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 DECLARE
     moved bigint;
@@ -257,27 +257,27 @@ BEGIN
     END IF;
 END $function$;
 
-CREATE CONSTRAINT TRIGGER age_due_resolve AFTER INSERT ON heya_next.age_due DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION age_due_resolve();
+CREATE CONSTRAINT TRIGGER age_due_resolve AFTER INSERT ON heya_server.age_due DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION age_due_resolve();
 
-CREATE TRIGGER config_rating_country_set AFTER INSERT OR UPDATE ON heya_next.config FOR EACH ROW WHEN (((new.key = 'rating_country'::text) AND (new.account_id IS NULL))) EXECUTE FUNCTION all_title_ages();
+CREATE TRIGGER config_rating_country_set AFTER INSERT OR UPDATE ON heya_server.config FOR EACH ROW WHEN (((new.key = 'rating_country'::text) AND (new.account_id IS NULL))) EXECUTE FUNCTION all_title_ages();
 
-CREATE TRIGGER config_rating_country_unset AFTER DELETE ON heya_next.config FOR EACH ROW WHEN (((old.key = 'rating_country'::text) AND (old.account_id IS NULL))) EXECUTE FUNCTION all_title_ages();
+CREATE TRIGGER config_rating_country_unset AFTER DELETE ON heya_server.config FOR EACH ROW WHEN (((old.key = 'rating_country'::text) AND (old.account_id IS NULL))) EXECUTE FUNCTION all_title_ages();
 
-CREATE TRIGGER entities_age_moved BEFORE UPDATE OF kind, parent_id ON heya_next.entities FOR EACH ROW WHEN (((old.kind IS DISTINCT FROM new.kind) OR (old.parent_id IS DISTINCT FROM new.parent_id))) EXECUTE FUNCTION entity_age_on_write();
+CREATE TRIGGER entities_age_moved BEFORE UPDATE OF kind, parent_id ON heya_server.entities FOR EACH ROW WHEN (((old.kind IS DISTINCT FROM new.kind) OR (old.parent_id IS DISTINCT FROM new.parent_id))) EXECUTE FUNCTION entity_age_on_write();
 
-CREATE TRIGGER entities_age_new BEFORE INSERT ON heya_next.entities FOR EACH ROW WHEN ((new.kind = ANY (ARRAY['movie'::text, 'series'::text, 'season'::text, 'episode'::text]))) EXECUTE FUNCTION entity_age_on_write();
+CREATE TRIGGER entities_age_new BEFORE INSERT ON heya_server.entities FOR EACH ROW WHEN ((new.kind = ANY (ARRAY['movie'::text, 'series'::text, 'season'::text, 'episode'::text]))) EXECUTE FUNCTION entity_age_on_write();
 
-CREATE TRIGGER entities_album_age_moved AFTER UPDATE OF parent_id ON heya_next.entities FOR EACH ROW WHEN (((new.kind = 'track'::text) AND (old.parent_id IS DISTINCT FROM new.parent_id))) EXECUTE FUNCTION album_age_on_song();
+CREATE TRIGGER entities_album_age_moved AFTER UPDATE OF parent_id ON heya_server.entities FOR EACH ROW WHEN (((new.kind = 'track'::text) AND (old.parent_id IS DISTINCT FROM new.parent_id))) EXECUTE FUNCTION album_age_on_song();
 
-CREATE TRIGGER entities_album_age_new AFTER INSERT ON heya_next.entities FOR EACH ROW WHEN (((new.kind = 'track'::text) AND (new.parent_id IS NOT NULL))) EXECUTE FUNCTION album_age_on_song();
+CREATE TRIGGER entities_album_age_new AFTER INSERT ON heya_server.entities FOR EACH ROW WHEN (((new.kind = 'track'::text) AND (new.parent_id IS NOT NULL))) EXECUTE FUNCTION album_age_on_song();
 
-CREATE TRIGGER fields_age_added AFTER INSERT ON heya_next.entity_fields
+CREATE TRIGGER fields_age_added AFTER INSERT ON heya_server.entity_fields
     REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION entity_ratings_added();
 
-CREATE TRIGGER fields_age_removed AFTER DELETE ON heya_next.entity_fields
+CREATE TRIGGER fields_age_removed AFTER DELETE ON heya_server.entity_fields
     REFERENCING OLD TABLE AS removed FOR EACH STATEMENT EXECUTE FUNCTION entity_ratings_removed();
 
-CREATE TRIGGER fields_age_changed AFTER UPDATE ON heya_next.entity_fields
+CREATE TRIGGER fields_age_changed AFTER UPDATE ON heya_server.entity_fields
     FOR EACH ROW WHEN (
         (OLD.field_type='detail' AND OLD.key IN ('content_rating','certification'))
         OR (NEW.field_type='detail' AND NEW.key IN ('content_rating','certification'))
@@ -287,10 +287,10 @@ CREATE TRIGGER fields_age_changed AFTER UPDATE ON heya_next.entity_fields
 
 -- 2C. Accounts, progress, lists, playback and deferred profile revisions. Additional writers go in 2c.sql.
 
-CREATE FUNCTION heya_next.app_password_forget()
+CREATE FUNCTION heya_server.app_password_forget()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     DELETE FROM app_passwords WHERE session_id = NEW.id;
@@ -298,20 +298,20 @@ BEGIN
 END
 $function$;
 
-CREATE FUNCTION heya_next.play_kind()
+CREATE FUNCTION heya_server.play_kind()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     NEW.kind := (SELECT kind FROM entities WHERE id = NEW.entity_id);
     RETURN NEW;
 END $function$;
 
-CREATE FUNCTION heya_next.require_active_library()
+CREATE FUNCTION heya_server.require_active_library()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 DECLARE
     removed timestamptz;
@@ -340,10 +340,10 @@ BEGIN
 END;
 $function$;
 
-CREATE FUNCTION heya_next.revoke_removed_library_access()
+CREATE FUNCTION heya_server.revoke_removed_library_access()
  RETURNS trigger
  LANGUAGE plpgsql
- SET search_path = heya_next, pg_temp
+ SET search_path = heya_server, pg_temp
 AS $function$
 BEGIN
     IF NEW.removed_at IS NULL THEN
@@ -361,20 +361,20 @@ BEGIN
 END;
 $function$;
 
-CREATE TRIGGER account_sessions_forget_password AFTER UPDATE OF revoked_at ON heya_next.account_sessions FOR EACH ROW WHEN (((old.revoked_at IS NULL) AND (new.revoked_at IS NOT NULL))) EXECUTE FUNCTION app_password_forget();
+CREATE TRIGGER account_sessions_forget_password AFTER UPDATE OF revoked_at ON heya_server.account_sessions FOR EACH ROW WHEN (((old.revoked_at IS NULL) AND (new.revoked_at IS NOT NULL))) EXECUTE FUNCTION app_password_forget();
 
-CREATE TRIGGER libraries_revoke_access AFTER UPDATE OF removed_at ON heya_next.libraries FOR EACH ROW WHEN ((old.removed_at IS DISTINCT FROM new.removed_at)) EXECUTE FUNCTION revoke_removed_library_access();
+CREATE TRIGGER libraries_revoke_access AFTER UPDATE OF removed_at ON heya_server.libraries FOR EACH ROW WHEN ((old.removed_at IS DISTINCT FROM new.removed_at)) EXECUTE FUNCTION revoke_removed_library_access();
 
-CREATE TRIGGER library_access_active BEFORE INSERT OR UPDATE OF library_id ON heya_next.library_access FOR EACH ROW EXECUTE FUNCTION require_active_library();
+CREATE TRIGGER library_access_active BEFORE INSERT OR UPDATE OF library_id ON heya_server.library_access FOR EACH ROW EXECUTE FUNCTION require_active_library();
 
-CREATE TRIGGER play_events_kind BEFORE INSERT OR UPDATE OF entity_id ON heya_next.play_events FOR EACH ROW EXECUTE FUNCTION play_kind();
+CREATE TRIGGER play_events_kind BEFORE INSERT OR UPDATE OF entity_id ON heya_server.play_events FOR EACH ROW EXECUTE FUNCTION play_kind();
 
-CREATE TRIGGER playbacks_library_active BEFORE INSERT OR UPDATE OF file_id, file_stamp ON heya_next.playbacks FOR EACH ROW EXECUTE FUNCTION require_active_library();
+CREATE TRIGGER playbacks_library_active BEFORE INSERT OR UPDATE OF file_id, file_stamp ON heya_server.playbacks FOR EACH ROW EXECUTE FUNCTION require_active_library();
 
 
 -- Count each changed section once, including age changes above.
-CREATE FUNCTION heya_next.profile_count() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.profile_count() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     WITH done AS (
         DELETE FROM profile_pending WHERE tx = pg_current_xact_id() RETURNING account_id, section
@@ -388,7 +388,7 @@ BEGIN
 END;
 $$;
 
-CREATE CONSTRAINT TRIGGER profile_counted AFTER INSERT ON heya_next.profile_pending
+CREATE CONSTRAINT TRIGGER profile_counted AFTER INSERT ON heya_server.profile_pending
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION profile_count();
 
 -- 2D. Administration, tasks and reporting. Additional writers go in 2d.sql.

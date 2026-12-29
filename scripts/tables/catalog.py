@@ -20,7 +20,7 @@ WITH rel AS (
                 ELSE relnamespace::regnamespace::text END AS n,
            CASE relnamespace WHEN pg_my_temp_schema() THEN substr(relname,8)
                 ELSE relname::text END AS t
-    FROM pg_class WHERE (relnamespace IN ('public'::regnamespace, 'heya_next'::regnamespace)
+    FROM pg_class WHERE (relnamespace IN ('public'::regnamespace, 'heya_server'::regnamespace)
         AND relkind IN ('r','p')) OR (relnamespace=pg_my_temp_schema() AND relkind='v')
 )
 SELECT json_build_object(
@@ -56,7 +56,7 @@ def distance_sql():
     layout = (HERE / 'schema.sql').read_text()
     commands = [
         "CREATE TEMP TABLE old_audio (LIKE public.sonic_analysis)",
-        "CREATE TEMP TABLE new_audio (LIKE heya_next.sonic_analysis)",
+        "CREATE TEMP TABLE new_audio (LIKE heya_server.sonic_analysis)",
         "CREATE INDEX old_sonic_analysis_neighbors ON old_audio USING hnsw "
         "((embedding::halfvec(1280)) halfvec_cosine_ops) "
         "WHERE embedding IS NOT NULL AND cardinality(embedding)=1280",
@@ -75,7 +75,7 @@ def distance_sql():
 def catalog(mapping):
     views = mapping.replace("CREATE SCHEMA check_0217;", "").replace(
         "CREATE VIEW check_0217.", "CREATE TEMP VIEW verify_")
-    sql = "BEGIN; SET LOCAL search_path=pg_catalog,public,heya_next;\n"
+    sql = "BEGIN; SET LOCAL search_path=pg_catalog,public,heya_server;\n"
     sql += views + distance_sql() + CATALOG
     result = subprocess.run(["psql", "-XAtqw", "-v", "ON_ERROR_STOP=1"], input=sql,
                             text=True, capture_output=True)
@@ -88,7 +88,7 @@ def mappings(text):
     """The few joins use file_steps for the analysis version and time."""
     tables, columns, scopes = {}, {}, {}
     for src, projection, target, tail in re.findall(
-            r'CREATE VIEW check_0217\.(\w+) AS\s+SELECT (.*?)\s+FROM heya_next\.(\w+)(.*?);',
+            r'CREATE VIEW check_0217\.(\w+) AS\s+SELECT (.*?)\s+FROM heya_server\.(\w+)(.*?);',
             text, re.S):
         tables[src] = target
         where = re.search(r'\bWHERE (.*)$', tail) if 'UNION ALL' not in tail else None
@@ -111,7 +111,7 @@ def mappings(text):
 def normalize(expr):
     if not expr:
         return ''
-    expr = re.sub(r'\b(?:heya_next|public)\.', '', expr)
+    expr = re.sub(r'\b(?:heya_server|public)\.', '', expr)
     expr = re.sub(r"('(?:''|[^'])*')::text\b(?!\[)", r"\1", expr)
     expr = re.sub(r'"([a-z_]\w*)"', r'\1', expr)
     return ' '.join(expr.split())
@@ -140,10 +140,10 @@ def audit(data, mapping):
     attributes = {(n, t, k): spec for n, t, k, *spec in data['columns']}
     checks, indexes = defaultdict(list), defaultdict(list)
     for n, t, name, expr, valid in data['checks']:
-        if n == 'heya_next' and valid:
+        if n == 'heya_server' and valid:
             checks[t].append(normalize(expr))
     for n, t, name, *spec in data['indexes']:
-        if n == 'heya_next':
+        if n == 'heya_server':
             indexes[t].append((name, spec))
 
     def renamed(src, expr):
@@ -158,23 +158,23 @@ def audit(data, mapping):
     by_name = {(n, name): spec for n, _, name, *spec in data['indexes']}
     for name in DISTANCE:
         old = by_name.get(('public', name), by_name.get(('old_audio', 'old_' + name)))
-        new = by_name.get(('heya_next', name), by_name.get(('new_audio', 'new_' + name)))
+        new = by_name.get(('heya_server', name), by_name.get(('new_audio', 'new_' + name)))
         if old != new:
             yield 'index', 'sonic_analysis.' + name, (old, new)
-        elif ('public', name) not in by_name or ('heya_next', name) not in by_name:
+        elif ('public', name) not in by_name or ('heya_server', name) not in by_name:
             note = 'compared on empty tables' if old else 'pgvector unavailable'
             yield 'distance', 'sonic_analysis.' + name, note
 
     # The last view is a UNION. Check the physical arms that turn old keys
     # into columns in addition to the direct projection from file_details.
     for table, body in re.findall(
-            r'FROM heya_next\.(file_companions|file_stream_facts) f CROSS JOIN LATERAL \(VALUES(.*?)\) v\(',
+            r'FROM heya_server\.(file_companions|file_stream_facts) f CROSS JOIN LATERAL \(VALUES(.*?)\) v\(',
             mapping, re.S):
         for source, target in [('file_id', 'file_id'), ('ordinal', 'ordinal')] + [
                 ('value', key) for key in re.findall(r"'[^']+', f\.(\w+)", body)]:
             old = attributes['public', 'library_files_details', source]
             label = f'{table}.{target}'
-            new = attributes.get(('heya_next', table, target))
+            new = attributes.get(('heya_server', table, target))
             if new is None:
                 yield 'missing', label, 'missing value column'
                 continue
@@ -202,7 +202,7 @@ def audit(data, mapping):
             yield 'missing', label, 'unmapped'
             continue
         t, col = columns[s, k]
-        dest = attributes.get(('heya_next', t, col))
+        dest = attributes.get(('heya_server', t, col))
         view = dest if s.startswith('river_') else attributes.get(('mapped', s, k))
         if dest is None or view is None:
             yield 'missing', label, 'missing target or projection'

@@ -46,7 +46,7 @@ def identity(database):
         (folder / file).read_bytes() for file in ("schema.sql", "functions.sql", "2a.sql", "2b.sql", "2c.sql", "2d.sql")
     )).hexdigest().encode("ascii")
     result = postgres("psql", "-XAtw", "-v", "ON_ERROR_STOP=1", "-c",
-                      "SELECT encode(checksum, 'hex') FROM heya_next._sqlx_migrations "
+                      "SELECT encode(checksum, 'hex') FROM heya_server._sqlx_migrations "
                       "WHERE version = 0 AND success AND to_regnamespace('heya_transfer') IS NULL",
                       database=database)
     require(result.strip() == expected, "Unexpected database identity.")
@@ -56,19 +56,19 @@ def backup(root):
     database = os.environ.get("PGDATABASE", "")
     require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", database), "Set PGDATABASE to a database name.")
     identity(database)
-    estimate = int(postgres("psql", "-XAtw", "-c", "SELECT sum(pg_total_relation_size(oid)) FROM pg_class WHERE relnamespace='heya_next'::regnamespace AND relkind='r'",
+    estimate = int(postgres("psql", "-XAtw", "-c", "SELECT sum(pg_total_relation_size(oid)) FROM pg_class WHERE relnamespace='heya_server'::regnamespace AND relkind='r'",
                             database=database))
     require(shutil.disk_usage(root).free > estimate + 1024**3, "Insufficient archive space.")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     destination = root / f"heya-{stamp}-{secrets.token_hex(8)}.dump"
     with tempfile.NamedTemporaryFile(dir=root, suffix=".partial") as archive:
-        postgres("pg_dump", "-w", "-Fc", "--schema=heya_next", "--no-owner", "--no-acl", output=archive, database=database)
+        postgres("pg_dump", "-w", "-Fc", "--schema=heya_server", "--no-owner", "--no-acl", output=archive, database=database)
         archive.flush()
         os.fsync(archive.fileno())
         postgres("pg_restore", "--list", archive.name, output=subprocess.DEVNULL)
         os.link(archive.name, destination)
     # Administration warns when the last report is older than two days.
-    postgres("psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-c", "INSERT INTO heya_next.task_runs(record_type,finished_at) VALUES ('backup',now())",
+    postgres("psql", "-Xqw", "-v", "ON_ERROR_STOP=1", "-c", "INSERT INTO heya_server.task_runs(record_type,finished_at) VALUES ('backup',now())",
              database=database)
     print(destination.name)
 

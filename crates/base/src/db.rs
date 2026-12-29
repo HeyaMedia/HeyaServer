@@ -17,7 +17,7 @@ use uuid::Uuid;
 mod transfer;
 
 /// No public fallback. Only extension objects are qualified with public.
-pub const SCHEMA: &str = "heya_next";
+pub const SCHEMA: &str = "heya_server";
 
 static HISTORY: LazyLock<Migrator> = LazyLock::new(crate::history);
 
@@ -70,7 +70,7 @@ pub fn below_18(pages: &PgPool) -> PgPool {
         .after_connect(|conn, _| {
             Box::pin(async move {
                 sqlx::raw_sql(
-                    "CREATE TEMP VIEW entities AS SELECT * FROM heya_next.entities
+                    "CREATE TEMP VIEW entities AS SELECT * FROM heya_server.entities
                      WHERE min_age IS NULL OR min_age<18 OR kind NOT IN ('track','album')",
                 )
                 .execute(conn)
@@ -347,8 +347,8 @@ fn validate_history(rows: &HashMap<i64, (Vec<u8>, bool)>) -> Result<()> {
 async fn migrate_with(pool: &PgPool, migrations: &Migrator) -> Result<()> {
     check_path(pool).await?;
     let (managed, occupied, legacy, copying): (bool,bool,bool,bool) = sqlx::query_as(
-        "SELECT to_regclass('heya_next._sqlx_migrations') IS NOT NULL,
-                EXISTS (SELECT FROM pg_class WHERE relnamespace=to_regnamespace('heya_next')
+        "SELECT to_regclass('heya_server._sqlx_migrations') IS NOT NULL,
+                EXISTS (SELECT FROM pg_class WHERE relnamespace=to_regnamespace('heya_server')
                         AND relkind IN ('r','p','v','S','m','f') AND relname <> '_sqlx_migrations'),
                 EXISTS (SELECT FROM pg_tables WHERE schemaname='public' AND tablename NOT LIKE 'river_%'),
                 to_regnamespace('heya_transfer') IS NOT NULL",
@@ -443,7 +443,7 @@ async fn drop_half_made(
 /// The checksum of every applied migration, and whether it succeeded.
 async fn installed(pool: &PgPool) -> sqlx::Result<HashMap<i64, (Vec<u8>, bool)>> {
     let rows: Vec<(i64, Vec<u8>, bool)> =
-        sqlx::query_as("SELECT version, checksum, success FROM heya_next._sqlx_migrations")
+        sqlx::query_as("SELECT version, checksum, success FROM heya_server._sqlx_migrations")
             .fetch_all(pool)
             .await?;
     Ok(rows
@@ -485,9 +485,9 @@ pub async fn ready(pool: &PgPool) -> Result<()> {
     validate_history(&installed(pool).await?)?;
     let complete: bool = sqlx::query_scalar(
         "SELECT to_regnamespace('heya_transfer') IS NULL
-            AND to_regclass('heya_next.work') IS NOT NULL
-            AND to_regclass('heya_next.account_items') IS NOT NULL
-            AND to_regclass('heya_next.file_details') IS NOT NULL",
+            AND to_regclass('heya_server.work') IS NOT NULL
+            AND to_regclass('heya_server.account_items') IS NOT NULL
+            AND to_regclass('heya_server.file_details') IS NOT NULL",
     )
     .fetch_one(pool)
     .await?;

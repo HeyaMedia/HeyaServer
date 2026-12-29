@@ -3,13 +3,13 @@
 BEGIN;
 SET LOCAL search_path = public, pg_catalog;
 DO $$ BEGIN
-    IF current_database() <> 'rehearsal' OR to_regnamespace('heya_next') IS NULL THEN
+    IF current_database() <> 'rehearsal' OR to_regnamespace('heya_server') IS NULL THEN
         RAISE EXCEPTION 'This test requires the isolated rehearsal database';
     END IF;
 END $$;
 \ir compare.sql
-CREATE INDEX tempo_trial ON heya_next.file_details (file_id, heya_next.tag_bpm(value))
-    INCLUDE (value) WHERE key='probe_music_tag_bpm' AND ordinal=0 AND heya_next.tag_bpm(value) IS NOT NULL;
+CREATE INDEX tempo_trial ON heya_server.file_details (file_id, heya_server.tag_bpm(value))
+    INCLUDE (value) WHERE key='probe_music_tag_bpm' AND ordinal=0 AND heya_server.tag_bpm(value) IS NOT NULL;
 SET LOCAL plan_cache_mode = force_generic_plan;
 SET LOCAL jit = off;
 SET LOCAL statement_timeout = '4min';
@@ -89,29 +89,29 @@ BEGIN
          JOIN @library_access g ON g.library_id=p.library_id AND g.account_id=$1
          JOIN @libraries l ON l.id=p.library_id AND l.removed_at IS NULL
          GROUP BY p.role,p.key) person GROUP BY role',
-        $q$SELECT p.role,count(DISTINCT p.key) FROM heya_next.credit_totals p
+        $q$SELECT p.role,count(DISTINCT p.key) FROM heya_server.credit_totals p
            WHERE p.entry_type='person' AND p.library_id IN (
-             SELECT g.library_id FROM heya_next.library_access g JOIN heya_next.libraries l
+             SELECT g.library_id FROM heya_server.library_access g JOIN heya_server.libraries l
              ON l.id=g.library_id AND l.removed_at IS NULL WHERE g.account_id=$1)
            GROUP BY p.role$q$);
     PERFORM pg_temp.time_pair('mix','(uuid)',file_arg,
         'SELECT e.length_ms,b.tempo_bpm FROM @song_edges e LEFT JOIN @song_beats b USING(file_id) WHERE e.file_id=$1',
-        'SELECT length_ms,tempo_bpm FROM heya_next.file_mix WHERE file_id=$1 AND length_ms IS NOT NULL');
+        'SELECT length_ms,tempo_bpm FROM heya_server.file_mix WHERE file_id=$1 AND length_ms IS NOT NULL');
     PERFORM pg_temp.time_pair('tempo','(int,int)','(120,139)',timed,
-        replace(replace(timed,'@song_beats','(SELECT * FROM heya_next.file_mix WHERE has_beats)'),'@file_tempo','heya_next.file_tempo'));
+        replace(replace(timed,'@song_beats','(SELECT * FROM heya_server.file_mix WHERE has_beats)'),'@file_tempo','heya_server.file_tempo'));
     -- Raw tags remain available even when a value is unsuitable.
     PERFORM pg_temp.time_pair('tempo_from_tag','(int,int)','(120,139)',timed,
         replace(replace(timed,'@song_beats','public.song_beats'),'@file_tempo',
-          $q$(SELECT file_id,heya_next.tag_bpm(value) bpm FROM heya_next.file_details
-              WHERE key='probe_music_tag_bpm' AND ordinal=0 AND heya_next.tag_bpm(value) IS NOT NULL)$q$));
+          $q$(SELECT file_id,heya_server.tag_bpm(value) bpm FROM heya_server.file_details
+              WHERE key='probe_music_tag_bpm' AND ordinal=0 AND heya_server.tag_bpm(value) IS NOT NULL)$q$));
     PERFORM pg_temp.time_pair('companions','(uuid)',file_arg,
         $q$SELECT a.ordinal,a.value,b.value FROM @library_files_details a
            JOIN @library_files_details b USING(file_id,ordinal)
            WHERE a.file_id=$1 AND a.key='companion_path' AND b.key='companion_stamp' ORDER BY a.ordinal$q$,
-        'SELECT ordinal,path,stamp FROM heya_next.file_companions WHERE file_id=$1 ORDER BY ordinal');
+        'SELECT ordinal,path,stamp FROM heya_server.file_companions WHERE file_id=$1 ORDER BY ordinal');
     PERFORM pg_temp.time_pair('stream_facts','(uuid)',file_arg,
         $q$SELECT ordinal,key,value FROM @library_files_details WHERE file_id=$1 AND key LIKE 'probe_stream_%'$q$,
-        'SELECT * FROM heya_next.file_stream_facts WHERE file_id=$1');
+        'SELECT * FROM heya_server.file_stream_facts WHERE file_id=$1');
     PERFORM pg_temp.time_pair('steps','(uuid)',file_arg,
         'SELECT step,version,stamp,state,tries,retry_at FROM @file_steps WHERE file_id=$1');
     PERFORM pg_temp.time_pair('progress','(uuid)',account,
@@ -140,8 +140,8 @@ BEGIN
 END $$;
 -- The backup has mostly empty queues. Compare each claim under a mixed backlog.
 -- The temporary tables use only made-up identifiers. No durable queue is claimed.
-CREATE TEMP TABLE pending (LIKE heya_next.work INCLUDING ALL);
-CREATE TEMP TABLE daily (LIKE heya_next.usage_buckets INCLUDING ALL);
+CREATE TEMP TABLE pending (LIKE heya_server.work INCLUDING ALL);
+CREATE TEMP TABLE daily (LIKE heya_server.usage_buckets INCLUDING ALL);
 DO $$
 DECLARE
     t text;
@@ -188,7 +188,7 @@ BEGIN
         'SELECT downloads FROM downloads WHERE account_id=$1 AND day=current_date',
         'SELECT downloads FROM daily WHERE unit=''downloads'' AND account_id=$1 AND day=current_date');
 END $$;
-CREATE TEMP TABLE specs AS SELECT s.*,c.episodes,c.newest_at FROM heya_next.entity_specs s LEFT JOIN public.season_counts c ON c.season_id=s.id;
+CREATE TEMP TABLE specs AS SELECT s.*,c.episodes,c.newest_at FROM heya_server.entity_specs s LEFT JOIN public.season_counts c ON c.season_id=s.id;
 CREATE UNIQUE INDEX specs_season ON specs(id) INCLUDE(episodes,newest_at) WHERE kind='season';
 ANALYZE specs;
 DO $$

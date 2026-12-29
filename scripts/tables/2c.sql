@@ -5,8 +5,8 @@
 -- differ in more than the columns of the second argument. Keep both sides of
 -- a change so that clearing progress while retaining lyrics counts too.
 -- Each projection keeps the row key.
-CREATE FUNCTION heya_next.profile_changed() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.profile_changed() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 DECLARE
     moved text;
 BEGIN
@@ -70,23 +70,23 @@ BEGIN
     ) AS w(relation, mapping, ignored)
     LOOP
         EXECUTE format(
-            'CREATE TRIGGER profile_added AFTER INSERT ON heya_next.%I REFERENCING NEW TABLE AS after_rows
+            'CREATE TRIGGER profile_added AFTER INSERT ON heya_server.%I REFERENCING NEW TABLE AS after_rows
              FOR EACH STATEMENT EXECUTE FUNCTION profile_changed(%L, %L)',
             watched.relation, watched.mapping, watched.ignored);
         EXECUTE format(
-            'CREATE TRIGGER profile_updated AFTER UPDATE ON heya_next.%I
+            'CREATE TRIGGER profile_updated AFTER UPDATE ON heya_server.%I
              REFERENCING OLD TABLE AS before_rows NEW TABLE AS after_rows
              FOR EACH STATEMENT EXECUTE FUNCTION profile_changed(%L, %L)',
             watched.relation, watched.mapping, watched.ignored);
         EXECUTE format(
-            'CREATE TRIGGER profile_removed AFTER DELETE ON heya_next.%I REFERENCING OLD TABLE AS before_rows
+            'CREATE TRIGGER profile_removed AFTER DELETE ON heya_server.%I REFERENCING OLD TABLE AS before_rows
              FOR EACH STATEMENT EXECUTE FUNCTION profile_changed(%L, %L)',
             watched.relation, watched.mapping, watched.ignored);
     END LOOP;
 END $migration$;
 
-CREATE FUNCTION heya_next.progress_of_song() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.progress_of_song() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     -- A choice can exist before the first play or outlive the last one.
     IF NEW.position_unit IS NULL THEN
@@ -113,23 +113,23 @@ BEGIN
 END $$;
 
 CREATE TRIGGER account_items_of_song BEFORE INSERT OR UPDATE OF entity_id, position_unit, of_song
-    ON heya_next.account_items FOR EACH ROW EXECUTE FUNCTION progress_of_song();
+    ON heya_server.account_items FOR EACH ROW EXECUTE FUNCTION progress_of_song();
 
 -- An episode can move to another season.
-CREATE FUNCTION heya_next.progress_season_moved() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.progress_season_moved() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     UPDATE account_items SET season_id = CASE WHEN NEW.kind = 'episode' THEN NEW.parent_id END
         WHERE entity_id = NEW.id AND position_unit IS NOT NULL;
     RETURN NULL;
 END $$;
-CREATE TRIGGER entities_progress_season AFTER UPDATE OF parent_id, kind ON heya_next.entities
+CREATE TRIGGER entities_progress_season AFTER UPDATE OF parent_id, kind ON heya_server.entities
     FOR EACH ROW WHEN ((OLD.kind = 'episode' OR NEW.kind = 'episode')
         AND (OLD.parent_id IS DISTINCT FROM NEW.parent_id OR OLD.kind IS DISTINCT FROM NEW.kind))
     EXECUTE FUNCTION progress_season_moved();
 
-CREATE FUNCTION heya_next.album_plays_note() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.album_plays_note() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     IF TG_OP <> 'INSERT' AND OLD.position_unit IS NOT NULL THEN
         INSERT INTO work(queue, account_id, album_id)
@@ -147,17 +147,17 @@ BEGIN
     END IF;
     RETURN NULL;
 END $$;
-CREATE TRIGGER album_plays_added AFTER INSERT OR DELETE ON heya_next.account_items
+CREATE TRIGGER album_plays_added AFTER INSERT OR DELETE ON heya_server.account_items
     FOR EACH ROW EXECUTE FUNCTION album_plays_note();
 CREATE TRIGGER album_plays_changed AFTER UPDATE OF account_id, entity_id, position_unit, play_count, last_played_at
-    ON heya_next.account_items FOR EACH ROW
+    ON heya_server.account_items FOR EACH ROW
     WHEN ((OLD.account_id, OLD.entity_id, OLD.position_unit IS NULL, OLD.play_count, OLD.last_played_at)
         IS DISTINCT FROM (NEW.account_id, NEW.entity_id, NEW.position_unit IS NULL, NEW.play_count, NEW.last_played_at))
     EXECUTE FUNCTION album_plays_note();
 
 -- A song moves, hides, returns or goes: its album before and after.
-CREATE FUNCTION heya_next.album_plays_song() RETURNS trigger LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.album_plays_song() RETURNS trigger LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 BEGIN
     INSERT INTO work(queue, account_id, album_id)
         SELECT 'plays', p.account_id, a.id FROM account_items p
@@ -166,17 +166,17 @@ BEGIN
         WHERE p.position_unit IS NOT NULL AND p.entity_id = OLD.id AND a.id IS NOT NULL;
     RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
 END $$;
-CREATE TRIGGER album_plays_song_gone BEFORE DELETE ON heya_next.entities
+CREATE TRIGGER album_plays_song_gone BEFORE DELETE ON heya_server.entities
     FOR EACH ROW WHEN (OLD.kind = 'track') EXECUTE FUNCTION album_plays_song();
-CREATE TRIGGER album_plays_song_moved AFTER UPDATE OF available, parent_id, kind ON heya_next.entities
+CREATE TRIGGER album_plays_song_moved AFTER UPDATE OF available, parent_id, kind ON heya_server.entities
     FOR EACH ROW WHEN ((OLD.kind = 'track' OR NEW.kind = 'track')
         AND (OLD.available, OLD.parent_id, OLD.kind)
             IS DISTINCT FROM (NEW.available, NEW.parent_id, NEW.kind))
     EXECUTE FUNCTION album_plays_song();
 
 -- Sums what an account's marks name. A reader calls it before it reads.
-CREATE FUNCTION heya_next.album_plays_fold(account uuid) RETURNS void LANGUAGE plpgsql
-SET search_path = heya_next, pg_temp AS $$
+CREATE FUNCTION heya_server.album_plays_fold(account uuid) RETURNS void LANGUAGE plpgsql
+SET search_path = heya_server, pg_temp AS $$
 DECLARE
     albums uuid[];
 BEGIN

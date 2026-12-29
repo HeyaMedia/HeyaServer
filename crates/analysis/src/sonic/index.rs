@@ -52,22 +52,22 @@ async fn build(pool: &PgPool) -> Result<()> {
     for (name, create) in [
         (
             "sonic_analysis_sound",
-            "CREATE INDEX CONCURRENTLY sonic_analysis_sound ON heya_next.sonic_analysis
+            "CREATE INDEX CONCURRENTLY sonic_analysis_sound ON heya_server.sonic_analysis
              USING hnsw ((clap_embedding::public.halfvec(512)) public.halfvec_cosine_ops)
              WHERE clap_embedding IS NOT NULL",
         ),
         (
             "sonic_analysis_neighbors",
-            "CREATE INDEX CONCURRENTLY sonic_analysis_neighbors ON heya_next.sonic_analysis
+            "CREATE INDEX CONCURRENTLY sonic_analysis_neighbors ON heya_server.sonic_analysis
              USING hnsw ((embedding::public.halfvec(1280)) public.halfvec_cosine_ops)
              WHERE embedding IS NOT NULL AND cardinality(embedding)=1280",
         ),
     ] {
         let valid: Option<bool> = sqlx::query_scalar(
             "SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass($1)
-             AND indrelid='heya_next.sonic_analysis'::regclass",
+             AND indrelid='heya_server.sonic_analysis'::regclass",
         )
-        .bind(format!("heya_next.{name}"))
+        .bind(format!("heya_server.{name}"))
         .fetch_optional(&mut conn)
         .await?;
         if valid == Some(true) {
@@ -76,7 +76,7 @@ async fn build(pool: &PgPool) -> Result<()> {
         let start = std::time::Instant::now();
         if valid == Some(false) {
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                "DROP INDEX CONCURRENTLY heya_next.{name}"
+                "DROP INDEX CONCURRENTLY heya_server.{name}"
             )))
             .execute(&mut conn)
             .await?;
@@ -105,8 +105,8 @@ async fn distance_indexes_follow_startup_and_repair_only_the_interrupted_one() -
     }
     let ids = || {
         sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
-            "SELECT to_regclass('heya_next.sonic_analysis_sound')::oid::bigint,
-                    to_regclass('heya_next.sonic_analysis_neighbors')::oid::bigint",
+            "SELECT to_regclass('heya_server.sonic_analysis_sound')::oid::bigint,
+                    to_regclass('heya_server.sonic_analysis_neighbors')::oid::bigint",
         )
         .fetch_one(&pool)
     };
@@ -118,7 +118,7 @@ async fn distance_indexes_follow_startup_and_repair_only_the_interrupted_one() -
     if available {
         sqlx::query(
             "UPDATE pg_index SET indisvalid=false
-                     WHERE indexrelid='heya_next.sonic_analysis_neighbors'::regclass",
+                     WHERE indexrelid='heya_server.sonic_analysis_neighbors'::regclass",
         )
         .execute(&pool)
         .await?;
@@ -128,8 +128,8 @@ async fn distance_indexes_follow_startup_and_repair_only_the_interrupted_one() -
         assert!(repaired.is_some() && repaired != neighbors);
         let valid: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_index
-            WHERE indexrelid IN ('heya_next.sonic_analysis_neighbors'::regclass,
-                                 'heya_next.sonic_analysis_sound'::regclass)
+            WHERE indexrelid IN ('heya_server.sonic_analysis_neighbors'::regclass,
+                                 'heya_server.sonic_analysis_sound'::regclass)
               AND indisvalid",
         )
         .fetch_one(&pool)

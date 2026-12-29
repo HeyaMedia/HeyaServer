@@ -23,12 +23,12 @@ class SongKeys(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             migration = Path(folder) / "next.sql"
             migration.write_text("""
-                CREATE TABLE heya_next.list_items (
+                CREATE TABLE heya_server.list_items (
                     entity_id uuid REFERENCES entity_specs(track_ref),
-                    alternate uuid REFERENCES heya_next.entity_specs(track_ref)
+                    alternate uuid REFERENCES heya_server.entity_specs(track_ref)
                 );
-                ALTER TABLE "heya_next"."notes" ADD FOREIGN KEY (item, kind)
-                    REFERENCES "heya_next"."entity_specs" (id, kind);
+                ALTER TABLE "heya_server"."notes" ADD FOREIGN KEY (item, kind)
+                    REFERENCES "heya_server"."entity_specs" (id, kind);
                 ALTER TABLE notes ADD COLUMN old_id uuid REFERENCES public.music_tracks(id);
             """)
             result = subprocess.run([check, tree, migration], capture_output=True, text=True)

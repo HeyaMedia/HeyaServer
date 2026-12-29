@@ -62,7 +62,7 @@ pub async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> {
 /// counts a row about a second after its commit, never before.
 async fn news(pool: &PgPool, seen: Option<(Instant, i64)>) -> Option<i64> {
     let rows: i64 = sqlx::query_scalar(
-        "SELECT coalesce(pg_stat_get_tuples_inserted('heya_next.library_deltas'::regclass),0)",
+        "SELECT coalesce(pg_stat_get_tuples_inserted('heya_server.library_deltas'::regclass),0)",
     )
     .fetch_one(pool)
     .await

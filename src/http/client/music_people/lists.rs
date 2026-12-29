@@ -205,7 +205,7 @@ async fn look(pool: &PgPool, asked: bool) -> sqlx::Result<()> {
     let changes: i64 = sqlx::query_scalar(
         "SELECT (SELECT coalesce(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint
                  FROM pg_stat_user_tables
-                 WHERE schemaname='heya_next' AND relname IN ('music_contributors','music_works'))
+                 WHERE schemaname='heya_server' AND relname IN ('music_contributors','music_works'))
              +(SELECT count(*) FROM entities WHERE NOT available AND kind IN ('album','track'))
              +(SELECT count(*) FROM libraries WHERE removed_at IS NOT NULL)",
     )

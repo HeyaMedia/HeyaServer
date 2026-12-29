@@ -21,7 +21,7 @@ for table, assignments in re.findall(
     for column in re.findall(r"\b(\w+)\s*=\s*\$1\b", assignments):
         moved.add((table, column))
 
-schema = r"(?:(?:public|heya_next)\s*\.\s*)?"
+schema = r"(?:(?:public|heya_server)\s*\.\s*)?"
 target = r"REFERENCES\s+" + schema + r"(?:entities|entity_specs|music_tracks)\b"
 missing = []
 for name in sys.argv[2:]:

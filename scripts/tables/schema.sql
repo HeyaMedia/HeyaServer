@@ -3,15 +3,15 @@
 -- The transfer loads tables before building indexes and checking references.
 -- River installs its own objects in the same private search path.
 CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
-CREATE SCHEMA IF NOT EXISTS heya_next;
-SET LOCAL search_path = heya_next;
+CREATE SCHEMA IF NOT EXISTS heya_server;
+SET LOCAL search_path = heya_server;
 
 
-CREATE FUNCTION heya_next.heya_audio_codec(codec text) RETURNS text
+CREATE FUNCTION heya_server.heya_audio_codec(codec text) RETURNS text
     LANGUAGE sql IMMUTABLE PARALLEL SAFE
     RETURN CASE WHEN (codec ~~ 'pcm%'::text) THEN 'pcm'::text ELSE codec END;
 
-CREATE FUNCTION heya_next.heya_genre_key(value text) RETURNS text
+CREATE FUNCTION heya_server.heya_genre_key(value text) RETURNS text
     LANGUAGE sql IMMUTABLE PARALLEL SAFE
     RETURN lower(regexp_replace(btrim(translate(value, '-'::text, ' '::text)), '\s+'::text, ' '::text, 'g'::text));
 
@@ -20,36 +20,36 @@ SET default_tablespace = '';
 
 SET default_table_access_method = heap;
 
-CREATE FUNCTION heya_next.heya_search_fold(input_text text) RETURNS text
+CREATE FUNCTION heya_server.heya_search_fold(input_text text) RETURNS text
     LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
     RETURN regexp_replace(lower(NORMALIZE(input_text, NFKD)), '[̀-ͯ]'::text, ''::text, 'g'::text);
 
-CREATE FUNCTION heya_next.heya_search_loose(input_text text) RETURNS text
+CREATE FUNCTION heya_server.heya_search_loose(input_text text) RETURNS text
     LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
     RETURN replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(input_text, '-'::text, ''::text), '.'::text, ''::text), ''''::text, ''::text), '’'::text, ''::text), '/'::text, ''::text), '‐'::text, ''::text), ':'::text, ''::text), ','::text, ''::text), '!'::text, ''::text), '?'::text, ''::text), '*'::text, ''::text);
 
-CREATE FUNCTION heya_next.heya_search_squashed(title text) RETURNS text
+CREATE FUNCTION heya_server.heya_search_squashed(title text) RETURNS text
     LANGUAGE sql IMMUTABLE PARALLEL SAFE
     AS $$ SELECT replace(CASE WHEN starts_with(title,'the ') THEN substr(title,5) ELSE title END,' ','') $$;
 
-CREATE FUNCTION heya_next.heya_search_title(input_text text) RETURNS text
+CREATE FUNCTION heya_server.heya_search_title(input_text text) RETURNS text
     LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
-    RETURN heya_next.heya_search_loose(CASE WHEN (octet_length(input_text) = length(input_text)) THEN lower(input_text) ELSE heya_next.heya_search_fold(input_text) END);
+    RETURN heya_server.heya_search_loose(CASE WHEN (octet_length(input_text) = length(input_text)) THEN lower(input_text) ELSE heya_server.heya_search_fold(input_text) END);
 
-CREATE FUNCTION heya_next.heya_season_repeats(season text, series text) RETURNS boolean
+CREATE FUNCTION heya_server.heya_season_repeats(season text, series text) RETURNS boolean
     LANGUAGE sql IMMUTABLE PARALLEL SAFE
     AS $_$
     SELECT heya_search_fold(regexp_replace(season, '\s*\(\d{4}\)\s*$', ''))
          = heya_search_fold(regexp_replace(series, '\s*\(\d{4}\)\s*$', ''))
 $_$;
 
-CREATE FUNCTION heya_next.play_taste(plays bigint, at timestamp with time zone) RETURNS double precision
+CREATE FUNCTION heya_server.play_taste(plays bigint, at timestamp with time zone) RETURNS double precision
     LANGUAGE sql IMMUTABLE PARALLEL SAFE
     AS $$
     SELECT plays * power(2::float8, (extract(epoch FROM at)::float8 - 1577836800) / 15552000)
 $$;
 
-CREATE FUNCTION heya_next.tag_bpm(value text) RETURNS smallint
+CREATE FUNCTION heya_server.tag_bpm(value text) RETURNS smallint
     LANGUAGE sql IMMUTABLE
     AS $_$
     SELECT CASE WHEN value ~ '^ *[0-9]{1,3}([.][0-9]+)? *$' THEN
@@ -57,7 +57,7 @@ CREATE FUNCTION heya_next.tag_bpm(value text) RETURNS smallint
     END
 $_$;
 
-CREATE FUNCTION heya_next.tag_mbid(value text) RETURNS uuid
+CREATE FUNCTION heya_server.tag_mbid(value text) RETURNS uuid
     LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
     AS $$
 -- Not an SQL function: the planner would try the cast of a value that is no
@@ -2607,275 +2607,275 @@ CREATE TABLE IF NOT EXISTS _sqlx_migrations (
     execution_time bigint NOT NULL
 );
 -- part seeds
-INSERT INTO heya_next.config (account_id, key, value, updated_at) VALUES (NULL, 'scan_schedule', '37 * * * *', now());
-INSERT INTO heya_next.config (account_id, key, value, updated_at) VALUES (NULL, 'sonic_schedule', '43 * * * *', now());
-INSERT INTO heya_next.config (account_id, key, value, updated_at) VALUES (NULL, 'metadata_schedule', '23 * * * *', now());
-INSERT INTO heya_next.config (account_id, key, value, updated_at) VALUES (NULL, 'cleanup_schedule', '17 * * * *', now());
-INSERT INTO heya_next.config (account_id, key, value, updated_at) VALUES (NULL, 'scan_enabled', 'false', now());
-INSERT INTO heya_next.config (account_id, key, value, updated_at) VALUES (NULL, 'sonic_enabled', 'false', now());
-INSERT INTO heya_next.config (account_id, key, value, updated_at) VALUES (NULL, 'metadata_enabled', 'false', now());
-INSERT INTO heya_next.config (account_id, key, value, updated_at) VALUES (NULL, 'cleanup_enabled', 'true', now());
-INSERT INTO heya_next.config (account_id, key, value, updated_at) VALUES (NULL, 'clean_up_schedule', '30 3 * * *', now());
-INSERT INTO heya_next.config (account_id, key, value, updated_at) VALUES (NULL, 'clean_up_enabled', 'true', now());
-INSERT INTO heya_next.config (account_id, key, value, updated_at) VALUES (NULL, 'missing_days', '30', now());
-INSERT INTO heya_next.config (account_id, key, value, updated_at) VALUES (NULL, 'edges_schedule', '23 * * * *', now());
-INSERT INTO heya_next.config (account_id, key, value, updated_at) VALUES (NULL, 'edges_enabled', 'true', now());
-INSERT INTO heya_next.passes (pass_type, only_one, filled_to, done_at) VALUES ('fill', true, '00000000-0000-0000-0000-000000000000', now());
-INSERT INTO heya_next.genres (key, name) VALUES ('pop/rock', 'pop/rock');
-INSERT INTO heya_next.genres (key, name) VALUES ('contemporary pop/rock', 'contemporary pop/rock');
-INSERT INTO heya_next.genres (key, name) VALUES ('alternative pop/rock', 'alternative pop/rock');
-INSERT INTO heya_next.genres (key, name) VALUES ('alternative/indie rock', 'alternative/indie rock');
-INSERT INTO heya_next.genres (key, name) VALUES ('rap/hip hop', 'Rap/Hip Hop');
-INSERT INTO heya_next.genres (key, name) VALUES ('hip hop/rap', 'Hip-Hop/Rap');
-INSERT INTO heya_next.genres (key, name) VALUES ('r&b/hip hop', 'R&B/Hip-Hop');
-INSERT INTO heya_next.genres (key, name) VALUES ('r&b/soul', 'R&B/Soul');
-INSERT INTO heya_next.genres (key, name) VALUES ('funk / soul', 'funk / soul');
-INSERT INTO heya_next.genres (key, name) VALUES ('techno/house', 'Techno/House');
-INSERT INTO heya_next.genres (key, name) VALUES ('singer/songwriter', 'singer/songwriter');
-INSERT INTO heya_next.genres (key, name) VALUES ('rock/pop', 'rock/pop');
-INSERT INTO heya_next.genres (key, name) VALUES ('folk/world/country', 'folk/world/country');
-INSERT INTO heya_next.passes (pass_type, single, due_at, read_at, "position") VALUES ('radio', true, now(), NULL, 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'PG', 10);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'PG', 10);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'PG-13', 13);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'PG-13', 13);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'R', 17);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'R', 17);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'NC-17', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'NC-17', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'TV-Y', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'TV-Y', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'TV-G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'TV-G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'TV-PG', 10);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'TV-PG', 10);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'TV-MA', 17);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'TV-MA', 17);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'PG', 10);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'PG', 10);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'R', 17);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'R', 17);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'TV-Y', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'TV-Y', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'TV-G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'TV-G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'TV-PG', 10);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'TV-PG', 10);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'TV-MA', 17);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'TV-MA', 17);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'PG', 10);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'PG', 10);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'R', 17);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'R', 17);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'TV-Y', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'TV-Y', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'TV-G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'TV-G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'TV-PG', 10);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'TV-PG', 10);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'TV-MA', 17);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'TV-MA', 17);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('GB', 'movie', 'U', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('GB', 'series', 'U', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('GB', 'movie', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('GB', 'series', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IE', 'movie', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IE', 'series', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IE', 'movie', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IE', 'series', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('AU', 'movie', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('AU', 'series', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('AU', 'movie', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('AU', 'series', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('AU', 'movie', 'M', 15);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('AU', 'series', 'M', 15);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('NZ', 'movie', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('NZ', 'series', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('NZ', 'movie', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('NZ', 'series', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('NZ', 'movie', 'M', 16);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('NZ', 'series', 'M', 16);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('NZ', 'movie', 'R', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('NZ', 'series', 'R', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CA', 'movie', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CA', 'series', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CA', 'movie', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CA', 'series', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CA', 'movie', 'R', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CA', 'series', 'R', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CA', 'movie', 'A', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CA', 'series', 'A', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('FR', 'movie', 'TP', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('FR', 'series', 'TP', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('FR', 'movie', 'U', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('FR', 'series', 'U', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ES', 'movie', 'A', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ES', 'series', 'A', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ES', 'movie', 'Ai', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ES', 'series', 'Ai', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ES', 'movie', 'APTA', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ES', 'series', 'APTA', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ES', 'movie', 'TP', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ES', 'series', 'TP', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BR', 'movie', 'L', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BR', 'series', 'L', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('NL', 'movie', 'AL', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('NL', 'series', 'AL', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BE', 'movie', 'AL', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BE', 'series', 'AL', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BE', 'movie', 'EA', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BE', 'series', 'EA', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BE', 'movie', 'KT', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BE', 'series', 'KT', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IT', 'movie', 'T', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IT', 'series', 'T', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PL', 'movie', 'AL', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PL', 'series', 'AL', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('HU', 'movie', 'KN', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('HU', 'series', 'KN', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('DK', 'movie', 'A', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('DK', 'series', 'A', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('NO', 'movie', 'A', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('NO', 'series', 'A', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('SE', 'movie', 'Btl', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('SE', 'series', 'Btl', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('FI', 'movie', 'S', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('FI', 'series', 'S', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CZ', 'movie', 'U', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CZ', 'series', 'U', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('SK', 'movie', 'U', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('SK', 'series', 'U', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PT', 'movie', 'T', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PT', 'series', 'T', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('GR', 'movie', 'K', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('GR', 'series', 'K', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('GR', 'movie', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('GR', 'series', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CH', 'movie', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CH', 'series', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('JP', 'movie', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('JP', 'series', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('KR', 'movie', 'All', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('KR', 'series', 'All', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('KR', 'movie', 'ALL', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('KR', 'series', 'ALL', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TW', 'movie', '普遍級', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TW', 'series', '普遍級', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TW', 'movie', '保護級', 6);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TW', 'series', '保護級', 6);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TW', 'movie', '限制級', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TW', 'series', '限制級', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('HK', 'movie', 'I', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('HK', 'series', 'I', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('HK', 'movie', 'IIA', 12);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('HK', 'series', 'IIA', 12);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('HK', 'movie', 'IIB', 16);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('HK', 'series', 'IIB', 16);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('HK', 'movie', 'III', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('HK', 'series', 'III', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IN', 'movie', 'U', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IN', 'series', 'U', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IN', 'movie', 'UA', 13);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IN', 'series', 'UA', 13);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IN', 'movie', 'A', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IN', 'series', 'A', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('SG', 'movie', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('SG', 'series', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('SG', 'movie', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('SG', 'series', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('MY', 'movie', 'U', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('MY', 'series', 'U', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PH', 'movie', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PH', 'series', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PH', 'movie', 'PG', 13);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PH', 'series', 'PG', 13);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PH', 'movie', 'SPG', 16);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PH', 'series', 'SPG', 16);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PH', 'movie', 'X', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PH', 'series', 'X', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ID', 'movie', 'SU', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ID', 'series', 'SU', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ID', 'movie', 'Semua Umur', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ID', 'series', 'Semua Umur', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ID', 'movie', 'A', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ID', 'series', 'A', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ID', 'movie', 'Remaja', 13);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ID', 'series', 'Remaja', 13);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ID', 'movie', 'D', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ID', 'series', 'D', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('MX', 'movie', 'AA', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('MX', 'series', 'AA', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('MX', 'movie', 'A', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('MX', 'series', 'A', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('MX', 'movie', 'B', 12);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('MX', 'series', 'B', 12);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('MX', 'movie', 'C', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('MX', 'series', 'C', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('MX', 'movie', 'D', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('MX', 'series', 'D', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('AR', 'movie', 'ATP', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('AR', 'series', 'ATP', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('AR', 'movie', 'Atp', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('AR', 'series', 'Atp', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CL', 'movie', 'TE', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('CL', 'series', 'TE', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PE', 'movie', 'APT', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PE', 'series', 'APT', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PE', 'movie', 'Apt', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('PE', 'series', 'Apt', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VN', 'movie', 'P', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('VN', 'series', 'P', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ZA', 'movie', 'A', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ZA', 'series', 'A', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ZA', 'movie', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('ZA', 'series', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TH', 'movie', 'ส', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TH', 'series', 'ส', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TH', 'movie', 'ท', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TH', 'series', 'ท', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TH', 'movie', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TH', 'series', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TR', 'movie', 'Genel İzleyici', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TR', 'series', 'Genel İzleyici', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TR', 'movie', 'Genel İzleyici Kitlesi', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('TR', 'series', 'Genel İzleyici Kitlesi', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IL', 'movie', 'All', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IL', 'series', 'All', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IL', 'movie', 'E', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IL', 'series', 'E', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IL', 'movie', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IL', 'series', 'G', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IL', 'movie', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IL', 'series', 'PG', 8);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IL', 'movie', 'הותר לכל', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IL', 'series', 'הותר לכל', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('LT', 'movie', 'V', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('LT', 'series', 'V', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('LT', 'movie', 'S', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('LT', 'series', 'S', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BG', 'movie', 'B', 12);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BG', 'series', 'B', 12);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BG', 'movie', 'C', 16);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BG', 'series', 'C', 16);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BG', 'movie', 'c', 16);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BG', 'series', 'c', 16);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BG', 'movie', 'D', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BG', 'series', 'D', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BG', 'movie', 'X', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('BG', 'series', 'X', 18);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IS', 'movie', 'L', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('IS', 'series', 'L', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('LU', 'movie', 'Tous', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('LU', 'series', 'Tous', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('LU', 'movie', 'A', 0);
-INSERT INTO heya_next.rating_ages (country, kind, rating, age) VALUES ('LU', 'series', 'A', 0);
-INSERT INTO heya_next.stream_limits (only_one, max_streams, max_video_height, max_video_kbps, max_music_kbps, pause_minutes) VALUES (true, NULL, NULL, NULL, NULL, NULL);
+INSERT INTO heya_server.config (account_id, key, value, updated_at) VALUES (NULL, 'scan_schedule', '37 * * * *', now());
+INSERT INTO heya_server.config (account_id, key, value, updated_at) VALUES (NULL, 'sonic_schedule', '43 * * * *', now());
+INSERT INTO heya_server.config (account_id, key, value, updated_at) VALUES (NULL, 'metadata_schedule', '23 * * * *', now());
+INSERT INTO heya_server.config (account_id, key, value, updated_at) VALUES (NULL, 'cleanup_schedule', '17 * * * *', now());
+INSERT INTO heya_server.config (account_id, key, value, updated_at) VALUES (NULL, 'scan_enabled', 'false', now());
+INSERT INTO heya_server.config (account_id, key, value, updated_at) VALUES (NULL, 'sonic_enabled', 'false', now());
+INSERT INTO heya_server.config (account_id, key, value, updated_at) VALUES (NULL, 'metadata_enabled', 'false', now());
+INSERT INTO heya_server.config (account_id, key, value, updated_at) VALUES (NULL, 'cleanup_enabled', 'true', now());
+INSERT INTO heya_server.config (account_id, key, value, updated_at) VALUES (NULL, 'clean_up_schedule', '30 3 * * *', now());
+INSERT INTO heya_server.config (account_id, key, value, updated_at) VALUES (NULL, 'clean_up_enabled', 'true', now());
+INSERT INTO heya_server.config (account_id, key, value, updated_at) VALUES (NULL, 'missing_days', '30', now());
+INSERT INTO heya_server.config (account_id, key, value, updated_at) VALUES (NULL, 'edges_schedule', '23 * * * *', now());
+INSERT INTO heya_server.config (account_id, key, value, updated_at) VALUES (NULL, 'edges_enabled', 'true', now());
+INSERT INTO heya_server.passes (pass_type, only_one, filled_to, done_at) VALUES ('fill', true, '00000000-0000-0000-0000-000000000000', now());
+INSERT INTO heya_server.genres (key, name) VALUES ('pop/rock', 'pop/rock');
+INSERT INTO heya_server.genres (key, name) VALUES ('contemporary pop/rock', 'contemporary pop/rock');
+INSERT INTO heya_server.genres (key, name) VALUES ('alternative pop/rock', 'alternative pop/rock');
+INSERT INTO heya_server.genres (key, name) VALUES ('alternative/indie rock', 'alternative/indie rock');
+INSERT INTO heya_server.genres (key, name) VALUES ('rap/hip hop', 'Rap/Hip Hop');
+INSERT INTO heya_server.genres (key, name) VALUES ('hip hop/rap', 'Hip-Hop/Rap');
+INSERT INTO heya_server.genres (key, name) VALUES ('r&b/hip hop', 'R&B/Hip-Hop');
+INSERT INTO heya_server.genres (key, name) VALUES ('r&b/soul', 'R&B/Soul');
+INSERT INTO heya_server.genres (key, name) VALUES ('funk / soul', 'funk / soul');
+INSERT INTO heya_server.genres (key, name) VALUES ('techno/house', 'Techno/House');
+INSERT INTO heya_server.genres (key, name) VALUES ('singer/songwriter', 'singer/songwriter');
+INSERT INTO heya_server.genres (key, name) VALUES ('rock/pop', 'rock/pop');
+INSERT INTO heya_server.genres (key, name) VALUES ('folk/world/country', 'folk/world/country');
+INSERT INTO heya_server.passes (pass_type, single, due_at, read_at, "position") VALUES ('radio', true, now(), NULL, 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'PG', 10);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'PG', 10);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'PG-13', 13);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'PG-13', 13);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'R', 17);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'R', 17);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'NC-17', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'NC-17', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'TV-Y', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'TV-Y', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'TV-G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'TV-G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'TV-PG', 10);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'TV-PG', 10);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'movie', 'TV-MA', 17);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('US', 'series', 'TV-MA', 17);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'PG', 10);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'PG', 10);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'R', 17);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'R', 17);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'TV-Y', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'TV-Y', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'TV-G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'TV-G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'TV-PG', 10);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'TV-PG', 10);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'movie', 'TV-MA', 17);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PR', 'series', 'TV-MA', 17);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'PG', 10);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'PG', 10);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'R', 17);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'R', 17);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'TV-Y', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'TV-Y', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'TV-G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'TV-G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'TV-PG', 10);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'TV-PG', 10);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'movie', 'TV-MA', 17);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VI', 'series', 'TV-MA', 17);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('GB', 'movie', 'U', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('GB', 'series', 'U', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('GB', 'movie', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('GB', 'series', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IE', 'movie', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IE', 'series', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IE', 'movie', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IE', 'series', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('AU', 'movie', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('AU', 'series', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('AU', 'movie', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('AU', 'series', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('AU', 'movie', 'M', 15);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('AU', 'series', 'M', 15);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('NZ', 'movie', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('NZ', 'series', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('NZ', 'movie', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('NZ', 'series', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('NZ', 'movie', 'M', 16);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('NZ', 'series', 'M', 16);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('NZ', 'movie', 'R', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('NZ', 'series', 'R', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CA', 'movie', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CA', 'series', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CA', 'movie', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CA', 'series', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CA', 'movie', 'R', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CA', 'series', 'R', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CA', 'movie', 'A', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CA', 'series', 'A', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('FR', 'movie', 'TP', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('FR', 'series', 'TP', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('FR', 'movie', 'U', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('FR', 'series', 'U', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ES', 'movie', 'A', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ES', 'series', 'A', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ES', 'movie', 'Ai', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ES', 'series', 'Ai', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ES', 'movie', 'APTA', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ES', 'series', 'APTA', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ES', 'movie', 'TP', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ES', 'series', 'TP', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BR', 'movie', 'L', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BR', 'series', 'L', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('NL', 'movie', 'AL', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('NL', 'series', 'AL', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BE', 'movie', 'AL', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BE', 'series', 'AL', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BE', 'movie', 'EA', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BE', 'series', 'EA', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BE', 'movie', 'KT', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BE', 'series', 'KT', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IT', 'movie', 'T', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IT', 'series', 'T', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PL', 'movie', 'AL', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PL', 'series', 'AL', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('HU', 'movie', 'KN', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('HU', 'series', 'KN', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('DK', 'movie', 'A', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('DK', 'series', 'A', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('NO', 'movie', 'A', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('NO', 'series', 'A', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('SE', 'movie', 'Btl', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('SE', 'series', 'Btl', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('FI', 'movie', 'S', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('FI', 'series', 'S', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CZ', 'movie', 'U', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CZ', 'series', 'U', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('SK', 'movie', 'U', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('SK', 'series', 'U', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PT', 'movie', 'T', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PT', 'series', 'T', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('GR', 'movie', 'K', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('GR', 'series', 'K', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('GR', 'movie', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('GR', 'series', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CH', 'movie', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CH', 'series', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('JP', 'movie', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('JP', 'series', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('KR', 'movie', 'All', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('KR', 'series', 'All', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('KR', 'movie', 'ALL', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('KR', 'series', 'ALL', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TW', 'movie', '普遍級', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TW', 'series', '普遍級', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TW', 'movie', '保護級', 6);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TW', 'series', '保護級', 6);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TW', 'movie', '限制級', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TW', 'series', '限制級', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('HK', 'movie', 'I', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('HK', 'series', 'I', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('HK', 'movie', 'IIA', 12);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('HK', 'series', 'IIA', 12);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('HK', 'movie', 'IIB', 16);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('HK', 'series', 'IIB', 16);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('HK', 'movie', 'III', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('HK', 'series', 'III', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IN', 'movie', 'U', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IN', 'series', 'U', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IN', 'movie', 'UA', 13);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IN', 'series', 'UA', 13);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IN', 'movie', 'A', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IN', 'series', 'A', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('SG', 'movie', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('SG', 'series', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('SG', 'movie', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('SG', 'series', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('MY', 'movie', 'U', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('MY', 'series', 'U', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PH', 'movie', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PH', 'series', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PH', 'movie', 'PG', 13);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PH', 'series', 'PG', 13);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PH', 'movie', 'SPG', 16);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PH', 'series', 'SPG', 16);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PH', 'movie', 'X', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PH', 'series', 'X', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ID', 'movie', 'SU', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ID', 'series', 'SU', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ID', 'movie', 'Semua Umur', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ID', 'series', 'Semua Umur', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ID', 'movie', 'A', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ID', 'series', 'A', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ID', 'movie', 'Remaja', 13);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ID', 'series', 'Remaja', 13);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ID', 'movie', 'D', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ID', 'series', 'D', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('MX', 'movie', 'AA', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('MX', 'series', 'AA', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('MX', 'movie', 'A', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('MX', 'series', 'A', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('MX', 'movie', 'B', 12);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('MX', 'series', 'B', 12);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('MX', 'movie', 'C', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('MX', 'series', 'C', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('MX', 'movie', 'D', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('MX', 'series', 'D', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('AR', 'movie', 'ATP', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('AR', 'series', 'ATP', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('AR', 'movie', 'Atp', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('AR', 'series', 'Atp', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CL', 'movie', 'TE', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('CL', 'series', 'TE', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PE', 'movie', 'APT', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PE', 'series', 'APT', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PE', 'movie', 'Apt', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('PE', 'series', 'Apt', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VN', 'movie', 'P', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('VN', 'series', 'P', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ZA', 'movie', 'A', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ZA', 'series', 'A', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ZA', 'movie', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('ZA', 'series', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TH', 'movie', 'ส', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TH', 'series', 'ส', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TH', 'movie', 'ท', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TH', 'series', 'ท', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TH', 'movie', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TH', 'series', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TR', 'movie', 'Genel İzleyici', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TR', 'series', 'Genel İzleyici', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TR', 'movie', 'Genel İzleyici Kitlesi', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('TR', 'series', 'Genel İzleyici Kitlesi', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IL', 'movie', 'All', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IL', 'series', 'All', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IL', 'movie', 'E', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IL', 'series', 'E', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IL', 'movie', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IL', 'series', 'G', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IL', 'movie', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IL', 'series', 'PG', 8);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IL', 'movie', 'הותר לכל', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IL', 'series', 'הותר לכל', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('LT', 'movie', 'V', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('LT', 'series', 'V', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('LT', 'movie', 'S', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('LT', 'series', 'S', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BG', 'movie', 'B', 12);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BG', 'series', 'B', 12);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BG', 'movie', 'C', 16);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BG', 'series', 'C', 16);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BG', 'movie', 'c', 16);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BG', 'series', 'c', 16);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BG', 'movie', 'D', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BG', 'series', 'D', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BG', 'movie', 'X', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('BG', 'series', 'X', 18);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IS', 'movie', 'L', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('IS', 'series', 'L', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('LU', 'movie', 'Tous', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('LU', 'series', 'Tous', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('LU', 'movie', 'A', 0);
+INSERT INTO heya_server.rating_ages (country, kind, rating, age) VALUES ('LU', 'series', 'A', 0);
+INSERT INTO heya_server.stream_limits (only_one, max_streams, max_video_height, max_video_kbps, max_music_kbps, pause_minutes) VALUES (true, NULL, NULL, NULL, NULL, NULL);
 -- part keys
 ALTER TABLE accounts ADD PRIMARY KEY (id);
 ALTER TABLE accounts ADD UNIQUE (username);
@@ -3552,30 +3552,30 @@ ALTER TABLE podcast_state ADD FOREIGN KEY (account_id) REFERENCES accounts(id) O
 ALTER TABLE task_runs ADD FOREIGN KEY (library_id) REFERENCES libraries(id) ON DELETE CASCADE;
 ALTER TABLE audit_log ADD FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE SET NULL;
 -- part readers
-CREATE VIEW heya_next.unlearned_songs AS
+CREATE VIEW heya_server.unlearned_songs AS
  SELECT DISTINCT l.account_id,
     i.entity_id
-   FROM (heya_next.lists l
-     JOIN heya_next.list_items i ON i.list_id = l.id AND i.origin = 'saved')
+   FROM (heya_server.lists l
+     JOIN heya_server.list_items i ON i.list_id = l.id AND i.origin = 'saved')
   WHERE l.origin = 'saved' AND (l.type = 'unlearned' OR (l.type = 'playlist' AND l.unlearned));
-CREATE VIEW heya_next.tvdb_episodes AS
+CREATE VIEW heya_server.tvdb_episodes AS
  SELECT t.id,
     COALESCE(t.tvdb_season, s.season_number) AS season,
     COALESCE(t.tvdb_number, t.episode_number) AS number
-   FROM ((heya_next.entity_specs t
-     JOIN heya_next.entities e ON ((e.id = t.id)))
-     JOIN heya_next.entity_specs s ON ((s.id = e.parent_id))) WHERE t.kind = 'episode' AND s.kind = 'season';
-CREATE VIEW heya_next.album_label_tags AS
+   FROM ((heya_server.entity_specs t
+     JOIN heya_server.entities e ON ((e.id = t.id)))
+     JOIN heya_server.entity_specs s ON ((s.id = e.parent_id))) WHERE t.kind = 'episode' AND s.kind = 'season';
+CREATE VIEW heya_server.album_label_tags AS
  SELECT t.parent_id AS album_id,
     lower(btrim(d.value)) AS label,
     btrim(d.value) AS name,
     d.key,
     t.id AS track_id
-   FROM ((heya_next.entities t
-     JOIN heya_next.entity_files s ON ((s.entity_id = t.id)))
-     JOIN heya_next.file_details d ON (((d.file_id = s.file_id) AND (d.ordinal = 0) AND (d.key = ANY (ARRAY['probe_music_tag_label'::text, 'probe_music_tag_publisher'::text])) AND (octet_length(d.value) <= 1000))))
+   FROM ((heya_server.entities t
+     JOIN heya_server.entity_files s ON ((s.entity_id = t.id)))
+     JOIN heya_server.file_details d ON (((d.file_id = s.file_id) AND (d.ordinal = 0) AND (d.key = ANY (ARRAY['probe_music_tag_label'::text, 'probe_music_tag_publisher'::text])) AND (octet_length(d.value) <= 1000))))
   WHERE ((t.kind = 'track'::text) AND t.available AND (t.parent_id IS NOT NULL));
-CREATE FUNCTION heya_next.age_allows_file(account uuid, file uuid) RETURNS boolean
+CREATE FUNCTION heya_server.age_allows_file(account uuid, file uuid) RETURNS boolean
     LANGUAGE plpgsql STABLE
     AS $_$
 DECLARE
@@ -3594,7 +3594,7 @@ BEGIN
     FROM library_files WHERE id = file;
     SELECT count(*) > 0, coalesce(bool_and(coalesce(e.min_age, unrated) <= ceiling), true)
     INTO found, open
-    FROM entity_files l JOIN heya_next.entities e ON e.id = l.entity_id
+    FROM entity_files l JOIN heya_server.entities e ON e.id = l.entity_id
     WHERE l.file_id IN (file, main);
     IF found THEN
         RETURN open;
@@ -3605,7 +3605,7 @@ BEGIN
         INTO found, open
         FROM library_files f
         JOIN entity_files l ON l.file_id = f.id
-        JOIN heya_next.entities e ON e.id = l.entity_id
+        JOIN heya_server.entities e ON e.id = l.entity_id
         WHERE f.library_path_id = root AND f.class = 'primary'
           AND f.path >= folder || '/' AND f.path < folder || '0';
         IF found THEN
@@ -3615,31 +3615,31 @@ BEGIN
     -- Nothing says what it belongs to.
     RETURN unrated = 0;
 END $_$;
-CREATE FUNCTION heya_next.age_ceiling(account uuid) RETURNS smallint
+CREATE FUNCTION heya_server.age_ceiling(account uuid) RETURNS smallint
     LANGUAGE sql STABLE
     AS $$
     -- No such account sees nothing.
     SELECT coalesce((SELECT coalesce(max_age, 32767) FROM accounts WHERE id = account), -1)::smallint
 $$;
-CREATE FUNCTION heya_next.age_unrated(account uuid) RETURNS smallint
+CREATE FUNCTION heya_server.age_unrated(account uuid) RETURNS smallint
     LANGUAGE sql STABLE
     AS $$
     SELECT (CASE WHEN (SELECT max_age IS NULL OR show_unrated FROM accounts WHERE id = account)
                  THEN 0 ELSE 32767 END)::smallint
 $$;
-CREATE FUNCTION heya_next.heya_genre(value text) RETURNS text
+CREATE FUNCTION heya_server.heya_genre(value text) RETURNS text
     LANGUAGE sql STABLE PARALLEL SAFE
-    RETURN COALESCE((SELECT g.name FROM heya_next.genres g WHERE (g.key = heya_next.heya_genre_key(heya_genre.value))), value);
-CREATE FUNCTION heya_next.heya_genre_parts(value text) RETURNS text[]
+    RETURN COALESCE((SELECT g.name FROM heya_server.genres g WHERE (g.key = heya_server.heya_genre_key(heya_genre.value))), value);
+CREATE FUNCTION heya_server.heya_genre_parts(value text) RETURNS text[]
     LANGUAGE sql STABLE PARALLEL SAFE
-    RETURN (WITH piece AS (SELECT btrim(x.p, E' \t\r\n"“”„«»'::text) AS name, x.n FROM regexp_split_to_table(heya_genre_parts.value, '[;#|]'::text) WITH ORDINALITY x(p, n)), under AS (SELECT btrim(y.s, E' \t\r\n"“”„«»'::text) AS name, piece.n, y.m FROM (piece CROSS JOIN LATERAL unnest(CASE WHEN ((strpos(piece.name, '_'::text) > 0) AND (SELECT ((count(g.key) > 0) AND ((count(*) - count(g.key)) <= 1)) FROM ((SELECT DISTINCT heya_next.heya_genre_key(u.u) AS key FROM unnest(string_to_array(piece.name, '_'::text)) u(u)) asked LEFT JOIN heya_next.genres g ON ((g.key = asked.key))) WHERE (asked.key <> ''::text))) THEN string_to_array(piece.name, '_'::text) ELSE ARRAY[piece.name] END) WITH ORDINALITY y(s, m))), part AS (SELECT btrim(y.s, E' \t\r\n"“”„«»'::text) AS name, under.n, under.m, y.o FROM (under CROSS JOIN LATERAL unnest(CASE WHEN ((under.name ~* '(https?:|www\.)'::text) OR (under.name ~ '\d\d:\d\d'::text) OR (EXISTS (SELECT FROM heya_next.genres g WHERE (g.key = heya_next.heya_genre_key(under.name))))) THEN ARRAY[under.name] ELSE string_to_array(under.name, '/'::text) END) WITH ORDINALITY y(s, o))), kept AS (SELECT DISTINCT ON ((heya_next.heya_genre_key(part.name))) part.name, part.n, part.m, part.o FROM part WHERE ((heya_next.heya_genre_key(part.name) <> ''::text) AND (part.name !~ '^\d+$'::text) AND (part.name !~ '\d\d:\d\d'::text) AND (part.name !~* '(https?:|www\.|\.(com|net|org|info|de|ru)\M)'::text) AND ((length(part.name) <= 40) OR (EXISTS (SELECT FROM heya_next.genres g WHERE (g.key = heya_next.heya_genre_key(g.name)))))) ORDER BY (heya_next.heya_genre_key(part.name)), part.n, part.m, part.o) SELECT COALESCE((SELECT array_agg(first.name ORDER BY first.n, first.m, first.o) AS array_agg FROM (SELECT kept.name, kept.n, kept.m, kept.o FROM kept ORDER BY kept.n, kept.m, kept.o LIMIT 20) first), '{}'::text[]) AS "coalesce");
-CREATE FUNCTION heya_next.podcast_ceiling(account uuid) RETURNS integer
+    RETURN (WITH piece AS (SELECT btrim(x.p, E' \t\r\n"“”„«»'::text) AS name, x.n FROM regexp_split_to_table(heya_genre_parts.value, '[;#|]'::text) WITH ORDINALITY x(p, n)), under AS (SELECT btrim(y.s, E' \t\r\n"“”„«»'::text) AS name, piece.n, y.m FROM (piece CROSS JOIN LATERAL unnest(CASE WHEN ((strpos(piece.name, '_'::text) > 0) AND (SELECT ((count(g.key) > 0) AND ((count(*) - count(g.key)) <= 1)) FROM ((SELECT DISTINCT heya_server.heya_genre_key(u.u) AS key FROM unnest(string_to_array(piece.name, '_'::text)) u(u)) asked LEFT JOIN heya_server.genres g ON ((g.key = asked.key))) WHERE (asked.key <> ''::text))) THEN string_to_array(piece.name, '_'::text) ELSE ARRAY[piece.name] END) WITH ORDINALITY y(s, m))), part AS (SELECT btrim(y.s, E' \t\r\n"“”„«»'::text) AS name, under.n, under.m, y.o FROM (under CROSS JOIN LATERAL unnest(CASE WHEN ((under.name ~* '(https?:|www\.)'::text) OR (under.name ~ '\d\d:\d\d'::text) OR (EXISTS (SELECT FROM heya_server.genres g WHERE (g.key = heya_server.heya_genre_key(under.name))))) THEN ARRAY[under.name] ELSE string_to_array(under.name, '/'::text) END) WITH ORDINALITY y(s, o))), kept AS (SELECT DISTINCT ON ((heya_server.heya_genre_key(part.name))) part.name, part.n, part.m, part.o FROM part WHERE ((heya_server.heya_genre_key(part.name) <> ''::text) AND (part.name !~ '^\d+$'::text) AND (part.name !~ '\d\d:\d\d'::text) AND (part.name !~* '(https?:|www\.|\.(com|net|org|info|de|ru)\M)'::text) AND ((length(part.name) <= 40) OR (EXISTS (SELECT FROM heya_server.genres g WHERE (g.key = heya_server.heya_genre_key(g.name)))))) ORDER BY (heya_server.heya_genre_key(part.name)), part.n, part.m, part.o) SELECT COALESCE((SELECT array_agg(first.name ORDER BY first.n, first.m, first.o) AS array_agg FROM (SELECT kept.name, kept.n, kept.m, kept.o FROM kept ORDER BY kept.n, kept.m, kept.o LIMIT 20) first), '{}'::text[]) AS "coalesce");
+CREATE FUNCTION heya_server.podcast_ceiling(account uuid) RETURNS integer
     LANGUAGE sql STABLE PARALLEL SAFE
     AS $$
     SELECT CASE WHEN a.max_age IS NULL THEN 2 WHEN a.show_unrated THEN 1 ELSE 0 END
     FROM accounts a WHERE a.id = account
 $$;
-CREATE FUNCTION heya_next.profile_list_sections(type text) RETURNS text[]
+CREATE FUNCTION heya_server.profile_list_sections(type text) RETURNS text[]
     LANGUAGE sql IMMUTABLE
     AS $$
     SELECT CASE type
@@ -3655,7 +3655,7 @@ CREATE FUNCTION heya_next.profile_list_sections(type text) RETURNS text[]
         ELSE ARRAY[]::text[]
     END
 $$;
-CREATE FUNCTION heya_next.rating_age(of_country text, of_kind text, of_rating text) RETURNS smallint
+CREATE FUNCTION heya_server.rating_age(of_country text, of_kind text, of_rating text) RETURNS smallint
     LANGUAGE sql STABLE
     AS $$
     SELECT coalesce(
@@ -3664,7 +3664,7 @@ CREATE FUNCTION heya_next.rating_age(of_country text, of_kind text, of_rating te
         (SELECT CASE WHEN count(*) = 1 AND max(n[1]::int) <= 21 THEN max(n[1]::int)::smallint END
          FROM regexp_matches(of_rating, '[0-9]+', 'g') n))
 $$;
-CREATE FUNCTION heya_next.title_age(title uuid, title_kind text) RETURNS smallint
+CREATE FUNCTION heya_server.title_age(title uuid, title_kind text) RETURNS smallint
     LANGUAGE sql STABLE
     AS $$
     WITH chosen AS (
@@ -3689,7 +3689,7 @@ CREATE FUNCTION heya_next.title_age(title uuid, title_kind text) RETURNS smallin
         (SELECT max(age) FROM known))
     END
 $$;
-CREATE FUNCTION heya_next.unlearned_albums(account uuid) RETURNS SETOF uuid
+CREATE FUNCTION heya_server.unlearned_albums(account uuid) RETURNS SETOF uuid
     LANGUAGE sql STABLE
     AS $$
     SELECT DISTINCT t.parent_id FROM unlearned_songs u JOIN entities t ON t.id = u.entity_id

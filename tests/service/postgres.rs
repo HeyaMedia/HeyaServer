@@ -247,7 +247,7 @@ impl Server {
                 let mut db = PgConnection::connect(&format!("{}/{TEMPLATE}", self.base))
                     .await
                     .expect("connect to the template");
-                sqlx::query("SET search_path=heya_next")
+                sqlx::query("SET search_path=heya_server")
                     .execute(&mut db)
                     .await
                     .map_err(|error| error.to_string())?;
@@ -341,7 +341,7 @@ impl Postgres {
             .run(&[format!("CREATE DATABASE \"{name}\" TEMPLATE {template}")])
             .await;
         let url = format!(
-            "{}/{name}?options%5Bsearch_path%5D=heya_next",
+            "{}/{name}?options%5Bsearch_path%5D=heya_server",
             self.server.base
         );
         self.databases.lock().unwrap().push(name);

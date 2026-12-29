@@ -122,7 +122,7 @@ async fn part(conn: &mut PgConnection, name: &str, sql: &str) -> Result<()> {
 
 async fn prepare(conn: &mut PgConnection) -> Result<()> {
     let (exists,resume):(bool,bool)=sqlx::query_as(
-        "SELECT to_regnamespace('heya_next') IS NOT NULL,to_regnamespace('heya_transfer') IS NOT NULL"
+        "SELECT to_regnamespace('heya_server') IS NOT NULL,to_regnamespace('heya_transfer') IS NOT NULL"
     ).fetch_one(&mut *conn).await?;
     ensure!(
         exists == resume,
@@ -165,11 +165,11 @@ async fn river(conn: &mut PgConnection) -> Result<()> {
         let (cols,values):(String,String)=sqlx::query_as(
             "SELECT string_agg(quote_ident(attname),', ' ORDER BY attnum),
               string_agg(CASE WHEN attname='state' AND atttypid=to_regtype('river_job_state')
-                THEN 'state::text::heya_next.river_job_state' ELSE quote_ident(attname) END,', ' ORDER BY attnum)
+                THEN 'state::text::heya_server.river_job_state' ELSE quote_ident(attname) END,', ' ORDER BY attnum)
              FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped"
-        ).bind(format!("heya_next.{table}")).fetch_one(&mut *conn).await?;
+        ).bind(format!("heya_server.{table}")).fetch_one(&mut *conn).await?;
         let pre = if table == "river_migration" {
-            "DELETE FROM heya_next.river_migration;"
+            "DELETE FROM heya_server.river_migration;"
         } else {
             ""
         };
@@ -177,7 +177,7 @@ async fn river(conn: &mut PgConnection) -> Result<()> {
             conn,
             table,
             &format!(
-                "{pre} INSERT INTO heya_next.{table} ({cols}) SELECT {values} FROM public.{table}"
+                "{pre} INSERT INTO heya_server.{table} ({cols}) SELECT {values} FROM public.{table}"
             ),
         )
         .await?;
@@ -215,15 +215,16 @@ async fn sequences(conn: &mut PgConnection) -> Result<()> {
         ),
     ] {
         let mut query = format!(
-            "SELECT max({field})+1 AS n FROM heya_next.{table}
-            UNION ALL SELECT last_value+is_called::int FROM heya_next.{seq}"
+            "SELECT max({field})+1 AS n FROM heya_server.{table}
+            UNION ALL SELECT last_value+is_called::int FROM heya_server.{seq}"
         );
         for old in original.split_whitespace() {
             query.push_str(&format!(
                 " UNION ALL SELECT last_value+is_called::int FROM public.{old}_id_seq"
             ));
         }
-        let set = format!("SELECT setval('heya_next.{seq}', max(n),false) FROM ({query}) numbers");
+        let set =
+            format!("SELECT setval('heya_server.{seq}', max(n),false) FROM ({query}) numbers");
         sqlx::raw_sql(AssertSqlSafe(set))
             .execute(&mut *conn)
             .await?;
@@ -245,7 +246,7 @@ async fn compare(conn: &mut PgConnection, table: &str, river: bool) -> Result<i6
         )
     };
     let to = if river {
-        format!("heya_next.{table}")
+        format!("heya_server.{table}")
     } else {
         format!("pg_temp.verify_{table}")
     };
@@ -327,12 +328,12 @@ pub async fn transfer(pool: &PgPool) -> Result<()> {
         total += count;
     }
     let valid:bool=sqlx::query_scalar(
-        "SELECT (SELECT count(*)=140 FROM pg_tables WHERE schemaname='heya_next')
+        "SELECT (SELECT count(*)=140 FROM pg_tables WHERE schemaname='heya_server')
           AND NOT EXISTS (SELECT FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid
-                WHERE c.relnamespace='heya_next'::regnamespace AND NOT i.indisvalid)
-          AND NOT EXISTS (SELECT FROM pg_constraint WHERE connamespace='heya_next'::regnamespace
+                WHERE c.relnamespace='heya_server'::regnamespace AND NOT i.indisvalid)
+          AND NOT EXISTS (SELECT FROM pg_constraint WHERE connamespace='heya_server'::regnamespace
                 AND (NOT convalidated OR (contype='f' AND NOT EXISTS
-                  (SELECT FROM pg_class WHERE oid=confrelid AND relnamespace='heya_next'::regnamespace))))"
+                  (SELECT FROM pg_class WHERE oid=confrelid AND relnamespace='heya_server'::regnamespace))))"
     ).fetch_one(&mut conn).await?;
     ensure!(valid, "check indexes, references and table count");
     let targets: Vec<String> =
@@ -367,7 +368,7 @@ pub async fn transfer(pool: &PgPool) -> Result<()> {
             "ANALYZE"
         };
         let timer = Instant::now();
-        sqlx::raw_sql(AssertSqlSafe(format!("{operation} heya_next.{target}")))
+        sqlx::raw_sql(AssertSqlSafe(format!("{operation} heya_server.{target}")))
             .execute(&mut conn)
             .await?;
         if covering {
@@ -385,7 +386,7 @@ pub async fn transfer(pool: &PgPool) -> Result<()> {
     let start = MIGRATIONS.iter().next().context("missing baseline")?;
     let mut tx = conn.begin().await?;
     sqlx::raw_sql(WRITERS).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO heya_next._sqlx_migrations(version,description,success,checksum,execution_time)
+    sqlx::query("INSERT INTO heya_server._sqlx_migrations(version,description,success,checksum,execution_time)
         VALUES ($1,$2,true,$3,0)").bind(start.version).bind(start.description.as_ref())
         .bind(start.checksum.as_ref()).execute(&mut *tx).await?;
     sqlx::raw_sql("DROP TABLE heya_transfer.parts; DROP SCHEMA heya_transfer;")
@@ -433,7 +434,7 @@ mod tests {
         assert!(db::migrate(&next).await.is_err());
         let error = transfer(&next).await.unwrap_err();
         assert!(error.to_string().contains("other clients"), "{error}");
-        let created: bool = sqlx::query_scalar("SELECT to_regnamespace('heya_next') IS NOT NULL")
+        let created: bool = sqlx::query_scalar("SELECT to_regnamespace('heya_server') IS NOT NULL")
             .fetch_one(&old)
             .await?;
         assert!(!created);
@@ -480,7 +481,7 @@ mod tests {
         assert!(changed.is_empty(), "collation changed for {changed:?}");
         let visible: bool = sqlx::query_scalar(
             "SELECT relpages > 0 AND relallvisible = relpages FROM pg_class
-             WHERE oid='heya_next.credit_totals'::regclass",
+             WHERE oid='heya_server.credit_totals'::regclass",
         )
         .fetch_one(&next)
         .await?;
@@ -499,6 +500,15 @@ mod tests {
             .execute(&next)
             .await?;
         let old = PgPool::connect(old_url).await?;
+        let separate: bool = sqlx::query_scalar(
+            "SELECT NOT ('heya_server' = ANY(current_schemas(false)))
+                AND 'entities'::regclass = 'public.entities'::regclass
+                AND 'accounts'::regclass = 'public.accounts'::regclass
+                AND to_regclass('work') IS NULL",
+        )
+        .fetch_one(&old)
+        .await?;
+        assert!(separate, "the old server must see only its own tables");
         let counts: (i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM accounts WHERE username='sample'),
                     (SELECT count(*) FROM river_job),(SELECT count(*) FROM _sqlx_migrations)",
