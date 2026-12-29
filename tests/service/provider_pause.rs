@@ -189,12 +189,12 @@ async fn an_item_waits_while_its_provider_is_paused() {
 
     // A restart finds two receipts from the old feed. One is still
     // readable, the other needs its original lookup again.
-    // Submitting and polling run together. An earlier pass can poll a
-    // completed lookup between saving its receipt and applying the answer.
+    // Each earlier lookup finished in its submission. None of those
+    // receipts should also have gone through the batch poll.
     {
         let mut seen = stub.lock().unwrap();
         seen.asked.clear();
-        seen.polled.clear();
+        assert!(seen.polled.is_empty(), "{:?}", seen.polled);
     }
     sqlx::query(
         "UPDATE entity_metadata SET match_state='pending',next_retry_at=now()+interval '1 hour',

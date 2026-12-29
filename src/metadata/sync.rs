@@ -202,17 +202,15 @@ async fn changes(
     Ok(count)
 }
 
-async fn completions(
+async fn pending_receipts(
     pool: &PgPool,
-    client: &Client,
     force: bool,
     due: &mut Option<std::time::Instant>,
-    after: &mut Uuid,
-    cache: &mut hierarchy::EditionCache,
-) -> Result<usize> {
+    after: Uuid,
+) -> Result<Option<Vec<Uuid>>> {
     let now = std::time::Instant::now();
     if !force && due.is_some_and(|next| next > now) {
-        return Ok(0);
+        return Ok(None);
     }
     let pending: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM (SELECT FROM entity_metadata
@@ -221,7 +219,7 @@ async fn completions(
     .fetch_one(pool)
     .await?;
     if !force && pending == 0 {
-        return Ok(0);
+        return Ok(None);
     }
     // An import would wait for its places in the queue, so it looks more often.
     // The service has many readers. They should not all come at once.
@@ -238,9 +236,19 @@ async fn completions(
         super::work::ACTIVE
     );
     let waiting: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(*after)
+        .bind(after)
         .fetch_all(pool)
         .await?;
+    Ok(Some(waiting))
+}
+
+async fn completions(
+    pool: &PgPool,
+    client: &Client,
+    waiting: &[Uuid],
+    after: &mut Uuid,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<usize> {
     let mut count = 0;
     for batch in waiting.chunks(64) {
         let answers = client.lookup_results(batch).await?;
@@ -285,6 +293,15 @@ pub(super) async fn tick(
     let started = std::time::Instant::now();
     let catalog = changes(pool, client, force, state).await;
     let consumed = started.elapsed();
+    // A submission briefly saves even a complete answer as pending. Take
+    // the receipt list first so this pass cannot also poll and read it.
+    let pending = pending_receipts(
+        pool,
+        force,
+        &mut state.next_completions,
+        state.after_receipt,
+    )
+    .await;
     // A pass that is cut off goes on in a later tick.
     const TURN: Duration = Duration::from_secs(20);
     // Finished and new lookups and bound records have disjoint states. Keep
@@ -292,14 +309,19 @@ pub(super) async fn tick(
     // guard. One slow document then holds up only what needs it.
     let matching = AtomicBool::new(true);
     let (completed, submission, refresh, extras) = tokio::join!(
-        completions(
-            pool,
-            client,
-            force,
-            &mut state.next_completions,
-            &mut state.after_receipt,
-            &mut state.finished_editions
-        ),
+        async {
+            let Some(waiting) = pending? else {
+                return Ok(0);
+            };
+            completions(
+                pool,
+                client,
+                &waiting,
+                &mut state.after_receipt,
+                &mut state.finished_editions,
+            )
+            .await
+        },
         async {
             let lists = &state.track_lists;
             let done = Box::pin(items::submit(pool, client, &mut state.editions, lists)).await;
