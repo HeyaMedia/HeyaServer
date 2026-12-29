@@ -2923,6 +2923,8 @@ CREATE INDEX library_files_markers_pending ON library_files (library_id) WHERE (
 CREATE INDEX library_files_pending ON library_files (library_path_id, id) WHERE ((status <> 'missing'::text) AND (inspection_pending OR rescan_needed OR verification_needed));
 CREATE INDEX library_files_counted ON library_files (library_id) WHERE ((status <> 'missing'::text) AND (class = ANY (ARRAY['primary'::text, 'extra'::text])));
 CREATE INDEX library_files_probed ON library_files (probed_at) WHERE ((class = 'primary'::text) AND (probed_at IS NOT NULL));
+-- Estimate the number of preview sheets even before the next scan.
+CREATE STATISTICS preview_paths ON (path LIKE '%.trickplay/%/0.jpg') FROM library_files;
 CREATE INDEX library_files_sheets ON library_files (primary_file_id) WHERE ((class = 'sidecar'::text) AND (status = 'ok'::text) AND (path ~~ '%.trickplay/%/0.jpg'::text) AND (primary_file_id IS NOT NULL));
 CREATE INDEX library_files_sidecar_issues ON library_files (library_id) INCLUDE (id) WHERE ((status <> 'missing'::text) AND (last_error = ANY (ARRAY['sidecar_conflict'::text, 'sidecar_unverified'::text, 'invalid_sidecar'::text])));
 CREATE INDEX library_files_path_all ON library_files (library_path_id, path);
