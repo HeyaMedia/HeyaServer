@@ -221,6 +221,21 @@ pub(crate) async fn query(text: &str) -> Option<Vec<f32>> {
     embed(text.trim().to_owned(), false).await
 }
 
+// Build the fixture as the worker does. Verifying a cold model in a debug
+// build can exceed the HTTP deadline before the first query runs.
+#[cfg(test)]
+pub(crate) async fn fixture_vector(text: &str) -> Result<Option<Vec<f32>>> {
+    if std::env::var_os("HEYA_TEST_VIDEO_MODEL").is_none()
+        || !directory().join(MODEL_FILE).is_file()
+    {
+        return Ok(None);
+    }
+    embed(text.to_owned(), true)
+        .await
+        .context("could not encode fixture story")
+        .map(Some)
+}
+
 // A rare word such as an occupation or place can distinguish two similar
 // plots. Common short words and repetitions should not dominate the score.
 pub(crate) fn terms(text: &str) -> Vec<String> {

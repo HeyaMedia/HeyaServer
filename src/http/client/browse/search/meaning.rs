@@ -381,11 +381,8 @@ mod tests {
         assert!(matches(None, "Forbidden", None).await?.is_empty());
         assert!(matches(Some(friend), "Garden", None).await?.is_empty());
         assert!(matches(None, "Garden", Some("series")).await?.is_empty());
-        if std::env::var_os("HEYA_TEST_VIDEO_MODEL").is_some() {
-            let story = "a courier gets lost during a storm";
-            let v = crate::sonic::video_search::query(story)
-                .await
-                .expect("fixture model");
+        let story = "a courier gets lost during a storm";
+        if let Some(v) = crate::sonic::video_search::fixture_vector(story).await? {
             sqlx::query("UPDATE video_embeddings SET embedding=$1 WHERE entity_id=ANY($2)")
                 .bind(v)
                 .bind([semantic, hidden])
