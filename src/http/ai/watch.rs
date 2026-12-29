@@ -587,7 +587,7 @@ mod tests {
 
     #[test]
     fn dialogue_stops_at_the_playhead_and_the_episode_boundary() {
-        let cues = crate::http::playback::subtitle_lines(b"WEBVTT\n\n00:01.000 --> 00:02.000\nPrevious episode\n\n00:05.000 --> 00:06.000\nWe found a key.\n\n00:06.000 --> 00:08.000\nEnds later\n\n00:08.000 --> 00:09.000\nAfter the playhead").unwrap();
+        let cues = crate::http::playback::subtitle_lines(b"WEBVTT\n\n00:01.000 --> 00:02.000\nPrevious episode\n\n00:05.000 --> 00:06.000\nWe found a key.\n\n00:06.000 --> 00:08.000\nEnds later\n\n00:08.000 --> 00:09.000\nAfter the playhead").ok().unwrap();
         let data = json!({"lines": bounded(cues, 4_000, 6_000, 300_000)}).to_string();
         assert_eq!(data, r#"{"lines":["We found a key."]}"#);
     }
