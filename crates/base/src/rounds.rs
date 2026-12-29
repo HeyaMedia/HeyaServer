@@ -1,5 +1,5 @@
 //! A background pass over the songs reads those that changed since its last
-//! round, kept in `background_rounds`. Once a day it also walks through all
+//! round, kept in `passes`. Once a day it also walks through all
 //! songs, a slice with each round, for what no change time showed.
 
 use chrono::{DateTime, Utc};
@@ -44,7 +44,7 @@ pub async fn begin(pool: &PgPool, job: &'static str, back: i32) -> sqlx::Result<
                  OR r.sweep_after IS NULL AND r.sweep_started_at<=$3-interval '1 day'
                  THEN '00000000-0000-0000-0000-000000000000'::uuid ELSE r.sweep_after END
          FROM (SELECT) n
-         LEFT JOIN background_rounds r ON r.job=$1",
+         LEFT JOIN passes r ON r.pass_type='round' AND r.job=$1",
         )
         .bind(job)
         .bind(back)
@@ -115,8 +115,8 @@ impl Round {
     /// Move the mark. A round that is not finished is read again.
     pub async fn finish(self, pool: &PgPool) -> sqlx::Result<()> {
         sqlx::query(
-            "INSERT INTO background_rounds(job,marked_at,sweep_started_at,sweep_after)
-             VALUES($1,$2,$3,$4) ON CONFLICT(job) DO UPDATE
+            "INSERT INTO passes(pass_type,changes,job,marked_at,sweep_started_at,sweep_after)
+             VALUES('round',0,$1,$2,$3,$4) ON CONFLICT(job) WHERE pass_type='round' DO UPDATE
              SET marked_at=excluded.marked_at,sweep_started_at=excluded.sweep_started_at,
                  sweep_after=excluded.sweep_after",
         )
@@ -131,7 +131,7 @@ impl Round {
 }
 
 /// For a check that reads what changed since its last round, and once a day
-/// more than that. The mark is in `background_rounds`.
+/// more than that. The mark is in `passes`.
 pub struct Since {
     job: &'static str,
     now: DateTime<Utc>,
@@ -143,8 +143,8 @@ pub struct Since {
 pub async fn since(pool: &PgPool, job: &'static str) -> sqlx::Result<Since> {
     let now = horizon(pool).await?;
     let mark: Option<(DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT marked_at,sweep_started_at FROM background_rounds
-         WHERE job=$1 AND sweep_started_at>$2-interval '1 day'",
+        "SELECT marked_at,sweep_started_at FROM passes
+         WHERE pass_type='round' AND job=$1 AND sweep_started_at>$2-interval '1 day'",
     )
     .bind(job)
     .bind(now)
@@ -162,8 +162,8 @@ impl Since {
     /// Move the mark. A round that did not get here is read again.
     pub async fn finish(self, pool: &PgPool) -> sqlx::Result<()> {
         sqlx::query(
-            "INSERT INTO background_rounds(job,marked_at,sweep_started_at)
-             VALUES($1,$2,$3) ON CONFLICT(job) DO UPDATE
+            "INSERT INTO passes(pass_type,changes,job,marked_at,sweep_started_at)
+             VALUES('round',0,$1,$2,$3) ON CONFLICT(job) WHERE pass_type='round' DO UPDATE
              SET marked_at=excluded.marked_at,sweep_started_at=excluded.sweep_started_at",
         )
         .bind(self.job)

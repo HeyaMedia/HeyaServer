@@ -282,7 +282,7 @@ async fn release_scan_run(conn: &mut PgConnection, id: i64) -> Result<()> {
         "UPDATE task_runs SET job_key=NULL,
             finished_at=coalesce(finished_at,clock_timestamp()),
             outcome=coalesce(outcome,'interrupted')
-         WHERE task='library_scan' AND job_key=$1",
+         WHERE record_type='task' AND task='library_scan' AND job_key=$1",
     )
     .bind(id)
     .execute(conn)
@@ -313,7 +313,7 @@ async fn remove_finished(
     // A run can outlive its worker. Close it while the outcome is still known.
     sqlx::query(
         "UPDATE task_runs SET finished_at=clock_timestamp(),outcome='interrupted'
-         WHERE job_key=ANY($1) AND finished_at IS NULL",
+         WHERE record_type='task' AND job_key=ANY($1) AND finished_at IS NULL",
     )
     .bind(&ids)
     .execute(&mut *tx)
@@ -688,7 +688,7 @@ async fn find_jobs(pool: &PgPool, q: JobFilter, ids: Option<&[i64]>) -> Result<V
             AND ($3::text IS NULL OR j.kind=$3) AND ($4::bigint IS NULL OR j.id<$4)
             AND ($6::bigint[] IS NULL OR j.id=ANY($6))
             ORDER BY j.id DESC LIMIT $5 OFFSET $7) j
-        LEFT JOIN task_runs t ON t.job_key=j.id
+        LEFT JOIN task_runs t ON t.record_type='task' AND t.job_key=j.id
         LEFT JOIN libraries l ON l.removed_at IS NULL AND (l.id=t.library_id OR (
             j.kind IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm','on_screen')
             AND l.id::text=coalesce(j.args->>'library_id',j.args->>'id')))
@@ -769,7 +769,7 @@ async fn job(
                 .await
                 .map_err(ApiError::unavailable)?;
             if job.state.as_str() == "cancelled" {
-                sqlx::query("UPDATE task_runs SET finished_at=clock_timestamp(),outcome='cancelled' WHERE job_key=$1 AND finished_at IS NULL")
+                sqlx::query("UPDATE task_runs SET finished_at=clock_timestamp(),outcome='cancelled' WHERE record_type='task' AND job_key=$1 AND finished_at IS NULL")
                     .bind(id).execute(&mut *tx).await?;
             }
             (job, "job.cancel_requested")
@@ -874,7 +874,7 @@ async fn history(_: Admin, State(pool): State<PgPool>, Query(p): Query<Page>) ->
     let total = if p.include_total == Some(true) {
         Some(
             sqlx::query_scalar(
-                "SELECT count(*) FROM task_runs WHERE library_id IS NULL AND job_key IS NOT NULL",
+                "SELECT count(*) FROM task_runs WHERE record_type='task' AND library_id IS NULL AND job_key IS NOT NULL",
             )
             .fetch_one(&pool)
             .await?,
@@ -886,7 +886,7 @@ async fn history(_: Admin, State(pool): State<PgPool>, Query(p): Query<Page>) ->
         coalesce(r.outcome,j.state::text,'interrupted') state,
         CASE WHEN r.finished_at IS NOT NULL THEN r.changed_count END AS affected
         FROM task_runs r LEFT JOIN river_job j ON j.id=r.job_key
-        WHERE r.library_id IS NULL AND r.job_key IS NOT NULL AND ($1::bigint IS NULL OR r.job_key<$1)
+        WHERE r.record_type='task' AND r.library_id IS NULL AND r.job_key IS NOT NULL AND ($1::bigint IS NULL OR r.job_key<$1)
         ORDER BY r.job_key DESC LIMIT $2 OFFSET $3")
         .bind(p.before).bind(limit(p.limit)).bind(offset(p.offset,p.before)?).fetch_all(&pool).await?,total))
 }

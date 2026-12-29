@@ -60,6 +60,14 @@ pub struct Schedule {
     pub affected: Option<i64>,
 }
 
+// A cleanup part runs immediately in its parent's worker. River jobs start on claim.
+const INSERT_RUN: &str =
+    "INSERT INTO task_runs(record_type,id,job_key,task,manual,queued_at,started_at,
+         added_count,changed_count,missing_count,failed_count,
+         processed_count,reused_count,detected_count,online_count)
+     VALUES('task',uuidv7(),$1,$2,$3,now(),CASE WHEN $1::bigint IS NULL THEN now() END,
+         0,0,0,0,0,0,0,0) RETURNING id";
+
 const TASKS: [(&str, &str, &str); 6] = [
     (clean_up::ALL, "clean_up_schedule", "clean_up_enabled"),
     ("cleanup", "cleanup_schedule", "cleanup_enabled"),
@@ -87,11 +95,11 @@ async fn load(conn: &mut sqlx::PgConnection) -> sqlx::Result<Vec<Schedule>> {
          JOIN config s ON s.account_id IS NULL AND s.key=t.schedule_key
          JOIN config e ON e.account_id IS NULL AND e.key=t.enabled_key
          LEFT JOIN LATERAL (
-             SELECT queued_at FROM task_runs WHERE task=t.name AND library_id IS NULL
+             SELECT queued_at FROM task_runs WHERE record_type='task' AND task=t.name AND library_id IS NULL
                AND NOT manual ORDER BY queued_at DESC LIMIT 1
          ) automatic ON true
          LEFT JOIN LATERAL (
-             SELECT * FROM task_runs WHERE task=t.name AND library_id IS NULL
+             SELECT * FROM task_runs WHERE record_type='task' AND task=t.name AND library_id IS NULL
              ORDER BY queued_at DESC LIMIT 1
          ) r ON true
          LEFT JOIN river_job j ON j.id=r.job_key
@@ -164,7 +172,7 @@ pub async fn command(pool: &PgPool, command: Command) -> Result<()> {
                     'started_at',r.started_at,'finished_at',r.finished_at,'affected',r.changed_count,
                     'state',coalesce(r.outcome,j.state::text,'interrupted'))
                  FROM task_runs r LEFT JOIN river_job j ON j.id=r.job_key
-                 WHERE r.library_id IS NULL AND r.job_key IS NOT NULL
+                 WHERE r.record_type='task' AND r.library_id IS NULL AND r.job_key IS NOT NULL
                  ORDER BY r.job_key DESC LIMIT 50",
             )
             .fetch_all(pool)
@@ -267,7 +275,7 @@ pub async fn tick_in(
         // Reap a delivery lost to process exit, job cancellation or River retention.
         sqlx::query(
             "UPDATE task_runs r SET outcome = 'interrupted', finished_at = clock_timestamp()
-             WHERE task = $1 AND library_id IS NULL AND finished_at IS NULL AND NOT EXISTS (
+             WHERE r.record_type='task' AND task = $1 AND library_id IS NULL AND finished_at IS NULL AND NOT EXISTS (
                  SELECT FROM river_job j WHERE j.id = r.job_key
                  AND j.state IN ('available','scheduled','running','retryable','pending')
              )",
@@ -276,7 +284,7 @@ pub async fn tick_in(
         .execute(&mut **tx)
         .await?;
         let busy: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM task_runs WHERE task=$1 AND library_id IS NULL AND finished_at IS NULL)",
+            "SELECT EXISTS(SELECT FROM task_runs WHERE record_type='task' AND task=$1 AND library_id IS NULL AND finished_at IS NULL)",
         )
         .bind(&name)
         .fetch_one(&mut **tx)
@@ -285,7 +293,7 @@ pub async fn tick_in(
         if busy && manual.is_some() {
             let held: Option<i64> = sqlx::query_scalar(
                 "SELECT j.id FROM task_runs r JOIN river_job j ON j.id=r.job_key
-                 WHERE r.task=$1 AND r.library_id IS NULL AND r.finished_at IS NULL
+                 WHERE r.record_type='task' AND r.task=$1 AND r.library_id IS NULL AND r.finished_at IS NULL
                    AND r.started_at IS NULL AND j.metadata ? 'window' LIMIT 1",
             )
             .bind(&name)
@@ -312,14 +320,12 @@ pub async fn tick_in(
                 )
                 .tx(&mut *tx)
                 .await?;
-            sqlx::query(
-                "INSERT INTO task_runs(job_key,task,manual,started_at) VALUES($1,$2,$3,NULL)",
-            )
-            .bind(inserted.id())
-            .bind(&name)
-            .bind(manual.is_some())
-            .execute(&mut **tx)
-            .await?;
+            sqlx::query(INSERT_RUN)
+                .bind(inserted.id())
+                .bind(&name)
+                .bind(manual.is_some())
+                .execute(&mut **tx)
+                .await?;
             if manual.is_some() {
                 window::request(&mut **tx, inserted.id()).await?;
             }
@@ -370,9 +376,10 @@ pub async fn request_vacuum(
         )
         .tx(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO task_runs(job_key,task,manual,started_at) VALUES($1,$2,true,NULL)")
+    sqlx::query(INSERT_RUN)
         .bind(job.id())
         .bind(tasks::VACUUM)
+        .bind(true)
         .execute(&mut **tx)
         .await?;
     Ok(Some(job.id()))

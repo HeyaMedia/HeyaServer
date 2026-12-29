@@ -25,7 +25,7 @@ impl Worker<Task> for Maintenance {
         let requested = super::window::requested(pool, job.id()).await?;
         let claimed = sqlx::query(
             "UPDATE task_runs SET started_at = now()
-             WHERE job_key = $1 AND task = $2 AND started_at IS NULL AND finished_at IS NULL",
+             WHERE record_type='task' AND job_key = $1 AND task = $2 AND started_at IS NULL AND finished_at IS NULL",
         )
         .bind(job.id())
         .bind(name)
@@ -52,7 +52,7 @@ impl Worker<Task> for Maintenance {
         };
         sqlx::query(
             "UPDATE task_runs SET finished_at=clock_timestamp(),outcome=$2,changed_count=coalesce($3::bigint,0)
-             WHERE job_key=$1 AND finished_at IS NULL",
+             WHERE record_type='task' AND job_key=$1 AND finished_at IS NULL",
         )
         .bind(job.id())
         .bind(outcome)
@@ -67,7 +67,7 @@ impl Worker<Task> for Maintenance {
 /// start. False when a person cancelled the job.
 async fn wait_for_start(pool: &PgPool, job: i64) -> sqlx::Result<bool> {
     let waiting = sqlx::query(
-        "UPDATE task_runs SET started_at=NULL WHERE job_key=$1 AND finished_at IS NULL
+        "UPDATE task_runs SET started_at=NULL WHERE record_type='task' AND job_key=$1 AND finished_at IS NULL
            AND NOT EXISTS (SELECT FROM river_job WHERE id=$1 AND metadata ? 'cancel_attempted_at')",
     )
     .bind(job)
@@ -151,7 +151,7 @@ async fn execute(pool: &PgPool, name: &str, requested: bool, job: i64) -> Result
                     SELECT CASE j.state WHEN 'cancelled' THEN 'cancelled'
                            WHEN 'discarded' THEN 'failed' ELSE 'interrupted' END
                     FROM river_job j WHERE j.id=r.job_key), 'interrupted')
-                 WHERE r.job_key IS NOT NULL AND r.finished_at IS NULL AND NOT EXISTS (
+                 WHERE r.record_type='task' AND r.job_key IS NOT NULL AND r.finished_at IS NULL AND NOT EXISTS (
                     SELECT FROM river_job j WHERE j.id=r.job_key
                       AND j.state IN ('available','scheduled','running','retryable','pending'))",
             )
@@ -176,24 +176,24 @@ async fn execute(pool: &PgPool, name: &str, requested: bool, job: i64) -> Result
                 .await?;
             sqlx::query(
                 "SELECT album_plays_fold(account_id)
-                 FROM (SELECT DISTINCT account_id FROM album_plays_due) marked",
+                 FROM (SELECT DISTINCT account_id FROM work WHERE queue='plays') marked",
             )
             .execute(pool)
             .await?;
-            sqlx::query("DELETE FROM playback_sessions WHERE expires_at <= now()")
+            sqlx::query("DELETE FROM playbacks WHERE expires_at <= now()")
                 .execute(pool)
                 .await?;
             // Forget only the expired undo window, never the active reading or playback state.
             sqlx::query(
-                "UPDATE entity_progress SET undo_expires_at=NULL,undo_token=NULL,
+                "UPDATE account_items SET undo_expires_at=NULL,undo_token=NULL,
                     undo_root_id=NULL,undo_total=NULL,previous_position=NULL,previous_position_unknown=NULL,
                     previous_position_unit=NULL,previous_finished=NULL,previous_play_count=NULL,
                     previous_last_played_at=NULL,previous_preferred_file_id=NULL,
                     previous_continue_hidden=NULL,previous_reading_file_id=NULL,
                     previous_reading_spine_item=NULL,previous_reading_page=NULL,
                     previous_reading_progression=NULL,previous_audiobook_chapter_id=NULL
-                 WHERE undo_expires_at<=now() AND (account_id,entity_id) IN (
-                    SELECT account_id,entity_id FROM entity_progress WHERE undo_expires_at<=now()
+                 WHERE position_unit IS NOT NULL AND undo_expires_at<=now() AND (account_id,entity_id) IN (
+                    SELECT account_id,entity_id FROM account_items WHERE position_unit IS NOT NULL AND undo_expires_at<=now()
                     ORDER BY undo_expires_at LIMIT 5000 FOR UPDATE SKIP LOCKED
                  )",
             )
@@ -246,11 +246,11 @@ async fn execute(pool: &PgPool, name: &str, requested: bool, job: i64) -> Result
                 tracing::info!(folders, "removed or renamed artwork folders");
             }
             let result = sqlx::query(
-                "DELETE FROM task_runs WHERE id IN (
-                    SELECT id FROM task_runs WHERE finished_at < now() - interval '30 days'
+                "DELETE FROM task_runs WHERE record_type='task' AND id IN (
+                    SELECT id FROM task_runs WHERE record_type='task' AND finished_at < now() - interval '30 days'
                       AND id NOT IN (
                           SELECT DISTINCT ON (task) id FROM task_runs
-                          WHERE library_id IS NULL AND NOT manual ORDER BY task,queued_at DESC
+                          WHERE record_type='task' AND library_id IS NULL AND NOT manual ORDER BY task,queued_at DESC
                       ) ORDER BY id LIMIT 5000
                 )",
             )

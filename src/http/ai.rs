@@ -664,7 +664,7 @@ pub fn wake() {
 /// Millionths of a dollar in this month (UTC).
 async fn used(pool: &PgPool) -> sqlx::Result<i64> {
     Ok(sqlx::query_scalar(
-        "SELECT micros FROM ai_months WHERE month=date_trunc('month',now() AT TIME ZONE 'utc')::date",
+        "SELECT micros FROM usage_buckets WHERE unit='ai_micros' AND month=date_trunc('month',now() AT TIME ZONE 'utc')::date",
     )
     .fetch_optional(pool)
     .await?
@@ -701,9 +701,9 @@ async fn count(
     }
     let mut tx = pool.begin().await?;
     let month: Option<NaiveDate> = sqlx::query_scalar(
-        "INSERT INTO ai_months AS m(month,micros)
-         SELECT date_trunc('month',now() AT TIME ZONE 'utc')::date,$1 WHERE $1<=$2
-         ON CONFLICT(month) DO UPDATE SET micros=m.micros+$1
+        "INSERT INTO usage_buckets AS m(unit,month,micros)
+         SELECT 'ai_micros',date_trunc('month',now() AT TIME ZONE 'utc')::date,$1 WHERE $1<=$2
+         ON CONFLICT(month) WHERE unit='ai_micros' DO UPDATE SET micros=m.micros+$1
          WHERE m.micros+$1<=$2 RETURNING month",
     )
     .bind(micros)
@@ -741,11 +741,13 @@ async fn settle(
 ) -> sqlx::Result<()> {
     let change = model.cost(tokens) - counted.micros;
     let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE ai_months SET micros=greatest(0,micros+$2) WHERE month=$1")
-        .bind(counted.month)
-        .bind(change)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE usage_buckets SET micros=greatest(0,micros+$2) WHERE unit='ai_micros' AND month=$1",
+    )
+    .bind(counted.month)
+    .bind(change)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "UPDATE ai_use SET micros=greatest(0,micros+$4),input_tokens=input_tokens+$5,
              output_tokens=output_tokens+$6 WHERE month=$1 AND task=$2 AND model=$3",

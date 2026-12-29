@@ -48,14 +48,26 @@ async fn scheduler_roles() {
     let runs = history(&service).await;
     assert_eq!(runs[0]["state"], "available");
     assert_eq!(runs[1]["state"], "interrupted");
-    sqlx::query("UPDATE task_runs SET queued_at=now()-interval '31 days', started_at=now()-interval '31 days', finished_at=now()-interval '31 days' WHERE outcome='interrupted'")
+    sqlx::query("UPDATE task_runs SET queued_at=now()-interval '31 days', started_at=now()-interval '31 days', finished_at=now()-interval '31 days' WHERE record_type='task' AND outcome='interrupted'")
         .execute(&db)
         .await
         .unwrap();
 
+    sqlx::query(
+        "INSERT INTO task_runs(record_type,finished_at) VALUES ('backup',now()-interval '31 days')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
     let worker = service.start("worker").await;
     let completed = completed_cleanup(&service, 1).await;
     assert_eq!(completed["affected"], 1);
+    let receipts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM task_runs WHERE record_type='backup'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(receipts, 1);
     service.cli(&["cron", "pause", "cleanup"]).await;
     service.cli(&["cron", "once"]).await;
     assert_eq!(history(&service).await.len(), 1);
@@ -114,7 +126,7 @@ async fn history(service: &Service) -> Vec<Value> {
 async fn overdue(db: &PgPool) {
     sqlx::query("UPDATE config SET updated_at=now()-interval '10 days' WHERE account_id IS NULL AND key IN ('cleanup_schedule','cleanup_enabled')")
         .execute(db).await.unwrap();
-    sqlx::query("UPDATE task_runs SET queued_at=least(queued_at,now()-interval '10 days') WHERE task='cleanup' AND library_id IS NULL AND NOT manual")
+    sqlx::query("UPDATE task_runs SET queued_at=least(queued_at,now()-interval '10 days') WHERE record_type='task' AND task='cleanup' AND library_id IS NULL AND NOT manual")
         .execute(db).await.unwrap();
 }
 

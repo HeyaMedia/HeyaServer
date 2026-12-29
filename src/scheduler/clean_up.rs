@@ -76,9 +76,10 @@ pub async fn request(
         )
         .tx(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO task_runs(job_key,task,manual,started_at) VALUES($1,$2,true,NULL)")
+    sqlx::query(super::INSERT_RUN)
         .bind(job.id())
         .bind(name)
+        .bind(true)
         .execute(&mut **tx)
         .await?;
     Ok(Some(job.id()))
@@ -87,10 +88,11 @@ pub async fn request(
 /// The work of the job `job`: one part, or each part with a run of its own.
 pub(super) async fn run(pool: &PgPool, name: &str, job: i64) -> Result<i64> {
     if name != ALL {
-        let id = sqlx::query_scalar("SELECT id FROM task_runs WHERE job_key=$1")
-            .bind(job)
-            .fetch_one(pool)
-            .await?;
+        let id =
+            sqlx::query_scalar("SELECT id FROM task_runs WHERE record_type='task' AND job_key=$1")
+                .bind(job)
+                .fetch_one(pool)
+                .await?;
         // A person asked for this part alone: it takes the young files too.
         let done = part(pool, name, id, Rows::All).await;
         tell(pool).await;
@@ -112,18 +114,20 @@ pub(super) async fn run(pool: &PgPool, name: &str, job: i64) -> Result<i64> {
         // A run that was cut off left its row open.
         sqlx::query(
             "UPDATE task_runs SET outcome='interrupted',finished_at=clock_timestamp()
-             WHERE task=$1 AND job_key IS NULL AND finished_at IS NULL",
+             WHERE record_type='task' AND task=$1 AND job_key IS NULL AND finished_at IS NULL",
         )
         .bind(name)
         .execute(pool)
         .await?;
-        let id: Uuid = sqlx::query_scalar("INSERT INTO task_runs(task) VALUES($1) RETURNING id")
+        let id: Uuid = sqlx::query_scalar(super::INSERT_RUN)
+            .bind(None::<i64>)
             .bind(name)
+            .bind(false)
             .fetch_one(pool)
             .await?;
         let done = part(pool, name, id, rows).await;
         sqlx::query(
-            "UPDATE task_runs SET finished_at=clock_timestamp(),outcome=$2,changed_count=$3 WHERE id=$1",
+            "UPDATE task_runs SET finished_at=clock_timestamp(),outcome=$2,changed_count=$3 WHERE record_type='task' AND id=$1",
         )
         .bind(id)
         .bind(if done.is_ok() { "completed" } else { "failed" })
@@ -179,7 +183,7 @@ async fn part(pool: &PgPool, name: &str, run: Uuid, rows: Rows) -> Result<i64> {
         "cleaned up"
     );
     sqlx::query(
-        "UPDATE task_runs SET titles=$2,files=$3,bytes_freed=$4,size_before=$5,size_after=$6 WHERE id=$1",
+        "UPDATE task_runs SET titles=$2,files=$3,bytes_freed=$4,size_before=$5,size_after=$6 WHERE record_type='task' AND id=$1",
     )
     .bind(run)
     .bind(did.titles)

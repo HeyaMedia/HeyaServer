@@ -275,7 +275,7 @@ async fn bundle(actor: Admin, State(pool): State<PgPool>) -> Result<Response> {
     let tasks: Vec<TaskCount> = sqlx::query_as(
         "SELECT task,coalesce(outcome,'unfinished') AS outcome,count(*) AS runs,
                 max(finished_at) AS latest
-         FROM task_runs GROUP BY 1,2 ORDER BY 1,2",
+         FROM task_runs WHERE record_type='task' GROUP BY 1,2 ORDER BY 1,2",
     )
     .fetch_all(&pool)
     .await?;

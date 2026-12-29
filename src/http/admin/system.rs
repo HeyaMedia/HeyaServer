@@ -485,7 +485,7 @@ pub struct Backup {
 pub async fn backup(pool: &PgPool) -> Result<Backup> {
     Ok(sqlx::query_as(
         "SELECT last_at,last_at<now()-interval '2 days' IS TRUE AS overdue
-         FROM (SELECT max(finished_at) AS last_at FROM backups) b",
+         FROM (SELECT max(finished_at) AS last_at FROM task_runs WHERE record_type='backup') b",
     )
     .fetch_one(pool)
     .await?)
@@ -496,7 +496,7 @@ async fn storage_report(_: Admin, State(pool): State<PgPool>) -> Result<Json<Sto
         "SELECT l.id,l.name,l.kind,coalesce(f.files,0) AS files,coalesce(f.bytes,0) AS bytes
          FROM libraries l LEFT JOIN (
             SELECT library_id,sum(files)::bigint AS files,sum(bytes)::bigint AS bytes
-            FROM library_sizes GROUP BY library_id) f ON f.library_id=l.id
+            FROM library_deltas WHERE measure='files' GROUP BY library_id) f ON f.library_id=l.id
          WHERE l.removed_at IS NULL ORDER BY bytes DESC,l.name",
     )
     .fetch_all(&pool)

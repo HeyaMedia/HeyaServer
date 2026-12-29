@@ -164,13 +164,13 @@ struct Run {
 async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<CleanUp>> {
     // The last finished run of each, and whether another one is on its way.
     let mut runs: Vec<Run> = sqlx::query_as(
-        "SELECT n.task,EXISTS(SELECT FROM task_runs o WHERE o.task=n.task AND o.finished_at IS NULL
+        "SELECT n.task,EXISTS(SELECT FROM task_runs o WHERE o.record_type='task' AND o.task=n.task AND o.finished_at IS NULL
                 AND (o.job_key IS NULL OR EXISTS(SELECT FROM river_job j WHERE j.id=o.job_key
                     AND j.state IN ('available','pending','scheduled','retryable','running')))) AS running,
              r.finished_at,r.started_at,r.outcome<>'completed' AS failed,r.titles,r.files,r.bytes_freed,
              r.size_before,r.size_after
          FROM unnest($1::text[]) n(task) LEFT JOIN LATERAL (
-             SELECT * FROM task_runs t WHERE t.task=n.task AND t.outcome IN ('completed','failed')
+             SELECT * FROM task_runs t WHERE t.record_type='task' AND t.task=n.task AND t.outcome IN ('completed','failed')
              ORDER BY t.started_at DESC LIMIT 1) r ON true",
     )
     .bind([
@@ -200,9 +200,9 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<CleanUp>>
     });
     let trash: (i64, i64, i64) = sqlx::query_as(
         "SELECT count(DISTINCT m.entity_id),count(DISTINCT t.id),
-                coalesce((SELECT sum(size_bytes) FROM trashed_files WHERE moved_at IS NOT NULL),0)::bigint
-         FROM trashed_files t LEFT JOIN entity_files m ON m.file_id=t.file_id
-         WHERE t.moved_at IS NOT NULL",
+                coalesce((SELECT sum(size_bytes) FROM file_operations WHERE operation='trash' AND moved_at IS NOT NULL),0)::bigint
+         FROM file_operations t LEFT JOIN entity_files m ON m.file_id=t.file_id
+         WHERE t.operation='trash' AND t.moved_at IS NOT NULL",
     )
     .fetch_one(&pool)
     .await?;

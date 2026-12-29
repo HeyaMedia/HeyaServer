@@ -291,7 +291,7 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
             EXISTS(SELECT FROM library_paths p LEFT JOIN libraries_config c
                   ON c.library_id=l.id AND c.library_path_id=p.id AND c.key='share_type'
                 WHERE p.library_id=l.id AND (p.local_path IS NOT NULL OR c.value='file')) AS local,
-            (SELECT r.finished_at FROM task_runs r WHERE r.library_id=l.id
+            (SELECT r.finished_at FROM task_runs r WHERE r.record_type='task' AND r.library_id=l.id
                AND r.task='library_scan' AND r.outcome='completed' ORDER BY r.started_at DESC,r.id LIMIT 1) scanned_at
          FROM libraries l WHERE l.removed_at IS NULL ORDER BY l.name",
     ).fetch_all(&pool).await?;
@@ -1113,7 +1113,8 @@ const ATTEMPT: &str =
 async fn last_scan(pool: &PgPool, library: Uuid) -> sqlx::Result<Option<Attempt>> {
     let mut builder = sqlx::QueryBuilder::new(ATTEMPT);
     builder.push(PROGRESS);
-    builder.push(" FROM task_runs r JOIN libraries l ON l.id=r.library_id");
+    builder
+        .push(" FROM task_runs r JOIN libraries l ON r.record_type='task' AND l.id=r.library_id");
     builder.push(FOLDERS);
     builder.push(" WHERE r.task='library_scan' AND r.library_id=");
     builder.push_bind(library);
@@ -1138,7 +1139,8 @@ pub async fn latest_scans(pool: &PgPool) -> sqlx::Result<impl Serialize + use<>>
 pub(super) async fn unfinished(pool: &PgPool) -> sqlx::Result<Vec<Attempt>> {
     let mut builder = sqlx::QueryBuilder::new(ATTEMPT);
     builder.push(PROGRESS);
-    builder.push(" FROM task_runs r JOIN libraries l ON l.id=r.library_id");
+    builder
+        .push(" FROM task_runs r JOIN libraries l ON r.record_type='task' AND l.id=r.library_id");
     builder.push(FOLDERS);
     builder.push(
         " WHERE l.removed_at IS NULL AND r.task='library_scan' AND r.finished_at IS NULL
@@ -1165,7 +1167,7 @@ async fn scans(
     };
     let total = if q.include_total == Some(true) {
         let mut builder = sqlx::QueryBuilder::new(
-            "SELECT count(*) FROM task_runs r JOIN libraries l ON l.id=r.library_id
+            "SELECT count(*) FROM task_runs r JOIN libraries l ON r.record_type='task' AND l.id=r.library_id
              WHERE l.removed_at IS NULL AND r.task='library_scan'",
         );
         narrow(&mut builder);
@@ -1175,13 +1177,14 @@ async fn scans(
     };
     let mut builder = sqlx::QueryBuilder::new(ATTEMPT);
     builder.push(PROGRESS);
-    builder.push(" FROM task_runs r JOIN libraries l ON l.id=r.library_id");
+    builder
+        .push(" FROM task_runs r JOIN libraries l ON r.record_type='task' AND l.id=r.library_id");
     builder.push(FOLDERS);
     builder.push(" WHERE l.removed_at IS NULL AND r.task='library_scan'");
     narrow(&mut builder);
     if let Some(before) = q.before {
         builder
-            .push(" AND (r.started_at,r.id)<(SELECT started_at,id FROM task_runs WHERE id=")
+            .push(" AND (r.started_at,r.id)<(SELECT started_at,id FROM task_runs WHERE record_type='task' AND id=")
             .push_bind(before)
             .push(")");
         if q.offset.unwrap_or_default() != 0 {

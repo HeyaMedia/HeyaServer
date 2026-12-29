@@ -48,13 +48,13 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
 }
 
 async fn library(pool: &PgPool) -> sqlx::Result<LibraryStats> {
-    // The files of each library are counted as they change (`library_sizes`),
+    // The files of each library are counted as they change (`library_deltas`),
     // and the broken ones are few. The primary files are counted in an index,
     // and those without a title are a short list of their own.
     let files = sqlx::query_as::<_, (i64, i64, i64, i64)>(
         "SELECT (SELECT count(*) FROM libraries WHERE removed_at IS NULL),
-                (SELECT coalesce(sum(files),0)::bigint FROM library_sizes
-                 WHERE library_id IN (SELECT id FROM libraries WHERE removed_at IS NULL)),
+                (SELECT coalesce(sum(files),0)::bigint FROM library_deltas
+                 WHERE measure='files' AND library_id IN (SELECT id FROM libraries WHERE removed_at IS NULL)),
                 count(*) FILTER (WHERE class IN ('primary','extra')),
                 count(*) FILTER (WHERE class='sidecar' AND status='error')
          FROM library_files
@@ -67,12 +67,12 @@ async fn library(pool: &PgPool) -> sqlx::Result<LibraryStats> {
                  WHERE class='primary' AND status<>'missing'
                    AND library_id IN (SELECT id FROM libraries WHERE removed_at IS NULL)),
                 count(*), count(*) FILTER (WHERE NOT f.inspection_pending)
-         FROM library_files_untitled u
+         FROM work u
          CROSS JOIN LATERAL (SELECT id,inspection_pending FROM library_files
              WHERE id=u.file_id AND class='primary' AND status<>'missing'
                AND library_id IN (SELECT id FROM libraries WHERE removed_at IS NULL)
              OFFSET 0) f
-         WHERE NOT EXISTS (SELECT FROM entity_files x WHERE x.file_id=f.id)",
+         WHERE u.queue='untitled' AND NOT EXISTS (SELECT FROM entity_files x WHERE x.file_id=f.id)",
     )
     .fetch_one(pool);
     let ((libraries, files, invalid_media, invalid_sidecars), (primary, unlinked, needs_review)) =
