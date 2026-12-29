@@ -44,10 +44,10 @@ pub(super) async fn changes(
     let hints: Vec<_> = hints.into_iter().collect();
     let rows: Vec<Change> = sqlx::query_as(
         "WITH changed AS MATERIALIZED (
-             (SELECT p.entity_id FROM entity_progress p WHERE p.account_id=$1 AND p.updated_at >= $3
+             (SELECT p.entity_id FROM account_items p WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.updated_at >= $3
                ORDER BY p.updated_at DESC,p.entity_id DESC LIMIT $5)
              UNION
-             (SELECT p.entity_id FROM entity_progress p WHERE p.account_id=$1 AND p.shelf_changed_at >= $3
+             (SELECT p.entity_id FROM account_items p WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.shelf_changed_at >= $3
                ORDER BY p.shelf_changed_at DESC,p.entity_id DESC LIMIT $5)
          ), visible AS (
              SELECT i.id,i.library_id,i.kind,CASE WHEN NOT p.position_unknown THEN p.position END AS position,
@@ -55,7 +55,7 @@ pub(super) async fn changes(
                     coalesce(p.continue_hidden,false) AS continue_hidden,p.xmin::text AS version
              FROM entities i JOIN (SELECT entity_id FROM changed UNION SELECT unnest($4::uuid[])) ids
                   ON ids.entity_id=i.id
-             LEFT JOIN entity_progress p ON p.entity_id=i.id AND p.account_id=$1
+             LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.entity_id=i.id AND p.account_id=$1
              WHERE i.available AND i.library_id=ANY($2)
                AND coalesce(i.min_age,(SELECT age_unrated($1)))<=(SELECT age_ceiling($1))
          ) SELECT * FROM visible ORDER BY id",
@@ -79,9 +79,9 @@ pub(super) async fn changes(
     *seen = next_seen;
     // Any clipped candidate page can hide additional progress, even in a different grant.
     let clipped: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM entity_progress p WHERE p.account_id=$1 AND p.updated_at >= $2
+        "SELECT EXISTS (SELECT FROM account_items p WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.updated_at >= $2
                         ORDER BY p.updated_at DESC,p.entity_id DESC OFFSET $3 LIMIT 1)
-             OR EXISTS (SELECT FROM entity_progress p WHERE p.account_id=$1 AND p.shelf_changed_at >= $2
+             OR EXISTS (SELECT FROM account_items p WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.shelf_changed_at >= $2
                         ORDER BY p.shelf_changed_at DESC,p.entity_id DESC OFFSET $3 LIMIT 1)",
     ).bind(account).bind(since).bind(DELTA_LIMIT as i64).fetch_one(&mut *conn).await?;
     let mut overflow = changed.len() > DELTA_LIMIT || clipped;

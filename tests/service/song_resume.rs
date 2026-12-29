@@ -50,7 +50,7 @@ async fn a_song_starts_at_zero_unless_the_queue_waits_in_it() {
         .await
         .unwrap();
     let songs: Vec<String> = sqlx::query_scalar(
-        "SELECT e.id::text FROM entities e JOIN music_tracks t ON t.id=e.id ORDER BY t.track_number",
+        "SELECT e.id::text FROM entities e JOIN entity_specs t ON t.kind='track' AND t.id=e.id ORDER BY t.track_number",
     )
     .fetch_all(&db)
     .await
@@ -77,7 +77,7 @@ async fn a_song_starts_at_zero_unless_the_queue_waits_in_it() {
     let item = api.get(&format!("/v1/items/{one}")).await;
     assert!(!item.to_string().contains("\"in_progress\""), "{item}");
     let (stored, last): (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT position FROM entity_progress WHERE entity_id=$1),
+        "SELECT (SELECT position FROM account_items WHERE position_unit IS NOT NULL AND entity_id=$1),
                 (SELECT last_position_ms FROM play_events WHERE entity_id=$1)",
     )
     .bind(one.parse::<Uuid>().unwrap())

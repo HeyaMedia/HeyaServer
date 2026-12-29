@@ -32,7 +32,7 @@ async fn catalog(
             JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
             JOIN library_files f ON f.id=s.file_id
             JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=l.id
-            LEFT JOIN entity_progress p ON p.account_id=$1 AND p.entity_id=i.id
+            LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=i.id
             LEFT JOIN entity_files chosen ON chosen.entity_id=i.id AND chosen.file_id=p.preferred_file_id
             WHERE i.id=ANY($2) AND i.available AND f.class='primary'",
         crate::rights::age_open!("i", "$1"),
@@ -99,8 +99,8 @@ async fn ended(
     }
     // Credits that a preview follows end the episode too.
     let after: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT lower(btrim(title)),start_ms FROM file_segments
-         WHERE file_id=$1 AND kind='chapter' AND title IS NOT NULL AND start_ms>=$2 AND end_ms>=$3",
+        "SELECT lower(btrim(title)),start_ms FROM segments
+         WHERE owner='file' AND file_id=$1 AND kind='chapter' AND title IS NOT NULL AND start_ms>=$2 AND end_ms>=$3",
     )
     .bind(file)
     .bind(duration / 2)
@@ -114,7 +114,7 @@ async fn ended(
         .min()
         .unwrap_or(duration);
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM file_segments WHERE file_id=$1
+        "SELECT EXISTS (SELECT FROM segments WHERE owner='file' AND file_id=$1
            AND (kind='credits' OR kind='chapter' AND lower(btrim(title))=ANY($5))
            AND start_ms>=CASE WHEN source='local' THEN $2 ELSE $6 END
            AND start_ms<=$3 AND end_ms>=$4)",
@@ -225,13 +225,11 @@ pub(super) async fn session_save(
         )
         .await?;
     }
-    sqlx::query(
-        "UPDATE playback_sessions SET last_observed_at=$2,heard_at=clock_timestamp() WHERE id=$1",
-    )
-    .bind(playback)
-    .bind(observed_at)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE playbacks SET last_observed_at=$2,heard_at=clock_timestamp() WHERE id=$1")
+        .bind(playback)
+        .bind(observed_at)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(())
 }

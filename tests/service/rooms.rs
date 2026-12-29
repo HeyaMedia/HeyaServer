@@ -847,7 +847,7 @@ async fn a_moved_episode_stays_in_the_queue() {
     let boss = App::open(&service, &server, &boss).await;
     let (episode, file, season): (Uuid, Uuid, Uuid) = sqlx::query_as(
         "SELECT e.id,ef.file_id,e.parent_id FROM entities e
-         JOIN tv_episodes t ON t.id=e.id JOIN entity_files ef ON ef.entity_id=e.id
+         JOIN entity_specs t ON t.kind='episode' AND t.id=e.id JOIN entity_files ef ON ef.entity_id=e.id
          WHERE t.episode_number=2",
     )
     .fetch_one(&db)
@@ -858,7 +858,7 @@ async fn a_moved_episode_stays_in_the_queue() {
         .await;
     let queued = async || -> (Uuid, i32) {
         sqlx::query_as(
-            "SELECT i.id,t.episode_number FROM room_items i JOIN tv_episodes t ON t.id=i.entity_id",
+            "SELECT i.id,t.episode_number FROM room_items i JOIN entity_specs t ON t.kind='episode' AND t.id=i.entity_id",
         )
         .fetch_one(&db)
         .await

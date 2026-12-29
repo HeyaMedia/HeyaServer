@@ -23,19 +23,19 @@ async fn seed(db: &PgPool) -> Items {
           SELECT md5(n::text)::uuid,l.id,n::text,'Part '||n,'Part '||n,'Part '||n,'episode',100000,
               md5(CASE WHEN n<=201 THEN 'one' ELSE 'two' END)::uuid,n<>203
           FROM generate_series(1,203) n CROSS JOIN libraries l WHERE l.name='shows';
-        INSERT INTO tv_series(id) VALUES (md5('show')::uuid);
-        INSERT INTO tv_seasons(id,season_number) VALUES
-          (md5('specials')::uuid,0),(md5('one')::uuid,1),(md5('two')::uuid,2);
-        INSERT INTO tv_episodes(id,episode_number) VALUES (md5('special')::uuid,1);
-        INSERT INTO tv_episodes(id,episode_number)
-          SELECT md5(n::text)::uuid,CASE WHEN n<=201 THEN n ELSE n-201 END FROM generate_series(1,203) n;
+        INSERT INTO entity_specs(kind,anime,id) VALUES ('series',false,md5('show')::uuid);
+        INSERT INTO entity_specs(kind,id,season_number) VALUES
+          ('season',md5('specials')::uuid,0),('season',md5('one')::uuid,1),('season',md5('two')::uuid,2);
+        INSERT INTO entity_specs(kind,id,episode_number) VALUES ('episode',md5('special')::uuid,1);
+        INSERT INTO entity_specs(kind,id,episode_number)
+          SELECT 'episode',md5(n::text)::uuid,CASE WHEN n<=201 THEN n ELSE n-201 END FROM generate_series(1,203) n;
         INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,duration_ms,probed_at,library_id)
           SELECT e.id,p.id,e.entity_key||'.mkv','primary',123,now(),e.entity_key,100000,now(),e.library_id
           FROM entities e JOIN library_paths p ON p.library_id=e.library_id WHERE e.kind='episode';
         INSERT INTO file_streams(file_id,kind,codec) SELECT id,'video','h264' FROM entities WHERE kind='episode';
         INSERT INTO entity_files(entity_id,file_id,part_number,library_id) SELECT id,id,1,library_id FROM entities WHERE kind='episode';
-        INSERT INTO file_segments(file_id,kind,title,start_ms,end_ms)
-          VALUES (md5('202')::uuid,'chapter','End Credits',80000,100000);
+        INSERT INTO segments(owner,id,ordinal,source,file_id,kind,title,start_ms,end_ms)
+          VALUES ('file',uuidv7(),0,'local',md5('202')::uuid,'chapter','End Credits',80000,100000);
     "#).execute(db).await.unwrap();
     sqlx::query_as::<_, (String, String)>("SELECT entity_key,id::text FROM entities")
         .fetch_all(db)
@@ -326,7 +326,7 @@ async fn watch_progress_across_devices() {
     );
     assert_eq!(device.item("1").await["resume_position"], 0);
     let unavailable: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM entity_progress WHERE entity_id=md5('203')::uuid")
+        sqlx::query_scalar("SELECT count(*) FROM account_items WHERE position_unit IS NOT NULL AND entity_id=md5('203')::uuid")
             .fetch_one(&db)
             .await
             .unwrap();

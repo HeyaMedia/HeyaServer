@@ -137,8 +137,8 @@ async fn song(pool: &PgPool, account: Uuid, id: Uuid) -> Result<Row, ApiError> {
         "SELECT coalesce(tag.title,t.display_title) AS title,
             coalesce(tag.album,album.display_title) AS album,
             coalesce((SELECT string_agg(p.display_title,', ' ORDER BY c.position)
-                FROM music_credits c JOIN entities p ON p.id=c.artist_id
-                WHERE c.entity_id=t.id AND c.role='performer' AND c.record IS NOT NULL),
+                FROM item_credits c JOIN entities p ON p.id=c.artist_id
+                WHERE c.credit_type='artist' AND c.entity_id=t.id AND c.role='performer' AND c.record IS NOT NULL),
                 tag.artist,artist.display_title) AS artist,tag.isrc,
             coalesce(file.duration_ms,t.duration_ms)::bigint AS duration_ms,
             EXISTS(SELECT FROM libraries_config c WHERE c.library_id=t.library_id
@@ -161,7 +161,7 @@ async fn song(pool: &PgPool, account: Uuid, id: Uuid) -> Result<Row, ApiError> {
                 max(value) FILTER (WHERE key='probe_music_tag_album') AS album,
                 max(value) FILTER (WHERE key='probe_music_tag_artist') AS artist,
                 max(value) FILTER (WHERE key='probe_music_tag_isrc') AS isrc
-            FROM library_files_details WHERE file_id=file.id AND ordinal=0
+            FROM file_details WHERE file_id=file.id AND ordinal=0
                 AND key IN ('probe_music_tag_title','probe_music_tag_album',
                             'probe_music_tag_artist','probe_music_tag_isrc')
          ) tag ON true

@@ -41,7 +41,7 @@ impl Playbacks {
         } else {
             // One whose file the account may no longer open is as good as gone.
             sqlx::query_scalar(
-                "SELECT p.id FROM playback_sessions p JOIN accounts a ON a.id=p.account_id
+                "SELECT p.id FROM playbacks p JOIN accounts a ON a.id=p.account_id
                  JOIN library_files f ON f.id=p.file_id
                  JOIN library_paths root ON root.id=f.library_path_id
                  JOIN libraries l ON l.id=root.library_id AND l.removed_at IS NULL

@@ -221,6 +221,20 @@ async fn lyrics_from_services_and_what_a_person_chooses() {
         (&json!("lrclib:5"), &json!(-300))
     );
     assert_eq!(shown["timing"], "line");
+    // A choice alone must not put a song in the play history.
+    let progress = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT position FROM account_items WHERE position_unit IS NOT NULL",
+        )
+        .fetch_optional(&db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(progress().await, None);
+    sqlx::query("UPDATE account_items SET position_unit='ms',position=420 WHERE shift_ms=-300")
+        .execute(&db)
+        .await
+        .unwrap();
     let neighbour = Api::login(&service, &running, &other).await;
     assert_eq!(neighbour.get(&sheet).await["source"]["key"], "unison:1");
     let outside = Api::login(&service, &running, &stranger).await;
@@ -255,6 +269,7 @@ async fn lyrics_from_services_and_what_a_person_chooses() {
         (&shown["source"]["key"], &shown["hidden"]),
         (&json!("unison:1"), &json!(0))
     );
+    assert_eq!(progress().await, Some(420));
     put(json!({"show": "lrclib:6"}), 404).await;
     put(json!({"show": "file"}), 404).await;
     put(json!({"shift_ms": 10_001}), 400).await;
@@ -443,7 +458,7 @@ async fn lyrics_in_another_language() {
     let key = |maker: &str| format!("{settings}/{maker}/key");
     let used = async || {
         sqlx::query_scalar::<_, i64>(
-            "SELECT coalesce(sum(characters),0)::bigint FROM translation_use WHERE maker='deepl'",
+            "SELECT coalesce(sum(characters),0)::bigint FROM usage_buckets WHERE unit='provider_characters' AND maker='deepl'",
         )
         .fetch_one(&db)
         .await

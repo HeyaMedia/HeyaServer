@@ -52,7 +52,7 @@ async fn seed(db: &PgPool, library: Uuid) -> Items {
             sqlx::query("INSERT INTO file_streams(file_id,kind,codec,width,height) VALUES($1,'video','h264',640,360)")
                 .bind(file).execute(db).await.unwrap();
             for (ordinal, (start, end)) in credits.iter().enumerate() {
-                sqlx::query("INSERT INTO file_segments(file_id,kind,title,start_ms,end_ms,ordinal) VALUES($1,'chapter','End Credits',$2,$3,$4)")
+                sqlx::query("INSERT INTO segments(owner,id,source,file_id,kind,title,start_ms,end_ms,ordinal) VALUES('file',uuidv7(),'local',$1,'chapter','End Credits',$2,$3,$4)")
                     .bind(file).bind(i64::try_from(start*1000).unwrap()).bind(i64::try_from(end*1000).unwrap())
                     .bind(i32::try_from(ordinal).unwrap()).execute(db).await.unwrap();
             }
@@ -89,7 +89,7 @@ impl Playback {
             .iter()
             .try_fold(0_u64, |total, (_, duration)| Some(total + (*duration)?));
         let session = Sha256::digest(api.session_token().as_bytes()).to_vec();
-        let stored = sqlx::query("INSERT INTO playback_sessions(id,account_id,account_session_id,entity_id,file_id,ticket_hash,file_stamp,mode,part_start_ms,part_duration_ms)
+        let stored = sqlx::query("INSERT INTO playbacks(id,account_id,account_session_id,entity_id,file_id,ticket_hash,file_stamp,mode,part_start_ms,part_duration_ms)
             SELECT $1,s.account_id,s.id,$2,f.id,$3,f.content_stamp,'direct',$4,$5 FROM library_files f
             JOIN account_sessions s ON s.token_hash=$6 WHERE f.id=$7")
             .bind(id).bind(item).bind(Sha256::digest(ticket.as_bytes()).to_vec())
@@ -177,8 +177,8 @@ async fn session_bound_video_progress() {
     let item = ids["multipart"];
     let choices = || {
         sqlx::query_scalar::<_, Option<Uuid>>(
-            "SELECT preferred_file_id FROM entity_progress p
-        JOIN accounts a ON a.id=p.account_id WHERE p.entity_id=$1 AND a.username='other'",
+            "SELECT preferred_file_id FROM account_items p
+        JOIN accounts a ON a.id=p.account_id WHERE p.position_unit IS NOT NULL AND p.entity_id=$1 AND a.username='other'",
         )
         .bind(item)
         .fetch_one(&db)
@@ -291,8 +291,8 @@ async fn plays(db: &PgPool, api: &Api<'_>, film: Uuid) {
     save(api, film, 1000, json!({}), 200).await;
     assert!(matches!(rows().await[..], [(_, true), (_, false)]));
     let count: i32 = sqlx::query_scalar(
-        "SELECT p.play_count FROM entity_progress p JOIN accounts a ON a.id=p.account_id
-         WHERE p.entity_id=$1 AND a.username='other'",
+        "SELECT p.play_count FROM account_items p JOIN accounts a ON a.id=p.account_id
+         WHERE p.position_unit IS NOT NULL AND p.entity_id=$1 AND a.username='other'",
     )
     .bind(film)
     .fetch_one(db)
@@ -442,7 +442,7 @@ async fn multipart(
         last.report(alice, 80_000, &future, false, 200).await["position"],
         172_000
     );
-    sqlx::query("DELETE FROM playback_sessions WHERE id=$1")
+    sqlx::query("DELETE FROM playbacks WHERE id=$1")
         .bind(last.id)
         .execute(db)
         .await
@@ -559,7 +559,7 @@ async fn access(
         0,
     )
     .await;
-    sqlx::query("UPDATE playback_sessions SET created_at=now()-interval '2 hours',expires_at=now()-interval '1 hour' WHERE id=$1").bind(expired.id).execute(db).await.unwrap();
+    sqlx::query("UPDATE playbacks SET created_at=now()-interval '2 hours',expires_at=now()-interval '1 hour' WHERE id=$1").bind(expired.id).execute(db).await.unwrap();
     expired.report(alice, 5000, stamp, false, 404).await;
     let playback = Playback::seed(
         db,
@@ -570,7 +570,7 @@ async fn access(
     )
     .await;
     sqlx::query("DELETE FROM library_access WHERE library_id=(SELECT library_id FROM entities WHERE id=$1) AND account_id=(SELECT id FROM accounts WHERE username='alice')").bind(first.item).execute(db).await.unwrap();
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM playback_sessions WHERE id=$1")
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM playbacks WHERE id=$1")
         .bind(playback.id)
         .fetch_one(db)
         .await

@@ -58,7 +58,7 @@ pub(super) async fn ticket(
             NOT EXISTS (SELECT FROM entity_files later JOIN library_files part ON part.id=later.file_id
                 JOIN library_paths next_root ON next_root.id=part.library_path_id AND next_root.library_id=t.library_id
                 WHERE later.entity_id=t.id AND later.part_number>link.part_number AND part.class='primary') AS last_part
-         FROM entities i JOIN playback_sessions p ON p.id=$4
+         FROM entities i JOIN playbacks p ON p.id=$4
          JOIN entities t ON t.id=p.entity_id AND t.available
          JOIN entity_files link ON link.entity_id=t.id AND link.file_id=p.file_id
          JOIN library_files f ON f.id=link.file_id
@@ -102,10 +102,10 @@ async fn edition(
     file: Uuid,
 ) -> sqlx::Result<Option<Uuid>> {
     let keep: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM entity_progress p
+        "SELECT EXISTS (SELECT FROM account_items p
              JOIN entity_files chosen ON chosen.entity_id=p.entity_id AND chosen.file_id=p.preferred_file_id
              JOIN entity_files played ON played.entity_id=p.entity_id AND played.file_id=$3
-             WHERE p.account_id=$1 AND p.entity_id=$2 AND chosen.part_number<>played.part_number
+             WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=$2 AND chosen.part_number<>played.part_number
                AND NOT EXISTS (SELECT FROM entity_files other JOIN library_files f ON f.id=other.file_id
                    WHERE other.entity_id=p.entity_id AND other.part_number=played.part_number
                      AND other.file_id<>played.file_id AND f.class='primary' AND f.status='ok'))",
@@ -130,13 +130,13 @@ pub(super) async fn persist(
     };
     let invalidate_undo: Option<bool> = sqlx::query_scalar(
         "WITH stamp AS (SELECT least(coalesce($6,clock_timestamp()),clock_timestamp()) AS observed)
-         INSERT INTO entity_progress AS p(account_id,entity_id,position,position_unit,finished,
+         INSERT INTO account_items AS p(account_id,entity_id,position,position_unit,finished,
              position_unknown,preferred_file_id,last_observed_at,updated_at,last_played_at,shelf_changed_at)
          SELECT $1,$2,coalesce($3::bigint,0),'ms',$4,$3 IS NULL,$5,
              stamp.observed,stamp.observed,CASE WHEN $7 THEN stamp.observed END,clock_timestamp() FROM stamp
          ON CONFLICT(account_id,entity_id) DO UPDATE SET
-             position=coalesce($3,p.position),position_unit='ms',finished=excluded.finished,
-             position_unknown=p.position_unknown AND excluded.position_unknown,
+             position=coalesce($3,p.position,0),position_unit='ms',finished=excluded.finished,
+             position_unknown=coalesce(p.position_unknown,true) AND excluded.position_unknown,
              preferred_file_id=coalesce(excluded.preferred_file_id,p.preferred_file_id),
              last_observed_at=excluded.last_observed_at,
              updated_at=CASE WHEN (p.position,p.finished) IS DISTINCT FROM (coalesce($3,p.position),excluded.finished)
@@ -149,7 +149,7 @@ pub(super) async fn persist(
                  IS DISTINCT FROM (coalesce($3,p.position),excluded.finished,
                      coalesce(excluded.preferred_file_id,p.preferred_file_id),p.position_unknown AND excluded.position_unknown)
                  THEN excluded.shelf_changed_at ELSE p.shelf_changed_at END
-         WHERE greatest(p.updated_at,p.last_observed_at)<excluded.last_observed_at
+         WHERE p.position_unit IS NULL OR greatest(p.updated_at,p.last_observed_at)<excluded.last_observed_at
          RETURNING WITH (OLD AS prior, NEW AS saved) prior.undo_token IS NOT NULL
              AND (prior.position,prior.finished,prior.preferred_file_id,prior.position_unknown)
                      IS DISTINCT FROM (saved.position,saved.finished,saved.preferred_file_id,saved.position_unknown)",
@@ -167,12 +167,12 @@ pub(super) async fn persist(
     let applied = invalidate_undo.is_some();
     if invalidate_undo == Some(true) {
         sqlx::query(
-            "UPDATE entity_progress SET undo_token=NULL,undo_expires_at=NULL,
+            "UPDATE account_items SET undo_token=NULL,undo_expires_at=NULL,
                 previous_position=NULL,previous_position_unit=NULL,previous_finished=NULL,previous_play_count=NULL,
                 previous_last_played_at=NULL,previous_preferred_file_id=NULL,previous_continue_hidden=NULL,
                 previous_reading_file_id=NULL,previous_reading_spine_item=NULL,previous_reading_page=NULL,
                 previous_reading_progression=NULL,previous_audiobook_chapter_id=NULL,previous_position_unknown=NULL
-             WHERE account_id=$1 AND entity_id=$2",
+             WHERE position_unit IS NOT NULL AND account_id=$1 AND entity_id=$2",
         )
         .bind(account)
         .bind(item)

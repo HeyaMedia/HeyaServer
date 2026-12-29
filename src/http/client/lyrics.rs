@@ -42,7 +42,7 @@ macro_rules! matched {
              AND f.size_bytes BETWEEN 1 AND $2
            WHERE link.entity_id=i.id AND audio.class='primary' AND audio.status='ok'
              AND (f.id IS NOT NULL OR EXISTS (
-                 SELECT FROM library_files_details detail WHERE detail.file_id=audio.id
+                 SELECT FROM file_details detail WHERE detail.file_id=audio.id
                    AND detail.key='probe_music_has_lyrics' AND detail.ordinal=0 AND detail.value='true'
              )) "
     };
@@ -50,7 +50,7 @@ macro_rules! matched {
 
 macro_rules! stored {
     () => {
-        " FROM entities_details detail WHERE detail.entity_id=i.id AND detail.key='lyrics'
+        " FROM entity_fields detail WHERE detail.field_type='detail' AND detail.entity_id=i.id AND detail.key='lyrics'
           AND octet_length(detail.value) BETWEEN 1 AND $2 AND btrim(detail.value)<>'' "
     };
 }
@@ -197,7 +197,7 @@ async fn own(
               FROM entity_files link
               JOIN library_files audio ON audio.id=link.file_id AND audio.library_id=i.library_id
               WHERE link.entity_id=i.id AND audio.class='primary' AND audio.status='ok'
-                AND EXISTS (SELECT FROM library_files_details detail WHERE detail.file_id=audio.id
+                AND EXISTS (SELECT FROM file_details detail WHERE detail.file_id=audio.id
                     AND detail.key='probe_music_has_lyrics' AND detail.ordinal=0 AND detail.value='true')
               ORDER BY link.part_number,audio.path,audio.id LIMIT 8)
              ORDER BY embedded,part,path,audio_id

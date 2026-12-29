@@ -351,7 +351,7 @@ async fn files(
          FROM same s JOIN entities e ON e.id=s.entity
          LEFT JOIN (entity_files ef JOIN library_files f ON f.id=ef.file_id
              AND f.status<>'missing' AND f.class='primary') ON ef.entity_id=e.id AND e.available
-         LEFT JOIN entity_progress p ON p.entity_id=e.id AND p.account_id=$3
+         LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.entity_id=e.id AND p.account_id=$3
          WHERE e.library_id=ANY($2) AND e.kind IN ('movie','episode','track'){}
          ORDER BY s.wanted,e.id,ef.part_number,f.id",
         rights.age.condition("e")

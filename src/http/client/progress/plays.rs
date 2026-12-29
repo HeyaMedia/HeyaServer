@@ -87,8 +87,8 @@ pub(in crate::http::client) async fn watched(
     match completed {
         Some(true) => {
             sqlx::query(
-                "UPDATE entity_progress SET play_count=least(play_count::bigint+1,2147483647)::int
-                 WHERE account_id=$1 AND entity_id=$2",
+                "UPDATE account_items SET play_count=least(play_count::bigint+1,2147483647)::int
+                 WHERE position_unit IS NOT NULL AND account_id=$1 AND entity_id=$2",
             )
             .bind(session.user)
             .bind(item)

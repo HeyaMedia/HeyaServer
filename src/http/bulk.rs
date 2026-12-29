@@ -101,11 +101,11 @@ macro_rules! targets {
 }
 
 const MARK_VIDEO: &str = concat!("WITH ", targets!(), ", changed AS (
-    INSERT INTO entity_progress AS p(account_id,entity_id,position,position_unit,finished,
+    INSERT INTO account_items AS p(account_id,entity_id,position,position_unit,finished,
              updated_at,shelf_changed_at,undo_token,undo_expires_at,undo_root_id)
     SELECT $1,t.id,0,'ms',$3,statement_timestamp(),statement_timestamp(),$4,
              statement_timestamp()+interval '10 minutes',$2
-    FROM targets t LEFT JOIN entity_progress m ON m.entity_id=t.id AND m.account_id=$1
+    FROM targets t LEFT JOIN account_items m ON m.position_unit IS NOT NULL AND m.entity_id=t.id AND m.account_id=$1
     WHERE m.entity_id IS NOT NULL OR $3
     ORDER BY t.id
     ON CONFLICT (account_id,entity_id) DO UPDATE SET
@@ -119,7 +119,7 @@ const MARK_VIDEO: &str = concat!("WITH ", targets!(), ", changed AS (
       position=0, position_unit='ms', finished=$3, position_unknown=false, continue_hidden=false,
       updated_at=excluded.updated_at, shelf_changed_at=excluded.shelf_changed_at,
       undo_token=$4, undo_expires_at=excluded.undo_expires_at, undo_root_id=$2
-    WHERE greatest(p.updated_at,p.last_observed_at)<=excluded.updated_at
+    WHERE (p.position_unit IS NULL AND $3) OR greatest(p.updated_at,p.last_observed_at)<=excluded.updated_at
       AND (p.finished<>$3 OR (NOT $3 AND p.position>0))
     RETURNING 1
 ) SELECT count(*) FROM changed");
@@ -143,7 +143,7 @@ pub async fn apply(
                 .fetch_one(&mut *tx)
                 .await?;
             if changed > 0 {
-                sqlx::query("UPDATE entity_progress SET undo_total=$3 WHERE account_id=$1 AND undo_token=$2")
+                sqlx::query("UPDATE account_items SET undo_total=$3 WHERE position_unit IS NOT NULL AND account_id=$1 AND undo_token=$2")
                     .bind(user).bind(token).bind(i32::try_from(changed).map_err(|_| sqlx::Error::Protocol("undo target count exceeds integer range".into()))?)
                     .execute(&mut *tx).await?;
                 super::events::notify_watch(&mut tx, user, id).await?;
@@ -160,15 +160,19 @@ pub async fn apply(
 }
 
 const RESTORE_VIDEO: &str = concat!("WITH ", targets!(), ", candidates AS MATERIALIZED (
-    SELECT p.entity_id, p.undo_total FROM entity_progress p JOIN targets t ON t.id=p.entity_id
-    WHERE p.account_id=$1 AND p.undo_root_id=$2 AND p.undo_token=$3
+    SELECT p.entity_id, p.undo_total FROM account_items p JOIN targets t ON t.id=p.entity_id
+    WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.undo_root_id=$2 AND p.undo_token=$3
       AND p.undo_expires_at>statement_timestamp() ORDER BY p.entity_id FOR UPDATE OF p
 ), removed AS (
-    DELETE FROM entity_progress p USING candidates c
-    WHERE p.account_id=$1 AND p.entity_id=c.entity_id AND p.previous_position IS NULL
-      AND p.shelf_changed_at=p.updated_at RETURNING 1
+    DELETE FROM account_items p USING candidates c
+    WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=c.entity_id AND p.previous_position IS NULL
+      AND p.shift_ms IS NULL AND p.shelf_changed_at=p.updated_at RETURNING 1
+), cleared AS (
+    UPDATE account_items p SET position_unit=NULL FROM candidates c
+    WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=c.entity_id AND p.previous_position IS NULL
+      AND p.shift_ms IS NOT NULL AND p.shelf_changed_at=p.updated_at RETURNING 1
 ), restored AS (
-    UPDATE entity_progress p SET position=p.previous_position, position_unit=p.previous_position_unit,
+    UPDATE account_items p SET position=p.previous_position, position_unit=p.previous_position_unit,
       finished=p.previous_finished, play_count=p.previous_play_count,
       last_played_at=p.previous_last_played_at, preferred_file_id=p.previous_preferred_file_id,
       continue_hidden=p.previous_continue_hidden, reading_file_id=p.previous_reading_file_id,
@@ -183,18 +187,18 @@ const RESTORE_VIDEO: &str = concat!("WITH ", targets!(), ", candidates AS MATERI
       previous_continue_hidden=NULL, previous_reading_file_id=NULL, previous_reading_spine_item=NULL,
       previous_reading_page=NULL, previous_reading_progression=NULL, previous_audiobook_chapter_id=NULL,
       previous_position_unknown=NULL
-    FROM candidates c WHERE p.account_id=$1 AND p.entity_id=c.entity_id
+    FROM candidates c WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=c.entity_id
       AND p.previous_position IS NOT NULL AND p.shelf_changed_at=p.updated_at RETURNING 1
 ), skipped AS (
-    UPDATE entity_progress p SET undo_token=NULL, undo_expires_at=NULL, undo_root_id=NULL, undo_total=NULL,
+    UPDATE account_items p SET undo_token=NULL, undo_expires_at=NULL, undo_root_id=NULL, undo_total=NULL,
       previous_position=NULL, previous_position_unit=NULL, previous_finished=NULL,
       previous_play_count=NULL, previous_last_played_at=NULL, previous_preferred_file_id=NULL,
       previous_continue_hidden=NULL, previous_reading_file_id=NULL, previous_reading_spine_item=NULL,
       previous_reading_page=NULL, previous_reading_progression=NULL, previous_audiobook_chapter_id=NULL,
       previous_position_unknown=NULL
-    FROM candidates c WHERE p.account_id=$1 AND p.entity_id=c.entity_id
+    FROM candidates c WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=c.entity_id
       AND p.shelf_changed_at<>p.updated_at
-) SELECT (SELECT count(*) FROM removed)+(SELECT count(*) FROM restored),
+) SELECT (SELECT count(*) FROM removed)+(SELECT count(*) FROM cleared)+(SELECT count(*) FROM restored),
          coalesce((SELECT max(undo_total)::bigint FROM candidates),0)");
 
 async fn restore(

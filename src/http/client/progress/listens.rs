@@ -256,9 +256,9 @@ async fn report(pool: &PgPool, session: &Session, listen: &Listen) -> Result<(),
     .await?;
     if count {
         sqlx::query(
-            "UPDATE entity_progress SET play_count=least(play_count::bigint+1,2147483647)::int,
+            "UPDATE account_items SET play_count=least(play_count::bigint+1,2147483647)::int,
                 last_played_at=greatest(last_played_at,$3::timestamptz),shelf_changed_at=clock_timestamp()
-             WHERE account_id=$1 AND entity_id=$2",
+             WHERE position_unit IS NOT NULL AND account_id=$1 AND entity_id=$2",
         )
         .bind(session.user)
         .bind(item)

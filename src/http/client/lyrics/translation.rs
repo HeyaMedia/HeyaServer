@@ -345,8 +345,8 @@ pub fn state(settings: &Settings, maker: Maker) -> &'static str {
 /// What was sent to it in this month.
 pub async fn used(pool: &PgPool, maker: Maker) -> sqlx::Result<i64> {
     Ok(sqlx::query_scalar(
-        "SELECT characters FROM translation_use
-         WHERE maker=$1 AND month=date_trunc('month',now() AT TIME ZONE 'utc')::date",
+        "SELECT characters FROM usage_buckets
+         WHERE unit='provider_characters' AND maker=$1 AND month=date_trunc('month',now() AT TIME ZONE 'utc')::date",
     )
     .bind(maker.name())
     .fetch_optional(pool)
@@ -373,9 +373,9 @@ async fn count(
 ) -> sqlx::Result<Option<Counted>> {
     let mut tx = pool.begin().await?;
     let month = sqlx::query_scalar(
-        "INSERT INTO translation_use AS u(maker,month,characters)
-         SELECT $1,date_trunc('month',now() AT TIME ZONE 'utc')::date,$2 WHERE $2<=$3
-         ON CONFLICT(maker,month) DO UPDATE SET characters=u.characters+$2
+        "INSERT INTO usage_buckets AS u(unit,maker,month,characters)
+         SELECT 'provider_characters',$1,date_trunc('month',now() AT TIME ZONE 'utc')::date,$2 WHERE $2<=$3
+         ON CONFLICT(maker,month) WHERE unit='provider_characters' DO UPDATE SET characters=u.characters+$2
          WHERE u.characters+$2<=$3 RETURNING month",
     )
     .bind(maker.name())
@@ -387,9 +387,9 @@ async fn count(
         return Ok(None);
     };
     let day = sqlx::query_scalar(
-        "INSERT INTO translation_shares AS s(account_id,day,characters)
-         SELECT $1,(now() AT TIME ZONE 'utc')::date,$2 WHERE $2<=$3
-         ON CONFLICT(account_id,day) DO UPDATE SET characters=s.characters+$2
+        "INSERT INTO usage_buckets AS s(unit,account_id,day,characters)
+         SELECT 'account_characters',$1,(now() AT TIME ZONE 'utc')::date,$2 WHERE $2<=$3
+         ON CONFLICT(account_id,day) WHERE unit='account_characters' DO UPDATE SET characters=s.characters+$2
          WHERE s.characters+$2<=$3 RETURNING day",
     )
     .bind(account)
@@ -400,11 +400,13 @@ async fn count(
     let Some(day) = day else {
         return Ok(None);
     };
-    sqlx::query("DELETE FROM translation_shares WHERE account_id=$1 AND day<$2")
-        .bind(account)
-        .bind(day)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "DELETE FROM usage_buckets WHERE unit='account_characters' AND account_id=$1 AND day<$2",
+    )
+    .bind(account)
+    .bind(day)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Some(Counted {
         account,
@@ -420,7 +422,7 @@ async fn give_back(pool: &PgPool, counted: &Counted, characters: i64) -> sqlx::R
     }
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "UPDATE translation_use SET characters=greatest(0,characters-$3) WHERE maker=$1 AND month=$2",
+        "UPDATE usage_buckets SET characters=greatest(0,characters-$3) WHERE unit='provider_characters' AND maker=$1 AND month=$2",
     )
     .bind(counted.maker.name())
     .bind(counted.month)
@@ -428,7 +430,7 @@ async fn give_back(pool: &PgPool, counted: &Counted, characters: i64) -> sqlx::R
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "UPDATE translation_shares SET characters=greatest(0,characters-$3) WHERE account_id=$1 AND day=$2",
+        "UPDATE usage_buckets SET characters=greatest(0,characters-$3) WHERE unit='account_characters' AND account_id=$1 AND day=$2",
     )
     .bind(counted.account)
     .bind(counted.day)

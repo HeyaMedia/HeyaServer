@@ -199,7 +199,7 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
          ), recent_runs AS MATERIALIZED (
              SELECT id,task,job_key,library_id,started_at,finished_at,outcome,added_count,changed_count,
                     missing_count,failed_count,processed_count,reused_count,detected_count,online_count
-             FROM task_runs ORDER BY id DESC LIMIT 256
+             FROM task_runs WHERE record_type='task' ORDER BY id DESC LIMIT 256
          ), entries AS (
              SELECT j.id::text AS id,coalesce(t.task,CASE WHEN j.kind='maintenance'
                         THEN j.args->>'name' ELSE j.kind END,j.kind) AS kind,
@@ -216,7 +216,7 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
                     t.processed_count,t.reused_count,t.detected_count,t.online_count,
                     CASE WHEN j.state='scheduled' AND j.scheduled_at>now()+interval '1 minute'
                          THEN j.scheduled_at END AS resumes_at
-             FROM work j LEFT JOIN task_runs t ON t.job_key=j.id
+             FROM work j LEFT JOIN task_runs t ON t.record_type='task' AND t.job_key=j.id
              LEFT JOIN libraries l ON l.removed_at IS NULL AND l.id=CASE
                  WHEN j.kind IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm','on_screen')
                  AND coalesce(j.args->>'library_id',j.args->>'id') ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
@@ -362,11 +362,11 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
 /// day, however many they are. `total` counts all that the library has.
 async fn damaged(conn: &mut PgConnection) -> sqlx::Result<Vec<Entry>> {
     let found: Vec<(Uuid, i64, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT f.library_id,count(*),max(u.noted_at) FROM unmeasured_songs u
+        "SELECT f.library_id,count(*),max(u.done_at) FROM steps u
          JOIN library_files f ON f.id=u.file_id AND f.content_stamp=u.stamp AND f.status='ok'
          JOIN libraries l ON l.id=f.library_id AND l.removed_at IS NULL
-         WHERE u.result IN ('partly','unreadable')
-         GROUP BY 1 HAVING max(u.noted_at)>now()-interval '1 day'",
+         WHERE u.family='diagnosis' AND u.result IN ('partly','unreadable')
+         GROUP BY 1 HAVING max(u.done_at)>now()-interval '1 day'",
     )
     .fetch_all(conn)
     .await?;
@@ -509,8 +509,8 @@ mod tests {
                SELECT md5('f'||n)::uuid,md5('l')::uuid,md5('p')::uuid,n::text,1,now(),'primary','s','ok'
                FROM generate_series(1,5) n;
              -- Silence is no fault, and the last file was replaced since.
-             INSERT INTO unmeasured_songs(file_id,stamp,result,decoded_ms)
-               SELECT md5('f'||n)::uuid,CASE n WHEN 5 THEN 'old' ELSE 's' END,
+             INSERT INTO steps(family,parts,done_at,file_id,stamp,result,decoded_ms)
+               SELECT 'diagnosis','{}',now(),md5('f'||n)::uuid,CASE n WHEN 5 THEN 'old' ELSE 's' END,
                  CASE n WHEN 1 THEN 'silent' WHEN 2 THEN 'partly' ELSE 'unreadable' END,
                  0 FROM generate_series(1,5) n;",
         )
@@ -523,7 +523,7 @@ mod tests {
             (found[0].kind, found[0].total),
             ("unmeasured_songs", Some(3))
         );
-        sqlx::query("UPDATE unmeasured_songs SET noted_at=now()-interval '2 days'")
+        sqlx::query("UPDATE steps SET done_at=now()-interval '2 days' WHERE family='diagnosis'")
             .execute(&mut *conn)
             .await?;
         assert!(damaged(&mut conn).await?.is_empty());

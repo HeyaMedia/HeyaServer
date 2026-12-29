@@ -11,7 +11,7 @@ type Marks = BTreeMap<String, i64>;
 
 async fn marks(db: &PgPool, account: Uuid) -> Marks {
     sqlx::query_as::<_, (String, i64)>(
-        "SELECT section,revision FROM profile_marks WHERE account_id=$1",
+        "SELECT section,revision FROM revisions WHERE scope='profile' AND account_id=$1",
     )
     .bind(account)
     .fetch_all(db)
@@ -40,6 +40,84 @@ async fn moved(db: &PgPool, account: Uuid, other: Uuid, sql: &str) -> String {
         .map(|(name, _)| name)
         .collect::<Vec<_>>()
         .join(",")
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn mixed_profile_writes_count_only_the_visible_rows() {
+    let pg = Postgres::start().await;
+    let (_, db) = pg.database("backend").await;
+    sqlx::raw_sql(
+        "INSERT INTO accounts(id,username,password_hash)
+           SELECT md5(n)::uuid,n,'x' FROM unnest(ARRAY['one','two']) n;
+         INSERT INTO libraries(id,name,kind) VALUES(md5('music')::uuid,'music','music');
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+           SELECT md5(k)::uuid,md5('music')::uuid,k,k,k,k,kind,md5(parent)::uuid FROM (VALUES
+             ('artist','artist',NULL),('album','album','artist'),('other','album','artist'),
+             ('song','track','album')) AS s(k,kind,parent);",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let (a, b): (Uuid, Uuid) = sqlx::query_as("SELECT md5('one')::uuid,md5('two')::uuid")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let plays = async || {
+        sqlx::query("SELECT album_plays_fold($1)")
+            .bind(a)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query_as::<_, (bool, i64)>(
+            "SELECT album_id=md5('album')::uuid,plays FROM account_album_plays WHERE account_id=$1",
+        )
+        .bind(a)
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    for (sql, section, expected) in [
+        ("INSERT INTO account_items(account_id,entity_id,position_unit,play_count,hidden,shift_ms)
+          VALUES('$A',md5('song')::uuid,'ms',2,'{}',25),
+                (md5('two')::uuid,md5('song')::uuid,NULL,NULL,'{}',0)",
+            "progress",vec![(true,2)]),
+        ("UPDATE account_items SET shift_ms=shift_ms+1 WHERE shift_ms IS NOT NULL AND entity_id=md5('song')::uuid",
+            "",vec![(true,2)]),
+        ("UPDATE account_items SET play_count=play_count+1 WHERE position_unit IS NOT NULL AND account_id='$A'",
+            "progress",vec![(true,3)]),
+        ("UPDATE entities SET parent_id=md5('other')::uuid WHERE id=md5('song')::uuid",
+            "",vec![(false,3)]),
+        ("UPDATE account_items SET position_unit=NULL WHERE position_unit IS NOT NULL AND shift_ms IS NOT NULL AND account_id='$A'",
+            "progress",vec![]),
+        ("UPDATE account_items SET position_unit='ms',play_count=4 WHERE account_id='$A' AND shift_ms=26 AND position_unit IS NULL",
+            "progress",vec![(false,4)]),
+        ("DELETE FROM account_items WHERE entity_id=md5('song')::uuid AND shift_ms IS NOT NULL",
+            "progress",vec![]),
+    ] {
+        assert_eq!(moved(&db,a,b,sql).await,section,"{sql}");
+        assert_eq!(plays().await,expected,"{sql}");
+        let other: i64 = sqlx::query_scalar("SELECT count(*) FROM work WHERE queue='plays' AND account_id=$1")
+            .bind(b).fetch_one(&db).await.unwrap();
+        assert_eq!(other,0,"{sql}");
+    }
+    for (sql, section) in [
+        ("INSERT INTO lists(origin,id,account_id,type,name,shuffle,repeat_mode,queue_music_approximate,
+            updated_at,tags,unlearned,round,round_rules,until)
+          VALUES('saved',md5('list')::uuid,'$A','playlist','One',false,'off',false,now(),'{}',false,1,'rules',now())",
+         "playlists"),
+        ("UPDATE lists SET until=now()+interval '1 day' WHERE origin='saved' AND id=md5('list')::uuid AND round IS NOT NULL",""),
+        ("INSERT INTO list_items(origin,entity_id,list_id,position,id,queue_removed,queue_shuffle_added,
+                queue_dj_added,round_list_id,round,round_position)
+          VALUES ('saved',md5('song')::uuid,md5('list')::uuid,0,uuidv7(),false,false,false,NULL,NULL,NULL),
+                 ('round',md5('song')::uuid,NULL,NULL,NULL,NULL,NULL,NULL,md5('list')::uuid,1,0)",
+         "playlists"),
+        ("UPDATE list_items SET round_position=1 WHERE origin='round' AND round_list_id=md5('list')::uuid AND round=1",""),
+        ("UPDATE list_items SET note='sample' WHERE origin IN ('round','saved') AND entity_id=md5('song')::uuid","playlists"),
+        ("DELETE FROM list_items WHERE origin IN ('round','saved') AND entity_id=md5('song')::uuid","playlists"),
+    ] {
+        assert_eq!(moved(&db,a,b,sql).await,section,"{sql}");
+    }
 }
 
 async fn event(response: &mut reqwest::Response, wait: u64) -> Option<Value> {
@@ -89,7 +167,9 @@ async fn every_part_of_a_profile_tells_of_its_changes() {
     .unwrap();
 
     let list = |kind: &str| {
-        format!("INSERT INTO lists(account_id,type,name) VALUES('$A','{kind}','{kind}')")
+        format!(
+            "INSERT INTO lists(origin,id,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,account_id,type,name) VALUES('saved',uuidv7(),false,'off',false,now(),'{{}}',false,'$A','{kind}','{kind}')"
+        )
     };
     for (kind, sections) in [
         ("saved", "saved"),
@@ -106,9 +186,9 @@ async fn every_part_of_a_profile_tells_of_its_changes() {
     }
     let item = |kind: &str, entity: u8| {
         format!(
-            "INSERT INTO list_items(list_id,entity_id,position)
-             SELECT id,'00000000-0000-7000-8000-00000000000{entity}',{entity}
-             FROM lists WHERE account_id='$A' AND type='{kind}'"
+            "INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,list_id,entity_id,position)
+             SELECT 'saved',uuidv7(),false,false,false,id,'00000000-0000-7000-8000-00000000000{entity}',{entity}
+             FROM lists WHERE origin='saved' AND account_id='$A' AND type='{kind}'"
         )
     };
     assert_eq!(moved(&db, a, b, &item("loved", 1)).await, "loved");
@@ -149,15 +229,15 @@ async fn every_part_of_a_profile_tells_of_its_changes() {
         ("DELETE FROM radio_stations WHERE account_id='$A'", "radio"),
         ("DELETE FROM radio_stations WHERE account_id='$A'", ""),
         (
-            "INSERT INTO entity_progress(account_id,entity_id,position,position_unit) VALUES('$A','00000000-0000-7000-8000-000000000001',1,'ms')",
+            "INSERT INTO account_items(account_id,entity_id,position,position_unit) VALUES('$A','00000000-0000-7000-8000-000000000001',1,'ms')",
             "progress",
         ),
         (
-            "UPDATE entity_progress SET updated_at=now() WHERE account_id='$A'",
+            "UPDATE account_items SET updated_at=now() WHERE position_unit IS NOT NULL AND account_id='$A'",
             "",
         ),
         (
-            "UPDATE entity_progress SET position=2 WHERE account_id='$A'",
+            "UPDATE account_items SET position=2 WHERE position_unit IS NOT NULL AND account_id='$A'",
             "progress",
         ),
         (
@@ -170,7 +250,7 @@ async fn every_part_of_a_profile_tells_of_its_changes() {
         ),
         // A song chosen again only stamps the queue.
         (
-            "UPDATE lists SET updated_at=clock_timestamp() WHERE account_id='$A' AND type='queue'",
+            "UPDATE lists SET updated_at=clock_timestamp() WHERE origin='saved' AND account_id='$A' AND type='queue'",
             "queue",
         ),
         // A removed item takes its rows along, and every part that held it says so.
@@ -180,7 +260,7 @@ async fn every_part_of_a_profile_tells_of_its_changes() {
             "history,loved,loved_albums,loved_artists,playlists,progress,queue",
         ),
         (
-            "DELETE FROM lists WHERE account_id='$A' AND type='playlist'",
+            "DELETE FROM lists WHERE origin='saved' AND account_id='$A' AND type='playlist'",
             "playlists",
         ),
     ] {
@@ -253,7 +333,7 @@ async fn every_part_of_a_profile_tells_of_its_changes() {
         while started.elapsed() < Duration::from_secs(6) {
             let one = std::time::Instant::now();
             sqlx::query(
-                "INSERT INTO entity_progress(account_id,entity_id,position,position_unit) VALUES($1,$2,$3,'ms')
+                "INSERT INTO account_items(account_id,entity_id,position,position_unit) VALUES($1,$2,$3,'ms')
                  ON CONFLICT(account_id,entity_id) DO UPDATE SET position=excluded.position",
             )
             .bind(a)

@@ -112,8 +112,8 @@ pub(super) async fn shows(pool: &PgPool, user: Uuid, ids: &[Uuid]) -> sqlx::Resu
                 WHERE parent_id=r.id AND kind='season' AND r.kind<>'season') s
             CROSS JOIN LATERAL (SELECT id FROM entities
                 WHERE parent_id=s.id AND kind='episode' OFFSET 0) e
-            CROSS JOIN LATERAL (SELECT FROM entity_progress p
-                WHERE p.account_id=$1 AND p.entity_id=e.id AND p.position_unit='ms' AND NOT p.of_song
+            CROSS JOIN LATERAL (SELECT FROM account_items p
+                WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=e.id AND p.position_unit='ms' AND NOT p.of_song
                   AND (p.finished OR p.position>0 OR p.reading_progression>0) OFFSET 0) p
             OFFSET 0)),
         roots AS (SELECT * FROM asked WHERE (id IN (SELECT id FROM begun)) IS TRUE),
@@ -127,7 +127,7 @@ pub(super) async fn shows(pool: &PgPool, user: Uuid, ids: &[Uuid]) -> sqlx::Resu
           JOIN entities s ON s.library_id=r.library_id AND s.kind='season' AND s.available
             AND ((r.kind='season' AND s.id=r.id)
               OR (r.kind IN ('series','tv','anime') AND s.parent_id=r.id))
-          JOIN tv_seasons ts ON ts.id=s.id
+          JOIN entity_specs ts ON ts.kind='season' AND ts.id=s.id
           JOIN season_counts n ON n.season_id=s.id
           WHERE n.episodes>0 AND (r.id IN (SELECT id FROM begun)) IS NOT TRUE),
         fresh AS (
@@ -136,7 +136,7 @@ pub(super) async fn shows(pool: &PgPool, user: Uuid, ids: &[Uuid]) -> sqlx::Resu
                  (SELECT e.id FROM seasons f
                   JOIN entities e ON e.parent_id=f.id AND e.library_id=f.library_id
                     AND e.kind='episode' AND e.available
-                  JOIN tv_episodes te ON te.id=e.id
+                  JOIN entity_specs te ON te.kind='episode' AND te.id=e.id
                   WHERE f.root=s.root AND f.number=min(s.number)
                   ORDER BY te.episode_number,e.id LIMIT 1)
           FROM seasons s WHERE s.kind='season' OR s.number<>0 OR NOT s.regular GROUP BY s.root)
@@ -155,11 +155,11 @@ pub(super) async fn shows(pool: &PgPool, user: Uuid, ids: &[Uuid]) -> sqlx::Resu
         CROSS JOIN LATERAL (
             SELECT ts.season_number AS season,te.episode_number AS number,i.duration_ms AS duration,
                    coalesce(p.finished,false) AS done,coalesce(p.position,0) AS ms
-            FROM tv_episodes te JOIN tv_seasons ts ON ts.id=i.parent_id
-            LEFT JOIN LATERAL (SELECT finished,position FROM entity_progress p
-                WHERE p.account_id=$1 AND p.entity_id=te.id AND p.position_unit='ms' AND NOT p.of_song
+            FROM entity_specs te JOIN entity_specs ts ON ts.kind='season' AND ts.id=i.parent_id
+            LEFT JOIN LATERAL (SELECT finished,position FROM account_items p
+                WHERE p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=te.id AND p.position_unit='ms' AND NOT p.of_song
                   AND (p.finished OR p.position>0 OR p.reading_progression>0) OFFSET 0) p ON true
-            WHERE te.id=i.id OFFSET 0) m"
+            WHERE te.kind='episode' AND te.id=i.id OFFSET 0) m"
     );
     sqlx::query_as::<_, Summary>(sql)
         .bind(user)
@@ -230,7 +230,7 @@ pub async fn continuing(
     // Only the shows of this page then read their episodes for the next one.
     let sql = concat!("WITH viewer AS (SELECT $1::uuid account_id),
         mine AS MATERIALIZED (
-          SELECT * FROM entity_progress WHERE account_id=$1 AND NOT of_song
+          SELECT * FROM account_items WHERE position_unit IS NOT NULL AND account_id=$1 AND NOT of_song
             AND (finished OR position>0 OR reading_progression>0)
         ), granted AS MATERIALIZED (
           SELECT l.id FROM library_access a
@@ -263,7 +263,7 @@ pub async fn continuing(
                     FILTER (WHERE p.at IS NOT NULL))[1] AS hidden
           FROM places p CROSS JOIN LATERAL (
             SELECT s.parent_id,s.library_id,ts.season_number
-            FROM entities s JOIN tv_seasons ts ON ts.id=s.id
+            FROM entities s JOIN entity_specs ts ON ts.kind='season' AND ts.id=s.id
             WHERE s.id=p.season_id AND s.kind='season' AND s.available
               AND s.library_id IN (SELECT id FROM granted)", crate::rights::age_open!("s", "$1"), "
             OFFSET 0) s
@@ -276,7 +276,7 @@ pub async fn continuing(
           CROSS JOIN LATERAL (
               SELECT coalesce(sum(c.episodes) FILTER (WHERE ts.season_number<>0),0) AS regular,
                      coalesce(sum(c.episodes) FILTER (WHERE ts.season_number=0),0) AS special
-              FROM entities s JOIN tv_seasons ts ON ts.id=s.id
+              FROM entities s JOIN entity_specs ts ON ts.kind='season' AND ts.id=s.id
               JOIN season_counts c ON c.season_id=s.id
               WHERE s.parent_id=b.id AND s.library_id=b.library_id AND s.kind='season'
                 AND s.available OFFSET 0) n
@@ -459,27 +459,28 @@ mod of_song_tests {
                SELECT md5(k)::uuid,md5('l')::uuid,k,k,k,k,kind,md5(parent)::uuid FROM (VALUES
                  ('artist','artist',NULL),('album','album','artist'),('song','track','album'),
                  ('film','movie',NULL)) AS s(k,kind,parent);
-             INSERT INTO entity_progress(account_id,entity_id,position,position_unit)
+             INSERT INTO account_items(account_id,entity_id,position,position_unit)
                SELECT md5('me')::uuid,md5(k)::uuid,1,'ms' FROM (VALUES ('song'),('film')) AS s(k);",
         )
         .execute(&pool)
         .await?;
         let songs: Vec<bool> = sqlx::query_scalar(
-            "SELECT of_song FROM entity_progress ORDER BY entity_id<>md5('song')::uuid",
+            "SELECT of_song FROM account_items WHERE position_unit IS NOT NULL ORDER BY entity_id<>md5('song')::uuid",
         )
         .fetch_all(&pool)
         .await?;
         assert_eq!(songs, [true, false]);
         // A join moves progress to another item.
         sqlx::raw_sql(
-            "DELETE FROM entity_progress WHERE entity_id=md5('song')::uuid;
-             UPDATE entity_progress SET entity_id=md5('song')::uuid;",
+            "DELETE FROM account_items WHERE position_unit IS NOT NULL AND entity_id=md5('song')::uuid;
+             UPDATE account_items SET entity_id=md5('song')::uuid WHERE position_unit IS NOT NULL;",
         )
         .execute(&pool)
         .await?;
-        let song: bool = sqlx::query_scalar("SELECT of_song FROM entity_progress")
-            .fetch_one(&pool)
-            .await?;
+        let song: bool =
+            sqlx::query_scalar("SELECT of_song FROM account_items WHERE position_unit IS NOT NULL")
+                .fetch_one(&pool)
+                .await?;
         assert!(song);
         // The season comes from the episode and follows it.
         sqlx::raw_sql(
@@ -487,11 +488,11 @@ mod of_song_tests {
                SELECT md5(k)::uuid,md5('l')::uuid,k,k,k,k,kind,md5(parent)::uuid FROM (VALUES
                  ('show','series',NULL),('one','season','show'),('two','season','show'),
                  ('episode','episode','one')) AS s(k,kind,parent);
-             UPDATE entity_progress SET entity_id=md5('episode')::uuid;",
+             UPDATE account_items SET entity_id=md5('episode')::uuid WHERE position_unit IS NOT NULL;",
         )
         .execute(&pool)
         .await?;
-        let season = "SELECT of_song,season_id=md5($1)::uuid FROM entity_progress";
+        let season = "SELECT of_song,season_id=md5($1)::uuid FROM account_items WHERE position_unit IS NOT NULL";
         let of = async |name: &str| {
             sqlx::query_as::<_, (bool, Option<bool>)>(season)
                 .bind(name)
@@ -505,9 +506,11 @@ mod of_song_tests {
         .execute(&pool)
         .await?;
         assert_eq!(of("two").await?, (false, Some(true)));
-        sqlx::raw_sql("UPDATE entity_progress SET entity_id=md5('film')::uuid")
-            .execute(&pool)
-            .await?;
+        sqlx::raw_sql(
+            "UPDATE account_items SET entity_id=md5('film')::uuid WHERE position_unit IS NOT NULL",
+        )
+        .execute(&pool)
+        .await?;
         assert_eq!(of("two").await?, (false, None));
         Ok(())
     }

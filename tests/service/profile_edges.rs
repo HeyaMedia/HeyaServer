@@ -110,7 +110,7 @@ async fn session_expiry_revocation_and_ticket_scope() {
     }
     let ticket = format!("/v1/files/{}/ticket", media.id("chapter_file"));
     phone.request(Method::POST, &ticket, None, 200).await;
-    sqlx::query("UPDATE playback_sessions SET created_at=now()-interval '2 hours',expires_at=now()-interval '1 minute' WHERE account_session_id=$1")
+    sqlx::query("UPDATE playbacks SET created_at=now()-interval '2 hours',expires_at=now()-interval '1 minute' WHERE account_session_id=$1")
         .bind(phone_id).execute(&db).await.unwrap();
     let active = phone.request(Method::POST, &ticket, None, 200).await;
     alice.request(Method::POST, &ticket, None, 200).await;
@@ -134,11 +134,10 @@ async fn session_expiry_revocation_and_ticket_scope() {
     guest
         .request(Method::GET, text(&active["url"]), None, 404)
         .await;
-    let retained: Vec<Uuid> =
-        sqlx::query_scalar("SELECT account_session_id FROM playback_sessions")
-            .fetch_all(&db)
-            .await
-            .unwrap();
+    let retained: Vec<Uuid> = sqlx::query_scalar("SELECT account_session_id FROM playbacks")
+        .fetch_all(&db)
+        .await
+        .unwrap();
     assert_eq!(retained, [alice_id]);
     assert_eq!(bob.get(SESSIONS).await, stranger);
     device

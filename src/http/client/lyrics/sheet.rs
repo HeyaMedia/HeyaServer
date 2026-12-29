@@ -200,7 +200,7 @@ pub(super) fn with_thanks(mut lines: Vec<LyricLine>, credit: &[Credit]) -> Vec<L
 
 async fn choice(pool: &PgPool, account: Uuid, id: Uuid) -> sqlx::Result<Choice> {
     Ok(sqlx::query_as(
-        "SELECT chosen,hidden,shift_ms FROM song_lyrics_choices WHERE account_id=$1 AND entity_id=$2",
+        "SELECT chosen,hidden,shift_ms FROM account_items WHERE shift_ms IS NOT NULL AND account_id=$1 AND entity_id=$2",
     )
     .bind(account)
     .bind(id)
@@ -593,7 +593,11 @@ pub async fn choose(
     }
     let mut tx = pool.begin().await?;
     if change.reset {
-        sqlx::query("DELETE FROM song_lyrics_choices WHERE account_id=$1 AND entity_id=$2")
+        sqlx::query("WITH cleared AS (
+                UPDATE account_items SET chosen=NULL,hidden=NULL,shift_ms=NULL
+                WHERE account_id=$1 AND entity_id=$2 AND shift_ms IS NOT NULL AND position_unit IS NOT NULL
+            ) DELETE FROM account_items WHERE account_id=$1 AND entity_id=$2
+                AND shift_ms IS NOT NULL AND position_unit IS NULL")
             .bind(account)
             .bind(id)
             .execute(&mut *tx)
@@ -602,14 +606,14 @@ pub async fn choose(
     if change.show.is_some() || change.hide.is_some() || change.shift_ms.is_some() {
         // What is shown is no longer hidden, and what is hidden no longer chosen.
         sqlx::query(
-            "INSERT INTO song_lyrics_choices AS c(account_id,entity_id,chosen,hidden,shift_ms)
+            "INSERT INTO account_items AS c(account_id,entity_id,chosen,hidden,shift_ms)
              VALUES($1,$2,$3,CASE WHEN $4::text IS NULL THEN '{}' ELSE ARRAY[$4] END,coalesce($5,0))
              ON CONFLICT(account_id,entity_id) DO UPDATE SET
                chosen=coalesce($3,CASE WHEN c.chosen=$4 THEN NULL ELSE c.chosen END),
-               hidden=(CASE WHEN $4::text IS NULL THEN array_remove(c.hidden,$3)
+               hidden=CASE WHEN c.shift_ms IS NULL THEN excluded.hidden ELSE (CASE WHEN $4::text IS NULL THEN array_remove(c.hidden,$3)
                  ELSE array_append(array_remove(array_remove(c.hidden,$3),$4),$4) END)
-                 [greatest(1,cardinality(c.hidden)-$6+2):],
-               shift_ms=coalesce($5,c.shift_ms)",
+                 [greatest(1,cardinality(c.hidden)-$6+2):] END,
+               shift_ms=coalesce($5,c.shift_ms,0)",
         )
         .bind(account)
         .bind(id)
