@@ -40,7 +40,7 @@ async fn a_shuffled_playlist_fills_the_queue() {
         "WITH new AS (INSERT INTO entities (library_id,entity_key,parent_id,kind,title,sort_title,display_title)
              SELECT library_id,'shuffle-'||n,parent_id,kind,'Song '||n,'song '||n,'Song '||n
              FROM entities, generate_series(1,250) n WHERE id=$1 RETURNING id),
-         tracks AS (INSERT INTO music_tracks (id) SELECT id FROM new),
+         tracks AS (INSERT INTO entity_specs(kind,disc_number,id) SELECT 'track',1,id FROM new),
          files AS (INSERT INTO library_files
                  (id,library_path_id,path,size_bytes,modified_at,class,content_stamp,library_id)
              SELECT uuidv7(),p.id,'song-'||n,100,now(),'primary','song-'||n,p.library_id

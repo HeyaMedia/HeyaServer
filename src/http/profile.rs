@@ -198,9 +198,9 @@ pub async fn queued_song(
                 WHERE e.account_id=$1 ORDER BY e.last_at DESC LIMIT 1) last
             WHERE last.entity_id=m.entity_id AND last.last_at>q.updated_at
               AND (NOT last.completed OR last.last_position_ms<song.duration_ms-10000)),0)
-         FROM lists q JOIN list_items m ON m.id=q.current_item_id
+         FROM lists q JOIN list_items m ON m.origin='saved' AND m.id=q.current_item_id
          JOIN entities song ON song.id=m.entity_id AND song.kind='track'
-         WHERE q.account_id=$1 AND q.type='queue'",
+         WHERE q.origin='saved' AND q.account_id=$1 AND q.type='queue'",
     )
     .bind(user)
     .fetch_optional(db)
@@ -430,7 +430,7 @@ pub async fn change(
             queue::reject_podcasts(entry.references(), &media)?;
             entry.validate(&media)?;
             // A queue written whole chooses its song anew: it starts at 0.
-            sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE account_id=$1 AND type='queue'")
+            sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE origin='saved' AND account_id=$1 AND type='queue'")
                 .bind(session.user)
                 .execute(&mut *tx)
                 .await?;

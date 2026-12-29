@@ -37,7 +37,7 @@ pub async fn of(pool: &PgPool, episode: Uuid) -> Result<Vec<Chapter>> {
     };
     if source.kept {
         return Ok(sqlx::query_as(
-            "SELECT start_ms,title FROM podcast_chapters WHERE episode_id=$1 ORDER BY start_ms",
+            "SELECT episode_start_ms AS start_ms,title FROM segments WHERE owner='podcast' AND episode_id=$1 ORDER BY start_ms",
         )
         .bind(episode)
         .fetch_all(pool)
@@ -79,13 +79,13 @@ async fn keep(pool: &PgPool, episode: Uuid, source: &Source, chapters: &[Chapter
     if same.rows_affected() == 0 {
         return Ok(());
     }
-    sqlx::query("DELETE FROM podcast_chapters WHERE episode_id=$1")
+    sqlx::query("DELETE FROM segments WHERE owner='podcast' AND episode_id=$1")
         .bind(episode)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO podcast_chapters(episode_id,start_ms,title)
-         SELECT $1,start,title FROM unnest($2::int[],$3::text[]) AS n(start,title)",
+        "INSERT INTO segments(owner,episode_id,episode_start_ms,title)
+         SELECT 'podcast',$1,start,title FROM unnest($2::int[],$3::text[]) AS n(start,title)",
     )
     .bind(episode)
     .bind(chapters.iter().map(|c| c.start_ms).collect::<Vec<_>>())

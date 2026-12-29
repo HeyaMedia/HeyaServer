@@ -92,37 +92,47 @@ async fn catalog(db: &PgPool, workspace: &Path) -> Media {
         let id: Uuid = sqlx::query_scalar("INSERT INTO entities(library_id,entity_key,kind,parent_id,title,sort_title,display_title) VALUES($1,$2,$3,$4,$2,$2,$2) RETURNING id")
             .bind(ids[library]).bind(name).bind(kind).bind(parent).fetch_one(db).await.unwrap();
         match kind {
-            "series" => sqlx::query("INSERT INTO tv_series(id) VALUES($1)")
+            "series" => {
+                sqlx::query("INSERT INTO entity_specs(kind,anime,id) VALUES('series',false,$1)")
+                    .bind(id)
+                    .execute(db)
+                    .await
+                    .unwrap()
+            }
+            "season" => {
+                sqlx::query("INSERT INTO entity_specs(kind,id,season_number) VALUES('season',$1,1)")
+                    .bind(id)
+                    .execute(db)
+                    .await
+                    .unwrap()
+            }
+            "episode" => sqlx::query(
+                "INSERT INTO entity_specs(kind,id,episode_number) VALUES('episode',$1,1)",
+            )
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap(),
+            "artist" => sqlx::query("INSERT INTO entity_specs(kind,id) VALUES('artist',$1)")
                 .bind(id)
                 .execute(db)
                 .await
                 .unwrap(),
-            "season" => sqlx::query("INSERT INTO tv_seasons(id,season_number) VALUES($1,1)")
-                .bind(id)
-                .execute(db)
-                .await
-                .unwrap(),
-            "episode" => sqlx::query("INSERT INTO tv_episodes(id,episode_number) VALUES($1,1)")
-                .bind(id)
-                .execute(db)
-                .await
-                .unwrap(),
-            "artist" => sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
-                .bind(id)
-                .execute(db)
-                .await
-                .unwrap(),
-            "album" => sqlx::query("INSERT INTO music_albums(id,primary_artist_id) VALUES($1,$2)")
-                .bind(id)
-                .bind(parent)
-                .execute(db)
-                .await
-                .unwrap(),
-            "track" => sqlx::query("INSERT INTO music_tracks(id,track_number) VALUES($1,1)")
-                .bind(id)
-                .execute(db)
-                .await
-                .unwrap(),
+            "album" => sqlx::query(
+                "INSERT INTO entity_specs(kind,id,primary_artist_id) VALUES('album',$1,$2)",
+            )
+            .bind(id)
+            .bind(parent)
+            .execute(db)
+            .await
+            .unwrap(),
+            "track" => sqlx::query(
+                "INSERT INTO entity_specs(kind,disc_number,id,track_number) VALUES('track',1,$1,1)",
+            )
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap(),
             _ => {
                 ids.insert(name, id);
                 continue;
@@ -139,7 +149,7 @@ async fn catalog(db: &PgPool, workspace: &Path) -> Media {
         .execute(db)
         .await
         .unwrap();
-    let segment: Uuid = sqlx::query_scalar("INSERT INTO file_segments(file_id,kind,title,start_ms,end_ms) VALUES($1,'audiobook_chapter','Chapter one',0,60000) RETURNING id")
+    let segment: Uuid = sqlx::query_scalar("INSERT INTO segments(owner,id,ordinal,source,file_id,kind,title,start_ms,end_ms) VALUES('file',uuidv7(),0,'local',$1,'audiobook_chapter','Chapter one',0,60000) RETURNING id")
         .bind(chapter).fetch_one(db).await.unwrap();
     ids.insert("chapter_file", chapter);
     ids.insert("chapter", segment);
@@ -539,7 +549,7 @@ async fn reading_and_music(
     assert_eq!(head["entries"][0]["id"], audiobook.to_string());
     assert_eq!(head["entries"][0]["position"], 0);
     for key in ["music_track", "second_track"] {
-        sqlx::query("UPDATE entity_progress SET play_count=1,last_played_at=clock_timestamp() WHERE entity_id=$1")
+        sqlx::query("UPDATE account_items SET play_count=1,last_played_at=clock_timestamp() WHERE position_unit IS NOT NULL AND entity_id=$1")
             .bind(ids.id(key)).execute(db).await.unwrap();
     }
     let recent = device.query("history", &[("limit", "1")], 200).await;

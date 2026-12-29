@@ -845,8 +845,8 @@ impl Store<'_> {
         let kind = lists::named_kind(self.section);
         let names = sqlx::query_scalar::<_, String>(
             // The names of one owner differ, whoever renames.
-            "SELECT name FROM lists WHERE type=$2 AND id IS DISTINCT FROM $3
-             AND account_id=coalesce((SELECT account_id FROM lists WHERE id=$3),$1)",
+            "SELECT name FROM lists WHERE origin='saved' AND type=$2 AND id IS DISTINCT FROM $3
+             AND account_id=coalesce((SELECT account_id FROM lists WHERE origin='saved' AND id=$3),$1)",
         )
         .bind(self.user)
         .bind(kind)
@@ -1052,7 +1052,7 @@ impl Store<'_> {
         let list = lists::named_id(id, kind).ok_or_else(invalid)?;
         sharing::may_change(self.conn, self.user, list).await?;
         let old: Option<(Option<String>, Vec<String>)> = sqlx::query_as(concat!(
-            "SELECT l.description,l.tags FROM lists l WHERE l.type=$2 AND l.id=$3 AND ",
+            "SELECT l.description,l.tags FROM lists l WHERE l.origin='saved' AND l.type=$2 AND l.id=$3 AND ",
             crate::rights::list_open!("$1")
         ))
         .bind(self.user)
@@ -1071,7 +1071,7 @@ impl Store<'_> {
             return Ok(false);
         }
         sqlx::query(
-            "UPDATE lists SET description=$2,tags=$3,updated_at=clock_timestamp() WHERE id=$1",
+            "UPDATE lists SET description=$2,tags=$3,updated_at=clock_timestamp() WHERE origin='saved' AND id=$1",
         )
         .bind(list)
         .bind(description)
@@ -1089,7 +1089,7 @@ impl Store<'_> {
         let list = lists::named_id(id, lists::named_kind(self.section)).ok_or_else(invalid)?;
         let (smart, unlearned): (bool, bool) = sqlx::query_as(
             "SELECT rules IS NOT NULL,unlearned FROM lists
-             WHERE account_id=$1 AND type='playlist' AND id=$2",
+             WHERE origin='saved' AND account_id=$1 AND type='playlist' AND id=$2",
         )
         .bind(self.user)
         .bind(list)
@@ -1102,7 +1102,7 @@ impl Store<'_> {
         if unlearned != learn {
             return Ok(false);
         }
-        sqlx::query("UPDATE lists SET unlearned=$2,updated_at=clock_timestamp() WHERE id=$1")
+        sqlx::query("UPDATE lists SET unlearned=$2,updated_at=clock_timestamp() WHERE origin='saved' AND id=$1")
             .bind(list)
             .bind(!learn)
             .execute(&mut *self.conn)
@@ -1115,8 +1115,8 @@ impl Store<'_> {
         let kind = lists::named_kind(self.section);
         let list = lists::named_id(id, kind).ok_or_else(invalid)?;
         let rows: Vec<(Uuid, Option<i32>)> = sqlx::query_as(
-            "SELECT id,pin_position FROM lists WHERE account_id=$1 AND type=$2
-             UNION ALL SELECT l.id,m.pin_position FROM list_members m JOIN lists l ON l.id=m.list_id
+            "SELECT id,pin_position FROM lists WHERE origin='saved' AND account_id=$1 AND type=$2
+             UNION ALL SELECT l.id,m.pin_position FROM list_members m JOIN lists l ON l.origin='saved' AND l.id=m.list_id
              WHERE m.account_id=$1 AND l.type=$2 ORDER BY pin_position,id",
         )
         .bind(self.user)
@@ -1153,7 +1153,7 @@ impl Store<'_> {
         }
         sqlx::query(
             "UPDATE lists SET pin_position=array_position($3::uuid[],id)-1
-             WHERE account_id=$1 AND type=$2
+             WHERE origin='saved' AND account_id=$1 AND type=$2
                AND pin_position IS DISTINCT FROM array_position($3::uuid[],id)-1",
         )
         .bind(self.user)
@@ -1163,7 +1163,7 @@ impl Store<'_> {
         .await?;
         sqlx::query(
             "UPDATE list_members m SET pin_position=array_position($3::uuid[],m.list_id)-1
-             FROM lists l WHERE l.id=m.list_id AND m.account_id=$1 AND l.type=$2
+             FROM lists l WHERE l.origin='saved' AND l.id=m.list_id AND m.account_id=$1 AND l.type=$2
                AND m.pin_position IS DISTINCT FROM array_position($3::uuid[],m.list_id)-1",
         )
         .bind(self.user)
@@ -1409,7 +1409,7 @@ impl Store<'_> {
 
         // Choosing a song, also the same one again, starts it at 0.
         if matches!(action, Action::Replace { .. } | Action::Select { .. }) {
-            sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE account_id=$1 AND type='queue'")
+            sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE origin='saved' AND account_id=$1 AND type='queue'")
                 .bind(self.user)
                 .execute(&mut *self.conn)
                 .await?;

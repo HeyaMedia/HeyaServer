@@ -384,7 +384,7 @@ async fn answer(url: Url) -> std::result::Result<Vec<Value>, Reading> {
 
 async fn read(pool: &PgPool) -> Result<Reading> {
     let names = other_names(pool).await?;
-    let start: i32 = sqlx::query_scalar("SELECT position FROM radio_directory")
+    let start: i32 = sqlx::query_scalar("SELECT position FROM passes WHERE pass_type='radio'")
         .fetch_one(pool)
         .await?;
     let start = usize::try_from(start)?;
@@ -412,7 +412,7 @@ async fn read(pool: &PgPool) -> Result<Reading> {
             .filter(|entry| seen.insert(entry.id))
             .collect();
         save(pool, &entries).await?;
-        sqlx::query("UPDATE radio_directory SET due_at=now()+interval '2 minutes',position=$1")
+        sqlx::query("UPDATE passes SET due_at=now()+interval '2 minutes',position=$1 WHERE pass_type='radio'")
             .bind(i32::try_from(offset + PAGE)?)
             .execute(pool)
             .await?;
@@ -424,7 +424,7 @@ async fn read(pool: &PgPool) -> Result<Reading> {
             return Ok(Reading::Cut);
         }
     }
-    sqlx::query("UPDATE radio_directory SET position=0")
+    sqlx::query("UPDATE passes SET position=0 WHERE pass_type='radio'")
         .execute(pool)
         .await?;
     // Only a reading in one piece knows which stations are gone. One that went
@@ -744,8 +744,8 @@ pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> 
             // One of several servers reads, and each page renews its claim. A
             // reading that a restart ends starts anew soon after.
             let due: Option<bool> = sqlx::query_scalar(
-                "UPDATE radio_directory SET due_at=now()+interval '2 minutes'
-             WHERE due_at<=now() RETURNING single",
+                "UPDATE passes SET due_at=now()+interval '2 minutes'
+             WHERE pass_type='radio' AND due_at<=now() RETURNING single",
             )
             .fetch_optional(&pool)
             .await?;
@@ -753,9 +753,9 @@ pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> 
                 let end = read(&pool).await?;
                 let shown = merge(&pool).await?;
                 sqlx::query(
-                    "UPDATE radio_directory SET
+                    "UPDATE passes SET
                          due_at=now()+CASE WHEN $2 THEN interval '1 hour' ELSE interval '1 day' END,
-                         read_at=CASE WHEN $1 THEN now() ELSE read_at END",
+                         read_at=CASE WHEN $1 THEN now() ELSE read_at END WHERE pass_type='radio'",
                 )
                 .bind(matches!(end, Reading::Complete))
                 .bind(matches!(end, Reading::Cut))

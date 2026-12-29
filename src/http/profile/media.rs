@@ -136,8 +136,8 @@ pub(super) async fn chapter_for(
         return Ok(Chapter::default());
     };
     let segment: Option<bool> = sqlx::query_scalar(
-        "SELECT true FROM file_segments s JOIN entity_files ef ON ef.file_id=s.file_id
-         WHERE s.chapter_ref=$1 AND ef.entity_id=$2
+        "SELECT true FROM segments s JOIN entity_files ef ON ef.file_id=s.file_id
+         WHERE s.owner='file' AND s.chapter_ref=$1 AND ef.entity_id=$2
          UNION ALL SELECT false FROM entity_files WHERE file_id=$1 AND entity_id=$2 LIMIT 1",
     )
     .bind(alias)

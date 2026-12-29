@@ -31,9 +31,9 @@ pub async fn lock(conn: &mut PgConnection, user: Uuid, list: Option<Uuid>) -> sq
     if let Some(list) = list {
         sqlx::query(concat!(
             "SELECT FROM accounts WHERE id=$1 OR id IN (
-                 SELECT l.account_id FROM lists l WHERE l.id=$2 AND ",
+                 SELECT l.account_id FROM lists l WHERE l.origin='saved' AND l.id=$2 AND ",
             crate::rights::list_open!("$1"),
-            "    UNION ALL SELECT m.account_id FROM list_members m JOIN lists l ON l.id=m.list_id
+            "    UNION ALL SELECT m.account_id FROM list_members m JOIN lists l ON l.origin='saved' AND l.id=m.list_id
                  WHERE l.id=$2 AND ",
             crate::rights::list_open!("$1"),
             ") ORDER BY id FOR NO KEY UPDATE"
@@ -51,9 +51,9 @@ pub async fn lock(conn: &mut PgConnection, user: Uuid, list: Option<Uuid>) -> sq
 pub async fn tell(conn: &mut PgConnection, user: Uuid, list: Uuid) -> sqlx::Result<()> {
     sqlx::query(concat!(
         "UPDATE accounts SET profile_revision=profile_revision+1 WHERE id<>$1 AND id IN (
-             SELECT l.account_id FROM lists l WHERE l.id=$2 AND ",
+             SELECT l.account_id FROM lists l WHERE l.origin='saved' AND l.id=$2 AND ",
         crate::rights::list_open!("$1"),
-        "    UNION ALL SELECT m.account_id FROM list_members m JOIN lists l ON l.id=m.list_id
+        "    UNION ALL SELECT m.account_id FROM list_members m JOIN lists l ON l.origin='saved' AND l.id=m.list_id
              WHERE l.id=$2 AND ",
         crate::rights::list_open!("$1"),
         ")"
@@ -117,7 +117,7 @@ pub(super) async fn note_additions(
     sqlx::query(
         "INSERT INTO list_additions (list_id,entity_id,account_id)
          SELECT l.id,w.id,$3 FROM lists l CROSS JOIN (SELECT DISTINCT unnest($2::uuid[]) AS id) w
-         WHERE l.id=$1 AND l.account_id<>$3",
+         WHERE l.origin='saved' AND l.id=$1 AND l.account_id<>$3",
     )
     .bind(list)
     .bind(&new)
@@ -168,7 +168,7 @@ pub(super) async fn shared(
                       JOIN accounts a ON a.id=d.account_id WHERE d.list_id=l.id),'{}') AS added
          FROM lists l JOIN accounts o ON o.id=l.account_id
          LEFT JOIN list_members own ON own.list_id=l.id AND own.account_id=$2
-         WHERE l.id=$1 AND EXISTS (SELECT FROM list_members WHERE list_id=l.id)",
+         WHERE l.origin='saved' AND l.id=$1 AND EXISTS (SELECT FROM list_members WHERE list_id=l.id)",
     )
     .bind(list)
     .bind(user)
@@ -297,7 +297,7 @@ async fn read(conn: &mut PgConnection, user: Uuid, list: Uuid) -> Result<People,
     let owner: Person = sqlx::query_as(concat!(
         "SELECT o.id,o.username AS name,true AS may_change
          FROM lists l JOIN accounts o ON o.id=l.account_id
-         WHERE l.id=$1 AND l.type='playlist' AND ",
+         WHERE l.origin='saved' AND l.id=$1 AND l.type='playlist' AND ",
         crate::rights::list_open!("$2")
     ))
     .bind(list)

@@ -34,7 +34,7 @@ pub async fn find(
             l.account_id=$1 OR m.may_change AS may_change
          FROM lists l JOIN accounts o ON o.id=l.account_id
          LEFT JOIN list_members m ON m.list_id=l.id AND m.account_id=$1
-         WHERE (l.account_id=$1 OR m.list_id IS NOT NULL) AND l.type='playlist'
+         WHERE l.origin='saved' AND (l.account_id=$1 OR m.list_id IS NOT NULL) AND l.type='playlist'
            AND ($2::uuid IS NULL OR l.id=$2)
          ORDER BY CASE WHEN l.account_id=$1 THEN l.pin_position ELSE m.pin_position END NULLS LAST,
             lower(l.name),l.id",
@@ -56,7 +56,7 @@ pub async fn songs_of(
     }
     let ids = sqlx::query_scalar(
         "SELECT i.entity_id FROM list_items i JOIN entities e ON e.id=i.entity_id
-         WHERE i.list_id=$1 AND e.kind='track' AND e.available AND e.library_id=ANY($2)
+         WHERE i.origin='saved' AND i.list_id=$1 AND e.kind='track' AND e.available AND e.library_id=ANY($2)
          ORDER BY i.position",
     )
     .bind(list.id)

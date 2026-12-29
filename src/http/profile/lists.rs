@@ -104,7 +104,7 @@ macro_rules! item_rows {
                 i.bookmark_chapter_id,i.queue_removed,i.queue_shuffle_added,i.queue_dj_added,
                 CASE WHEN e.kind<>'track' THEN i.bookmark_file_id END AS bookmark_file_id,
                 CASE WHEN e.kind='track' THEN i.bookmark_file_id END AS track_file_id
-         FROM list_items i JOIN entities e ON e.id=i.entity_id WHERE i.list_id=",
+         FROM list_items i JOIN entities e ON e.id=i.entity_id WHERE i.origin='saved' AND i.list_id=",
             $list,
             " ORDER BY i.position"
         )
@@ -125,7 +125,7 @@ async fn singleton_items(
     kind: &str,
 ) -> sqlx::Result<Vec<Item>> {
     sqlx::query_as(item_rows!(
-        "(SELECT id FROM lists WHERE account_id=$1 AND type=$2 ORDER BY id LIMIT 1)"
+        "(SELECT id FROM lists WHERE origin='saved' AND account_id=$1 AND type=$2 ORDER BY id LIMIT 1)"
     ))
     .bind(user)
     .bind(kind)
@@ -138,7 +138,7 @@ pub(super) async fn singleton(
     user: Uuid,
     kind: &str,
 ) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar("SELECT id FROM lists WHERE account_id=$1 AND type=$2 ORDER BY id LIMIT 1")
+    sqlx::query_scalar("SELECT id FROM lists WHERE origin='saved' AND account_id=$1 AND type=$2 ORDER BY id LIMIT 1")
         .bind(user)
         .bind(kind)
         .fetch_optional(conn)
@@ -150,7 +150,7 @@ pub(super) async fn ensure(conn: &mut PgConnection, user: Uuid, kind: &str) -> s
     if let Some(id) = singleton(conn, user, kind).await? {
         return Ok(id);
     }
-    sqlx::query_scalar("INSERT INTO lists (account_id,type) VALUES ($1,$2) RETURNING id")
+    sqlx::query_scalar("INSERT INTO lists(origin,id,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,account_id,type) VALUES ('saved',uuidv7(),false,'off',false,now(),'{}',false,$1,$2) RETURNING id")
         .bind(user)
         .bind(kind)
         .fetch_one(conn)
@@ -159,7 +159,7 @@ pub(super) async fn ensure(conn: &mut PgConnection, user: Uuid, kind: &str) -> s
 
 /// A queue's time says when its song was last chosen, which its writes are not.
 async fn touch(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<()> {
-    sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE id=$1 AND type<>'queue'")
+    sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE origin='saved' AND id=$1 AND type<>'queue'")
         .bind(list)
         .execute(conn)
         .await?;
@@ -171,11 +171,12 @@ async fn insert(conn: &mut PgConnection, list: Uuid, rows: &[Item]) -> sqlx::Res
         return Ok(());
     }
     let mut query = QueryBuilder::new(
-        "INSERT INTO list_items (id,list_id,entity_id,position,original_position,offset_ms,note,
+        "INSERT INTO list_items (origin,id,list_id,entity_id,position,original_position,offset_ms,note,
             bookmark_page,bookmark_chapter_id,bookmark_file_id,queue_removed,queue_shuffle_added,queue_dj_added) ",
     );
     query.push_values(rows, |mut out, item| {
-        out.push_bind(item.id)
+        out.push("'saved'")
+            .push_bind(item.id)
             .push_bind(list)
             .push_bind(item.entity_id)
             .push_bind(item.position)
@@ -198,7 +199,7 @@ pub(super) async fn replace(
     list: Uuid,
     rows: &[Item],
 ) -> sqlx::Result<()> {
-    sqlx::query("DELETE FROM list_items WHERE list_id=$1")
+    sqlx::query("DELETE FROM list_items WHERE origin='saved' AND list_id=$1")
         .bind(list)
         .execute(&mut *conn)
         .await?;
@@ -206,10 +207,12 @@ pub(super) async fn replace(
 }
 
 async fn next_position(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<i32> {
-    sqlx::query_scalar("SELECT coalesce(max(position)+1,0) FROM list_items WHERE list_id=$1")
-        .bind(list)
-        .fetch_one(conn)
-        .await
+    sqlx::query_scalar(
+        "SELECT coalesce(max(position)+1,0) FROM list_items WHERE origin='saved' AND list_id=$1",
+    )
+    .bind(list)
+    .fetch_one(conn)
+    .await
 }
 
 async fn named_entry(
@@ -236,7 +239,7 @@ async fn named_entry(
         "SELECT coalesce(l.rules||jsonb_build_object('mix',l.mix),l.rules),CASE WHEN l.account_id=$2 THEN l.pin_position ELSE m.pin_position END,
                 l.cover,l.description,l.tags,l.unlearned AND l.account_id=$2
              FROM lists l LEFT JOIN list_members m ON m.list_id=l.id AND m.account_id=$2
-             WHERE l.id=$1",
+             WHERE l.origin='saved' AND l.id=$1",
     )
     .bind(list)
     .bind(user)
@@ -280,7 +283,7 @@ pub(super) async fn entry(
                 return Ok(None);
             };
             let name: Option<String> = sqlx::query_scalar(concat!(
-                "SELECT l.name FROM lists l WHERE l.id=$2 AND l.type=$3 AND ",
+                "SELECT l.name FROM lists l WHERE l.origin='saved' AND l.id=$2 AND l.type=$3 AND ",
                 crate::rights::list_open!("$1")
             ))
             .bind(user)
@@ -313,7 +316,7 @@ async fn save_named(
     };
     sharing::may_change(conn, user, id).await?;
     let old: Option<(String, Option<Json<SmartRules>>)> = sqlx::query_as(concat!(
-        "SELECT l.name,coalesce(l.rules||jsonb_build_object('mix',l.mix),l.rules) FROM lists l WHERE l.id=$2 AND l.type=$3 AND ",
+        "SELECT l.name,coalesce(l.rules||jsonb_build_object('mix',l.mix),l.rules) FROM lists l WHERE l.origin='saved' AND l.id=$2 AND l.type=$3 AND ",
         crate::rights::list_open!("$1")
     ))
     .bind(user)
@@ -353,13 +356,13 @@ async fn save_named(
         return Ok(false);
     }
     if old_name.is_none() {
-        let count = sqlx::query("INSERT INTO lists (id,account_id,type,name,rules,mix) VALUES ($1,$2,$3,$4,$5::jsonb-'mix',$5::jsonb->'mix') ON CONFLICT (id) DO NOTHING")
+        let count = sqlx::query("INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,id,account_id,type,name,rules,mix) VALUES ('saved',false,'off',false,now(),'{}',false,$1,$2,$3,$4,$5::jsonb-'mix',$5::jsonb->'mix') ON CONFLICT (id) DO NOTHING")
             .bind(id).bind(user).bind(kind).bind(&name).bind(&rules).execute(&mut *conn).await?.rows_affected();
         if count == 0 {
             return Err(hidden());
         }
     } else {
-        sqlx::query("UPDATE lists SET name=$3,rules=$4::jsonb-'mix',mix=$4::jsonb->'mix',updated_at=clock_timestamp() WHERE id=$1 AND type=$2")
+        sqlx::query("UPDATE lists SET name=$3,rules=$4::jsonb-'mix',mix=$4::jsonb->'mix',updated_at=clock_timestamp() WHERE origin='saved' AND id=$1 AND type=$2")
             .bind(id).bind(kind).bind(&name).bind(&rules).execute(&mut *conn).await?;
     }
     if !same_members {
@@ -401,7 +404,7 @@ pub(super) async fn flags(
     let changed = if add {
         let position = next_position(conn, list).await?;
         let old = sqlx::query_scalar::<_, Uuid>(
-            "SELECT entity_id FROM list_items WHERE list_id=$1 AND entity_id=ANY($2)",
+            "SELECT entity_id FROM list_items WHERE origin='saved' AND list_id=$1 AND entity_id=ANY($2)",
         )
         .bind(list)
         .bind(ids)
@@ -419,7 +422,7 @@ pub(super) async fn flags(
         !rows.is_empty()
     } else {
         gone = sqlx::query_scalar(
-            "DELETE FROM list_items WHERE list_id=$1 AND entity_id=ANY($2) RETURNING entity_id",
+            "DELETE FROM list_items WHERE origin='saved' AND list_id=$1 AND entity_id=ANY($2) RETURNING entity_id",
         )
         .bind(list)
         .bind(ids)
@@ -506,7 +509,7 @@ async fn book_marks(
         return Ok(false);
     }
     sqlx::query(
-        "DELETE FROM list_items WHERE list_id=$1 AND entity_id=$2 AND bookmark_page IS NOT NULL",
+        "DELETE FROM list_items WHERE origin='saved' AND list_id=$1 AND entity_id=$2 AND bookmark_page IS NOT NULL",
     )
     .bind(list)
     .bind(entity)
@@ -556,7 +559,7 @@ async fn audio_mark(
         if row.note.as_deref() == Some(mark.title.as_str()) {
             return Ok(false);
         }
-        sqlx::query("UPDATE list_items SET note=$2 WHERE id=$1")
+        sqlx::query("UPDATE list_items SET note=$2 WHERE origin='saved' AND id=$1")
             .bind(row.id)
             .bind(mark.title)
             .execute(&mut *conn)
@@ -597,14 +600,15 @@ pub(super) async fn remove(
                 let kind = named_kind(section);
                 (kind, named_id(key, kind))
             };
-            let changed =
-                sqlx::query("DELETE FROM lists WHERE id=$1 AND account_id=$2 AND type=$3")
-                    .bind(id)
-                    .bind(user)
-                    .bind(kind)
-                    .execute(conn)
-                    .await?
-                    .rows_affected();
+            let changed = sqlx::query(
+                "DELETE FROM lists WHERE origin='saved' AND id=$1 AND account_id=$2 AND type=$3",
+            )
+            .bind(id)
+            .bind(user)
+            .bind(kind)
+            .execute(conn)
+            .await?
+            .rows_affected();
             return Ok(changed > 0);
         }
         _ => {}
@@ -647,7 +651,7 @@ pub(super) async fn remove(
             };
             let chapter = super::media::chapter_for(conn, entity, reference.single()).await?;
             let changed = sqlx::query(
-                "DELETE FROM list_items WHERE list_id=$1 AND entity_id=$2 AND offset_ms=$3
+                "DELETE FROM list_items WHERE origin='saved' AND list_id=$1 AND entity_id=$2 AND offset_ms=$3
                  AND bookmark_chapter_id IS NOT DISTINCT FROM $4
                  AND bookmark_file_id IS NOT DISTINCT FROM $5",
             )
@@ -678,11 +682,11 @@ pub(super) async fn loved_page(
 ) -> Result<Page, ApiError> {
     let (mut order, count, found): (Vec<Uuid>, i64, bool) = sqlx::query_as(concat!(
         "WITH visible AS MATERIALIZED (
-            SELECT i.entity_id, i.position FROM lists l JOIN list_items i ON i.list_id=l.id
+            SELECT i.entity_id, i.position FROM lists l JOIN list_items i ON i.origin='saved' AND i.list_id=l.id
             JOIN entities e ON e.id=i.entity_id AND e.kind=$4 AND e.available
             JOIN libraries r ON r.id=e.library_id AND r.removed_at IS NULL
             JOIN library_access a ON a.account_id=l.account_id AND a.library_id=r.id
-            WHERE l.account_id=$1 AND l.type='loved'",
+            WHERE l.origin='saved' AND l.account_id=$1 AND l.type='loved'",
         crate::rights::age_open!("e", "$1"),
         "), anchor AS (SELECT position FROM visible WHERE entity_id=$2)
          SELECT ARRAY(SELECT entity_id FROM visible
@@ -733,8 +737,8 @@ pub(super) async fn rows(
     if matches!(section, Section::Lists | Section::Playlists) {
         let kind = named_kind(section);
         let lists: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT id,name FROM lists WHERE account_id=$1 AND type=$2
-                 UNION ALL SELECT l.id,l.name FROM list_members m JOIN lists l ON l.id=m.list_id
+            "SELECT id,name FROM lists WHERE origin='saved' AND account_id=$1 AND type=$2
+                 UNION ALL SELECT l.id,l.name FROM list_members m JOIN lists l ON l.origin='saved' AND l.id=m.list_id
                  WHERE m.account_id=$1 AND l.type=$2 ORDER BY id",
         )
         .bind(user)

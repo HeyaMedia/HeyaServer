@@ -72,7 +72,7 @@ pub(super) async fn load(
                 queue_music_remaining,queue_music_approximate,queue_page_view,queue_page_library_id,
                 queue_page_entity_id,queue_page_list_id,queue_page_sort,queue_page_order,
                 queue_page_limit,queue_page_offset,queue_dj
-         FROM lists WHERE account_id=$1 AND type='queue'",
+         FROM lists WHERE origin='saved' AND account_id=$1 AND type='queue'",
     ).bind(user).fetch_optional(&mut *conn).await? else { return Ok(None); };
     let items = lists::items(conn, header.id).await?;
     let mut queue = Queue::default();
@@ -129,7 +129,7 @@ pub(super) async fn load(
     }
     let list = if let Some(id) = header.queue_page_list_id {
         match sqlx::query_scalar::<_, String>(concat!(
-            "SELECT l.type FROM lists l WHERE l.id=$2 AND ",
+            "SELECT l.type FROM lists l WHERE l.origin='saved' AND l.id=$2 AND ",
             crate::rights::list_open!("$1")
         ))
         .bind(user)
@@ -238,7 +238,7 @@ pub(super) async fn save(
             lists::singleton(conn, user, "loved").await?
         } else if let Some(id) = lists::named_id(name, "playlist") {
             sqlx::query_scalar(concat!(
-                "SELECT l.id FROM lists l WHERE l.id=$2 AND l.type='playlist' AND ",
+                "SELECT l.id FROM lists l WHERE l.origin='saved' AND l.id=$2 AND l.type='playlist' AND ",
                 crate::rights::list_open!("$1")
             ))
             .bind(user)
@@ -290,7 +290,7 @@ pub(super) async fn save(
             queue_music_seed_id=$7, queue_music_remaining=$8, queue_music_approximate=$9,
             queue_page_view=$10, queue_page_library_id=$11, queue_page_entity_id=$12, queue_page_list_id=$13,
             queue_page_sort=$14, queue_page_order=$15, queue_page_limit=$16, queue_page_offset=$17,
-            seed_key=$18, queue_dj=$19 WHERE account_id=$1 AND id=$2 AND type='queue'",
+            seed_key=$18, queue_dj=$19 WHERE origin='saved' AND account_id=$1 AND id=$2 AND type='queue'",
     ).bind(user).bind(id).bind(rows.get(queue.index).filter(|r| !r.queue_removed).map(|r| r.id))
         .bind(queue.shuffle.is_some()).bind(queue.purpose.map(|_| "album_playback"))
         .bind(queue.shuffle.and_then(|shuffle| shuffle.seed).map(i64::from))

@@ -23,8 +23,8 @@ async fn seed(db: &PgPool) {
             md5('album-'||n/6)::uuid,100000,now()-interval '1 year'
         FROM generate_series(0,59) n
         JOIN libraries l ON l.name=CASE WHEN n/6=9 THEN 'private' ELSE 'music' END;
-        INSERT INTO music_tracks(id,disc_number,track_number)
-        SELECT md5('song-'||n)::uuid,1,1+n%6 FROM generate_series(0,59) n ON CONFLICT DO NOTHING;
+        INSERT INTO entity_specs(kind,id,disc_number,track_number)
+        SELECT 'track',md5('song-'||n)::uuid,1,1+n%6 FROM generate_series(0,59) n ON CONFLICT DO NOTHING;
         INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,duration_ms,probed_at,library_id)
         SELECT e.id,p.id,e.entity_key||'.flac','primary',123,now(),e.entity_key,100000,now(),e.library_id
         FROM entities e JOIN library_paths p ON p.library_id=e.library_id WHERE e.kind='track';
@@ -41,7 +41,7 @@ async fn seed(db: &PgPool) {
 /// The account played these songs `days` days ago.
 async fn played(db: &PgPool, name: &str, songs: std::ops::Range<i32>, days: i32) {
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position_unit,position,finished,play_count,updated_at,last_played_at)
+        "INSERT INTO account_items(account_id,entity_id,position_unit,position,finished,play_count,updated_at,last_played_at)
          SELECT a.id,md5('song-'||n)::uuid,'ms',0,true,6,now()-make_interval(days => $4),now()-make_interval(days => $4)
          FROM accounts a,generate_series($2,$3-1) n WHERE a.username=$1",
     )
@@ -203,11 +203,12 @@ async fn two_accounts_share_a_mix_while_both_agree() {
     ben.request(Method::DELETE, &format!("{route}/{pair}"), None, 200)
         .await;
     ada.request(Method::GET, &page, None, 404).await;
-    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM music_mix_lists WHERE mix=$1")
-        .bind(&mix)
-        .fetch_one(&db)
-        .await
-        .unwrap();
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM lists WHERE origin='mix' AND mix_key=$1")
+            .bind(&mix)
+            .fetch_one(&db)
+            .await
+            .unwrap();
     assert_eq!(kept, 0);
     server.stop().await;
 }
@@ -255,7 +256,7 @@ async fn a_refreshing_playlist_keeps_its_songs_until_its_day() {
     assert_eq!(shown["shares"]["never_played"], 60, "{made}");
     // An older server on the same database refuses rules that it does not know.
     let beside: bool = sqlx::query_scalar(
-        "SELECT NOT rules ? 'mix' AND mix ? 'days' FROM lists WHERE name='Mine'",
+        "SELECT NOT rules ? 'mix' AND mix ? 'days' FROM lists WHERE origin='saved' AND name='Mine'",
     )
     .fetch_one(&db)
     .await
@@ -286,13 +287,13 @@ async fn a_refreshing_playlist_keeps_its_songs_until_its_day() {
 
     // On its day others come, and those of the last round rest.
     let turn = async || {
-        sqlx::query("UPDATE smart_rounds SET until=now()")
+        sqlx::query("UPDATE lists SET until=now() WHERE origin='saved' AND round IS NOT NULL")
             .execute(&db)
             .await
             .unwrap();
     };
     sqlx::query(
-        "DELETE FROM entity_progress WHERE entity_id IN
+        "DELETE FROM account_items WHERE position_unit IS NOT NULL AND entity_id IN
          (SELECT md5('song-'||n)::uuid FROM generate_series(24,53) n)",
     )
     .execute(&db)

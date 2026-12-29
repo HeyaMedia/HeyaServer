@@ -57,11 +57,11 @@ pub async fn read(
         "SELECT i.id, i.kind, p.position, p.finished, p.last_played_at AS updated_at,
                 CASE WHEN i.kind = 'track' THEN p.play_count::bigint END AS play_count,
                 CASE WHEN i.kind = 'track' THEN p.last_played_at END AS last_played_at
-         FROM entity_progress p
+         FROM account_items p
          JOIN entities i ON i.id = p.entity_id
          JOIN libraries l ON l.id = i.library_id AND l.removed_at IS NULL
          JOIN library_access a ON a.account_id = p.account_id AND a.library_id = i.library_id
-         WHERE p.account_id = $1 AND i.available AND p.position_unit = 'ms'
+         WHERE p.position_unit IS NOT NULL AND p.account_id = $1 AND i.available AND p.position_unit = 'ms'
            AND p.last_played_at IS NOT NULL AND i.kind IN ('track', 'audiobook')
            AND (p.last_played_at, p.entity_id) < (coalesce($2::timestamptz,'infinity'), $3::uuid)
          ORDER BY p.last_played_at DESC, p.entity_id DESC LIMIT $4",

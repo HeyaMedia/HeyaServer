@@ -87,7 +87,7 @@ async fn delayed_removal(service: &Service, db: &PgPool, folder: &Path) {
         .await;
     let initial = player.feed(None, 200).await;
     let private = other.feed(None, 200).await;
-    sqlx::query("INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,'title','Edited')")
+    sqlx::query("INSERT INTO entity_fields(field_type,entity_id,key,value) VALUES('edit',$1,'title','Edited')")
         .bind(first)
         .execute(db)
         .await
@@ -167,7 +167,7 @@ async fn chapters(service: &Service, db: &PgPool, ids: &Media) {
             .await
             .unwrap();
     }
-    let segment = "INSERT INTO file_segments(id,file_id,kind,title,start_ms,end_ms,ordinal) VALUES($1,$2,'audiobook_chapter',$3,$4,$5,$6)";
+    let segment = "INSERT INTO segments(owner,source,id,file_id,kind,title,start_ms,end_ms,ordinal) VALUES('file','local',$1,$2,'audiobook_chapter',$3,$4,$5,$6)";
     for (id, file, title, start, end, ordinal) in [
         (intro, source, "Intro", 0_i64, 30000_i64, 0),
         (main, source, "Part two", 30000, 90000, 1),
@@ -268,7 +268,7 @@ async fn chapters(service: &Service, db: &PgPool, ids: &Media) {
         json!(queue)
     );
     let cursor = remote.feed(None, 200).await["cursor"].take();
-    sqlx::query("DELETE FROM file_segments WHERE id=$1")
+    sqlx::query("DELETE FROM segments WHERE owner='file' AND id=$1")
         .bind(main)
         .execute(db)
         .await
@@ -306,7 +306,7 @@ async fn hierarchy(service: &Service, db: &PgPool, ids: &Media) {
     };
     let initial = profile.feed(None, 200).await;
     let alternate: Uuid = sqlx::query_scalar("INSERT INTO entities(library_id,entity_key,title,sort_title,display_title,kind) VALUES($1,'alternate','Alternate','alternate','Alternate','series') RETURNING id").bind(ids.id("video")).fetch_one(db).await.unwrap();
-    sqlx::query("INSERT INTO tv_series(id) VALUES($1)")
+    sqlx::query("INSERT INTO entity_specs(kind,anime,id) VALUES('series',false,$1)")
         .bind(alternate)
         .execute(db)
         .await

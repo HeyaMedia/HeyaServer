@@ -796,7 +796,7 @@ async fn visible_limit(service: &Service, db: &sqlx::PgPool, api: &Profile<'_>, 
     let tracks: Vec<Uuid> = sqlx::query_scalar("WITH inserted AS (
         INSERT INTO entities(library_id,entity_key,kind,parent_id,title,sort_title,display_title)
         SELECT $1,'extra-'||n,'track',$2,'Extra '||n,'extra '||n,'Extra '||n FROM generate_series(1,501) n RETURNING id
-      ), details AS (INSERT INTO music_tracks(id) SELECT id FROM inserted)
+      ), details AS (INSERT INTO entity_specs(kind,disc_number,id) SELECT 'track',1,id FROM inserted)
       SELECT id FROM inserted ORDER BY id").bind(ids.id("music")).bind(ids.id("music_album")).fetch_all(db).await.unwrap();
     let batch = [tracks[2], tracks[0], tracks[1]];
     let changes = api
