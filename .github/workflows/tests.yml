@@ -171,4 +171,11 @@ jobs:
           for _ in {1..60}; do docker exec db pg_isready -qh 127.0.0.1 -U postgres && break; sleep 1; done
           export HEYA_DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres
           docker run --rm --network host -e HEYA_DATABASE_URL "ghcr.io/heyamedia/heya-server:$last" migrate
+          # Only the last release on public needs the stopped-server transfer.
+          # The prepare container must then be able to run migrate as usual.
+          legacy=$(docker exec db psql -XAt -U postgres -v ON_ERROR_STOP=1 -c \
+            "SELECT to_regclass('public._sqlx_migrations') IS NOT NULL AND to_regclass('heya_server._sqlx_migrations') IS NULL")
+          if [[ "$legacy" == t ]]; then
+            LD_LIBRARY_PATH="$PWD/target/debug" target/debug/heya transfer
+          fi
           LD_LIBRARY_PATH="$PWD/target/debug" target/debug/heya migrate
