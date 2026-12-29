@@ -9,15 +9,15 @@ mod faces;
 mod first_start;
 mod http;
 mod jobs;
-mod journal;
+use heya_base::journal;
 mod keys;
 mod library;
 mod metadata;
 mod operations;
-mod outbound;
-mod pinned;
+use heya_base::outbound;
+use heya_base::pinned;
 mod rights;
-mod rounds;
+use heya_base::rounds;
 mod runtime;
 mod scheduler;
 mod scrobble;
@@ -25,7 +25,7 @@ mod services;
 mod smb;
 mod sonic;
 mod stats;
-mod storage;
+use heya_base::storage;
 #[cfg(test)]
 #[path = "../tests/service/postgres.rs"]
 mod test_postgres;
@@ -39,7 +39,7 @@ use sqlx::PgPool;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-type Timestamp = chrono::DateTime<chrono::Utc>;
+use heya_base::Timestamp;
 
 const NAME: &str = env!("CARGO_PKG_NAME");
 const TITLE: &str = env!("CARGO_PKG_DESCRIPTION");

@@ -12,12 +12,12 @@ const NOWHERE: &str = "http://127.0.0.1:1";
 static OFFLINE: LazyLock<bool> =
     LazyLock::new(|| matches!(std::env::var("HEYA_OFFLINE").as_deref(), Ok("true" | "1")));
 
-pub(crate) fn offline() -> bool {
+pub fn offline() -> bool {
     *OFFLINE
 }
 
 /// Whether a connection to `host` must not be made, or its name looked up.
-pub(crate) fn blocked(host: &str) -> bool {
+pub fn blocked(host: &str) -> bool {
     offline() && !this_computer(host)
 }
 
@@ -28,17 +28,17 @@ fn this_computer(host: &str) -> bool {
 }
 
 /// An HTTP client that follows the proxy settings of the system.
-pub(crate) fn builder() -> ClientBuilder {
+pub fn builder() -> ClientBuilder {
     limit(Client::builder(), offline())
 }
 
 /// An HTTP client that goes to the address itself, never through a proxy.
-pub(crate) fn direct() -> ClientBuilder {
+pub fn direct() -> ClientBuilder {
     limit(Client::builder().no_proxy(), offline())
 }
 
 /// Only the test runner sets this. Release binaries never read it.
-pub(crate) fn testing() -> bool {
+pub fn testing() -> bool {
     cfg!(debug_assertions) && std::env::var("HEYA_TEST_LOOPBACK").as_deref() == Ok("1")
 }
 
@@ -69,9 +69,7 @@ fn limit(builder: ClientBuilder, offline: bool) -> ClientBuilder {
 }
 
 /// The client of the metadata service.
-pub(crate) fn metadata(
-    root: &str,
-) -> Result<heya_metadata_client::Client, heya_metadata_client::Error> {
+pub fn metadata(root: &str) -> Result<heya_metadata_client::Client, heya_metadata_client::Error> {
     let host = Url::parse(root).ok();
     if testing()
         && let Some(host) = host.as_ref().and_then(Url::host_str)
@@ -208,10 +206,14 @@ mod tests {
             }
         }
         let mut found = Vec::new();
-        read(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut found,
-        );
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        read(&root.join("src"), &mut found);
+        for entry in std::fs::read_dir(root.join("crates")).unwrap() {
+            let src = entry.unwrap().path().join("src");
+            if src.is_dir() {
+                read(&src, &mut found);
+            }
+        }
         assert!(found.is_empty(), "{}", found.join("\n"));
     }
 }

@@ -9,19 +9,19 @@ use uuid::Uuid;
 const SLICE: i64 = 10_000;
 
 /// The songs that one round of a pass looks at.
-pub(crate) struct Round {
+pub struct Round {
     job: &'static str,
     started: DateTime<Utc>,
     /// What changed from here on is in this round. None on the first round.
-    pub(crate) since: Option<DateTime<Utc>>,
+    pub since: Option<DateTime<Utc>>,
     sweep_started: DateTime<Utc>,
     sweep_after: Option<Uuid>,
-    pub(crate) songs: Vec<Uuid>,
+    pub songs: Vec<Uuid>,
 }
 
 /// A time before which every row that carries it is already committed: the
 /// start of the oldest open transaction, or now.
-pub(crate) async fn horizon(pool: &PgPool) -> sqlx::Result<DateTime<Utc>> {
+pub async fn horizon(pool: &PgPool) -> sqlx::Result<DateTime<Utc>> {
     sqlx::query_scalar(
         "SELECT least(clock_timestamp(),(SELECT min(xact_start) FROM pg_stat_activity
              WHERE datname=current_database() AND backend_type='client backend'))",
@@ -32,7 +32,7 @@ pub(crate) async fn horizon(pool: &PgPool) -> sqlx::Result<DateTime<Utc>> {
 
 /// The next round of a pass. It looks `back` minutes before the mark, which is
 /// the horizon of the round before.
-pub(crate) async fn begin(pool: &PgPool, job: &'static str, back: i32) -> sqlx::Result<Round> {
+pub async fn begin(pool: &PgPool, job: &'static str, back: i32) -> sqlx::Result<Round> {
     let started = horizon(pool).await?;
     let (since, sweep_started, mut after): (Option<DateTime<Utc>>, DateTime<Utc>, Option<Uuid>) =
         sqlx::query_as(
@@ -113,7 +113,7 @@ pub(crate) async fn begin(pool: &PgPool, job: &'static str, back: i32) -> sqlx::
 
 impl Round {
     /// Move the mark. A round that is not finished is read again.
-    pub(crate) async fn finish(self, pool: &PgPool) -> sqlx::Result<()> {
+    pub async fn finish(self, pool: &PgPool) -> sqlx::Result<()> {
         sqlx::query(
             "INSERT INTO background_rounds(job,marked_at,sweep_started_at,sweep_after)
              VALUES($1,$2,$3,$4) ON CONFLICT(job) DO UPDATE
@@ -132,15 +132,15 @@ impl Round {
 
 /// For a check that reads what changed since its last round, and once a day
 /// more than that. The mark is in `background_rounds`.
-pub(crate) struct Since {
+pub struct Since {
     job: &'static str,
     now: DateTime<Utc>,
     full: DateTime<Utc>,
     /// None for the daily read.
-    pub(crate) since: Option<DateTime<Utc>>,
+    pub since: Option<DateTime<Utc>>,
 }
 
-pub(crate) async fn since(pool: &PgPool, job: &'static str) -> sqlx::Result<Since> {
+pub async fn since(pool: &PgPool, job: &'static str) -> sqlx::Result<Since> {
     let now = horizon(pool).await?;
     let mark: Option<(DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
         "SELECT marked_at,sweep_started_at FROM background_rounds
@@ -160,7 +160,7 @@ pub(crate) async fn since(pool: &PgPool, job: &'static str) -> sqlx::Result<Sinc
 
 impl Since {
     /// Move the mark. A round that did not get here is read again.
-    pub(crate) async fn finish(self, pool: &PgPool) -> sqlx::Result<()> {
+    pub async fn finish(self, pool: &PgPool) -> sqlx::Result<()> {
         sqlx::query(
             "INSERT INTO background_rounds(job,marked_at,sweep_started_at)
              VALUES($1,$2,$3) ON CONFLICT(job) DO UPDATE

@@ -1776,6 +1776,19 @@ name = "heya-base"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "hex",
+ "heya-metadata-client",
+ "reqwest",
+ "schemars",
+ "serde",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

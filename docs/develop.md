@@ -79,7 +79,7 @@ The server has three roles: HTTP, worker and scheduler. One process can hold all
 | `src/jobs.rs`, `src/jobs/` | Workers, queues, their limits and prepared media |
 | `src/scheduler/` | Recurring work, clean-up and daily time windows |
 | `src/scrobble/`, `src/services/` | ListenBrainz, Last.fm, Plex and playlist files |
-| `src/outbound.rs` | The HTTP clients for other machines. `HEYA_OFFLINE` applies here. |
+| `crates/base/src/outbound.rs` | The HTTP clients for other machines. `HEYA_OFFLINE` applies here. |
 | `migrations/` | The database schema. See [Database](database.md). |
 | `tests/service/` | Tests that start the server against a real database |
 

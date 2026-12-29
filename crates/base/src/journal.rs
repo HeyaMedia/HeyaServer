@@ -467,8 +467,8 @@ mod tests {
     fn lines_keep_their_level_and_details_and_filter() {
         let subscriber = tracing_subscriber::registry().with(Journal);
         tracing::subscriber::with_default(subscriber, || {
-            tracing::info!(library = "Films", "journal scan finished");
-            tracing::warn!(error = %"no route", "journal lookup failed");
+            tracing::info!(target: "heya::journal", library = "Films", "journal scan finished");
+            tracing::warn!(target: "heya::journal", error = %"no route", "journal lookup failed");
         });
         let wanted = |least| Wanted {
             least,
