@@ -85,30 +85,33 @@ async fn seed(db: &PgPool) -> BTreeMap<String, String> {
             ('more','Foreign','One more','movie'), ('private','hidden','Private','movie'),
             ('anime','Anime','Animation','series'), ('tv','TV','Drama','series')
         ) AS i(key,library,title,kind) JOIN libraries l ON l.name=i.library;
-        INSERT INTO tv_series(id,anime) VALUES (md5('tv')::uuid,false),(md5('anime')::uuid,true);
+        INSERT INTO entity_specs(kind,id,anime) VALUES ('series',md5('tv')::uuid,false),('series',md5('anime')::uuid,true);
         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
         SELECT md5(i.key)::uuid,l.id,i.key,i.title,lower(i.title),i.title,i.kind,md5(i.parent)::uuid FROM (VALUES
             ('s','TV','Season 1','season','tv'), ('e1','TV','Episode 1','episode','s'),
             ('e2','TV','Episode 2','episode','s'), ('sp','Anime','Specials','season','anime'),
             ('special','Anime','Special','episode','sp')
         ) AS i(key,library,title,kind,parent) JOIN libraries l ON l.name=i.library;
-        INSERT INTO tv_seasons(id,season_number) VALUES (md5('s')::uuid,1),(md5('sp')::uuid,0);
-        INSERT INTO tv_episodes(id,episode_number) VALUES (md5('e1')::uuid,1),(md5('e2')::uuid,2),(md5('special')::uuid,1);
+        INSERT INTO entity_specs(kind,id,season_number) VALUES ('season',md5('s')::uuid,1),('season',md5('sp')::uuid,0);
+        INSERT INTO entity_specs(kind,id,episode_number) VALUES ('episode',md5('e1')::uuid,1),('episode',md5('e2')::uuid,2),('episode',md5('special')::uuid,1);
         UPDATE entities SET rating=85 WHERE entity_key IN ('more','film1','private');
-        INSERT INTO entities_details(entity_id,key,value)
-          SELECT id,'genre','Drama' FROM entities WHERE entity_key IN ('more','film1','private');
-        INSERT INTO lists(id,type,collection_key,name) VALUES (md5('set-1')::uuid,'collection','set-1','One set');
-        INSERT INTO list_items(list_id,entity_id,position) VALUES
-          (md5('set-1')::uuid,md5('more')::uuid,0),
-          (md5('set-1')::uuid,md5('film1')::uuid,1),
-          (md5('set-1')::uuid,md5('private')::uuid,2);
+        INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value)
+          SELECT 'detail',0,id,'genre','Drama' FROM entities WHERE entity_key IN ('more','film1','private');
+        INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,
+              id,type,collection_key,name) VALUES ('saved',false,'off',false,now(),'{}',false,md5('set-1')::uuid,'collection','set-1','One set');
+        INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,
+              list_id,entity_id,position) VALUES
+          ('saved',uuidv7(),false,false,false,md5('set-1')::uuid,md5('more')::uuid,0),
+          ('saved',uuidv7(),false,false,false,md5('set-1')::uuid,md5('film1')::uuid,1),
+          ('saved',uuidv7(),false,false,false,md5('set-1')::uuid,md5('private')::uuid,2);
         WITH histories AS (
           SELECT a.id AS account_id,i.id AS entity_id,i.entity_key,
                  now()-CASE WHEN i.kind='episode' THEN interval '2 days' ELSE interval '1 minute' END AS played
           FROM entities i CROSS JOIN accounts a WHERE a.username='first'
           AND (i.library_id=(SELECT id FROM libraries WHERE name='Library') OR i.entity_key='e1')
-        ) INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,updated_at,last_played_at,shelf_changed_at)
-          SELECT account_id,entity_id,40000,'ms',entity_key='e1',played,played,played FROM histories;
+        ) INSERT INTO account_items(play_count,continue_hidden,position_unknown,of_song,
+              account_id,entity_id,position,position_unit,finished,updated_at,last_played_at,shelf_changed_at)
+          SELECT 0,false,false,false,account_id,entity_id,40000,'ms',entity_key='e1',played,played,played FROM histories;
     "#).execute(db).await.unwrap();
     sqlx::query_as::<_, (String, String)>("SELECT entity_key,id::text FROM entities")
         .fetch_all(db)
@@ -280,8 +283,9 @@ async fn dashboards_respect_grants_and_history() {
         json!([keys["anime"]])
     );
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,last_played_at)
-        SELECT id,md5('special')::uuid,1,'ms',false,now() FROM accounts WHERE username='first'",
+        "INSERT INTO account_items(play_count,continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,
+            account_id,entity_id,position,position_unit,finished,last_played_at)
+        SELECT 0,false,now(),now(),false,false,id,md5('special')::uuid,1,'ms',false,now() FROM accounts WHERE username='first'",
     )
     .execute(&db)
     .await
@@ -327,7 +331,7 @@ async fn seed_music_shelves(db: &PgPool) -> BTreeMap<String, String> {
         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
         SELECT md5(l.name)::uuid,l.id,l.name,l.name,l.name,l.name,'artist'
         FROM libraries l WHERE l.name IN ('Records','Private records');
-        INSERT INTO music_artists(id) SELECT id FROM entities WHERE kind='artist';
+        INSERT INTO entity_specs(kind,id) SELECT 'artist',id FROM entities WHERE kind='artist';
         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id,release_date,year,available)
         SELECT md5(x.key)::uuid,l.id,x.key,x.key,x.key,x.key,'album',md5(l.name)::uuid,x.date,x.year,x.available
         FROM (VALUES
@@ -338,7 +342,7 @@ async fn seed_music_shelves(db: &PgPool) -> BTreeMap<String, String> {
             ('unavailable-release','Records',DATE '2040-01-01',2040,false),
             ('private-release','Private records',DATE '2041-01-01',2041,true)
         ) AS x(key,library,date,year,available) JOIN libraries l ON l.name=x.library;
-        INSERT INTO music_albums(id,primary_artist_id) SELECT id,parent_id FROM entities WHERE kind='album';
+        INSERT INTO entity_specs(kind,id,primary_artist_id) SELECT 'album',id,parent_id FROM entities WHERE kind='album';
         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id,available)
         SELECT md5(x.key)::uuid,a.library_id,x.key,x.key,x.key,x.key,'track',a.id,x.available
         FROM (VALUES
@@ -347,9 +351,10 @@ async fn seed_music_shelves(db: &PgPool) -> BTreeMap<String, String> {
             ('unavailable-album-track','unavailable-release',true),
             ('private-track','private-release',true), ('year-track','year-only',true)
         ) AS x(key,album,available) JOIN entities a ON a.entity_key=x.album;
-        INSERT INTO music_tracks(id) SELECT id FROM entities WHERE kind='track';
-        INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,continue_hidden,last_played_at)
-        SELECT a.id,t.id,3000,'ms',true,true,now()-make_interval(days=>x.days) FROM (VALUES
+        INSERT INTO entity_specs(kind,disc_number,id) SELECT 'track',1,id FROM entities WHERE kind='track';
+        INSERT INTO account_items(play_count,updated_at,shelf_changed_at,position_unknown,of_song,
+            account_id,entity_id,position,position_unit,finished,continue_hidden,last_played_at)
+        SELECT 0,now(),now(),false,false,a.id,t.id,3000,'ms',true,true,now()-make_interval(days=>x.days) FROM (VALUES
             ('listener','new-track-1',4), ('listener','new-track-2',3), ('listener','old-track',2),
             ('listener','unavailable-track',1), ('listener','unavailable-album-track',1),
             ('listener','private-track',1), ('other-listener','year-track',1)
@@ -458,21 +463,25 @@ async fn collections_in_order(api: &Api<'_>, db: &PgPool, one: &str) {
          UPDATE entities SET year=1980,added_at=now()-interval '9 days' WHERE entity_key='film2';
          UPDATE entities SET year=2020,added_at=now()-interval '1 day' WHERE entity_key='film3';
          UPDATE entities SET year=1900,added_at=now() WHERE entity_key='private';
-         INSERT INTO lists(id,type,collection_key,name) VALUES
-            (md5('set-2')::uuid,'collection','set-2','another set'),
-            (md5('set-3')::uuid,'collection','set-3','Third set');
-         INSERT INTO list_items(list_id,entity_id,position) VALUES
-            (md5('set-2')::uuid,md5('film2')::uuid,0),
-            (md5('set-2')::uuid,md5('private')::uuid,1),
-            (md5('set-3')::uuid,md5('film3')::uuid,0);
-         INSERT INTO lists(id,type,collection_key,name)
-            VALUES (md5('set-4')::uuid,'collection','set-4','Watched in order');
-         INSERT INTO list_items(list_id,entity_id,position)
-            VALUES (md5('set-4')::uuid,md5('film6')::uuid,0);
-         INSERT INTO list_orders(id,list_id,position,name)
-            VALUES (md5('order-4')::uuid,md5('set-4')::uuid,0,'In order');
-         INSERT INTO list_order_items(order_id,position,record,kind,title)
-            SELECT md5('order-4')::uuid,n,md5('entry'||n)::uuid,'movie','Entry '||n FROM generate_series(0,3) n;
+         INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,
+              id,type,collection_key,name) VALUES
+            ('saved',false,'off',false,now(),'{}',false,md5('set-2')::uuid,'collection','set-2','another set'),
+            ('saved',false,'off',false,now(),'{}',false,md5('set-3')::uuid,'collection','set-3','Third set');
+         INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,
+              list_id,entity_id,position) VALUES
+            ('saved',uuidv7(),false,false,false,md5('set-2')::uuid,md5('film2')::uuid,0),
+            ('saved',uuidv7(),false,false,false,md5('set-2')::uuid,md5('private')::uuid,1),
+            ('saved',uuidv7(),false,false,false,md5('set-3')::uuid,md5('film3')::uuid,0);
+         INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,
+                id,type,collection_key,name)
+            VALUES ('saved',false,'off',false,now(),'{}',false,md5('set-4')::uuid,'collection','set-4','Watched in order');
+         INSERT INTO list_items(origin,id,queue_removed,queue_shuffle_added,queue_dj_added,
+                list_id,entity_id,position)
+            VALUES ('saved',uuidv7(),false,false,false,md5('set-4')::uuid,md5('film6')::uuid,0);
+         INSERT INTO collection_orders(category,id,list_id,position,name)
+            VALUES ('viewing',md5('order-4')::uuid,md5('set-4')::uuid,0,'In order');
+         INSERT INTO collection_slots(category,view_order_id,position,record,kind,title)
+            SELECT 'viewing',md5('order-4')::uuid,n,md5('entry'||n)::uuid,'movie','Entry '||n FROM generate_series(0,3) n;
          UPDATE entities SET year=2000,added_at=now()-interval '5 days' WHERE entity_key='film6';",
     )
     .execute(db)
@@ -512,7 +521,7 @@ async fn collections_in_order(api: &Api<'_>, db: &PgPool, one: &str) {
     unknown["sort"] = json!("colour");
     read(api, unknown, 400).await;
     sqlx::raw_sql(
-        "DELETE FROM lists WHERE collection_key IN ('set-2','set-3','set-4');
+        "DELETE FROM lists WHERE origin='saved' AND collection_key IN ('set-2','set-3','set-4');
          UPDATE entities SET year=NULL,added_at=now()
          WHERE entity_key IN ('more','film1','film2','film3','film6','private');",
     )

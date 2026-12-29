@@ -370,7 +370,7 @@ async fn administrator_contract() {
     assert!(file.is_file());
     for statement in [
         "SELECT count(*) FROM entity_metadata",
-        "SELECT count(*) FROM entity_progress",
+        "SELECT count(*) FROM account_items WHERE position_unit IS NOT NULL",
     ] {
         assert_eq!(
             sqlx::query_scalar::<_, i64>(statement)
@@ -410,7 +410,7 @@ async fn check_backups(db: &sqlx::PgPool, admin: &Admin<'_>) {
     let backup = || async { admin.0.get("/v1/admin/overview").await["backup"].take() };
     assert_eq!(backup().await, json!({"last_at":null,"overdue":false}));
     for (hours, overdue) in [(49, true), (47, false)] {
-        sqlx::query("INSERT INTO backups(finished_at) VALUES (now()-make_interval(hours=>$1))")
+        sqlx::query("INSERT INTO task_runs(record_type,finished_at) VALUES ('backup',now()-make_interval(hours=>$1))")
             .bind(hours)
             .execute(db)
             .await
@@ -1322,8 +1322,9 @@ async fn library_upkeep_jobs_database_and_own_password() {
     })
     .await;
     let watched: Uuid = sqlx::query_scalar(
-        "INSERT INTO entity_progress(account_id,entity_id,position,position_unit)
-         SELECT a.id,e.id,500,'ms' FROM accounts a,entities e
+        "INSERT INTO account_items(finished,play_count,continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,
+             account_id,entity_id,position,position_unit)
+         SELECT false,0,false,now(),now(),false,false,a.id,e.id,500,'ms' FROM accounts a,entities e
          WHERE a.username='owner' AND e.title='Alpha' RETURNING entity_id",
     )
     .fetch_one(&db)
@@ -1364,12 +1365,13 @@ async fn library_upkeep_jobs_database_and_own_password() {
         (&json!(2), &json!(1))
     );
     assert_eq!(missing().await, 0);
-    let progress: i64 =
-        sqlx::query_scalar("SELECT position FROM entity_progress WHERE entity_id=$1")
-            .bind(watched)
-            .fetch_one(&db)
-            .await
-            .unwrap();
+    let progress: i64 = sqlx::query_scalar(
+        "SELECT position FROM account_items WHERE position_unit IS NOT NULL AND entity_id=$1",
+    )
+    .bind(watched)
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert_eq!(progress, 500);
     worker.stop().await;
 

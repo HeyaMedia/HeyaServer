@@ -99,8 +99,9 @@ async fn songs_that_come_back_under_other_names_have_their_plays() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,play_count)
-         SELECT id,$1,500,'ms',7 FROM accounts WHERE username='owner'",
+        "INSERT INTO account_items(finished,continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,
+             account_id,entity_id,position,position_unit,play_count)
+         SELECT false,false,now(),now(),false,false,id,$1,500,'ms',7 FROM accounts WHERE username='owner'",
     )
     .bind(dawn)
     .execute(&db)
@@ -170,7 +171,7 @@ async fn songs_that_come_back_under_other_names_have_their_plays() {
     let dawns: Vec<_> = found.iter().filter(|song| song.0 == "Dawn").collect();
     assert_eq!(dawns, [&(name("Dawn"), true, 1)], "{found:?}");
     let plays: (Uuid, i32) = sqlx::query_as(
-        "SELECT p.entity_id,p.play_count FROM entity_progress p JOIN entities e ON e.id=p.entity_id
+        "SELECT p.entity_id,p.play_count FROM account_items p JOIN entities e ON p.position_unit IS NOT NULL AND e.id=p.entity_id
          WHERE e.title='Dawn' AND e.available",
     )
     .fetch_one(&db)
@@ -187,7 +188,7 @@ async fn songs_that_come_back_under_other_names_have_their_plays() {
     let start = json!({"part":"optimize_database"});
     api.request(Method::POST, page, Some(&start), 202).await;
     let runs =
-        "SELECT count(*) FROM task_runs WHERE task='vacuum' AND manual AND finished_at IS NULL
+        "SELECT count(*) FROM task_runs WHERE record_type='task' AND task='vacuum' AND manual AND finished_at IS NULL
                 AND (started_at IS NULL)=$1";
     let waits = async |waiting: bool| {
         for _ in 0..200 {
@@ -215,11 +216,12 @@ async fn songs_that_come_back_under_other_names_have_their_plays() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let ended: Vec<Option<String>> =
-        sqlx::query_scalar("SELECT outcome FROM task_runs WHERE task='vacuum' AND manual")
-            .fetch_all(&db)
-            .await
-            .unwrap();
+    let ended: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT outcome FROM task_runs WHERE record_type='task' AND task='vacuum' AND manual",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
     assert_eq!(ended, [Some("completed".to_owned())]);
 
     let days = json!({"missing_days":0});

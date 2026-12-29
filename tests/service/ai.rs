@@ -180,6 +180,14 @@ async fn an_ai_provider_gets_a_key_and_a_limit() {
     let owner = Api::login(&service, &running, &owner).await;
     let other = Api::login(&service, &running, &other).await;
     let settings = "/v1/admin/ai";
+    // A provider can already have a different monthly allowance in use.
+    sqlx::query(
+        "INSERT INTO usage_buckets(unit,month,maker,characters)
+         VALUES('provider_characters',date_trunc('month',now() AT TIME ZONE 'utc')::date,'deepl',57)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
     let micros = async || {
         sqlx::query_scalar::<_, i64>(
             "SELECT coalesce(sum(micros),0)::bigint FROM usage_buckets WHERE unit='ai_micros'",
@@ -312,6 +320,13 @@ async fn an_ai_provider_gets_a_key_and_a_limit() {
     let through = told.lock().unwrap().asked.len() - sent;
     assert!(through > 0 && results.contains(&"limit_reached".to_owned()));
     assert!(micros().await <= 10_000);
+    let translated: i64 = sqlx::query_scalar(
+        "SELECT characters FROM usage_buckets WHERE unit='provider_characters' AND maker='deepl'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(translated, 57);
     owner
         .request(Method::PUT, settings, Some(&choose(&base, json!(0))), 200)
         .await;
