@@ -55,7 +55,6 @@ pub use lyrics::{
     service_names as lyrics_services, translation as lyrics_translation,
     words_first as lyrics_words_first,
 };
-pub mod concerts;
 pub mod facts;
 pub use facts::{watch_books, watch_places};
 pub mod music_artist;
@@ -63,7 +62,6 @@ pub mod music_detail;
 pub mod music_fact_filter;
 pub mod music_files;
 pub mod music_lookup;
-pub mod music_releases;
 pub mod waveform;
 pub use music_detail::{preferred_file, preferred_files};
 pub use music_files::{copy_files, picked_file, same_recording, with_pick};

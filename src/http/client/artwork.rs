@@ -16,11 +16,12 @@ mod vector;
 
 pub use choice::{Beside as BesideFile, beside};
 pub use extras::extra_pictures;
+pub(super) use pictures::further;
+pub use pictures::release_cover;
 pub use pictures::{
     PictureQuery, address_source, cover_address, credit_portraits, portrait, portrait_picture,
     poster_address, slot_address, still_address, still_text_address,
 };
-pub(super) use pictures::{further, release_cover};
 pub use pictures::{item_pictures, person_portrait};
 pub(crate) use upload::sweep_uploads;
 pub use upload::{prune_uploads, save_upload};

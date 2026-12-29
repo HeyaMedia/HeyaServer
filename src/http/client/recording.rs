@@ -23,7 +23,7 @@ pub struct RecordingInfo {
     musical_key: Option<String>,
 }
 
-pub(super) fn values(field: &Value) -> Vec<String> {
+pub fn values(field: &Value) -> Vec<String> {
     let mut result = Vec::<String>::new();
     for value in field.as_array().into_iter().flatten().take(32) {
         let Some(value) = value.as_str().map(str::trim) else {

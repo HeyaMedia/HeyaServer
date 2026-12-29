@@ -3,19 +3,19 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 
 /// Songs returned by play count.
-const PLAYED: usize = 20;
+pub const PLAYED: usize = 20;
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ArtistCatalog {
     /// The metadata service's popular songs, most popular first.
-    top_tracks: Vec<ChartTrack>,
+    pub top_tracks: Vec<ChartTrack>,
     /// This account's most played songs by the artist.
-    played: Vec<PlayedTrack>,
-    discography: Vec<ReleaseGroup>,
+    pub played: Vec<PlayedTrack>,
+    pub discography: Vec<ReleaseGroup>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-struct ChartTrack {
+pub struct ChartTrack {
     /// Position in the chart, from 1.
     rank: usize,
     title: String,
@@ -25,14 +25,14 @@ struct ChartTrack {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-struct PlayedTrack {
-    track_id: Uuid,
-    album_id: Uuid,
-    plays: i64,
+pub struct PlayedTrack {
+    pub track_id: Uuid,
+    pub album_id: Uuid,
+    pub plays: i64,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-struct ReleaseGroup {
+pub struct ReleaseGroup {
     /// Album, EP or Single.
     #[serde(rename = "type")]
     kind: String,
@@ -54,17 +54,17 @@ struct ReleaseItem {
 }
 
 #[derive(sqlx::FromRow)]
-struct OwnedTrack {
-    id: Uuid,
-    album_id: Uuid,
+pub struct OwnedTrack {
+    pub id: Uuid,
+    pub album_id: Uuid,
     title: String,
-    plays: i64,
+    pub plays: i64,
 }
 
 #[derive(sqlx::FromRow)]
-pub(super) struct OwnedAlbum {
+pub struct OwnedAlbum {
     id: Uuid,
-    pub(super) artist: Uuid,
+    pub artist: Uuid,
     title: String,
     release_type: Option<String>,
     provider: Option<Uuid>,
@@ -96,7 +96,7 @@ fn base(title: &str) -> &str {
     }
 }
 
-pub(super) fn key(title: &str) -> String {
+pub fn key(title: &str) -> String {
     let folded: String = title
         .replace('&', "and")
         .chars()
@@ -110,7 +110,7 @@ pub(super) fn key(title: &str) -> String {
     }
 }
 
-pub(super) fn release_key(title: &str) -> String {
+pub fn release_key(title: &str) -> String {
     let title = title.trim();
     let title = title
         .strip_suffix(" - Single")
@@ -123,7 +123,7 @@ fn text<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
     value.get(field).and_then(Value::as_str)
 }
 
-fn chart(links: &Value, tracks: &[OwnedTrack]) -> Vec<ChartTrack> {
+pub fn chart(links: &Value, tracks: &[OwnedTrack]) -> Vec<ChartTrack> {
     let (mut exact, mut loose) = (HashMap::new(), HashMap::new());
     // Tracks arrive best first, so the first song with a title keeps it.
     for track in tracks {
@@ -155,7 +155,7 @@ fn chart(links: &Value, tracks: &[OwnedTrack]) -> Vec<ChartTrack> {
 
 /// The album of an artist that is this release, by its record or else by title
 /// and type.
-pub(super) fn owned_release(
+pub fn owned_release(
     albums: &[OwnedAlbum],
     record: Option<Uuid>,
     title: &str,
@@ -177,7 +177,7 @@ pub(super) fn owned_release(
         .map(|a| a.id)
 }
 
-fn discography(links: &Value, albums: &[OwnedAlbum]) -> Vec<ReleaseGroup> {
+pub fn discography(links: &Value, albums: &[OwnedAlbum]) -> Vec<ReleaseGroup> {
     let mut groups = Vec::new();
     for group in links
         .get("discography")
@@ -238,7 +238,7 @@ fn discography(links: &Value, albums: &[OwnedAlbum]) -> Vec<ReleaseGroup> {
 
 /// The artist and accessible copies of the same identity, and the songs of
 /// theirs that the account can play, the most played by it first.
-async fn owned(
+pub async fn owned(
     pool: &PgPool,
     user: Uuid,
     id: Uuid,
@@ -297,7 +297,7 @@ async fn owned(
 }
 
 /// What the service says about the first of these artists that it knows.
-async fn links(pool: &PgPool, artists: &[Uuid]) -> Result<Value, ApiError> {
+pub async fn links(pool: &PgPool, artists: &[Uuid]) -> Result<Value, ApiError> {
     let mut links = Value::Null;
     for &artist in artists {
         (links, _) = crate::metadata::display_links(pool, artist).await?;
@@ -316,11 +316,7 @@ pub(super) async fn popular(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<U
 }
 
 /// The albums of these artists that the account can see.
-pub(super) async fn albums(
-    pool: &PgPool,
-    user: Uuid,
-    artists: &[Uuid],
-) -> sqlx::Result<Vec<OwnedAlbum>> {
+pub async fn albums(pool: &PgPool, user: Uuid, artists: &[Uuid]) -> sqlx::Result<Vec<OwnedAlbum>> {
     sqlx::query_as(
         "SELECT al.id,al.parent_id AS artist,al.display_title AS title,ma.release_type,
                 m.provider_entity_key AS provider
@@ -336,29 +332,4 @@ pub(super) async fn albums(
     .bind(artists)
     .fetch_all(pool)
     .await
-}
-
-pub async fn read(
-    session: Session,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-) -> Result<Json<ArtistCatalog>, ApiError> {
-    let (artists, tracks) = owned(&pool, session.user, id).await?;
-    let albums = albums(&pool, session.user, &artists).await?;
-    let links = links(&pool, &artists).await?;
-    let played = tracks
-        .iter()
-        .filter(|t| t.plays > 0)
-        .take(PLAYED)
-        .map(|t| PlayedTrack {
-            track_id: t.id,
-            album_id: t.album_id,
-            plays: t.plays,
-        })
-        .collect();
-    Ok(Json(ArtistCatalog {
-        top_tracks: chart(&links, &tracks),
-        played,
-        discography: discography(&links, &albums),
-    }))
 }

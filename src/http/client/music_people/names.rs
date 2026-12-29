@@ -22,6 +22,7 @@ const MANY: usize = 10_000;
 
 /// The ID that stands for a credit's name where it has none itself. A credit
 /// with a linked artist that has an ID, takes none.
+#[macro_export]
 macro_rules! derived_id {
     ($library:literal, $album:literal, $artist:literal, $folded:literal, $link:literal) => {
         concat!(
@@ -39,7 +40,7 @@ macro_rules! derived_id {
         )
     };
 }
-pub(super) use derived_id;
+pub(super) use crate::derived_id;
 
 /// The people that the credits show. The reading locks nothing of the library.
 /// The three parts narrow it to some names; all of it hangs on the name, so the

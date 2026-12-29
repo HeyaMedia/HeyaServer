@@ -134,7 +134,7 @@ pub fn item_pictures(item: Uuid, details: &mut Value) {
 }
 
 /// The address of the cover of a release that an artist has.
-pub(in crate::http::client) fn release_cover(artist: Uuid, source: &str) -> Option<String> {
+pub fn release_cover(artist: Uuid, source: &str) -> Option<String> {
     if source.starts_with("/v1/") {
         return Some(source.to_owned());
     }

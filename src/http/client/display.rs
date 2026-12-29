@@ -980,7 +980,7 @@ pub async fn load_facts(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uui
     })
 }
 
-pub(super) fn positive(value: &Value) -> Option<u32> {
+pub fn positive(value: &Value) -> Option<u32> {
     value
         .as_u64()
         .and_then(|n| u32::try_from(n).ok())
