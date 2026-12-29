@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+- Music Analysis shows the last 24 hours faster after a large import.
+
 ## 0.1.48 (2026-12-29)
 
 - The browser client has the limits for the background picture of the app 0.1.32.

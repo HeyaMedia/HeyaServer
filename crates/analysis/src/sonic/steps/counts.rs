@@ -350,6 +350,12 @@ pub async fn hours(pool: &PgPool) -> sqlx::Result<(Vec<Hour>, i64)> {
         sqlx::types::Json<BTreeMap<String, i64>>,
         i64,
     );
+    // A busy day can span every BRIN range. Let workers sort their share
+    // before the distinct counts, while a quiet day can still use the index.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL parallel_tuple_cost = 0.01")
+        .execute(&mut *tx)
+        .await?;
     let rows: Vec<Row> = sqlx::query_as(
         "WITH counts AS (
              SELECT floor(extract(epoch FROM now()-done_at)/3600)::int AS age,
@@ -366,8 +372,9 @@ pub async fn hours(pool: &PgPool) -> sqlx::Result<(Vec<Hour>, i64)> {
          FROM generate_series(23,0,-1) AS h(age) LEFT JOIN counts c USING(age)
          GROUP BY h.age ORDER BY h.age DESC",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     let day = rows.first().map_or(0, |row| row.3);
     let hours: Vec<_> = rows
         .into_iter()
