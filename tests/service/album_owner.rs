@@ -115,7 +115,7 @@ async fn a_folder_and_its_tags_name_the_album_artist() {
     assert_eq!(after, before);
     // The song of the sister group keeps its own credit.
     let credits: Vec<String> = sqlx::query_scalar(
-        "SELECT a.title FROM music_credits c JOIN entities a ON a.id=c.artist_id
+        "SELECT a.title FROM item_credits c JOIN entities a ON c.credit_type='artist' AND a.id=c.artist_id
          WHERE c.entity_id=$1 ORDER BY 1",
     )
     .bind(after[2])

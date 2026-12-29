@@ -12,10 +12,10 @@ use crate::support::{Postgres, Service};
 async fn shown(db: &PgPool) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT substring(f.path FROM 'part-([a-z])')||' at '||t.episode_number
-           ||coalesce((SELECT ' watched' FROM entity_progress p WHERE p.entity_id=t.id AND p.finished),'')
+           ||coalesce((SELECT ' watched' FROM account_items p WHERE p.position_unit IS NOT NULL AND p.entity_id=t.id AND p.finished),'')
            ||' record '||coalesce(right(coalesce(m.review_choice_key,m.provider_entity_key::text),1),'none')
          FROM library_files f JOIN entity_files x ON x.file_id=f.id
-         JOIN tv_episodes t ON t.id=x.entity_id LEFT JOIN entity_metadata m ON m.entity_id=t.id
+         JOIN entity_specs t ON t.kind='episode' AND t.id=x.entity_id LEFT JOIN entity_metadata m ON m.entity_id=t.id
          WHERE f.class='primary' AND f.status<>'missing' ORDER BY 1",
     )
     .fetch_all(db)
@@ -27,9 +27,9 @@ async fn shown(db: &PgPool) -> Vec<String> {
 async fn places(db: &PgPool) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT substring(f.path FROM 'part-([a-z])')||' in '||s.title||' at '||t.episode_number
-           ||coalesce((SELECT ' watched' FROM entity_progress p WHERE p.entity_id=t.id AND p.finished),'')
+           ||coalesce((SELECT ' watched' FROM account_items p WHERE p.position_unit IS NOT NULL AND p.entity_id=t.id AND p.finished),'')
          FROM library_files f JOIN entity_files x ON x.file_id=f.id
-         JOIN tv_episodes t ON t.id=x.entity_id JOIN entities e ON e.id=t.id
+         JOIN entity_specs t ON t.kind='episode' AND t.id=x.entity_id JOIN entities e ON e.id=t.id
          JOIN entities n ON n.id=e.parent_id JOIN entities s ON s.id=n.parent_id
          WHERE f.class='primary' AND f.status<>'missing' ORDER BY 1",
     )
@@ -88,8 +88,8 @@ async fn a_file_with_a_new_number_keeps_its_marks_and_its_title() {
     archive.finish().unwrap();
     sqlx::query(
         "INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key,document_key)
-             SELECT id,'ready',gen_random_uuid(),$1 FROM tv_series
-             ON CONFLICT(entity_id) DO UPDATE SET match_state='ready',
+             SELECT id,'ready',gen_random_uuid(),$1 FROM entity_specs
+             WHERE kind='series' ON CONFLICT(entity_id) DO UPDATE SET match_state='ready',
                provider_entity_key=excluded.provider_entity_key,document_key=$1",
     )
     .bind(&document)
@@ -100,10 +100,10 @@ async fn a_file_with_a_new_number_keeps_its_marks_and_its_title() {
     sqlx::raw_sql(
         "INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key)
              SELECT id,'ready',('00000000-0000-7000-8000-00000000000'||greatest(episode_number-1,1))::uuid
-             FROM tv_episodes ON CONFLICT(entity_id) DO UPDATE SET match_state='ready',
+             FROM entity_specs WHERE kind='episode' ON CONFLICT(entity_id) DO UPDATE SET match_state='ready',
                provider_entity_key=excluded.provider_entity_key;
-         INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,play_count)
-             SELECT a.id,t.id,0,'ms',true,1 FROM accounts a,tv_episodes t
+         INSERT INTO account_items(continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,account_id,entity_id,position,position_unit,finished,play_count)
+             SELECT false,now(),now(),false,false,a.id,t.id,0,'ms',true,1 FROM accounts a JOIN entity_specs t ON t.kind='episode'
              WHERE t.episode_number IN (3,5)",
     )
     .execute(&db)
@@ -133,10 +133,12 @@ async fn a_file_with_a_new_number_keeps_its_marks_and_its_title() {
         "d at 4 watched record 4",
     ];
     assert_eq!(shown(&db).await, right);
-    let marks: i64 = sqlx::query_scalar("SELECT count(*) FROM entity_progress WHERE finished")
-        .fetch_one(&db)
-        .await
-        .unwrap();
+    let marks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_items WHERE position_unit IS NOT NULL AND finished",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert_eq!(marks, 2, "no mark stays behind and none is made");
 
     // Two files change places. The titles are those of the numbers now.
@@ -197,10 +199,12 @@ async fn a_file_with_a_new_number_keeps_its_marks_and_its_title() {
     scan().await;
     let rows = places(&db).await;
     assert_eq!(rows[3], "d in Dusk Harbour at 3 watched");
-    let marks: i64 = sqlx::query_scalar("SELECT count(*) FROM entity_progress WHERE finished")
-        .fetch_one(&db)
-        .await
-        .unwrap();
+    let marks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_items WHERE position_unit IS NOT NULL AND finished",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert_eq!(marks, 2, "nothing stays behind in the old show");
 
     // Two files of one episode get another number in one go.

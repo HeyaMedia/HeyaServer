@@ -102,9 +102,9 @@ async fn metadata(proof: Arc<AtomicBool>) -> String {
 /// The ID that the entry is bound to, and the marks on its album.
 async fn state(db: &PgPool) -> (Option<String>, Vec<String>) {
     sqlx::query_as(
-        "SELECT (SELECT string_agg(d.value,',') FROM entities_details d
-              WHERE d.entity_id=e.id AND d.key='musicbrainz' AND d.ordinal>=10000),
-           array(SELECT d.key FROM entities_details d WHERE d.entity_id=a.id
+        "SELECT (SELECT string_agg(d.value,',') FROM entity_fields d
+              WHERE d.field_type='detail' AND d.entity_id=e.id AND d.key='musicbrainz' AND d.ordinal>=10000),
+           array(SELECT d.key FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=a.id
               AND d.key LIKE 'namesake%' ORDER BY d.key)
          FROM entities a JOIN entities e ON e.id=a.parent_id WHERE a.kind='album'",
     )
@@ -141,9 +141,9 @@ async fn a_whole_entry_moves_on_proof_and_can_be_taken_back() {
                  'ready','en-US',now() FROM entities WHERE kind IN ('artist','album')
              ON CONFLICT(entity_id) DO UPDATE SET provider_entity_key=excluded.provider_entity_key,
                  match_state='ready',refreshed_at=now();
-         INSERT INTO entities_details(entity_id,key,ordinal,value)
-             SELECT id,'musicbrainz',10000,'{BOUND}' FROM entities WHERE kind='artist';
-         INSERT INTO library_files_details(file_id,key,value)
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+             SELECT 'detail',id,'musicbrainz',10000,'{BOUND}' FROM entities WHERE kind='artist';
+         INSERT INTO file_details(file_id,key,value)
              SELECT id,'probe_music_tag_musicbrainz_albumid','{ALBUM}' FROM library_files;
          INSERT INTO artist_credit_reads SELECT '{ALBUM}',id FROM entities WHERE kind='album';
          INSERT INTO artist_credits(record,position,artist_record,name,mbid,featured)
@@ -163,19 +163,19 @@ async fn a_whole_entry_moves_on_proof_and_can_be_taken_back() {
     // Without proof the check looks at the entry and leaves it.
     let log = sync().await;
     let looked: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM background_checks WHERE job='artist_albums:1')",
+        "SELECT EXISTS (SELECT FROM steps WHERE family='check' AND step='artist_albums:1')",
     )
     .fetch_one(&db)
     .await
     .unwrap();
     let waiting: Vec<(String, String)> =
-        sqlx::query_as("SELECT job,state FROM background_checks ORDER BY 1")
+        sqlx::query_as("SELECT step,input_state FROM steps WHERE family='check' ORDER BY 1")
             .fetch_all(&db)
             .await
             .unwrap();
     let kept: Vec<(String, String)> = sqlx::query_as(
-        "SELECT job,due_at::text FROM background_checks
-         UNION ALL SELECT 'round '||job,marked_at::text FROM background_rounds
+        "SELECT step,due_at::text FROM steps WHERE family='check'
+         UNION ALL SELECT 'round '||job,marked_at::text FROM passes WHERE pass_type='round'
          UNION ALL SELECT 'credit read',record::text FROM artist_credit_reads
          UNION ALL SELECT 'album '||match_state,coalesce(provider_entity_key::text,'-')
              FROM entity_metadata ORDER BY 1",
@@ -188,7 +188,7 @@ async fn a_whole_entry_moves_on_proof_and_can_be_taken_back() {
 
     proof.store(true, Ordering::Relaxed);
     sqlx::raw_sql(
-        "DELETE FROM background_checks WHERE job='artist_albums:1';
+        "DELETE FROM steps WHERE family='check' AND step='artist_albums:1';
          UPDATE entities SET changed_at=now() WHERE kind='artist';",
     )
     .execute(&db)
@@ -199,8 +199,8 @@ async fn a_whole_entry_moves_on_proof_and_can_be_taken_back() {
     assert_eq!(state(&db).await, (Some(OTHER.to_string()), marks), "{log}");
 
     sqlx::query(
-        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-         SELECT 'namesake_undo:1',id,'',now(),0 FROM entities WHERE kind='album'",
+        "INSERT INTO steps(family,step,entity_id,input_state,due_at,waited)
+         SELECT 'check','namesake_undo:1',id,'',now(),0 FROM entities WHERE kind='album'",
     )
     .execute(&db)
     .await
@@ -210,7 +210,7 @@ async fn a_whole_entry_moves_on_proof_and_can_be_taken_back() {
 
     // The album that was taken back is all of the entry, so nothing waits.
     let in_line = async || -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM background_checks WHERE job='kept_split'")
+        sqlx::query_scalar("SELECT count(*) FROM steps WHERE family='check' AND step='kept_split'")
             .fetch_one(&db)
             .await
             .unwrap()
@@ -240,11 +240,12 @@ async fn a_whole_entry_moves_on_proof_and_can_be_taken_back() {
     service.cli_log(&["metadata", "sync"]).await;
     let log = service.cli_log(&["metadata", "sync"]).await;
     assert_eq!(in_line().await, 0, "{log}");
-    let settled: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM background_checks WHERE job='artist_albums:1'")
-            .fetch_one(&db)
-            .await
-            .unwrap();
+    let settled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM steps WHERE family='check' AND step='artist_albums:1'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert_eq!(settled, 1, "{log}");
 }
 
@@ -282,8 +283,8 @@ async fn an_entry_with_held_albums_stays_and_only_its_other_album_moves() {
              SELECT id,'{BOUND}','ready','en-US',now() FROM entities WHERE kind='artist'
              ON CONFLICT(entity_id) DO UPDATE SET provider_entity_key=excluded.provider_entity_key,
                  match_state='ready',refreshed_at=now();
-         INSERT INTO entities_details(entity_id,key,ordinal,value)
-             SELECT id,'musicbrainz',10000,'{BOUND}' FROM entities WHERE kind='artist';"
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+             SELECT 'detail',id,'musicbrainz',10000,'{BOUND}' FROM entities WHERE kind='artist';"
     );
     for n in 1..=4u128 {
         let record = Uuid::from_u128(ALBUM.as_u128() + n);
@@ -293,7 +294,7 @@ async fn an_entry_with_held_albums_stays_and_only_its_other_album_moves() {
                  WHERE kind='album' AND title LIKE '%Album {n}'
                  ON CONFLICT(entity_id) DO UPDATE SET provider_entity_key=excluded.provider_entity_key,
                      match_state='ready',refreshed_at=now();
-             INSERT INTO library_files_details(file_id,key,value)
+             INSERT INTO file_details(file_id,key,value)
                  SELECT id,'probe_music_tag_musicbrainz_albumid','{record}' FROM library_files
                  WHERE path LIKE '%Album {n}/%';
              INSERT INTO artist_credit_reads SELECT '{record}',id FROM entities
@@ -302,8 +303,8 @@ async fn an_entry_with_held_albums_stays_and_only_its_other_album_moves() {
                  VALUES('{record}',0,'{OTHER}','Same Name','{OTHER}',false);"
         );
     }
-    facts += "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-        SELECT 'namesake_undo:1',a.id,m.provider_entity_key::text,now()+interval '1 day',1
+    facts += "INSERT INTO steps(family,step,entity_id,input_state,due_at,waited)
+        SELECT 'check','namesake_undo:1',a.id,m.provider_entity_key::text,now()+interval '1 day',1
         FROM entities a JOIN entity_metadata m ON m.entity_id=a.id
         WHERE a.kind='album' AND a.title NOT LIKE '%Album 4';";
     sqlx::raw_sql(sqlx::AssertSqlSafe(facts))
@@ -324,8 +325,8 @@ async fn an_entry_with_held_albums_stays_and_only_its_other_album_moves() {
 
     let bound: (Option<Uuid>, Option<String>) = sqlx::query_as(
         "SELECT (SELECT provider_entity_key FROM entity_metadata WHERE entity_id=$1),
-            (SELECT string_agg(value,',') FROM entities_details
-             WHERE entity_id=$1 AND key='musicbrainz' AND ordinal>=10000)",
+            (SELECT string_agg(value,',') FROM entity_fields
+             WHERE field_type='detail' AND entity_id=$1 AND key='musicbrainz' AND ordinal>=10000)",
     )
     .bind(entry)
     .fetch_one(&db)
@@ -333,8 +334,8 @@ async fn an_entry_with_held_albums_stays_and_only_its_other_album_moves() {
     .unwrap();
     assert_eq!(bound, (Some(BOUND), Some(BOUND.to_string())), "{log}");
     let marked: Vec<(String, String)> = sqlx::query_as(
-        "SELECT right(a.title,7),d.key||'='||d.value FROM entities_details d
-         JOIN entities a ON a.id=d.entity_id AND a.kind='album'
+        "SELECT right(a.title,7),d.key||'='||d.value FROM entity_fields d
+         JOIN entities a ON d.field_type='detail' AND a.id=d.entity_id AND a.kind='album'
          WHERE d.key LIKE 'namesake%' ORDER BY 1,2",
     )
     .fetch_all(&db)

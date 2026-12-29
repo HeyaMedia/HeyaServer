@@ -34,8 +34,8 @@ async fn stored(db: &PgPool, id: Uuid, fields: &[String]) -> Value {
         "SELECT jsonb_build_object('title',e.display_title,'sort_title',e.sort_title,
              'year',e.year,'release_date',e.release_date,'album_type',a.release_type,
              'details',(SELECT jsonb_agg(jsonb_build_array(d.key,d.value) ORDER BY d.key,d.ordinal)
-                 FROM entities_details d WHERE d.entity_id=e.id))
-         FROM entities e LEFT JOIN music_albums a ON a.id=e.id WHERE e.id=$1",
+                 FROM entity_fields d WHERE d.field_type='detail' AND d.entity_id=e.id))
+         FROM entities e LEFT JOIN entity_specs a ON a.kind='album' AND a.id=e.id WHERE e.id=$1",
     )
     .bind(id)
     .fetch_one(db)
@@ -164,7 +164,7 @@ impl Film {
         eventually("refreshed", async || {
             self.service.cli(&["metadata", "sync"]).await;
             let overview: Option<String> = sqlx::query_scalar(
-                "SELECT value FROM entities_details WHERE entity_id=$1 AND key='overview'",
+                "SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=$1 AND key='overview'",
             )
             .bind(self.id)
             .fetch_optional(&self.db)
@@ -187,8 +187,8 @@ async fn a_genre_that_changes_its_spelling_survives_refreshes() {
     let film = Film::published(index, film).await;
     let genres = async || {
         sqlx::query_scalar::<_, String>(
-            "SELECT coalesce(string_agg(value,',' ORDER BY ordinal),'') FROM entities_details
-             WHERE key='genre'",
+            "SELECT coalesce(string_agg(value,',' ORDER BY ordinal),'') FROM entity_fields
+             WHERE field_type='detail' AND key='genre'",
         )
         .fetch_one(&film.db)
         .await
@@ -237,7 +237,7 @@ async fn refreshes_keep_the_cast_of_the_record() {
         sqlx::query_as::<_, (String, String)>(
             "SELECT string_agg(p.name||' '||coalesce(c.character,c.job,''),', '
                  ORDER BY c.role,c.ordinal), string_agg(c.xmin::text,',' ORDER BY c.role,c.ordinal)
-             FROM credits c JOIN people p ON p.id=c.person_id",
+             FROM item_credits c JOIN people p ON c.credit_type='person' AND p.id=c.person_id",
         )
         .fetch_one(&film.db)
         .await

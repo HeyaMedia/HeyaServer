@@ -50,7 +50,7 @@ async fn the_editor_walks_a_series_level_by_level() {
     };
     let series = item("series", None, "Harbor").await;
     let other = item("series", None, "Atoll").await;
-    sqlx::query("INSERT INTO tv_series(id) SELECT unnest($1::uuid[])")
+    sqlx::query("INSERT INTO entity_specs(kind,anime,id) SELECT 'series',false,unnest($1::uuid[])")
         .bind(vec![series, other])
         .execute(&db)
         .await
@@ -58,7 +58,7 @@ async fn the_editor_walks_a_series_level_by_level() {
     let mut seasons = Vec::new();
     for number in [0, 2, 1] {
         let id = item("season", Some(series), &format!("Season {number}")).await;
-        sqlx::query("INSERT INTO tv_seasons(id,season_number) VALUES($1,$2)")
+        sqlx::query("INSERT INTO entity_specs(kind,id,season_number) VALUES('season',$1,$2)")
             .bind(id)
             .bind(number)
             .execute(&db)
@@ -69,7 +69,7 @@ async fn the_editor_walks_a_series_level_by_level() {
     let mut episodes = Vec::new();
     for number in [2, 1] {
         let id = item("episode", Some(seasons[2]), &format!("Part {number}")).await;
-        sqlx::query("INSERT INTO tv_episodes(id,episode_number) VALUES($1,$2)")
+        sqlx::query("INSERT INTO entity_specs(kind,id,episode_number) VALUES('episode',$1,$2)")
             .bind(id)
             .bind(number)
             .execute(&db)
@@ -154,7 +154,7 @@ async fn the_editor_walks_a_series_level_by_level() {
     assert_eq!(names(&bare), ["Atoll", "Harbor"]);
     assert_eq!(names(&found("state=none&kind=series").await).len(), 2);
     assert!(names(&found("state=review").await).is_empty());
-    sqlx::query("INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,'title','Atoll')")
+    sqlx::query("INSERT INTO entity_fields(field_type,entity_id,key,value) VALUES('edit',$1,'title','Atoll')")
         .bind(other)
         .execute(&db)
         .await

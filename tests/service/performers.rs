@@ -54,7 +54,7 @@ async fn id(db: &PgPool, key: &str) -> Uuid {
 /// The performers of a song and the record that names each.
 async fn credits(db: &PgPool, song: &str) -> Vec<(String, Option<Uuid>)> {
     sqlx::query_as(
-        "SELECT a.title,c.record FROM music_credits c JOIN entities a ON a.id=c.artist_id
+        "SELECT a.title,c.record FROM item_credits c JOIN entities a ON c.credit_type='artist' AND a.id=c.artist_id
          WHERE c.entity_id=md5($1)::uuid ORDER BY c.position,a.title",
     )
     .bind(song)
@@ -87,12 +87,12 @@ async fn a_compilation_names_the_performers_of_its_records() {
              (3,'dance','Dance 1','album','various'),(4,'one','Silver','track','dance'),
              (5,'two','Gold','track','dance'),(6,'three','Nameless','track','dance')) v(n,k,t,kind,p)
          ORDER BY n;
-         INSERT INTO music_artists(id) SELECT id FROM entities WHERE kind='artist' ON CONFLICT DO NOTHING;
-         INSERT INTO music_albums(id,primary_artist_id)
-             SELECT id,parent_id FROM entities WHERE kind='album' ON CONFLICT DO NOTHING;
-         INSERT INTO music_tracks(id) SELECT id FROM entities WHERE kind='track' ON CONFLICT DO NOTHING;
-         INSERT INTO entities_details(entity_id,key,ordinal,value)
-             VALUES (md5('swim')::uuid,'musicbrainz',0,'{}');
+         INSERT INTO entity_specs(kind,id) SELECT 'artist',id FROM entities WHERE kind='artist' ON CONFLICT DO NOTHING;
+         INSERT INTO entity_specs(kind,id,primary_artist_id)
+             SELECT 'album',id,parent_id FROM entities WHERE kind='album' ON CONFLICT DO NOTHING;
+         INSERT INTO entity_specs(kind,disc_number,id) SELECT 'track',1,id FROM entities WHERE kind='track' ON CONFLICT DO NOTHING;
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+             VALUES ('detail',md5('swim')::uuid,'musicbrainz',0,'{}');
          INSERT INTO music_contributors(entity_id,source,ordinal,role,label,name)
              SELECT md5(k)::uuid,'local',n,'performer','artist',name FROM (VALUES
                  ('one',0,'Various Artists'),('two',0,'Various Artists'),('two',1,'Tag Singer'),

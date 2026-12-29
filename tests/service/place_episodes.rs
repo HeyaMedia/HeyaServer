@@ -12,7 +12,7 @@ async fn places(db: &PgPool) -> Vec<(String, i32, i32)> {
     sqlx::query_as(
         "SELECT substring(f.path FROM 'E[0-9]+'),t.episode_number,x.part_number
          FROM library_files f JOIN entity_files x ON x.file_id=f.id
-         JOIN tv_episodes t ON t.id=x.entity_id ORDER BY 1,2",
+         JOIN entity_specs t ON t.kind='episode' AND t.id=x.entity_id ORDER BY 1,2",
     )
     .fetch_all(db)
     .await
@@ -22,8 +22,8 @@ async fn places(db: &PgPool) -> Vec<(String, i32, i32)> {
 /// The numbers in the names of the files at the watched episodes.
 async fn watched(db: &PgPool) -> Vec<String> {
     sqlx::query_scalar(
-        "SELECT substring(f.path FROM 'E[0-9]+') FROM entity_progress p
-         JOIN entity_files x ON x.entity_id=p.entity_id
+        "SELECT substring(f.path FROM 'E[0-9]+') FROM account_items p
+         JOIN entity_files x ON p.position_unit IS NOT NULL AND x.entity_id=p.entity_id
          JOIN library_files f ON f.id=x.file_id WHERE p.finished ORDER BY 1",
     )
     .fetch_all(db)
@@ -51,8 +51,8 @@ async fn files_go_to_the_listed_episodes_and_take_their_marks_along() {
     service.json(&scan).await;
     service.create_account("anna", false).await;
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,play_count)
-         SELECT a.id,t.id,0,'ms',true,1 FROM accounts a,tv_episodes t WHERE t.episode_number>1",
+        "INSERT INTO account_items(continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,account_id,entity_id,position,position_unit,finished,play_count)
+         SELECT false,now(),now(),false,false,a.id,t.id,0,'ms',true,1 FROM accounts a JOIN entity_specs t ON t.kind='episode' AND true WHERE t.episode_number>1",
     )
     .execute(&db)
     .await

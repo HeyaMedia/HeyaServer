@@ -11,7 +11,7 @@ async fn fixture(db: &PgPool, library: Uuid, label: &str, count: i32) -> Vec<Uui
     let parents: Vec<Uuid> = sqlx::query_scalar("INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title)
         SELECT $1,$2||n,'series','Series '||n,'series '||n,'Series '||n FROM generate_series(1,$3) n RETURNING id")
         .bind(library).bind(label).bind(count).fetch_all(db).await.unwrap();
-    sqlx::query("INSERT INTO tv_series(id) SELECT unnest($1::uuid[])")
+    sqlx::query("INSERT INTO entity_specs(kind,anime,id) SELECT 'series',false,unnest($1::uuid[])")
         .bind(&parents)
         .execute(db)
         .await
@@ -19,11 +19,13 @@ async fn fixture(db: &PgPool, library: Uuid, label: &str, count: i32) -> Vec<Uui
     let children: Vec<Uuid> = sqlx::query_scalar("INSERT INTO entities(library_id,entity_key,kind,parent_id,title,sort_title,display_title)
         SELECT library_id,entity_key||'-specials','season',id,'Specials','specials','Specials' FROM entities WHERE id=ANY($1) RETURNING id")
         .bind(&parents).fetch_all(db).await.unwrap();
-    sqlx::query("INSERT INTO tv_seasons(id,season_number) SELECT unnest($1::uuid[]),0")
-        .bind(children)
-        .execute(db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO entity_specs(kind,id,season_number) SELECT 'season',unnest($1::uuid[]),0",
+    )
+    .bind(children)
+    .execute(db)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO entity_metadata(entity_id,provider_entity_key,match_state,language,refreshed_at)
         SELECT unnest($1::uuid[]),$2,'ready','en-US',now()")
         .bind(&parents).bind(Uuid::new_v4()).execute(db).await.unwrap();
@@ -124,18 +126,18 @@ async fn unmatched_music_hierarchy_scale() {
     sqlx::query("WITH artist AS (
         INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title)
         VALUES($1,'artist','artist','Fixture artist','fixture artist','Fixture artist') RETURNING id
-      ), details AS (INSERT INTO music_artists(id) SELECT id FROM artist), album AS (
+      ), details AS (INSERT INTO entity_specs(kind,id) SELECT 'artist',id FROM artist), album AS (
         INSERT INTO entities(library_id,entity_key,kind,parent_id,title,sort_title,display_title)
         SELECT $1,'album','album',id,'Unmatched','unmatched','Unmatched' FROM artist RETURNING id,parent_id
-      ) INSERT INTO music_albums(id,primary_artist_id) SELECT id,parent_id FROM album")
+      ) INSERT INTO entity_specs(kind,id,primary_artist_id) SELECT 'album',id,parent_id FROM album")
         .bind(library).execute(&db).await.unwrap();
     sqlx::query("WITH inserted AS (
         INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title,parent_id)
         SELECT a.library_id,'track-'||n,'track','Track '||n,'track '||n,'Track '||n,a.id
         FROM entities a CROSS JOIN generate_series(1,400000) n WHERE a.library_id=$1 AND a.kind='album' RETURNING id
-      ) INSERT INTO music_tracks(id) SELECT id FROM inserted")
+      ) INSERT INTO entity_specs(kind,disc_number,id) SELECT 'track',1,id FROM inserted")
         .bind(library).execute(&db).await.unwrap();
-    sqlx::raw_sql("ANALYZE entities; ANALYZE entity_metadata; ANALYZE music_tracks")
+    sqlx::raw_sql("ANALYZE entities; ANALYZE entity_metadata; ANALYZE entity_specs")
         .execute(&db)
         .await
         .unwrap();

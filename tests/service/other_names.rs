@@ -58,10 +58,10 @@ async fn a_japanese_song_is_found_by_its_english_and_romaji_names() {
              (5,'kana','さくら','AKB48','track','album'),
              (6,'other','A heavy rotation of songs','AKB48','track','album'),
              (7,'korean','종이등','','artist','')) v(n,k,t,a,kind,p) ORDER BY n;
-         INSERT INTO music_artists(id) VALUES(md5('artist')::uuid),(md5('korean')::uuid);
-         INSERT INTO music_albums(id,primary_artist_id) VALUES(md5('album')::uuid,md5('artist')::uuid);
-         INSERT INTO music_tracks(id,track_number)
-         SELECT md5(k)::uuid,n FROM (VALUES ('matched',1),('copy',2),('kana',3),('other',4)) v(k,n);
+         INSERT INTO entity_specs(kind,id) VALUES('artist',md5('artist')::uuid),('artist',md5('korean')::uuid);
+         INSERT INTO entity_specs(kind,id,primary_artist_id) VALUES('album',md5('album')::uuid,md5('artist')::uuid);
+         INSERT INTO entity_specs(kind,disc_number,id,track_number)
+         SELECT 'track',1,md5(k)::uuid,n FROM (VALUES ('matched',1),('copy',2),('kana',3),('other',4)) v(k,n);
          INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key,language)
          VALUES(md5('matched')::uuid,'ready','00000000-0000-0000-0000-000000000001','en-US'),
                (md5('album')::uuid,'ready','00000000-0000-0000-0000-000000000002','en-US'),
@@ -75,16 +75,18 @@ async fn a_japanese_song_is_found_by_its_english_and_romaji_names() {
 
     let worker = service.start("worker").await;
     eventually("every song has its names", async || {
-        let done: i64 = sqlx::query_scalar("SELECT count(DISTINCT entity_id) FROM entity_names")
-            .fetch_one(&db)
-            .await
-            .unwrap();
+        let done: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT entity_id) FROM entity_fields WHERE field_type='name'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
         (done == 4).then_some(())
     })
     .await;
     worker.stop().await;
     let sources: Vec<String> = sqlx::query_scalar(
-        "SELECT source||':'||name FROM entity_names WHERE entity_id=md5('matched')::uuid
+        "SELECT source||':'||name FROM entity_fields WHERE field_type='name' AND entity_id=md5('matched')::uuid
          ORDER BY position",
     )
     .fetch_all(&db)
@@ -163,7 +165,7 @@ async fn a_japanese_song_is_found_by_its_english_and_romaji_names() {
     let worker = service.start("worker").await;
     eventually("the names are gone", async || {
         let left: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM entity_names WHERE source='release'
+            "SELECT count(*) FROM entity_fields WHERE field_type='name' AND source='release'
                  AND entity_id=md5('matched')::uuid",
         )
         .fetch_one(&db)
@@ -175,7 +177,7 @@ async fn a_japanese_song_is_found_by_its_english_and_romaji_names() {
     worker.stop().await;
     // A title that is in Latin letters now has no other names either.
     let left: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM entity_names WHERE entity_id=md5('kana')::uuid")
+        sqlx::query_scalar("SELECT count(*) FROM entity_fields WHERE field_type='name' AND entity_id=md5('kana')::uuid")
             .fetch_one(&db)
             .await
             .unwrap();

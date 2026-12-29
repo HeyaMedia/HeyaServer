@@ -95,7 +95,7 @@ async fn matched(db: &PgPool, name: &str, id: &str) {
     .execute(db)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO entities_details(entity_id,key,value) VALUES($1,'musicbrainz',$2)")
+    sqlx::query("INSERT INTO entity_fields(field_type,ordinal,entity_id,key,value) VALUES('detail',0,$1,'musicbrainz',$2)")
         .bind(entity)
         .bind(id)
         .execute(db)

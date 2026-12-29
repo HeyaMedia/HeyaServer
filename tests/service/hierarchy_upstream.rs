@@ -403,7 +403,7 @@ async fn nested_video_and_music_hierarchy() {
     }
     let handpicked = Uuid::new_v4();
     let manual: Uuid = sqlx::query_scalar("INSERT INTO entity_metadata(entity_id,provider_entity_key,match_state,language)
-        SELECT id,$1,'ready','en-US' FROM tv_episodes WHERE episode_number=104
+        SELECT id,$1,'ready','en-US' FROM entity_specs WHERE kind='episode' AND episode_number=104
         ON CONFLICT(entity_id) DO UPDATE SET provider_entity_key=excluded.provider_entity_key,match_state='ready',next_retry_at=NULL RETURNING entity_id")
         .bind(handpicked).fetch_one(&db).await.unwrap();
     service
@@ -543,8 +543,8 @@ async fn absolute_order(
         INSERT INTO entities(library_id,entity_key,kind,parent_id,title,sort_title,display_title)
         SELECT s.library_id,'absolute-'||n,'episode',s.id,'Episode '||n,'episode '||n,'Episode '||n
         FROM entities s CROSS JOIN (VALUES(13),(99)) p(n) WHERE s.id=$1 RETURNING id,entity_key
-      ) INSERT INTO tv_episodes(id,episode_number,absolute_number)
-        SELECT id,split_part(entity_key,'-',2)::integer,split_part(entity_key,'-',2)::integer FROM episodes")
+      ) INSERT INTO entity_specs(kind,id,episode_number,absolute_number)
+        SELECT 'episode',id,split_part(entity_key,'-',2)::integer,split_part(entity_key,'-',2)::integer FROM episodes")
         .bind(season).execute(db).await.unwrap();
     eventually("published absolute placement", async || {
         service.cli(&["metadata", "sync"]).await;
@@ -948,7 +948,7 @@ async fn a_stated_episode_id_beats_a_match_by_number() {
     let held = async || {
         sqlx::query_as::<_, (i32, String, Option<Uuid>)>(
             "SELECT t.episode_number,e.display_title,m.provider_entity_key
-             FROM tv_episodes t JOIN entities e ON e.id=t.id
+             FROM entity_specs t JOIN entities e ON t.kind='episode' AND e.id=t.id
              LEFT JOIN entity_metadata m ON m.entity_id=e.id ORDER BY 1",
         )
         .fetch_all(&db)
@@ -1022,7 +1022,7 @@ async fn a_stated_episode_id_beats_a_match_by_number() {
     type Seen = (String, String, String, Option<String>, Option<String>);
     let files: Vec<Seen> = sqlx::query_as(
         "SELECT f.path,f.class,f.status,f.last_error,
-                (SELECT string_agg(d.key||'='||d.value,' ') FROM library_files_details d
+                (SELECT string_agg(d.key||'='||d.value,' ') FROM file_details d
                  WHERE d.file_id=f.id AND d.key LIKE 'nfo_%')
          FROM library_files f ORDER BY 1",
     )
@@ -1094,7 +1094,7 @@ async fn titles_move_a_ring_of_files_as_a_whole() {
     scan(&service, "shows").await;
     let held = async || {
         sqlx::query_scalar::<_, Option<Uuid>>(
-            "SELECT m.provider_entity_key FROM tv_episodes t
+            "SELECT m.provider_entity_key FROM (SELECT * FROM entity_specs WHERE kind='episode') t
              LEFT JOIN entity_metadata m ON m.entity_id=t.id ORDER BY t.episode_number",
         )
         .fetch_all(&db)
@@ -1239,7 +1239,7 @@ async fn an_episode_id_binds_under_a_show_whose_year_disagrees() {
     scan(&service, "shows").await;
     let held = async || {
         sqlx::query_scalar::<_, Option<Uuid>>(
-            "SELECT m.provider_entity_key FROM tv_episodes t
+            "SELECT m.provider_entity_key FROM (SELECT * FROM entity_specs WHERE kind='episode') t
              LEFT JOIN entity_metadata m ON m.entity_id=t.id ORDER BY t.episode_number",
         )
         .fetch_all(&db)
@@ -1258,7 +1258,7 @@ async fn an_episode_id_binds_under_a_show_whose_year_disagrees() {
     // The second is matched by hand to the third record.
     sqlx::query(
         "UPDATE entity_metadata SET provider_entity_key=$1,review_choice_key='by hand'
-         WHERE entity_id=(SELECT id FROM tv_episodes WHERE episode_number=2)",
+         WHERE entity_id=(SELECT id FROM entity_specs WHERE kind='episode' AND episode_number=2)",
     )
     .bind(gamma)
     .execute(&db)
@@ -1406,7 +1406,7 @@ async fn an_episode_id_outweighs_a_tmdb_slot() {
     let episodes = async || {
         sqlx::query_as::<_, (i32, Option<String>, bool)>(
             "SELECT t.episode_number,m.last_error,m.document_key IS NOT NULL
-             FROM tv_episodes t JOIN entity_metadata m ON m.entity_id=t.id ORDER BY 1",
+             FROM entity_specs t JOIN entity_metadata m ON t.kind='episode' AND m.entity_id=t.id ORDER BY 1",
         )
         .fetch_all(&db)
         .await
@@ -1451,8 +1451,8 @@ async fn an_episode_id_outweighs_a_tmdb_slot() {
     }
     scan(&service, "shows").await;
     sqlx::query(
-        "UPDATE entity_metadata m SET next_retry_at=now(),attempts=0 FROM tv_episodes t
-         WHERE t.id=m.entity_id AND t.episode_number IN (4,5,6)",
+        "UPDATE entity_metadata m SET next_retry_at=now(),attempts=0 FROM entity_specs t
+         WHERE t.kind='episode' AND t.id=m.entity_id AND t.episode_number IN (4,5,6)",
     )
     .execute(&db)
     .await
@@ -1531,7 +1531,7 @@ async fn a_refused_episode_is_tried_again_when_its_parent_is_read() {
     let second = async || {
         sqlx::query_as::<_, (Option<String>, bool, bool)>(
             "SELECT m.last_error,m.document_key IS NULL,m.next_retry_at IS NULL
-             FROM tv_episodes t JOIN entity_metadata m ON m.entity_id=t.id
+             FROM entity_specs t JOIN entity_metadata m ON t.kind='episode' AND m.entity_id=t.id
              WHERE t.episode_number=2",
         )
         .fetch_optional(&db)

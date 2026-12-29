@@ -33,7 +33,7 @@ fn redirect(feed: &Shared, old: Uuid, new: Uuid) {
 }
 
 async fn sync(service: &Service, db: &PgPool) {
-    sqlx::query("UPDATE metadata_sync SET cursor=0,last_sync_at=NULL")
+    sqlx::query("UPDATE passes SET cursor=0,last_sync_at=NULL WHERE pass_type='feed'")
         .execute(db)
         .await
         .unwrap();
@@ -63,7 +63,7 @@ async fn keys(db: &PgPool, person: Uuid) -> Option<Vec<String>> {
 /// The titles of a person, with their places in the cast.
 async fn cast(db: &PgPool, person: Uuid) -> Vec<(String, i32)> {
     sqlx::query_as(
-        "SELECT e.title,c.ordinal FROM credits c JOIN entities e ON e.id=c.entity_id
+        "SELECT e.title,c.ordinal FROM item_credits c JOIN entities e ON c.credit_type='person' AND e.id=c.entity_id
          WHERE c.person_id=$1 ORDER BY e.title,c.ordinal",
     )
     .bind(person)
@@ -129,13 +129,13 @@ async fn two_people_who_are_one_are_joined() {
     }
     sql(
         &db,
-        "INSERT INTO credits(entity_id,person_id,role,character,ordinal)
-         SELECT md5(film)::uuid,md5(person)::uuid,'cast',part,place FROM (VALUES
+        "INSERT INTO item_credits(credit_type,entity_id,person_id,role,character,ordinal)
+         SELECT 'person',md5(film)::uuid,md5(person)::uuid,'cast',part,place FROM (VALUES
            ('First','only','Cook',3),('First','gone','Captain',0),
            ('First','kept','Captain',5),('Second','gone','Pilot',1))
            c(film,person,part,place);
-         INSERT INTO lists(id,account_id,type,name,rules)
-         SELECT md5('smart')::uuid,a.id,'list','Theirs',
+         INSERT INTO lists(origin,shuffle,repeat_mode,queue_music_approximate,updated_at,tags,unlearned,id,account_id,type,name,rules)
+         SELECT 'saved',false,'off',false,now(),ARRAY[]::text[],false,md5('smart')::uuid,a.id,'list','Theirs',
              jsonb_build_object('rules',jsonb_build_array(
                  jsonb_build_object('field','person','id',md5('gone')::uuid)))
          FROM accounts a WHERE a.username='reader';",
@@ -178,10 +178,11 @@ async fn two_people_who_are_one_are_joined() {
             [("First".to_owned(), 0), ("Second".to_owned(), 1)]
         );
     }
-    let rules: String = sqlx::query_scalar("SELECT rules::text FROM lists WHERE name='Theirs'")
-        .fetch_one(&db)
-        .await
-        .unwrap();
+    let rules: String =
+        sqlx::query_scalar("SELECT rules::text FROM lists WHERE origin='saved' AND name='Theirs'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
     assert!(rules.contains(&kept.to_string()) && !rules.contains(&gone.to_string()));
 
     // A later redirect of the kept record ends the chain at its last record.

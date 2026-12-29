@@ -38,8 +38,8 @@ async fn genres(State(asked): State<Asked>, Json(query): Json<Value>) -> Json<Va
 /// The genres of each title in their order, with where each comes from.
 async fn stored(db: &PgPool) -> Vec<(String, i32, String)> {
     sqlx::query_as(
-        "SELECT e.title,d.ordinal,d.value FROM entities_details d
-         JOIN entities e ON e.id=d.entity_id WHERE d.key='genre' ORDER BY e.title,d.ordinal",
+        "SELECT e.title,d.ordinal,d.value FROM entity_fields d
+         JOIN entities e ON d.field_type='detail' AND e.id=d.entity_id WHERE d.key='genre' ORDER BY e.title,d.ordinal",
     )
     .fetch_all(db)
     .await
@@ -82,13 +82,13 @@ async fn a_new_rule_for_genres_reaches_titles_that_are_matched_already() {
          INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key)
          SELECT md5(name)::uuid,'ready',('00000000-0000-0000-0000-00000000000'||n)::uuid
          FROM (VALUES ('Tagged',1),('Emptied',2),('Edited',3),('Unknown',4)) v(name,n);
-         INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT md5(name)::uuid,'genre',ordinal,value FROM (VALUES
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+         SELECT 'detail',md5(name)::uuid,'genre',ordinal,value FROM (VALUES
              ('Tagged',0,'House'),('Tagged',10000,'interview'),('Tagged',10001,'Electronic'),
              ('Emptied',10000,'offizielle charts'),('Unknown',10000,'Rock'),
              ('Edited',10000,'interview')) v(name,ordinal,value);
-         INSERT INTO entity_overrides(entity_id,key,value)
-         VALUES(md5('Edited')::uuid,'genre','[\"Mine\"]')",
+         INSERT INTO entity_fields(field_type,entity_id,key,value)
+         VALUES('edit',md5('Edited')::uuid,'genre','[\"Mine\"]')",
     )
     .execute(&db)
     .await

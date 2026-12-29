@@ -11,8 +11,8 @@ use super::support::{Postgres, Service};
 /// quarter of an hour but not yet.
 async fn queued(db: &PgPool, album: u128) -> Option<(String, bool)> {
     sqlx::query_as(
-        "SELECT state,due_at>now() AND due_at<now()+interval '15 minutes'
-         FROM background_checks WHERE job='album_edition:1' AND entity_id=$1",
+        "SELECT input_state,due_at>now() AND due_at<now()+interval '15 minutes'
+         FROM steps WHERE family='check' AND step='album_edition:1' AND entity_id=$1",
     )
     .bind(Uuid::from_u128(album))
     .fetch_optional(db)
@@ -37,7 +37,7 @@ async fn song(db: &PgPool, album: u128, song: u128) {
                  kind,parent_id,duration_ms)
              SELECT $2,library_id,$2::text,'Song','song','Song','track',id,200000
              FROM entities WHERE id=$1 RETURNING id)
-         INSERT INTO music_tracks(id) SELECT id FROM song",
+         INSERT INTO entity_specs(kind,disc_number,id) SELECT 'track',1,id FROM song",
     )
     .bind(Uuid::from_u128(album))
     .bind(Uuid::from_u128(song))
@@ -77,7 +77,7 @@ async fn albums_are_queued_to_be_compared_when_their_songs_change() {
              INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
              SELECT md5('artist')::uuid,id,'artist','Artist','artist','Artist','artist'
              FROM libraries RETURNING id)
-         INSERT INTO music_artists(id) SELECT id FROM artist",
+         INSERT INTO entity_specs(kind,id) SELECT 'artist',id FROM artist",
     )
     .execute(&db)
     .await
@@ -92,8 +92,8 @@ async fn albums_are_queued_to_be_compared_when_their_songs_change() {
                  FROM libraries
                  RETURNING id,library_id),
              row AS (
-                 INSERT INTO music_albums(id,primary_artist_id)
-                 SELECT id,md5('artist')::uuid FROM album)
+                 INSERT INTO entity_specs(kind,id,primary_artist_id)
+                 SELECT 'album',id,md5('artist')::uuid FROM album)
              INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key,
                  review_choice_key)
              SELECT id,'ready',$2,CASE WHEN $3 THEN $2 END FROM album
@@ -132,7 +132,7 @@ async fn albums_are_queued_to_be_compared_when_their_songs_change() {
 
     // A song that comes in later is seen by the next round, and the album waits
     // anew.
-    sqlx::query("DELETE FROM background_checks WHERE job='album_edition:1'")
+    sqlx::query("DELETE FROM steps WHERE family='check' AND step='album_edition:1'")
         .execute(&db)
         .await
         .unwrap();

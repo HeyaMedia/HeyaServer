@@ -149,39 +149,43 @@ async fn accepted_matches_are_taken_back() {
     let first = item(&db, library, "track", Some(album), "First").await;
     let second_song = item(&db, library, "track", Some(album), "Second").await;
     let third = item(&db, library, "track", Some(album), "Third").await;
-    sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+    sqlx::query("INSERT INTO entity_specs(kind,id) VALUES('artist',$1)")
         .bind(artist)
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO music_albums(id,primary_artist_id) SELECT unnest($1::uuid[]),$2")
-        .bind(vec![album, unknown])
-        .bind(artist)
-        .execute(&db)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO music_tracks(id) SELECT unnest($1::uuid[])")
-        .bind(vec![first, second_song, third])
-        .execute(&db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO entity_specs(kind,id,primary_artist_id) SELECT 'album',unnest($1::uuid[]),$2",
+    )
+    .bind(vec![album, unknown])
+    .bind(artist)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO entity_specs(kind,disc_number,id) SELECT 'track',1,unnest($1::uuid[])",
+    )
+    .bind(vec![first, second_song, third])
+    .execute(&db)
+    .await
+    .unwrap();
     state(&db, artist, "no_match", None).await;
     state(&db, album, "needs_review", Some(receipt)).await;
     state(&db, unknown, "no_match", None).await;
     // A song of an album that no provider knows, and a guest with a choice.
     let lost = item(&db, library, "track", Some(unknown), "Lost").await;
     let guest = item(&db, library, "artist", None, "Guest").await;
-    sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+    sqlx::query("INSERT INTO entity_specs(kind,id) VALUES('artist',$1)")
         .bind(guest)
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO music_tracks(id) VALUES($1)")
+    sqlx::query("INSERT INTO entity_specs(kind,disc_number,id) VALUES('track',1,$1)")
         .bind(lost)
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO music_credits(entity_id,artist_id,role) VALUES($1,$2,'artist')")
+    sqlx::query("INSERT INTO item_credits(credit_type,entity_id,artist_id,role) VALUES('artist',$1,$2,'artist')")
         .bind(lost)
         .bind(guest)
         .execute(&db)
@@ -194,12 +198,12 @@ async fn accepted_matches_are_taken_back() {
     // An album that no provider knows settles nothing for its artist.
     let lone = item(&db, library, "artist", None, "Lone").await;
     let obscure = item(&db, library, "album", Some(lone), "Tape").await;
-    sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+    sqlx::query("INSERT INTO entity_specs(kind,id) VALUES('artist',$1)")
         .bind(lone)
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO music_albums(id,primary_artist_id) VALUES($1,$2)")
+    sqlx::query("INSERT INTO entity_specs(kind,id,primary_artist_id) VALUES('album',$1,$2)")
         .bind(obscure)
         .bind(lone)
         .execute(&db)
@@ -625,12 +629,12 @@ async fn an_accepted_album_comes_back_whole() {
 
     let artist = item(&db, library, "artist", None, "Band").await;
     let album = item(&db, library, "album", Some(artist), "Record").await;
-    sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+    sqlx::query("INSERT INTO entity_specs(kind,id) VALUES('artist',$1)")
         .bind(artist)
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO music_albums(id,primary_artist_id) VALUES($1,$2)")
+    sqlx::query("INSERT INTO entity_specs(kind,id,primary_artist_id) VALUES('album',$1,$2)")
         .bind(album)
         .bind(artist)
         .execute(&db)
@@ -639,12 +643,14 @@ async fn an_accepted_album_comes_back_whole() {
     let mut songs = Vec::new();
     for n in 1..=3 {
         let song = item(&db, library, "track", Some(album), &format!("Song {n}")).await;
-        sqlx::query("INSERT INTO music_tracks(id,disc_number,track_number) VALUES($1,1,$2)")
-            .bind(song)
-            .bind(n)
-            .execute(&db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO entity_specs(kind,id,disc_number,track_number) VALUES('track',$1,1,$2)",
+        )
+        .bind(song)
+        .bind(n)
+        .execute(&db)
+        .await
+        .unwrap();
         state(&db, song, "no_match", None).await;
         songs.push(song);
     }
@@ -790,7 +796,7 @@ async fn an_nfo_with_the_id_of_the_record_asks_nothing() {
     for (film, imdb) in [(films[0].0, "tt0000001"), (films[1].0, "tt0000002")] {
         state(&db, film, "ready", None).await;
         sqlx::query(
-            "INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES($1,'imdb',10000,$2)",
+            "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value) VALUES('detail',$1,'imdb',10000,$2)",
         )
         .bind(film)
         .bind(imdb)
@@ -921,7 +927,7 @@ async fn a_sample_is_heard_without_a_title() {
     assert_eq!(open.range(url, "bytes=0-9").await, bytes[..10]);
     let wrong = format!("/v1/files/{file}/sample?ticket=none");
     assert_eq!(open.answer(Method::GET, &wrong).await.0, 404);
-    let plays: i64 = sqlx::query_scalar("SELECT count(*) FROM playback_sessions")
+    let plays: i64 = sqlx::query_scalar("SELECT count(*) FROM playbacks")
         .fetch_one(&db)
         .await
         .unwrap();
@@ -1072,7 +1078,7 @@ async fn a_run_fixes_what_the_songs_prove_and_is_taken_back_whole() {
         .await;
 
     let artist = item(&db, library, "artist", None, "Band").await;
-    sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+    sqlx::query("INSERT INTO entity_specs(kind,id) VALUES('artist',$1)")
         .bind(artist)
         .execute(&db)
         .await
@@ -1081,7 +1087,7 @@ async fn a_run_fixes_what_the_songs_prove_and_is_taken_back_whole() {
     let mut albums = Vec::new();
     for title in ["Record", "Refused", "Matched", "Renamed"] {
         let album = item(&db, library, "album", Some(artist), title).await;
-        sqlx::query("INSERT INTO music_albums(id,primary_artist_id) VALUES($1,$2)")
+        sqlx::query("INSERT INTO entity_specs(kind,id,primary_artist_id) VALUES('album',$1,$2)")
             .bind(album)
             .bind(artist)
             .execute(&db)
@@ -1100,17 +1106,19 @@ async fn a_run_fixes_what_the_songs_prove_and_is_taken_back_whole() {
             .execute(&db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO music_tracks(id,disc_number,track_number) VALUES($1,1,$2)")
-            .bind(song)
-            .bind(n)
-            .execute(&db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO entity_specs(kind,id,disc_number,track_number) VALUES('track',$1,1,$2)",
+        )
+        .bind(song)
+        .bind(n)
+        .execute(&db)
+        .await
+        .unwrap();
     }
     // The matcher searches unmatched music once more by itself. Not now.
     sqlx::query(
-        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-         SELECT 'second_try:1',id,'',now()+interval '1 day',1 FROM entities",
+        "INSERT INTO steps(family,step,entity_id,input_state,due_at,waited)
+         SELECT 'check','second_try:1',id,'',now()+interval '1 day',1 FROM entities",
     )
     .execute(&db)
     .await

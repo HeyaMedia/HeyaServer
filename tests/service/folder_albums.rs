@@ -110,7 +110,7 @@ async fn one_folder_is_one_album() {
 
     // The store numbers told the albums apart, and are stored as no IDs.
     let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT value FROM entities_details WHERE key LIKE 'musicbrainz%' ORDER BY 1",
+        "SELECT value FROM entity_fields WHERE field_type='detail' AND key LIKE 'musicbrainz%' ORDER BY 1",
     )
     .fetch_all(&db)
     .await
@@ -222,8 +222,8 @@ async fn an_album_joined_from_two_folders_stays_one() {
         "CREATE TABLE kept AS SELECT id FROM entities WHERE kind='album' ORDER BY id LIMIT 1",
         "UPDATE entities SET parent_id=(SELECT id FROM kept) WHERE kind='track'",
         "DELETE FROM entities WHERE kind='album' AND id<>(SELECT id FROM kept)",
-        "INSERT INTO entities_details(entity_id,key,ordinal,value)
-             SELECT id,'joined_folders',0,'1' FROM kept",
+        "INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+             SELECT 'detail',id,'joined_folders',0,'1' FROM kept",
     ] {
         sqlx::query(statement).execute(&db).await.unwrap();
     }

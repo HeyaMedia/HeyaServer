@@ -71,8 +71,8 @@ async fn state(db: &PgPool) -> BTreeMap<String, Vec<String>> {
         "SELECT e.id::text,s.season_number||'x'||t.episode_number,
             coalesce(t.tvdb_season||'x'||t.tvdb_number,'-'),
             coalesce(m.provider_entity_key::text,'-'),
-            EXISTS(SELECT FROM entity_progress p WHERE p.entity_id=e.id AND p.finished)
-         FROM entities e JOIN tv_episodes t ON t.id=e.id JOIN tv_seasons s ON s.id=e.parent_id
+            EXISTS(SELECT FROM account_items p WHERE p.position_unit IS NOT NULL AND p.entity_id=e.id AND p.finished)
+         FROM entities e JOIN entity_specs t ON t.kind='episode' AND t.id=e.id JOIN entity_specs s ON s.kind='season' AND s.id=e.parent_id
          LEFT JOIN entity_metadata m ON m.entity_id=e.id WHERE e.available",
     )
     .fetch_all(db)
@@ -142,8 +142,8 @@ async fn a_series_takes_thexems_order_and_goes_back() {
     // The mark of the file S01E03, now shown as the first of season 2.
     let (seen, _) = shown.iter().find(|(_, row)| row[0] == "2x1").unwrap();
     sqlx::query(
-        "INSERT INTO entity_progress(account_id,entity_id,position_unit,finished)
-         SELECT id,$1::uuid,'ms',true FROM accounts",
+        "INSERT INTO account_items(position,play_count,continue_hidden,updated_at,shelf_changed_at,position_unknown,of_song,account_id,entity_id,position_unit,finished)
+         SELECT 0,0,false,now(),now(),false,false,id,$1::uuid,'ms',true FROM accounts",
     )
     .bind(seen)
     .execute(&db)
@@ -160,7 +160,7 @@ async fn a_series_takes_thexems_order_and_goes_back() {
     service.cli(&["metadata", "sync"]).await;
     assert_eq!(state(&db).await, shown);
 
-    let series: Uuid = sqlx::query_scalar("SELECT id FROM tv_series")
+    let series: Uuid = sqlx::query_scalar("SELECT id FROM entity_specs WHERE kind='series'")
         .fetch_one(&db)
         .await
         .unwrap();
@@ -187,7 +187,7 @@ async fn a_series_takes_thexems_order_and_goes_back() {
     eventually("the provider's seasons", async || {
         service.cli(&["metadata", "sync"]).await;
         let bound: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT m.provider_entity_key FROM entities e JOIN tv_seasons s ON s.id=e.id
+            "SELECT m.provider_entity_key FROM entities e JOIN entity_specs s ON s.kind='season' AND s.id=e.id
              JOIN entity_metadata m ON m.entity_id=e.id AND m.provider_entity_key IS NOT NULL
              WHERE e.available ORDER BY s.season_number",
         )
