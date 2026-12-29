@@ -98,6 +98,11 @@ async fn count(pool: &PgPool) -> Result<Vec<Library>> {
     .bind(filled)
     .fetch_all(&mut *tx)
     .await?;
+    // There are only a few groups per library. Hash them instead of sorting
+    // a row for every measurement of every song on disk.
+    sqlx::query("SET LOCAL enable_sort = off")
+        .execute(&mut *tx)
+        .await?;
     // Collect only failures while counting. One song can fail several measurements.
     type Totals = (Uuid, bool, String, String, bool, i64, Option<Vec<Uuid>>);
     let rows: Vec<Totals> = sqlx::query_as(concat!(
@@ -114,6 +119,9 @@ async fn count(pool: &PgPool) -> Result<Vec<Library>> {
     .bind(versions)
     .fetch_all(&mut *tx)
     .await?;
+    sqlx::query("SET LOCAL enable_sort = DEFAULT")
+        .execute(&mut *tx)
+        .await?;
     let times: Vec<(Uuid, Option<f64>, Option<Uuid>)> = sqlx::query_as(
         "SELECT f.library_id,avg(p.elapsed_ms)::float8,
              (array_agg(p.file_id ORDER BY p.analyzed_at DESC,p.file_id))[1]
