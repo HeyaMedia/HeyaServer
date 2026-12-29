@@ -552,6 +552,23 @@ async fn queue_capacity(check: &Check<'_>, first: &Path) {
     assert_eq!(coverage["pending"], true);
     assert_eq!(coverage["queued"], 64);
     assert_eq!(coverage["failed"], 3);
+    // The job counts above are live. If counting the original four songs
+    // took over 100 ms, the page keeps that total for a minute and renews it
+    // in the background on the next read. Only wait for that old snapshot.
+    let coverage = if coverage["eligible"] == 4 {
+        eventually_within(
+            Duration::from_secs(90),
+            Duration::from_secs(1),
+            "the song count after scanning the 63 copies",
+            async || {
+                let current = check.coverage().await;
+                (current["eligible"] != 4).then_some(current)
+            },
+        )
+        .await
+    } else {
+        coverage
+    };
     assert_eq!(coverage["eligible"], 67);
     assert_eq!(coverage["analyzed"], 0);
     assert_eq!(
