@@ -1,8 +1,8 @@
 pub mod admin;
 pub mod ai;
 pub mod apps;
-pub(crate) use admin::{accept_sure, measure_folders, remember_rule, sort_reviews};
 pub(crate) use admin::{latest_scans, queue_states};
+pub(crate) use admin::{measure_folders, remember_rule};
 pub(crate) use client::kana_spelled;
 #[cfg(unix)]
 pub(crate) use client::shown_pictures;
@@ -98,14 +98,12 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::stats::{self, Stats};
-use client::{FURTHER, automatic, further};
 pub use client::{artwork_address, choose_artwork, slot_address};
-use client::{cover_address, poster_address, still_address, still_text_address};
+use client::{cover_address, still_text_address};
 pub(crate) use client::{in_use, item_pictures, sweep_artwork, sweep_uploads, warm_artwork};
 pub use error::{ApiError, Problem};
-pub(crate) use events::{
-    CatalogEntity, notify_catalog_batch, notify_catalog_reset, tell_administrators,
-};
+pub use events::tell_administrators;
+pub(crate) use events::{CatalogEntity, notify_catalog_batch, notify_catalog_reset};
 pub use heya_server_media::http::note_change;
 pub use playback::prepared;
 pub(crate) use playback::{on_screen, styled_name, sweep_subtitles};
@@ -417,6 +415,10 @@ async fn access_log(request: Request, next: Next) -> Response {
 }
 
 type Routes = fn() -> ApiRouter<PgPool>;
+type ReviewWorker = fn(
+    PgPool,
+    tokio_util::sync::CancellationToken,
+) -> futures_util::future::BoxFuture<'static, anyhow::Result<()>>;
 
 /// Area entry points installed before command dispatch. The HTTP server and
 /// the internal router used for casting build the same routes in the same order.
@@ -428,6 +430,8 @@ pub struct Areas {
     pub subsonic_asker: fn(&str) -> (Option<String>, Option<Vec<u8>>),
     pub devices: Routes,
     pub admin: Routes,
+    pub sort_reviews: ReviewWorker,
+    pub accept_sure: ReviewWorker,
     pub profile: Routes,
     pub listen: Routes,
     pub sonic: Routes,

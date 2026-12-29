@@ -211,7 +211,7 @@ async fn library_mismatches(
         tokio::spawn(async move {
             let _guard = guard;
             if let Err(error) = compare_library(&pool, library, &state).await {
-                tracing::warn!(%error, "could not compare season numbering");
+                tracing::warn!(target: "heya::http::admin::metadata::numbering", %error, "could not compare season numbering");
             }
         });
     }

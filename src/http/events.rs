@@ -10,8 +10,9 @@ mod watch;
 
 pub(crate) use catalog::{CatalogEntity, notify_catalog_batch, notify_catalog_reset};
 pub use catalog::{ask, asked, forget, notify_podcast, notify_watch};
+pub(crate) use told::note_change;
+pub use told::tell_administrators;
 pub use told::{Asker, note_changes};
-pub(crate) use told::{note_change, tell_administrators};
 
 use std::{
     collections::{BTreeMap, HashMap},

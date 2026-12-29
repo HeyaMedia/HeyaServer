@@ -15,6 +15,7 @@ mod domain;
 mod engine;
 mod folders;
 mod inventory;
+pub mod metadata;
 mod music_steps;
 mod network;
 mod requests;

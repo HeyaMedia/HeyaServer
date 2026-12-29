@@ -331,14 +331,14 @@ async fn run(
         let (own, end) = (pool.clone(), stop.clone());
         tasks.spawn(async move {
             runtime::guarded("review groups", || {
-                http::sort_reviews(own.clone(), end.clone())
+                (http::areas().sort_reviews)(own.clone(), end.clone())
             })
             .await
         });
         let (own, end) = (pool.clone(), stop.clone());
         tasks.spawn(async move {
             runtime::guarded("sure suggestions", || {
-                http::accept_sure(own.clone(), end.clone())
+                (http::areas().accept_sure)(own.clone(), end.clone())
             })
             .await
         });

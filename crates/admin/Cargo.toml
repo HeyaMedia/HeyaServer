@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 
 [dependencies]
+heya-metadata-client = { path = "../../vendor/metadata/client", version = "=0.1.65" }
+base64 = "0.22"
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+unicode-normalization = "0.1"
 aide = { version = "=0.16.0-alpha.4", features = ["axum", "axum-json", "axum-query", "axum-ws"] }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }

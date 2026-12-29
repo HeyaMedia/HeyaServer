@@ -522,7 +522,7 @@ pub(super) async fn run(pool: &PgPool) {
             Ok(true) => PAUSE,
             Ok(false) => IDLE,
             Err(error) => {
-                tracing::warn!(%error, "could not go on with fixing matches");
+                tracing::warn!(target: "heya::http::admin::metadata::fix", %error, "could not go on with fixing matches");
                 Duration::from_secs(30)
             }
         };
@@ -942,7 +942,7 @@ async fn carry_out(pool: &PgPool, run: Uuid, account: Option<Uuid>) -> anyhow::R
             Ok(false) => "changed",
             Err(error) => {
                 let error = api(error);
-                tracing::warn!(%error, item = %item.id, "could not fix a match");
+                tracing::warn!(target: "heya::http::admin::metadata::fix", %error, item = %item.id, "could not fix a match");
                 "failed"
             }
         };

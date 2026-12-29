@@ -25,12 +25,11 @@ use crate::metadata::{
     set_title,
 };
 use futures_util::{StreamExt, stream};
-pub(crate) use grouping::sort_reviews;
+pub use grouping::sort_reviews;
 use heya_metadata_client::api::{Hit, StoppedProvider};
 use notes::{FRONT_ISSUES, ISSUES, PAGE_ISSUES};
 pub use settles::settles;
-pub(crate) use sure::accept_sure;
-pub(crate) use undo::remember_rule;
+pub use sure::accept_sure;
 
 pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -1133,7 +1132,7 @@ async fn decide(
         "metadata.artwork_pinned" | "metadata.artwork_reset"
     ) && let Err(error) = crate::http::client::prune_uploads(&pool, id).await
     {
-        tracing::warn!(%error, item = %id, "could not delete a replaced upload");
+        tracing::warn!(target: "heya::http::admin::metadata", %error, item = %id, "could not delete a replaced upload");
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1349,7 +1348,7 @@ async fn read(pool: PgPool, f: Filter, id: Option<Uuid>) -> Result<Vec<Lookup>> 
         match fingerprint_candidates(pool, row.id, &row.candidates).await {
             Ok(evidence) => row.fingerprint_candidates = evidence,
             Err(error) => {
-                tracing::warn!(item = %row.id, %error, "could not compare fingerprint candidates")
+                tracing::warn!(target: "heya::http::admin::metadata", item = %row.id, %error, "could not compare fingerprint candidates")
             }
         }
     })
@@ -1438,7 +1437,7 @@ async fn candidates(pool: &PgPool, id: Uuid) -> Vec<Hit> {
     match review_candidates(pool, id).await {
         Ok(hits) => hits,
         Err(error) => {
-            tracing::warn!(item = %id, %error, "could not read metadata review candidates");
+            tracing::warn!(target: "heya::http::admin::metadata", item = %id, %error, "could not read metadata review candidates");
             Vec::new()
         }
     }

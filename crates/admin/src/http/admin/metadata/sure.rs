@@ -30,18 +30,18 @@ const WAIT: Duration = Duration::from_secs(30);
 const AGAIN: Duration = Duration::from_secs(3600);
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-pub(crate) async fn accept_sure(pool: PgPool, stop: CancellationToken) -> anyhow::Result<()> {
+pub async fn accept_sure(pool: PgPool, stop: CancellationToken) -> anyhow::Result<()> {
     let sure = async {
         let mut later: HashMap<Uuid, Instant> = HashMap::new();
         loop {
             if let Err(error) = again(&pool).await {
-                tracing::warn!(%error, "could not look at accepted suggestions again");
+                tracing::warn!(target: "heya::http::admin::metadata::sure", %error, "could not look at accepted suggestions again");
             }
             let pause = match pass(&pool, &mut later).await {
                 Ok(true) => PAUSE,
                 Ok(false) => IDLE,
                 Err(error) => {
-                    tracing::warn!(%error, "could not accept sure suggestions");
+                    tracing::warn!(target: "heya::http::admin::metadata::sure", %error, "could not accept sure suggestions");
                     IDLE
                 }
             };
@@ -147,7 +147,7 @@ async fn pass(pool: &PgPool, later: &mut HashMap<Uuid, Instant>) -> anyhow::Resu
                         match releases(client, record, songs.len()).await {
                             Ok(found) => found,
                             Err(error) => {
-                                tracing::warn!(%error, album = %id, "could not read a track list");
+                                tracing::warn!(target: "heya::http::admin::metadata::sure", %error, album = %id, "could not read a track list");
                                 later.insert(*id, Instant::now());
                                 continue;
                             }
@@ -364,7 +364,7 @@ async fn again(pool: &PgPool) -> anyhow::Result<()> {
                     .execute(&mut *tx)
                     .await?;
                     tx.commit().await?;
-                    tracing::info!(album = %id, "took back a suggestion of one song");
+                    tracing::info!(target: "heya::http::admin::metadata::sure", album = %id, "took back a suggestion of one song");
                 }
                 Some(reason) => note = format!("{note} not_taken_back={reason}"),
             }
@@ -417,7 +417,7 @@ async fn accept(pool: &PgPool, id: Uuid, receipt: Uuid, choice: Uuid) -> Result<
     undo::remember(&mut tx, BATCH, None, id, choice).await?;
     if select_in(&mut tx, &id.to_string(), choice).await? {
         tx.commit().await?;
-        tracing::info!(album = %id, "accepted a sure suggestion");
+        tracing::info!(target: "heya::http::admin::metadata::sure", album = %id, "accepted a sure suggestion");
     }
     Ok(())
 }

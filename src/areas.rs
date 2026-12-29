@@ -6,6 +6,12 @@ pub fn areas() -> server::http::Areas {
         subsonic_asker: heya_compat::http::subsonic::asker,
         devices: heya_compat::http::devices,
         admin: heya_admin::http::admin::routes,
+        sort_reviews: |pool, stop| {
+            Box::pin(heya_admin::http::admin::metadata::sort_reviews(pool, stop))
+        },
+        accept_sure: |pool, stop| {
+            Box::pin(heya_admin::http::admin::metadata::accept_sure(pool, stop))
+        },
         profile: heya_personal::http::profile::routes,
         listen: heya_personal::http::listen::routes,
         sonic: heya_personal::http::sonic::routes,

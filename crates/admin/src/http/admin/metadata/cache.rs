@@ -263,7 +263,7 @@ async fn fetch(pool: &PgPool, key: &Key, unattended: bool, records: bool) -> Fet
                 Fetched::Done(Value::Hits(Arc::new(hits)))
             }
             Err(error) => {
-                tracing::warn!(item = %item, %error, "could not read metadata review candidates");
+                tracing::warn!(target: "heya::http::admin::metadata::cache", item = %item, %error, "could not read metadata review candidates");
                 Fetched::Failed
             }
         };

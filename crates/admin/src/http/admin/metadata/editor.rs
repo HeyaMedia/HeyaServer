@@ -745,7 +745,7 @@ async fn save_slot(
     crate::db::audit(&mut tx, Some(actor), action, id).await?;
     tx.commit().await?;
     if let Err(error) = prune_uploads(pool, id).await {
-        tracing::warn!(%error, item = %id, "could not delete a replaced upload");
+        tracing::warn!(target: "heya::http::admin::metadata::editor", %error, item = %id, "could not delete a replaced upload");
     }
     Ok(StatusCode::NO_CONTENT)
 }

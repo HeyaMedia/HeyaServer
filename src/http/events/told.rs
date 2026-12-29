@@ -48,7 +48,7 @@ async fn tell(pool: &PgPool, account: Option<Uuid>, of: &str) -> sqlx::Result<()
 
 /// Tell the clients of administrators what the command line or a task did. It is
 /// done already, so an error only goes to the log.
-pub(crate) async fn tell_administrators(pool: &PgPool, of: &str) {
+pub async fn tell_administrators(pool: &PgPool, of: &str) {
     if let Err(error) = tell(pool, None, of).await {
         tracing::warn!(%error, "could not tell the clients of a change");
     }

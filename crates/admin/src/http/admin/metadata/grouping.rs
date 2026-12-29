@@ -20,7 +20,7 @@ const WAIT: Duration = Duration::from_secs(30);
 /// An item whose candidates could not be read is tried again after this.
 const AGAIN: Duration = Duration::from_secs(3600);
 
-pub(crate) async fn sort_reviews(pool: PgPool, stop: CancellationToken) -> anyhow::Result<()> {
+pub async fn sort_reviews(pool: PgPool, stop: CancellationToken) -> anyhow::Result<()> {
     let work = async {
         let mut failed: HashMap<Uuid, Instant> = HashMap::new();
         crate::runtime::after_start(60).await;
@@ -29,7 +29,7 @@ pub(crate) async fn sort_reviews(pool: PgPool, stop: CancellationToken) -> anyho
                 Ok(true) => PAUSE,
                 Ok(false) => IDLE,
                 Err(error) => {
-                    tracing::warn!(%error, "could not sort the items that wait for review");
+                    tracing::warn!(target: "heya::http::admin::metadata::grouping", %error, "could not sort the items that wait for review");
                     IDLE
                 }
             };
@@ -122,7 +122,7 @@ async fn pass(pool: &PgPool, failed: &mut HashMap<Uuid, Instant>) -> anyhow::Res
         .await?;
         sorted += 1;
     }
-    tracing::info!(
+    tracing::info!(target: "heya::http::admin::metadata::grouping",
         asked,
         sorted,
         seconds = started.elapsed().as_secs(),

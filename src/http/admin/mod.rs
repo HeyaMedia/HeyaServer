@@ -1,9 +1,9 @@
 //! Admin permissions never imply library access. Every operation authenticates
 //! an ordinary session first and checks the account's current role.
 pub mod libraries;
-pub mod metadata;
-pub(crate) use metadata::{accept_sure, remember_rule, sort_reviews};
+pub mod undo;
 pub(crate) use system::measure_folders;
+pub(crate) use undo::remember_rule;
 pub mod operations;
 pub(crate) use libraries::latest_scans;
 pub(crate) use operations::queue_states;
