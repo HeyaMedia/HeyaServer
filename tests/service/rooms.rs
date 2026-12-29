@@ -581,13 +581,13 @@ async fn a_forbidden_title_leaves_no_trace() {
     .await;
     anna.post(
         &messages,
-        json!({"kind":"text","text":"look at this","entry":entry,"place_ms":7000}),
+        json!({"kind":"text","text":"look at this","entry":entry,"place_ms":2345678}),
         200,
     )
     .await;
     anna.post(
         &messages,
-        json!({"kind":"reaction","text":"wow","entry":entry,"place_ms":7000}),
+        json!({"kind":"reaction","text":"wow","entry":entry,"place_ms":2345678}),
         200,
     )
     .await;
@@ -619,7 +619,8 @@ async fn a_forbidden_title_leaves_no_trace() {
         id("secret").to_string(),
         "4000000".into(),
         "1234567".into(),
-        "7000".into(),
+        // Long enough not to turn up in a time by chance.
+        "2345678".into(),
     ] {
         assert!(!told.contains(trace.as_str()), "{trace} in {told}");
     }
