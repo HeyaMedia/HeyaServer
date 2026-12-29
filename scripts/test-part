@@ -10,13 +10,30 @@ alone=(
     sonic::real_sonic_models
     song_edges::real_beats_of_a_song
 )
-# The slowest of the others, by the times that a run prints. They go to different
-# parts, the first to part 1, the second to part 2 and so on.
+# The 20 longest ordinary tests on 98460e1, in descending order.
+# Deal each row of four across the runners. Two run at a time alongside
+# the ordinary four so a long wait near the end cannot hold up the part.
 slow=(
-    music_people::a_name_without_an_id_follows_the_credits_of_its_album_artist
-    video_made::a_video_is_prepared_once_and_only_its_own_fault_is_kept
+    song_edges::two_minutes_of_a_song_show_its_ends
+    file_import::playlists_from_files
+    profile_events::every_part_of_a_profile_tells_of_its_changes
+    plex_import::plex_playlist_write
+    scrobbling::listenbrainz_scrobbling
+    history_resume::history_import_goes_on_after_a_kill
+    joins::nobody_hears_or_sees_where_pieces_join
+    hanging_disks::a_folder_that_hangs_holds_up_nothing_else
+    scanner::inventory_processing_recovery_and_automation
+    casting::a_chromecast_plays_the_queue_and_films_without_the_app
     plex_import::plex_reads_the_songs_once_for_a_run
-    scanner::hard_links_on_two_paths_are_read_once
+    plex_import::plex_sign_in
+    admin::library_upkeep_jobs_database_and_own_password
+    subtitles::subtitles_from_opensubtitles
+    acoustic::fingerprint_failures_are_not_misses
+    airplay::a_speaker_plays_an_album_and_loses_nothing_in_a_pause
+    sonic::sonic_queue_capacity_and_recovery
+    playback_control::administrator_playback_control
+    casting::songs_reach_a_chromecast_as_one_stream
+    admin::administrator_contract
 )
 # These need what a runner lacks, or fill the disk for a measurement.
 left_out=(
@@ -68,7 +85,7 @@ else
         # Tests start by name. The slow ones start at once, beside the others.
         (
             [[ ${#long[@]} == 0 ]] ||
-                run target/tests/service "${timed[@]}" --include-ignored --exact "${long[@]}"
+                run target/tests/service "${timed[@]}" --include-ignored --test-threads=2 --exact "${long[@]}"
             exit "$failed"
         ) &
         run target/tests/service "${timed[@]}" --include-ignored --exact "${mine[@]}"
