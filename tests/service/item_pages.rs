@@ -83,3 +83,53 @@ async fn a_page_of_a_kind_runs_across_libraries_and_keeps_the_age_limit() {
         .collect();
     assert_eq!(all, films(&[7, 8, 9, 10]));
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn music_cards_rank_the_first_audio_stream_of_available_files() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    sqlx::raw_sql(
+        "INSERT INTO libraries(name,kind) VALUES ('Records','music');
+         INSERT INTO library_paths(library_id,path) SELECT id,'/nowhere' FROM libraries;
+         INSERT INTO entities(id,library_id,entity_key,kind,parent_id,title,sort_title,display_title)
+         SELECT md5(k)::uuid,l.id,k,k,md5(parent)::uuid,k,k,k FROM libraries l
+         CROSS JOIN (VALUES ('artist',NULL),('album','artist'),('track','album')) s(k,parent);
+         INSERT INTO library_files(id,library_id,library_path_id,path,size_bytes,modified_at,
+                                   class,status,content_stamp,probed_at)
+         SELECT md5(k)::uuid,p.library_id,p.id,k,100,now(),'primary',status,'stamp',now()
+         FROM library_paths p CROSS JOIN (VALUES ('first','ok'),('second','ok'),('third','error')) s(k,status);
+         INSERT INTO entity_files(entity_id,file_id,library_id)
+         SELECT md5('track')::uuid,id,library_id FROM library_files;
+         INSERT INTO file_streams(file_id,stream_index,kind,codec,bitrate_bps) VALUES
+           (md5('first')::uuid,0,'audio','mp3',320000),
+           (md5('first')::uuid,1,'audio','flac',NULL),
+           (md5('second')::uuid,0,'video','mjpeg',NULL),
+           (md5('second')::uuid,1,'audio','flac',NULL),
+           (md5('third')::uuid,0,'audio','flac',NULL);
+         INSERT INTO file_stream_facts(file_id,ordinal,bits_per_raw_sample,bits_per_sample,sample_rate) VALUES
+           (md5('first')::uuid,1,'32',NULL,'192000'),
+           (md5('second')::uuid,1,'24','16','96000'),
+           (md5('third')::uuid,0,'32',NULL,'384000');",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let user = service.account("listener", "Records").await;
+    let running = service.start("serve").await;
+    let api = Api::login(&service, &running, &user).await;
+    for kind in ["track", "album"] {
+        let rows = api.get(&format!("/v1/items?kind={kind}")).await;
+        assert_eq!(rows[0]["quality"], "FLAC 24/96");
+    }
+    sqlx::query("UPDATE library_files SET status='missing' WHERE id=md5('second')::uuid")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        api.get("/v1/items?kind=album").await[0]["quality"],
+        "MP3 320"
+    );
+}

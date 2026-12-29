@@ -540,10 +540,10 @@ async fn catalog_fields(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) -> 
     let ids: Vec<_> = items.keys().copied().collect();
     let fields = sqlx::query_as::<_, CatalogDetails>(
         "SELECT e.id,to_char(e.release_date,'YYYY-MM-DD') AS release_date,e.duration_ms,e.rating,
-                a.release_type,s.status,
+                CASE WHEN s.kind='album' THEN s.release_type END AS release_type,
+                CASE WHEN s.kind='series' THEN s.status END AS status,
                 coalesce(nullif(btrim(o.value),''),nullif(btrim(summary.value),'')) AS overview
-         FROM entities e LEFT JOIN entity_specs a ON a.kind='album' AND a.id=e.id
-         LEFT JOIN entity_specs s ON s.kind='series' AND s.id=e.id
+         FROM entities e LEFT JOIN entity_specs s ON s.id=e.id AND s.kind=e.kind AND s.kind IN ('album','series')
          LEFT JOIN entity_fields o ON o.field_type='edit' AND o.entity_id=e.id AND o.key='overview'
          LEFT JOIN entity_fields summary ON summary.field_type='edit' AND summary.entity_id=e.id AND summary.key='summary'
          WHERE e.id=ANY($1)",
@@ -1303,6 +1303,10 @@ struct StreamRow {
     dolby: bool,
     plus: bool,
     atmos: bool,
+    bitrate_bps: Option<i64>,
+    bits_per_raw_sample: Option<String>,
+    bits_per_sample: Option<String>,
+    sample_rate: Option<String>,
 }
 
 /// What a card shows of these files, in the shape of a probe.
@@ -1313,7 +1317,8 @@ async fn card_facts(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid,
     }
     let rows: Vec<StreamRow> = sqlx::query_as(concat!(
         "SELECT s.file_id,f.duration_ms::bigint AS duration_ms,s.kind,s.codec,s.width,s.height,
-                s.channels,s.language,s.title,s.hdr,
+                s.channels,s.language,s.title,s.hdr,s.bitrate_bps,
+                d.bits_per_raw_sample,d.bits_per_sample,d.sample_rate,
                 d.dv_profile IS NOT NULL OR (d.codec_tag_string IN ",
         crate::library::probe::dolby_vision_tags!(),
         ") IS TRUE AS dolby,(d.hdr10plus='true') IS TRUE AS plus,
@@ -1338,6 +1343,8 @@ async fn card_facts(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid,
             "codec_tag_string": row.dolby.then_some("dvh1"),
             "side_data_list": row.plus.then_some([json!({"side_data_type": "HDR10+"})]),
             "profile": row.atmos.then_some("Atmos"),
+            "bit_rate": row.bitrate_bps, "sample_rate": row.sample_rate,
+            "bits_per_raw_sample": row.bits_per_raw_sample, "bits_per_sample": row.bits_per_sample,
             "codec_type": row.kind, "codec_name": row.codec, "width": row.width,
             "height": row.height, "channels": row.channels, "hdr": row.hdr,
             "tags": {"language": row.language, "title": row.title},
@@ -1498,7 +1505,13 @@ pub async fn decorate_selection(
         if !listed && !matches!(src.kind.as_str(), "track" | "album" | "book") {
             continue;
         }
-        if wanted.wanted(item) {
+        // Music cards use only the embedded stream to rank files. They never
+        // expose chapters, companions or the rest of the inspection.
+        if matches!(src.kind.as_str(), "track" | "album") {
+            if src.available && wanted.wanted(item) {
+                cards.insert(src.id);
+            }
+        } else if wanted.wanted(item) {
             whole.insert(src.id);
         } else if listed && !pictures {
             cards.insert(src.id);
