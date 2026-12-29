@@ -59,6 +59,7 @@ async fn two_minutes_of_a_song_show_its_ends() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let mut service = Service::new(url);
+    service.setting("HEYA_TEST_FAST_PASSES", "1");
     let data = tempfile::tempdir().unwrap();
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     // Nothing finds beats here, and the ends of songs are measured all the same.

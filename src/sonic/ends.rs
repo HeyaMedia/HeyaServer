@@ -121,7 +121,7 @@ pub(crate) async fn maintain(pool: &PgPool) -> Result<()> {
             WAKE.notified().await;
             THROUGH.store(false, Ordering::Relaxed);
         } else {
-            tokio::time::sleep(HELD).await;
+            tokio::time::sleep(crate::runtime::pass_interval(HELD)).await;
         }
     }
 }
