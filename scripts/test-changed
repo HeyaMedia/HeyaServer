@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Check this checkout against origin/main. All heavy tests still run on GitHub."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import tempfile
+
+from test_selection import BASE, CACHE, changes, git, groups, publish, recording, select
+
+ROOT = Path(__file__).resolve().parents[1]
+MAP = CACHE / "heya-service.json.gz"
+
+
+def run(*args, **kwargs):
+    proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs)
+    if proc.returncode:
+        # Keep test assertion messages, compiler diagnostics and the failing command.
+        for stream in (proc.stdout, proc.stderr):
+            failed = stream.partition("\nfailures:\n")
+            for line in (failed[2] if failed[1] else stream).splitlines():
+                if not line.startswith(('{"reason":', "   Compiling ", "    Checking ")):
+                    print(line, file=sys.stderr)
+        raise ValueError(f"{Path(args[0]).name} failed ({proc.returncode})")
+    return proc.stdout
+
+
+def artifacts(unit):
+    args = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics",
+            "--test", "service"]
+    if unit:
+        args += ["--bin", "heya"]
+    programs = {}
+    for line in run(*args).splitlines():
+        if line.startswith("{"):
+            item = json.loads(line)
+            if item.get("executable"):
+                name = item["target"]["name"] if item["profile"]["test"] else "server"
+                programs[name] = item["executable"]
+    return programs
+
+
+def names(program):
+    return {s.removesuffix(": test") for s in run(program, "--list", "--format", "terse").splitlines()
+            if s.endswith(": test")}
+
+
+def guards(paths):
+    run("git", "diff", "--check", BASE, "--")
+    run("cargo", "fmt", "--all", "--check")
+    migrations = sorted(p for p in paths if p.startswith("migrations/") and p.endswith(".sql"))
+    frozen = set(git("ls-tree", "-r", "--name-only", BASE, "--", "migrations").splitlines())
+    if frozen.intersection(migrations):
+        raise ValueError("An existing migration changed. Add a new migration instead.")
+    highest = max(int(p.split("/")[1].split("_")[0]) for p in frozen if p.endswith(".sql"))
+    for path in migrations:
+        number = int(Path(path).name.split("_")[0])
+        if number <= highest:
+            raise ValueError(f"{path} needs a new, unique migration number above {highest}")
+        highest = number
+    run("scripts/check-song-keys", ".", *migrations)
+
+
+def client():
+    configured = os.environ.get("HEYA_CLIENT_REPOSITORY")
+    if configured:
+        return configured
+    sibling = ROOT.parent / "frontend"
+    if sibling.is_dir():
+        return sibling
+    return Path.home() / "Projects/Heya/frontend"
+
+
+def test(program, chosen):
+    if not chosen:
+        return
+    out = run(program, "--include-ignored", "--test-threads=6", "--exact", *sorted(chosen))
+    ran = re.search(r"^test result: ok\. (\d+) passed", out, re.M)
+    if not ran or int(ran[1]) != len(chosen):
+        raise ValueError(f"{program} did not run all {len(chosen)} selected tests")
+
+
+def record(eligible, alone):
+    if git("status", "--porcelain"):
+        raise ValueError("Record from a clean checkout so the test map has a known revision.")
+    # Reuse the exclusions and serial group from scripts/test-part. The service
+    # list comes from the executable, including newly added ignored tests.
+    choice = "test(/^(" + "|".join(sorted(eligible)) + ")$/)"
+    serial = "test(/^(" + "|".join(sorted(alone)) + ")$/)"
+    with tempfile.TemporaryDirectory() as folder:
+        config = Path(folder) / "nextest.toml"
+        config.write_text(f"""[[profile.default.overrides]]
+filter = '{serial}'
+threads-required = 'num-test-threads'
+""")
+        run("scripts/test-postgres", "cargo", "affected", "collect", "--", "--locked",
+            "--test", "service", "--run-ignored", "all", "--test-threads", "6",
+            "--no-fail-fast", "--config-file", str(config), "-E", choice)
+    return ROOT / "target/affected/coverage.db"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--record", action="store_true", help="refresh shared coverage with cargo-affected")
+    mode.add_argument("--list", action="store_true", help="show the chosen tests without running them")
+    mode.add_argument("--publish", type=Path, help="share a finished cargo-affected coverage.db")
+    args = parser.parse_args()
+    os.chdir(ROOT)
+    os.nice(max(0, 10 - os.nice(0)))
+    os.environ["CARGO_BUILD_JOBS"] = "4"
+    if (ROOT.parent / "frontend").is_dir() and ROOT.name == "backend":
+        os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT.parent / "target"))
+    os.environ["RUST_TEST_THREADS"] = "6"
+    start = time.monotonic()
+    paths = changes()
+    unit = not (args.publish or args.record) and any(p.startswith(("src/", "migrations/")) for p in paths)
+    if not args.list:
+        guards(paths)
+    progs = artifacts(unit)
+    service = names(progs["service"])
+    alone, left, slow = groups()
+    missing = (alone | left | slow) - service
+    if missing:
+        raise ValueError(f"outdated scripts/test-part entries: {', '.join(sorted(missing))}")
+    eligible = service - left - {t for t in service if t.startswith(("hardware::", "share::"))}
+    if args.record or args.publish:
+        publish(args.publish or record(eligible, alone), MAP, eligible)
+        print(f"Recorded {len(eligible)} service tests in {MAP} ({MAP.stat().st_size} bytes)")
+        return
+    files, reason = recording(MAP)
+    selected = select(paths, eligible, files, True) - alone
+    units = select(paths, names(progs["heya"]), {}, False) if unit else set()
+    units = {t for t in units if "compare_clap_reference" not in t}
+    if args.list:
+        print("\n".join(sorted(selected | units)))
+        return
+    run("scripts/check-client-types", client(), env=dict(os.environ, HEYA=progs["server"]))
+    if units:
+        test(progs["heya"], units)
+    test(progs["service"], selected)
+    print(f"Passed {len(selected)} service and {len(units)} unit tests plus guards "
+          f"in {time.monotonic()-start:.1f}s ({reason}, module matches). "
+          f"GitHub runs the other {len(eligible-selected)} service tests, remaining units, "
+          "upgrade from the last release and Clippy.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.CalledProcessError) as error:
+        sys.exit(f"test-changed failed: {error}")

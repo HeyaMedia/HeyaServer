@@ -29,6 +29,10 @@ These rules are for everyone who changes this repository, people and coding agen
 
 ## Tests
 
+- Run `scripts/test-changed` for changes since `origin/main`. It checks migrations, song keys and client API types.
+- Use `scripts/test-changed --list` to see the selection. With no recent coverage, it uses the changed modules.
+- Run `scripts/test-changed --record` in a clean checkout with cargo-affected and nextest to share coverage across local copies.
+
 - Test the behavior that you change. Run only the tests of that area while you work.
 - Use invented names for people, titles, albums and hosts, in tests, examples and commit messages.
 - Never point a test at a database or a library that somebody uses.

@@ -1,0 +1,66 @@
+"""Run with python3 scripts/test_selection_test.py. No server or network is needed."""
+
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import test_selection as plan
+
+
+class Selection(unittest.TestCase):
+    def setUp(self):
+        self.guard = plan.GUARD
+        self.network = "network::proxy"
+        self.trash = "trash::restore"
+        self.names = {self.guard, self.network, self.trash, "first_start::empty", "profile::ops::songs"}
+
+    def test_helpers_and_unmapped_paths_still_keep_guards(self):
+        self.assertEqual(plan.select(["README.md"], self.names, {}, True), {self.guard})
+        self.assertEqual(plan.select(["src/library/trash.rs"], self.names, {}, True),
+                         {self.guard, self.trash})
+        self.assertIn(self.network, plan.select(["src/http/admin/traffic.rs"], self.names, {}, True))
+        self.assertIn("profile::ops::songs",
+                      plan.select(["tests/service/profile_ops.rs"], self.names, {}, True))
+        with self.assertRaises(ValueError):
+            plan.select([], set(), {}, True)
+
+    def test_incomplete_or_stale_recordings_cannot_replace_module_checks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Path(folder) / "coverage.gz"
+            db = Path(folder) / "coverage.db"
+            self.assertEqual(plan.recording(cache)[1], "no recording")
+            cache.write_bytes(b"unfinished")
+            self.assertEqual(plan.recording(cache)[1], "invalid recording")
+            with sqlite3.connect(db) as conn:
+                conn.execute("CREATE TABLE test_regions(test_name,source_file,binary_id,collect_sha)")
+                conn.executemany("INSERT INTO test_regions VALUES(?,?,'heya::service','revision')",
+                                 [(self.network, "src/main.rs"), (self.network, "src/a.rs")])
+            with patch.object(plan, "git", return_value="revision"):
+                with self.assertRaises(ValueError):
+                    plan.publish(db, cache, self.names)
+                self.assertEqual(cache.read_bytes(), b"unfinished")
+                plan.publish(db, cache, {self.network})
+                with patch.object(plan.subprocess, "run") as run:
+                    run.return_value.returncode = 0
+                    files, reason = plan.recording(cache)
+                    self.assertEqual(reason, "recording")
+                    self.assertEqual(plan.select(["src/a.rs"], self.names, files, True),
+                                     {self.network, self.guard})
+                    run.return_value.returncode = 1
+                    self.assertEqual(plan.recording(cache)[1], "unrelated recording")
+                past = time.time() - plan.MAX_AGE - 1
+                os.utime(db, (past, past))
+                plan.publish(db, cache, {self.network})
+                self.assertEqual(plan.recording(cache)[1], "stale recording")
+
+    def test_includes_untracked_files_and_both_sides_of_renames(self):
+        with patch.object(plan, "git", side_effect=["old.rs\0new.rs\0", "new file.rs\0"]):
+            self.assertEqual(plan.changes(), {"old.rs", "new.rs", "new file.rs"})
+
+
+if __name__ == "__main__":
+    unittest.main()

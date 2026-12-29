@@ -1,0 +1,154 @@
+"""Choose local Rust tests by changed paths. GitHub still runs the full suite."""
+
+import gzip
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import tempfile
+import time
+
+BASE = "origin/main"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "heya/test-coverage"
+MAX_AGE = 36 * 3600
+GUARD = "song_join::every_key_to_a_song_is_moved_or_goes_with_it"
+
+# Service modules with names different from their source directory.
+AREAS = {
+    "trash": {"trash"},
+    "scan": {"scanner", "counts", "folder_albums"},
+    "scanner": {"scanner"},
+    "volume": {"scanner", "storage", "hanging_disks"},
+    "rights": {"rights", "ages"},
+    "auth": {"accounts", "api_tokens", "device_code", "network"},
+    "account": {"accounts", "rights"},
+    "works": {"music_people"},
+    "metadata": {"hierarchy", "provider_pause", "metadata_tree"},
+    "matching": {"match_undo", "hierarchy", "file_import"},
+    "services": {"file_import", "plex_import", "playlist_sync"},
+    "playback": {"playback", "play_audio", "play_intent", "play_tracks", "progressive"},
+    "sonic": {"sonic", "song_edges", "analyze"},
+    "scrobble": {"history_resume", "scrobbling"},
+    "jobs": {"work", "work_hours", "video_made", "artwork_jobs"},
+    "db": {"first_start", "song_join"},
+    "main": {"first_start", "admin", "scanner"},
+    "library": {"scanner"},
+    "http": {"admin"},
+    "catalog": {"browse", "hierarchy"},
+    "music": {"music_people", "music_facts"},
+    "operations": {"admin", "work"},
+    "requests": {"requests"},
+    "traffic": {"network"},
+    "settings": {"work", "work_hours"},
+    "provider": {"provider_pause"},
+    "search": {"search", "search_start"},
+    "sync": {"hierarchy", "provider_pause"},
+    "runtime": {"first_start", "work"},
+    "support": {"first_start", "network", "work"},
+    "postgres": {"first_start", "counts"},
+    "service": {"first_start", "receipts"},
+    "openapi": {"admin"},
+}
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip("\n")
+
+
+def changes():
+    tracked = git("diff", "--name-only", "--no-renames", "-z", BASE, "--")
+    others = git("ls-files", "-z", "--others", "--exclude-standard")
+    return set((tracked + others).split("\0")) - {""}
+
+
+def publish(database, cache, expected):
+    """Only share complete recordings. No absolute source paths or test output."""
+    with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as db:
+        sha = git("rev-parse", "HEAD")
+        records = db.execute(
+            "SELECT DISTINCT test_name,source_file FROM test_regions "
+            "WHERE collect_sha=? AND binary_id='heya::service' ORDER BY test_name,source_file", (sha,)
+        )
+        files = {}
+        for name, path in records:
+            if name in expected:
+                files.setdefault(path, []).append(name)
+    missing = expected - {name for names in files.values() for name in names}
+    if not expected or missing or "src/main.rs" not in files:
+        raise ValueError(f"incomplete server coverage ({len(missing)} tests missing)")
+    data = {"recorded": database.stat().st_mtime, "base": git("rev-parse", BASE),
+            "sha": sha, "files": files}
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as tmp:
+        tmp.write(gzip.compress(json.dumps(data, separators=(",", ":")).encode()))
+    os.replace(tmp.name, cache)
+
+
+def recording(cache):
+    try:
+        data = json.loads(gzip.decompress(cache.read_bytes()))
+        if not 0 <= time.time() - data["recorded"] <= MAX_AGE:
+            return {}, "stale recording"
+        if subprocess.run(["git", "merge-base", "--is-ancestor", data["base"], BASE],
+                          stderr=subprocess.DEVNULL).returncode:
+            return {}, "unrelated recording"
+        if not isinstance(data["files"], dict) or not all(
+                isinstance(v, list) and all(isinstance(n, str) for n in v)
+                for v in data["files"].values()):
+            return {}, "invalid recording"
+        return data["files"], "recording"
+    except FileNotFoundError:
+        return {}, "no recording"
+    except (OSError, EOFError, ValueError, KeyError, TypeError):
+        return {}, "invalid recording"
+
+
+def modules(path):
+    parts = Path(path).with_suffix("").parts
+    names = set(parts) - {"tests", "src", "mod", "rs"}
+    if len(parts) > 2:
+        names -= {"http", "client", "service"}
+    return names | {alias for name in names for alias in AREAS.get(name, ())}
+
+
+def select(paths, names, files, service):
+    selected = set()
+    for path in paths:
+        if path in ("Cargo.toml", "Cargo.lock", "web-client.ref", "build.rs") and service:
+            selected.update(n for n in names if n.startswith(("first_start::", "admin::")))
+        if not path.startswith(("src/", "tests/", "migrations/", ".sqlx/")):
+            continue
+        if not service and not path.startswith(("src/", "migrations/")):
+            continue
+        # Test harness and crate-root sentinels occur even in tests that never
+        # run the changed branch. Use the module checks for those files.
+        if service and path not in {"src/main.rs", "tests/service.rs",
+                                   "tests/service/postgres.rs", "tests/service/support.rs"}:
+            selected.update(set(files.get(path, ())) & names)
+        areas = modules(path)
+        if path.startswith(("migrations/", ".sqlx/")):
+            areas.update(("db", "song_join", "first_start"))
+        if path.endswith(".sql") and path.startswith("src/"):
+            areas.update(("browse", "dashboard", "search"))
+        for name in names:
+            parts = name.split("::")[:-1]
+            if any(part in areas for part in parts) or "_".join(parts) in areas:
+                selected.add(name)
+    if service:
+        if GUARD not in names:
+            raise ValueError(f"missing guard {GUARD}")
+        selected.add(GUARD)
+    return selected
+
+
+def groups():
+    # Keep the list of expensive or unbundled tests in scripts/test-part.
+    script = Path("scripts/test-part").read_text()
+    def group(name):
+        body = re.search(rf"^{name}=\((.*?)^\)", script, re.M | re.S)
+        if not body:
+            raise ValueError(f"cannot read {name} in scripts/test-part")
+        return set(re.findall(r"^\s*([a-z0-9_:]+)\s*$", body[1], re.M))
+    return group("alone"), group("left_out"), group("slow")
