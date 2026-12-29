@@ -132,7 +132,16 @@ struct FileSubtitle {
 #[derive(sqlx::FromRow)]
 struct Stream {
     file_id: Uuid,
-    stream_index: Option<i32>,
+    profile: Option<String>,
+    avg_frame_rate: Option<String>,
+    pix_fmt: Option<String>,
+    bits_per_raw_sample: Option<String>,
+    attached_pic: Option<String>,
+    channel_layout: Option<String>,
+    sample_rate: Option<String>,
+    dv_profile: Option<String>,
+    hdr10plus: Option<String>,
+    codec_tag_string: Option<String>,
     kind: String,
     source: String,
     codec: Option<String>,
@@ -192,7 +201,7 @@ async fn read(
         "season" => {
             answer.episodes = sqlx::query_as(
                 "SELECT e.id,t.episode_number AS number,e.display_title AS title,count(*) OVER() AS total
-                 FROM entities e JOIN tv_episodes t ON t.id=e.id WHERE e.parent_id=$1
+                 FROM entities e JOIN entity_specs t ON t.kind='episode' AND t.id=e.id WHERE e.parent_id=$1
                  ORDER BY t.episode_number,e.id LIMIT $2 OFFSET $3",
             )
             .bind(id)
@@ -229,7 +238,7 @@ async fn seasons(pool: &PgPool, series: Uuid) -> sqlx::Result<Vec<FilesOfSeason>
     sqlx::query_as(
         "SELECT e.id,s.season_number AS number,e.display_title AS title,
              n.episodes,n.episodes_with_file,x.files,x.size_bytes
-         FROM entities e JOIN tv_seasons s ON s.id=e.id
+         FROM entities e JOIN entity_specs s ON s.kind='season' AND s.id=e.id
          CROSS JOIN LATERAL (
              SELECT count(*) AS episodes,count(*) FILTER (WHERE EXISTS (
                  SELECT FROM entity_files ef JOIN library_files f ON f.id=ef.file_id
@@ -260,7 +269,7 @@ async fn files(pool: &PgPool, items: &[Uuid], size: i64, skip: i64) -> Result<Ve
          JOIN library_paths p ON p.id=f.library_path_id
          JOIN libraries l ON l.id=f.library_id AND l.removed_at IS NULL
          LEFT JOIN entities g ON g.id=e.parent_id
-         LEFT JOIN music_tracks t ON t.id=e.id LEFT JOIN tv_episodes ep ON ep.id=e.id
+         LEFT JOIN entity_specs t ON t.kind='track' AND t.id=e.id LEFT JOIN entity_specs ep ON ep.kind='episode' AND ep.id=e.id
          WHERE ef.entity_id=ANY($1)
          ORDER BY g.year,g.display_title,g.id,t.disc_number,t.track_number,ep.episode_number,
              ef.part_number,f.path,f.id LIMIT $2 OFFSET $3",
@@ -272,43 +281,42 @@ async fn files(pool: &PgPool, items: &[Uuid], size: i64, skip: i64) -> Result<Ve
     .await?;
     let ids: Vec<Uuid> = files.iter().map(|file| file.file_id).collect();
     let streams: Vec<Stream> = sqlx::query_as(
-        "SELECT file_id,stream_index,kind,source,codec,language,title,channels,width,height,
-             bitrate_bps,color_transfer,is_default,is_forced,
-             coalesce(hearing_impaired,false) AS hearing_impaired
-         FROM file_streams WHERE file_id=ANY($1)
-         ORDER BY file_id,source<>'embedded',stream_index,external_path",
+        "SELECT s.file_id,s.kind,s.source,s.codec,s.language,s.title,s.channels,s.width,s.height,
+             s.bitrate_bps,s.color_transfer,s.is_default,s.is_forced,s.hearing_impaired,
+             f.profile,f.avg_frame_rate,f.pix_fmt,f.bits_per_raw_sample,f.attached_pic,
+             f.channel_layout,f.sample_rate,f.dv_profile,f.hdr10plus,f.codec_tag_string
+         FROM file_streams s LEFT JOIN file_stream_facts f
+           ON s.source='embedded' AND f.file_id=s.file_id AND f.ordinal=s.stream_index
+         WHERE s.file_id=ANY($1)
+         ORDER BY s.file_id,s.source<>'embedded',s.stream_index,s.external_path",
     )
     .bind(&ids)
     .fetch_all(pool)
     .await?;
-    let details: Vec<(Uuid, i32, String, String)> = sqlx::query_as(
-        "SELECT file_id,ordinal::int,key,value FROM library_files_details
-         WHERE file_id=ANY($1) AND key IN ('probe_stream_profile','probe_stream_avg_frame_rate',
-             'probe_stream_pix_fmt','probe_stream_bits_per_raw_sample','probe_stream_attached_pic',
-             'probe_stream_channel_layout','probe_stream_sample_rate','probe_stream_dv_profile',
-             'probe_stream_hdr10plus','probe_stream_codec_tag_string','probe_format_bit_rate',
-             'probe_chapter_id')",
+    let details: Vec<(Uuid, i64, Option<String>)> = sqlx::query_as(
+        "SELECT file_id,count(*) FILTER (WHERE key='probe_chapter_id'),
+             max(value) FILTER (WHERE key='probe_format_bit_rate' AND ordinal=0)
+         FROM file_details WHERE file_id=ANY($1) AND key IN ('probe_format_bit_rate','probe_chapter_id')
+         GROUP BY file_id",
     )
     .bind(&ids)
     .fetch_all(pool)
     .await?;
-    let mut chapters = HashMap::<Uuid, i64>::new();
-    let mut facts = HashMap::<(Uuid, i32, &str), &str>::new();
-    for (file, ordinal, key, value) in &details {
-        if key == "probe_chapter_id" {
-            *chapters.entry(*file).or_default() += 1;
-        } else {
-            facts.insert((*file, *ordinal, key.as_str()), value.as_str());
-        }
-    }
+    let facts: HashMap<_, _> = details
+        .into_iter()
+        .map(|(id, chapters, rate)| (id, (chapters, rate.and_then(|r| r.parse::<i64>().ok()))))
+        .collect();
     for file in &mut files {
-        describe(file, &streams, &facts);
-        file.chapters = chapters.get(&file.file_id).copied().unwrap_or_default();
+        if let Some(&(chapters, rate)) = facts.get(&file.file_id) {
+            file.chapters = chapters;
+            file.bit_rate = rate;
+        }
+        describe(file, &streams);
     }
     Ok(files)
 }
 
-fn describe(file: &mut ItemFile, streams: &[Stream], facts: &HashMap<(Uuid, i32, &str), &str>) {
+fn describe(file: &mut ItemFile, streams: &[Stream]) {
     let id = file.file_id;
     let relative = std::mem::take(&mut file.path);
     let (folder, name) = relative.rsplit_once('/').unwrap_or(("", &relative));
@@ -320,34 +328,26 @@ fn describe(file: &mut ItemFile, streams: &[Stream], facts: &HashMap<(Uuid, i32,
         .as_deref()
         .map(|code| reason_text(code).to_owned());
     file.problem_code.clone_from(&file.last_error);
-    file.bit_rate = facts
-        .get(&(id, 0, "probe_format_bit_rate"))
-        .and_then(|rate| rate.parse().ok())
-        .or_else(|| {
-            let ms = file.duration_ms.filter(|ms| *ms > 0)?;
-            Some(file.size_bytes.saturating_mul(8000) / ms)
-        });
+    file.bit_rate = file.bit_rate.or_else(|| {
+        let ms = file.duration_ms.filter(|ms| *ms > 0)?;
+        Some(file.size_bytes.saturating_mul(8000) / ms)
+    });
     for stream in streams.iter().filter(|stream| stream.file_id == id) {
-        let fact = |key| {
-            let index = stream
-                .stream_index
-                .filter(|_| stream.source == "embedded")?;
-            facts.get(&(id, index, key)).copied()
-        };
-        let text = |key| fact(key).map(str::to_owned);
         match stream.kind.as_str() {
-            "video" if fact("probe_stream_attached_pic") != Some("true") => {
-                let dolby = fact("probe_stream_dv_profile").and_then(|p| p.parse().ok());
-                let tagged = fact("probe_stream_codec_tag_string")
+            "video" if stream.attached_pic.as_deref() != Some("true") => {
+                let dolby = stream.dv_profile.as_deref().and_then(|p| p.parse().ok());
+                let tagged = stream
+                    .codec_tag_string
+                    .as_deref()
                     .is_some_and(crate::library::probe::dolby_vision_tag);
                 file.video.get_or_insert_with(|| FileVideo {
                     codec: stream.codec.clone(),
-                    profile: text("probe_stream_profile"),
+                    profile: stream.profile.clone(),
                     width: stream.width,
                     height: stream.height,
                     hdr: if dolby.is_some() || tagged {
                         Some("dolby_vision")
-                    } else if fact("probe_stream_hdr10plus") == Some("true") {
+                    } else if stream.hdr10plus.as_deref() == Some("true") {
                         Some("hdr10_plus")
                     } else {
                         match stream.color_transfer.as_deref() {
@@ -357,16 +357,18 @@ fn describe(file: &mut ItemFile, streams: &[Stream], facts: &HashMap<(Uuid, i32,
                         }
                     },
                     dolby_vision_profile: dolby,
-                    bit_depth: fact("probe_stream_bits_per_raw_sample")
+                    bit_depth: stream
+                        .bits_per_raw_sample
+                        .as_deref()
                         .and_then(|bits| bits.parse().ok())
                         .filter(|bits| *bits > 0)
-                        .or_else(|| fact("probe_stream_pix_fmt").map(depth)),
-                    frame_rate: fact("probe_stream_avg_frame_rate").and_then(rate),
+                        .or_else(|| stream.pix_fmt.as_deref().map(depth)),
+                    frame_rate: stream.avg_frame_rate.as_deref().and_then(rate),
                     bit_rate: stream.bitrate_bps,
                 });
             }
             "audio" => {
-                let profile = text("probe_stream_profile");
+                let profile = stream.profile.clone();
                 let title = stream.title.as_deref().unwrap_or_default().to_lowercase();
                 file.audio.push(FileAudio {
                     atmos: title.contains("atmos")
@@ -377,11 +379,11 @@ fn describe(file: &mut ItemFile, streams: &[Stream], facts: &HashMap<(Uuid, i32,
                     codec: stream.codec.clone(),
                     profile,
                     channels: stream.channels,
-                    channel_layout: text("probe_stream_channel_layout"),
+                    channel_layout: stream.channel_layout.clone(),
                     language: stream.language.clone(),
                     title: stream.title.clone(),
                     default: stream.is_default,
-                    sample_rate: fact("probe_stream_sample_rate").and_then(|r| r.parse().ok()),
+                    sample_rate: stream.sample_rate.as_deref().and_then(|r| r.parse().ok()),
                     bit_rate: stream.bitrate_bps,
                 });
             }
