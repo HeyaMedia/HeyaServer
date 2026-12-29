@@ -33,11 +33,22 @@ async fn scheduler_roles() {
     // The slot stays due until the running delivery clears.
     assert!(!next_run_in_future(&service).await);
 
-    // A missing River job must not prevent the next delivery.
-    sqlx::query("DELETE FROM river_job WHERE kind = 'maintenance'")
+    // A missing River job must not prevent the next delivery. Let another
+    // schedule fall due at the same time, as it can at minute 23.
+    let lost = history(&service).await[0]["job_id"].as_i64().unwrap();
+    let deleted = sqlx::query("DELETE FROM river_job WHERE kind='maintenance' AND id=$1")
+        .bind(lost)
         .execute(&db)
         .await
         .unwrap();
+    assert_eq!(deleted.rows_affected(), 1);
+    sqlx::query(
+        "UPDATE config SET updated_at=now()-interval '70 minutes'
+         WHERE account_id IS NULL AND key IN ('edges_schedule','edges_enabled')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
     overdue(&db).await;
     let cron = service.start("cron").await;
     eventually("cron recovery", async || {
@@ -48,10 +59,18 @@ async fn scheduler_roles() {
     let runs = history(&service).await;
     assert_eq!(runs[0]["state"], "available");
     assert_eq!(runs[1]["state"], "interrupted");
-    sqlx::query("UPDATE task_runs SET queued_at=now()-interval '31 days', started_at=now()-interval '31 days', finished_at=now()-interval '31 days' WHERE record_type='task' AND outcome='interrupted'")
-        .execute(&db)
-        .await
-        .unwrap();
+    assert_eq!(runs[1]["job_id"], lost);
+    assert_ne!(runs[0]["job_id"], lost);
+    let expired = sqlx::query(
+        "UPDATE task_runs SET queued_at=now()-interval '31 days', started_at=now()-interval '31 days',
+            finished_at=now()-interval '31 days'
+         WHERE record_type='task' AND task='cleanup' AND job_key=$1 AND outcome='interrupted'",
+    )
+    .bind(lost)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(expired.rows_affected(), 1);
 
     sqlx::query(
         "INSERT INTO task_runs(record_type,finished_at) VALUES ('backup',now()-interval '31 days')",
@@ -120,7 +139,10 @@ async fn cleanup(service: &Service) -> Value {
 }
 
 async fn history(service: &Service) -> Vec<Value> {
-    serde_json::from_str(&service.cli(&["cron", "history"]).await).unwrap()
+    let mut runs: Vec<Value> =
+        serde_json::from_str(&service.cli(&["cron", "history"]).await).unwrap();
+    runs.retain(|run| run["name"] == "cleanup");
+    runs
 }
 
 async fn overdue(db: &PgPool) {
