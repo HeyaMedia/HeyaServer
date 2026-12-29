@@ -44,8 +44,8 @@ async fn app_genres_come_from_the_kept_counts_of_the_accounts_libraries() {
                ('band','artist','Private',NULL),('secret','album','Private','band'),
                ('hidden','track','Private','secret')) AS s(k,kind,library,above)
            JOIN libraries l ON l.name=s.library;
-         INSERT INTO entities_details(entity_id,key,ordinal,value)
-           SELECT md5(k)::uuid,'genre',0,genre FROM (VALUES
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value)
+           SELECT 'detail',md5(k)::uuid,'genre',0,genre FROM (VALUES
                ('album','Jazz'),('one','Jazz'),('two','Ambient'),('hidden','Secret')) AS s(k,genre);
          INSERT INTO config(key,value) VALUES ('subsonic_api','true');",
     )
@@ -97,8 +97,8 @@ async fn app_genres_come_from_the_kept_counts_of_the_accounts_libraries() {
 
     // The list is read from the counts that the database keeps.
     sqlx::query(
-        "INSERT INTO genre_counts(library_id,kind,genre,items)
-         SELECT id,'track','Kept',3 FROM libraries WHERE name='Records'",
+        "INSERT INTO library_deltas(measure,library_id,kind,genre,items)
+         SELECT 'genre',id,'track','Kept',3 FROM libraries WHERE name='Records'",
     )
     .execute(&db)
     .await
@@ -170,7 +170,7 @@ async fn the_library_numbers_of_the_dashboard_are_kept_up_with_the_files() {
     assert_eq!(numbers().await, expected(5, 1, 1, 1, 1));
 
     // The number of files is the one that the database keeps.
-    sqlx::query("INSERT INTO library_sizes(library_id,files,bytes) SELECT id,10,0 FROM libraries")
+    sqlx::query("INSERT INTO library_deltas(measure,library_id,files,bytes) SELECT 'files',id,10,0 FROM libraries")
         .execute(&db)
         .await
         .unwrap();
@@ -190,13 +190,13 @@ async fn titles_without_a_row_and_files_without_a_title_are_listed() {
     };
     let listed = || async {
         let titles: Vec<String> = sqlx::query_scalar(
-            "SELECT e.title FROM entities_unlisted u JOIN entities e ON e.id=u.entity_id ORDER BY 1",
+            "SELECT e.title FROM work u JOIN entities e ON u.queue='unlisted' AND e.id=u.entity_id ORDER BY 1",
         )
         .fetch_all(&db)
         .await
         .unwrap();
         let files: Vec<String> = sqlx::query_scalar(
-            "SELECT f.path FROM library_files_untitled u JOIN library_files f ON f.id=u.file_id
+            "SELECT f.path FROM work u JOIN library_files f ON u.queue='untitled' AND f.id=u.file_id
              ORDER BY 1",
         )
         .fetch_all(&db)
@@ -278,8 +278,8 @@ async fn the_letters_of_a_list_come_from_the_kept_counts() {
     assert_eq!(list("desc").await, (json!(5), back.clone()));
 
     // A count that no title has shows where the answer comes from.
-    let extra = "INSERT INTO letter_counts(library_id,kind,first,items)
-                 SELECT id,'artist','c',2 FROM libraries";
+    let extra = "INSERT INTO library_deltas(measure,library_id,kind,first,items)
+                 SELECT 'letter',id,'artist','c',2 FROM libraries";
     sqlx::query(extra).execute(&db).await.unwrap();
     assert_eq!(list("asc").await.0, json!(7));
     // An account with an age limit is counted title by title.
@@ -403,4 +403,80 @@ async fn the_kept_lists_cost_a_scan_little() {
         after < before * 3.0 + 100.0,
         "{before:.1} ms became {after:.1} ms"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn mixed_catalog_changes_count_only_their_own_rows() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    Service::new(url).cli(&["migrate"]).await;
+    sqlx::raw_sql(
+        "INSERT INTO libraries(name,kind) VALUES ('Records','music');
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+         SELECT md5(k)::uuid,l.id,k,k,k,k,k,md5(parent)::uuid FROM libraries l
+         CROSS JOIN (VALUES ('artist',NULL),('album','artist'),('track','album')) s(k,parent);
+         INSERT INTO entity_fields(field_type,entity_id,key,ordinal,value,name,position,source)
+         VALUES ('detail',md5('artist')::uuid,'genre',0,'North',NULL,NULL,NULL),
+                ('edit',md5('artist')::uuid,'genre',NULL,'Other;West',NULL,NULL,NULL),
+                ('edit',md5('artist')::uuid,'musicbrainz',NULL,'Edited',NULL,NULL,NULL),
+                ('name',md5('artist')::uuid,NULL,NULL,NULL,'North',0,'alias');
+         INSERT INTO credit_entries(entry_type,library_id,entity_id,album_id,n,role,name,title,folded)
+         SELECT t,l.id,md5('track')::uuid,md5('album')::uuid,1,v.role,v.name,v.title,v.folded FROM libraries l
+         CROSS JOIN (VALUES ('person','composer','River',NULL,'river'),
+                            ('work',NULL,NULL,'Lake','lake')) v(t,role,name,title,folded);",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let genres = || async {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT genre,sum(items)::bigint FROM library_deltas WHERE measure='genre'
+             GROUP BY genre HAVING sum(items)<>0 ORDER BY genre",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(genres().await, [("North".to_owned(), 1)]);
+    sqlx::raw_sql(
+        "UPDATE entity_fields SET value=CASE WHEN field_type='detail' THEN 'South' ELSE value END
+         WHERE entity_id=md5('artist')::uuid AND field_type IN ('detail','edit','name');
+         UPDATE entities SET available=false WHERE kind IN ('album','track');",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(genres().await, [("South".to_owned(), 1)]);
+    let due: Vec<String> = sqlx::query_scalar(
+        "SELECT e.kind FROM work w JOIN entities e ON e.id=w.entity_id
+         WHERE w.queue='credits' ORDER BY e.kind",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(due, ["album", "track"]);
+    sqlx::raw_sql(
+        "DELETE FROM entity_fields WHERE entity_id=md5('artist')::uuid AND field_type IN ('detail','edit','name');
+         DELETE FROM credit_entries WHERE entity_id=md5('track')::uuid AND entry_type IN ('person','work');
+         SELECT album_labels_fold();",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(genres().await.is_empty());
+    let names: Vec<(bool, String)> =
+        sqlx::query_as("SELECT work,folded FROM work WHERE queue='credit_names' ORDER BY work")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        names,
+        [(false, "river".to_owned()), (true, "lake".to_owned())]
+    );
+    let people: Vec<String> = sqlx::query_scalar("SELECT folded FROM work WHERE queue='names'")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(people, ["river"]);
 }

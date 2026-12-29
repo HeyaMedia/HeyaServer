@@ -234,13 +234,15 @@ BEGIN
             RETURN NULL;
         END IF;
         NEW.value := heya_genre(parts[1]);
-        INSERT INTO entity_fields(field_type, entity_id, key, ordinal, value)
-            SELECT 'detail', NEW.entity_id, 'genre', NEW.ordinal + 200 * (n - 1)::int, part
-            FROM unnest(parts) WITH ORDINALITY x(part, n) WHERE n > 1
-            ON CONFLICT (entity_id, key, ordinal) WHERE field_type = 'detail' DO UPDATE SET value = excluded.value;
+        IF cardinality(parts) > 1 THEN
+            INSERT INTO entity_fields(field_type, entity_id, key, ordinal, value)
+                SELECT 'detail', NEW.entity_id, 'genre', NEW.ordinal + 200 * (n - 1)::int, part
+                FROM unnest(parts) WITH ORDINALITY x(part, n) WHERE n > 1
+                ON CONFLICT (entity_id, key, ordinal) WHERE field_type = 'detail' DO UPDATE SET value = excluded.value;
+        END IF;
     END IF;
     -- The item has it already, further in front.
-    IF EXISTS (SELECT FROM entity_fields d WHERE d.field_type = 'detail' AND d.entity_id = NEW.entity_id
+    IF NEW.ordinal > 0 AND EXISTS (SELECT FROM entity_fields d WHERE d.field_type = 'detail' AND d.entity_id = NEW.entity_id
                AND d.key = 'genre' AND d.value = NEW.value AND d.ordinal < NEW.ordinal) THEN
         RETURN CASE WHEN TG_OP = 'INSERT' THEN NULL ELSE NEW END;
     END IF;
