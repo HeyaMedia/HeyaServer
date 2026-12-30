@@ -713,12 +713,14 @@ impl Cursor {
             let ids: Vec<_> = page.iter().map(|t| t.item_id).collect();
             let stamps: Vec<_> = page.iter().map(|t| &t.stamp).collect();
             // River forgets a finished job after a day; the video step does not.
+            // Read the jobs once for the whole page: a lookup per file went
+            // through all jobs of the kind each time.
             let seen = sqlx::query_scalar::<_, Uuid>(
                 "SELECT p.id FROM unnest($1::uuid[], $2::text[]) p(id,stamp)
                  WHERE EXISTS (SELECT FROM steps m WHERE m.family='video' AND m.file_id=p.id AND m.step=$4
                     AND m.stamp=$5||':'||p.stamp)
-                    OR EXISTS (SELECT FROM river_job j WHERE j.kind=$3
-                    AND j.args @> jsonb_build_object('item_id',p.id,'stamp',p.stamp))",
+                    OR (p.id::text,p.stamp) IN (SELECT j.args->>'item_id',j.args->>'stamp'
+                    FROM river_job j WHERE j.kind=$3)",
             )
             .bind(ids)
             .bind(stamps)
