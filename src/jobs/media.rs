@@ -667,12 +667,16 @@ struct Cursor {
     task: Task,
     after: Option<Uuid>,
     next: Instant,
+    /// The first walk since the start, which passes what is done already.
+    first: bool,
 }
 
 impl Cursor {
-    async fn fill(&mut self, pool: &PgPool, client: &Client) -> Result<()> {
+    /// Queue what the next page needs. True when the first walk found nothing
+    /// new on it and may go on at once.
+    async fn fill(&mut self, pool: &PgPool, client: &Client) -> Result<bool> {
         if self.next > Instant::now() {
-            return Ok(());
+            return Ok(false);
         }
         let outstanding: i64 = sqlx::query_scalar(
             "SELECT CASE WHEN EXISTS (SELECT FROM river_queue WHERE name=$1 AND paused_at IS NOT NULL)
@@ -684,7 +688,7 @@ impl Cursor {
         .await?;
         let limit = (32 - outstanding).min(8);
         if limit == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let selection = Selection {
             after: self.after,
@@ -698,12 +702,12 @@ impl Cursor {
             _ => None,
         };
         if video_kind.is_some() && !crate::operations::preparation_space().await {
-            return Ok(());
+            return Ok(false);
         }
         // Pictures made ahead must not push out the ones made before.
         if self.task == Task::Trickplay && !http::prepared::room_ahead().await? {
             self.next = Instant::now() + Duration::from_secs(300);
-            return Ok(());
+            return Ok(false);
         }
         let window = if video_kind.is_some() { 128 } else { limit };
         let page = self.task.page(pool, selection, window).await?;
@@ -736,7 +740,7 @@ impl Cursor {
             let next = target.item_id;
             if !known.contains(&next) {
                 if added == limit {
-                    return Ok(());
+                    return Ok(false);
                 }
                 // Unmatched tracks take priority over this walk in ID order.
                 let priority = if self.task == Task::Fingerprint { 3 } else { 2 };
@@ -748,8 +752,9 @@ impl Cursor {
         if end {
             self.after = None;
             self.next = Instant::now() + Duration::from_secs(300);
+            self.first = false;
         }
-        Ok(())
+        Ok(self.first && added == 0)
     }
 }
 
@@ -760,6 +765,7 @@ pub(super) async fn maintain(pool: &PgPool) -> Result<()> {
         task,
         after: None,
         next: Instant::now(),
+        first: true,
     });
     let mut timer = tokio::time::interval(Duration::from_secs(15));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -776,8 +782,16 @@ pub(super) async fn maintain(pool: &PgPool) -> Result<()> {
             }
         }
         for cursor in &mut cursors {
-            if let Err(error) = cursor.fill(pool, &client).await {
-                tracing::warn!(task=?cursor.task,%error,"could not queue media preparation");
+            // A start must not wait a tick for each page of finished videos.
+            for _ in 0..64 {
+                match cursor.fill(pool, &client).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        tracing::warn!(task=?cursor.task,%error,"could not queue media preparation");
+                        break;
+                    }
+                }
             }
         }
         cursors.rotate_left(1);
