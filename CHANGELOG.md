@@ -5,6 +5,11 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.52 (2026-12-30)
+
+- Making video previews no longer keeps the database busy with a slow query, or fills the log with warnings about it.
+- The browser client has the live additions of the app 0.1.34: new titles appear on an open page by themselves.
+
 ## 0.1.51 (2026-12-29)
 
 - Changing the queue right before the next song on a Chromecast no longer plays the song that you replaced.
