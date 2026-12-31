@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.53 (2026-12-31)
+
 - The database has 135 tables instead of 186, in its own schema `heya_server`, and most pages read it faster.
 - Moving an existing installation requires a stop. Finish migration 0217 and the file step fill, keep a backup, stop every server and database client, run the new image with `transfer`, then run `migrate` and start it. Back up the `heya_server` schema. Returning to the old version loses new writes.
 - After a restart, video previews go on within minutes instead of about an hour.
