@@ -307,7 +307,7 @@
     parent.appendChild(section);
     return list;
   }
-  function cards(list, items, kind, rail) {
+  function cards(list, items, kind, rail, of) {
     items.forEach(function (item) {
       var row = node('li');
       if (kind === 'artist') {
@@ -326,11 +326,20 @@
         text.appendChild(title);
         var count = item.songs == null ? '' : item.songs === 1 ? words.countOne : format('count', 'n', item.songs);
         var meta = node('p', 'detail');
-        if (item.artist) meta.appendChild(link('artist', item.artist_id, item.artist));
+        // The page of an artist does not repeat their name on each album.
+        var named = item.artist && item.artist !== of;
+        if (named) meta.appendChild(link('artist', item.artist_id, item.artist));
         var facts = [item.year, count].filter(Boolean).join(' · ');
-        if (facts) meta.appendChild(node('span', '', (item.artist ? ' · ' : '') + facts));
+        if (facts && named && rail) meta.appendChild(node('br'));
+        if (facts) meta.appendChild(node('span', '', (named && !rail ? ' · ' : '') + facts));
         if (meta.childNodes.length) text.appendChild(meta);
         row.appendChild(text);
+        // The whole row opens the album. The title stays the link for the keyboard.
+        if (!rail) row.onclick = function (event) {
+          var target = event.target;
+          while (target !== row && target.tagName !== 'A') target = target.parentNode;
+          if (target === row) title.click();
+        };
       }
       list.appendChild(row);
     });
@@ -429,7 +438,7 @@
         if (!items.length) return;
         var part = lists[kind];
         if (!part.list) part.list = group(part.area, words[kind], false);
-        cards(part.list, items, 'album', false);
+        cards(part.list, items, 'album', false, data.artist.name);
       });
       more.hidden = page.next == null;
       more.disabled = false;

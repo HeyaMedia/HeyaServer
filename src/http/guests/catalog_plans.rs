@@ -39,7 +39,6 @@ async fn guest_catalog_plans() -> anyhow::Result<()> {
     let plan: Vec<String> = sqlx::query_scalar(release_plan)
         .bind(host)
         .bind([artist].as_slice())
-        .bind(true)
         .bind(121_i64)
         .bind(0_i64)
         .fetch_all(&pool)

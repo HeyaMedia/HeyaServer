@@ -865,7 +865,6 @@ async fn artist(
         &mut tx,
         host,
         &artists,
-        true,
         (PAGE + 1) as i64,
         i64::from(offset),
     )

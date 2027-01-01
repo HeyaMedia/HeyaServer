@@ -16,8 +16,9 @@
   h3 { font-size: .95rem }
   section, form { margin-top: 1.1rem }
   label { display: block; font-weight: 650; margin-bottom: .35rem }
-  a { color: inherit; text-decoration-color: #9e86dd; text-underline-offset: .15em }
-  a:hover { color: #d7c6ff }
+  a { color: inherit; text-decoration: none }
+  .detail a, .detail-head a, .header-links a { color: #d7c6ff }
+  a:hover { text-decoration: underline; text-underline-offset: .15em }
   small, .detail, .hint { color: #cacbd5; font-size: .875rem }
   .detail, .hint { margin-top: .2rem }
   .eyebrow { color: #d1bdff; margin-bottom: .25rem; font-size: .78rem; font-weight: 700 }
@@ -40,7 +41,7 @@
                                   overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
   .compact .hero .detail:empty { display: none }
   .compact .hero .play { min-height: 44px; min-width: 44px }
-  .compact .hero .eyebrow { margin-bottom: 0 }
+  .compact .hero .eyebrow { display: none }
   .row { display: flex; align-items: center; padding: .45rem 0; min-height: 57px }
   .cover { position: relative; flex: 0 0 3rem; width: 3rem; height: 3rem; border-radius: .55rem;
            overflow: hidden; background: #302743; color: #d1bdff; text-align: center }
@@ -73,10 +74,11 @@
   .rail .cover { display: block; width: 100%; height: 7.3rem; margin-bottom: .35rem }
   .row-card { display: flex; min-height: 54px; align-items: center; padding: .35rem 0 }
   .row-card .words { display: block }
-  .row-card .words a { display: inline-flex; min-height: 44px; align-items: center }
-  .row-card .words .detail { margin-top: -.25rem }
-  .row-card .words .detail a { margin-right: .25rem }
-  .rail .detail a { display: inline-flex; align-items: center; min-height: 44px }
+  li.row-card { cursor: pointer; padding: .5rem 0 }
+  .row-card .words a, .rail .detail a { display: inline-block; line-height: 1.6 }
+  .row-card .words .detail { margin-top: 0 }
+  .rail { scrollbar-width: none }
+  .rail::-webkit-scrollbar { display: none }
   .card .title { display: block }
   #next-label { scroll-margin-top: 12rem }
   .detail-head h2:focus { outline: none }

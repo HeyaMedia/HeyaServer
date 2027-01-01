@@ -308,7 +308,7 @@ async fn artist_tracks(
          JOIN entities al ON al.id=t.parent_id AND al.available
          LEFT JOIN entity_specs ma ON ma.kind='album' AND ma.id=al.id
          LEFT JOIN account_items p ON $3 AND p.position_unit IS NOT NULL AND p.entity_id=t.id AND p.account_id=$1
-         WHERE l.kind='music' AND lower(coalesce(ma.release_type,'')) <> 'bootleg' ", crate::rights::age_open!("t", "$1"), crate::rights::age_open!("al", "$1"), "
+         WHERE l.kind='music' ", crate::rights::age_open!("t", "$1"), crate::rights::age_open!("al", "$1"), "
          ORDER BY plays DESC,(al.parent_id=ANY($2)) DESC,
                   (lower(ma.release_type)='album') DESC NULLS LAST,al.year NULLS LAST,al.id,t.id",
     )).bind(user).bind(artists).bind(personal).fetch_all(pool).await
@@ -355,13 +355,12 @@ pub async fn popular(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<Uuid>, A
 }
 
 /// Catalog release tags from one representative file. The scanner already
-/// keeps these tags, including secondary types and bootleg release status.
+/// keeps these tags, including secondary types.
 macro_rules! release_tags {
     ($album:literal) => {
         concat!(
             " LEFT JOIN LATERAL (
-               SELECT bool_or(d.key='probe_music_tag_releasestatus' AND lower(btrim(d.value))='bootleg') AS bootleg,
-                      CASE
+               SELECT CASE
                         WHEN bool_or(d.key='probe_music_tag_releasetype' AND lower(d.value) ~ '\\mlive\\M') THEN 'live'
                         WHEN bool_or((d.key='probe_music_tag_releasetype' AND lower(d.value) ~ '\\mcompilation\\M')
                                      OR (d.key='probe_music_tag_compilation' AND lower(d.value) IN ('1','true','yes'))) THEN 'compilation'
@@ -373,22 +372,20 @@ macro_rules! release_tags {
                  SELECT f.file_id FROM entities t JOIN entity_files f ON f.entity_id=t.id
                  WHERE t.parent_id=", $album, " AND t.kind='track' AND t.available
                  ORDER BY t.id,f.part_number,f.file_id LIMIT 1
-               ) AND d.key IN ('probe_music_tag_releasestatus','probe_music_tag_releasetype','probe_music_tag_compilation')
+               ) AND d.key IN ('probe_music_tag_releasetype','probe_music_tag_compilation')
              ) tags ON true "
         )
     };
 }
-pub(crate) use release_tags;
 
-/// Catalog-only release selection, shared by the artist pages. Appearances
-/// come from visible tracks with a performer credit, including compilations.
+/// Appearances come from visible tracks with a performer credit, including compilations.
 pub(crate) const ARTIST_RELEASES: &str = concat!(
     "WITH releases AS (
         SELECT id FROM entities WHERE parent_id=ANY($2) AND kind='album' AND available
         UNION
         SELECT t.parent_id FROM item_credits c
         JOIN entities t ON t.id=c.entity_id AND t.kind='track' AND t.available
-        WHERE $3 AND c.artist_id=ANY($2) AND c.credit_type='artist'
+        WHERE c.artist_id=ANY($2) AND c.credit_type='artist'
           AND c.role IN ('performer','featured') ",
     crate::rights::age_open!("t", "$1"),
     "
@@ -396,39 +393,50 @@ pub(crate) const ARTIST_RELEASES: &str = concat!(
      SELECT al.id,al.parent_id AS artist,al.display_title AS title,
             CASE WHEN lower(ma.release_type) IN ('live','compilation','ep','single') THEN ma.release_type
                  ELSE coalesce(tags.kind,ma.release_type) END AS release_type,
-            m.provider_entity_key AS provider
+            NULL::uuid AS provider
      FROM releases JOIN entities al ON al.id=releases.id AND al.kind='album' AND al.available
      JOIN libraries l ON l.id=al.library_id AND l.kind='music' AND l.removed_at IS NULL
      JOIN library_access g ON g.library_id=al.library_id AND g.account_id=$1
-     LEFT JOIN entity_specs ma ON ma.kind='album' AND ma.id=al.id
-     LEFT JOIN entity_metadata m ON NOT $3 AND m.entity_id=al.id AND m.match_state='ready' ",
+     LEFT JOIN entity_specs ma ON ma.kind='album' AND ma.id=al.id ",
     release_tags!("al.id"),
-    " WHERE lower(coalesce(ma.release_type,'')) <> 'bootleg' AND NOT coalesce(tags.bootleg,false) ",
+    " WHERE true ",
     crate::rights::age_open!("al", "$1"),
     "
-     ORDER BY CASE WHEN $3 THEN coalesce(extract(year from al.release_date)::int,al.year::int) END DESC NULLS LAST,
-              CASE WHEN $3 THEN al.release_date END DESC NULLS LAST,
-              CASE WHEN NOT $3 THEN al.year END NULLS LAST,al.id
-     LIMIT $4 OFFSET $5"
+     ORDER BY coalesce(extract(year from al.release_date)::int,al.year::int) DESC NULLS LAST,
+              al.release_date DESC NULLS LAST,al.id
+     LIMIT $3 OFFSET $4"
 );
 
+/// The albums of these artists that the account can see.
 pub async fn albums(pool: &PgPool, user: Uuid, artists: &[Uuid]) -> sqlx::Result<Vec<OwnedAlbum>> {
-    let mut conn = pool.acquire().await?;
-    library_releases(&mut conn, user, artists, false, i64::MAX, 0).await
+    sqlx::query_as(
+        "SELECT al.id,al.parent_id AS artist,al.display_title AS title,ma.release_type,
+                m.provider_entity_key AS provider
+         FROM entities al
+         JOIN libraries l ON l.id=al.library_id AND l.removed_at IS NULL
+         JOIN library_access g ON g.library_id=al.library_id AND g.account_id=$1
+         LEFT JOIN entity_specs ma ON ma.kind='album' AND ma.id=al.id
+         LEFT JOIN entity_metadata m ON m.entity_id=al.id AND m.match_state='ready'
+         WHERE al.parent_id=ANY($2) AND al.kind='album' AND al.available
+         ORDER BY al.year NULLS LAST,al.id",
+    )
+    .bind(user)
+    .bind(artists)
+    .fetch_all(pool)
+    .await
 }
 
+/// One page of their releases, newest first, with those that they appear on.
 pub async fn library_releases(
     conn: &mut sqlx::PgConnection,
     user: Uuid,
     artists: &[Uuid],
-    appearances: bool,
     limit: i64,
     offset: i64,
 ) -> sqlx::Result<Vec<OwnedAlbum>> {
     sqlx::query_as(ARTIST_RELEASES)
         .bind(user)
         .bind(artists)
-        .bind(appearances)
         .bind(limit)
         .bind(offset)
         .fetch_all(conn)

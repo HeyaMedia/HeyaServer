@@ -169,7 +169,7 @@ async fn explore_catalog(
     .unwrap();
     sqlx::query("INSERT INTO item_credits(entity_id,artist_id,credit_type,role) VALUES($1,$2,'artist','performer')")
         .bind(appearance).bind(main_artist).execute(db).await.unwrap();
-    // A bootleg tag can come from the file even when the catalog's primary type is Album.
+    // Heya hides bootlegs that nobody has. This one is in the library, so guests see it.
     let bootleg = sqlx::query_scalar::<_, Uuid>("INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title,parent_id)
         SELECT library_id,'fixture-bootleg-track','track','Paper Wings live','Paper Wings live','Paper Wings live',id
         FROM entities WHERE id=$1 RETURNING id")
@@ -195,7 +195,7 @@ async fn explore_catalog(
     assert_eq!(found["artists"][0]["id"], json!(main_artist));
     assert!(!found.to_string().contains(&private_artist.to_string()));
     assert!(!found.to_string().contains(&restricted_artist.to_string()));
-    assert!(!found.to_string().contains(&albums[1].to_string()));
+    assert!(found.to_string().contains(&albums[1].to_string()));
     assert!(!found.to_string().contains(&albums[2].to_string()));
     let start = response_json(read("start").send().await.unwrap(), 200).await;
     assert!(
@@ -215,12 +215,13 @@ async fn explore_catalog(
     )
     .await;
     let released = artist["albums"].as_array().unwrap();
-    assert_eq!(released.len(), 2);
+    assert_eq!(released.len(), 3);
     assert_eq!(released[0]["id"], json!(albums[0]));
     assert_eq!(released[0]["release"], "appears_on");
     assert_eq!(released[0]["year"], 2025);
     assert_eq!(released[0]["songs"], 1);
-    assert_eq!(released[1]["songs"], 6);
+    assert_eq!(released[1]["id"], json!(albums[1]));
+    assert_eq!(released[2]["songs"], 6);
     let album = response_json(
         read(&format!("albums/{main_album}")).send().await.unwrap(),
         200,
@@ -234,7 +235,6 @@ async fn explore_catalog(
         ("artists", private_artist),
         ("artists", restricted_artist),
         ("albums", private_album),
-        ("albums", albums[1]),
         ("albums", albums[2]),
         ("preview", ids[5]),
         ("preview", ids[7]),

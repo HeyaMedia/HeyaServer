@@ -11,7 +11,6 @@ use sqlx::{PgConnection, PgPool, types::Json};
 use uuid::Uuid;
 
 use crate::{
-    http::client::music_artist::release_tags,
     library::volume::{self, Kind, Purpose},
     rights,
 };
@@ -135,7 +134,6 @@ macro_rules! songs {
              JOIN library_access g ON g.account_id=$1 AND g.library_id=l.id
              JOIN accounts a ON a.id=g.account_id AND NOT a.disabled
              LEFT JOIN entity_specs spec ON spec.id=e.id AND spec.kind='track'
-             LEFT JOIN entity_specs release ON release.id=e.parent_id AND release.kind='album' ", release_tags!("e.parent_id"), "
              LEFT JOIN entities album ON album.id=e.parent_id AND album.kind='album' AND album.available AND album.library_id=l.id ", rights::age_open!("album", "$1"), "
              LEFT JOIN entities artist ON artist.id=album.parent_id AND artist.kind='artist' AND artist.available AND artist.library_id=l.id ", rights::age_open!("artist", "$1"), "
              LEFT JOIN LATERAL (
@@ -154,7 +152,7 @@ macro_rules! songs {
                      ORDER BY f.id LIMIT 4
                  ) f
              ) files ON files.rows IS NOT NULL
-             WHERE e.kind='track' AND e.available AND lower(coalesce(release.release_type,'')) <> 'bootleg' AND NOT coalesce(tags.bootleg,false) ", rights::age_open!("e", "$1"), $filter
+             WHERE e.kind='track' AND e.available ", rights::age_open!("e", "$1"), $filter
         )
     };
 }
@@ -254,10 +252,7 @@ const ENTRIES: &str = concat!(
      JOIN library_access g ON g.account_id=$1 AND g.library_id=l.id
      JOIN accounts a ON a.id=g.account_id AND NOT a.disabled
      LEFT JOIN entities p ON e.kind='album' AND p.id=e.parent_id AND p.kind='artist' AND p.available ", rights::age_open!("p", "$1"), "
-     LEFT JOIN entity_specs s ON s.kind='album' AND s.id=CASE e.kind WHEN 'album' THEN e.id WHEN 'track' THEN e.parent_id END ",
-    release_tags!("CASE e.kind WHEN 'album' THEN e.id WHEN 'track' THEN e.parent_id END"),
-    " WHERE e.id=ANY($2) AND e.available AND e.kind IN ('artist','album','track')
-       AND lower(coalesce(s.release_type,'')) <> 'bootleg' AND NOT coalesce(tags.bootleg,false) ", rights::age_open!("e", "$1")
+     WHERE e.id=ANY($2) AND e.available AND e.kind IN ('artist','album','track') ", rights::age_open!("e", "$1")
 );
 
 pub(super) async fn entries(
@@ -285,10 +280,7 @@ const RECENT: &str = concat!(
      JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL AND l.kind='music'
      JOIN LATERAL (
        SELECT e.id,e.added_at FROM entities e
-       LEFT JOIN entity_specs s ON s.id=e.id AND s.kind='album' ",
-    release_tags!("e.id"),
-    " WHERE e.library_id=l.id AND e.kind='album' AND e.available
-         AND lower(coalesce(s.release_type,'')) <> 'bootleg' AND NOT coalesce(tags.bootleg,false) ",
+       WHERE e.library_id=l.id AND e.kind='album' AND e.available ",
     rights::age_open!("e", "$1"),
     "
        ORDER BY e.added_at DESC,e.id LIMIT 12
