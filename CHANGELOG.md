@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+- The list of signed-in devices says when each one was last active.
+
 ## 0.1.56 (2027-01-01)
 
 - Guests can scan a party QR code and add songs to the host's queue without an account.

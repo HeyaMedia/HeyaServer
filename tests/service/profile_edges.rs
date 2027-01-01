@@ -78,6 +78,7 @@ async fn session_expiry_revocation_and_ticket_scope() {
                 "client_name",
                 "app",
                 "created_at",
+                "last_seen_at",
                 "expires_at",
                 "current",
                 "valid_tickets"

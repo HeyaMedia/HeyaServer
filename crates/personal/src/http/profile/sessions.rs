@@ -19,6 +19,8 @@ pub struct DeviceSession {
     app: Option<String>,
     current: bool,
     created_at: crate::Timestamp,
+    /// When it last asked this server for something, to the minute.
+    last_seen_at: Option<crate::Timestamp>,
     expires_at: crate::Timestamp,
     valid_tickets: i64,
 }
@@ -29,7 +31,7 @@ pub async fn list(
 ) -> Result<Json<Vec<DeviceSession>>, ApiError> {
     Ok(Json(
         sqlx::query_as(
-            "SELECT s.id, s.device_name AS client_name, s.app, s.id = $2 AS current, s.created_at, s.expires_at,
+            "SELECT s.id, s.device_name AS client_name, s.app, s.id = $2 AS current, s.created_at, s.last_seen_at, s.expires_at,
                 (SELECT count(*) FROM playbacks t
                  WHERE t.account_session_id = s.id AND t.expires_at > now()) AS valid_tickets
              FROM account_sessions s

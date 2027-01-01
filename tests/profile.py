@@ -95,7 +95,7 @@ def device_sessions(sql, guest, alice, device, bob, credentials, chapter):
 
     sessions = alice.fetch(endpoint)
     assert len(sessions) == 3
-    expected = {"id", "client_name", "current", "created_at", "expires_at", "valid_tickets"}
+    expected = {"id", "client_name", "current", "created_at", "last_seen_at", "expires_at", "valid_tickets"}
     for row in sessions:
         assert set(row) == expected
         assert row["valid_tickets"] == 0

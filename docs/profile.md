@@ -25,6 +25,7 @@ Send the token of the [sign-in](client.md#sign-in) with each request. The server
 | `client_name` | Device label or `null` |
 | `current` | Whether the session authenticated this request |
 | `created_at`, `expires_at` | UTC timestamps |
+| `last_seen_at` | When the device last asked the server for something, to the minute, or `null` |
 | `app` | `jellyfin` or `subsonic` for a session of such an app, null for Heya's own clients |
 | `valid_tickets` | Count of unexpired file tickets attached to the session |
 
