@@ -535,13 +535,25 @@ async fn guests_add_only_permitted_music_and_the_host_follows_the_queue() {
     assert_eq!(state["name"], name);
     assert_eq!(state["now"]["id"], json!(ids[0]));
     assert_eq!(state["songs_left"], 1);
-    let found = response_json(
-        page(&format!("{search}?q=Lantern")).send().await.unwrap(),
-        200,
-    )
-    .await;
+    // A song without its file stays in the results only until the storage has answered for it.
+    // The five others never leave them, however slow the storage is.
+    let mut tries = 0;
+    let found = loop {
+        let found = response_json(
+            page(&format!("{search}?q=Lantern")).send().await.unwrap(),
+            200,
+        )
+        .await;
+        let songs = found["songs"].as_array().unwrap().len();
+        assert!((5..=6).contains(&songs), "{songs} songs");
+        if songs == 5 {
+            break found;
+        }
+        tries += 1;
+        assert!(tries < 40, "the song without its file stays");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
     let found = &found["songs"];
-    assert_eq!(found.as_array().unwrap().len(), 5);
     assert!(
         found
             .as_array()
