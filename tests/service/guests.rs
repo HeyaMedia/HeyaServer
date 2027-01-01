@@ -50,6 +50,12 @@ async fn seed(db: &PgPool, folder: &Path) -> Vec<Uuid> {
             .bind(id).bind(title).bind(library).execute(db).await.unwrap();
         sqlx::query("INSERT INTO entity_specs(kind,id,disc_number,track_number) VALUES ('track',$1,1,1) ON CONFLICT DO NOTHING")
             .bind(id).execute(db).await.unwrap();
+        sqlx::query("UPDATE entity_specs SET track_number=$2 WHERE kind='track' AND id=$1")
+            .bind(id)
+            .bind(number as i32 + 1)
+            .execute(db)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,duration_ms,probed_at,library_id)
                      SELECT $1,p.id,$2,'primary',21,now(),$2,100000,now(),e.library_id
                      FROM entities e JOIN library_paths p ON p.library_id=e.library_id WHERE e.id=$1")
@@ -88,6 +94,291 @@ async fn response_json(response: Response, want: u16) -> Value {
     let body = response.text().await.unwrap();
     assert_eq!(status, want, "{body}");
     serde_json::from_str(&body).unwrap()
+}
+
+async fn explore_catalog(
+    db: &PgPool,
+    server: &super::support::RunningService,
+    http: &Client,
+    public: &str,
+    state: &Value,
+    ids: &[Uuid],
+) {
+    let (main_artist, main_album): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT al.parent_id,al.id FROM entities t JOIN entities al ON al.id=t.parent_id WHERE t.id=$1",
+    ).bind(ids[0]).fetch_one(db).await.unwrap();
+    let (private_artist, private_album): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT al.parent_id,al.id FROM entities t JOIN entities al ON al.id=t.parent_id WHERE t.id=$1",
+    ).bind(ids[7]).fetch_one(db).await.unwrap();
+    assert_eq!(state["now"]["artist_id"], json!(main_artist));
+    assert_eq!(state["now"]["album_id"], json!(main_album));
+    assert_eq!(state["now"]["queued"], true);
+
+    let many = sqlx::query_scalar::<_, Uuid>("INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title,min_age)
+        SELECT library_id,'fixture-various','artist','Paper Orchestra','Paper Orchestra','Paper Orchestra',0
+        FROM entities WHERE id=$1 RETURNING id").bind(main_artist).fetch_one(db).await.unwrap();
+    let restricted_artist = sqlx::query_scalar::<_, Uuid>("INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title,min_age)
+        SELECT library_id,'fixture-restricted','artist','Finch and Co Restricted','Finch and Co Restricted','Finch and Co Restricted',18
+        FROM entities WHERE id=$1 RETURNING id").bind(main_artist).fetch_one(db).await.unwrap();
+    sqlx::query("INSERT INTO entity_specs(kind,id) VALUES ('artist',$1) ON CONFLICT DO NOTHING")
+        .bind(many)
+        .execute(db)
+        .await
+        .unwrap();
+    let mut albums = Vec::new();
+    for (name, parent, year, age, release) in [
+        ("Finch and Co Collection", many, 2025, 0, "compilation"),
+        ("Finch and Co Bootleg", main_artist, 2024, 0, "album"),
+        (
+            "Finch and Co Restricted Album",
+            main_artist,
+            2026,
+            18,
+            "album",
+        ),
+    ] {
+        let album = sqlx::query_scalar::<_, Uuid>("INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title,parent_id,year,min_age)
+            SELECT library_id,$2,'album',$2,$2,$2,id,$3,$4 FROM entities WHERE id=$1 RETURNING id")
+            .bind(parent).bind(name).bind(year).bind(age as i16).fetch_one(db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO entity_specs(kind,id,release_type,primary_artist_id) VALUES ('album',$1,$2,$3)
+            ON CONFLICT DO NOTHING",
+        )
+        .bind(album)
+        .bind(release)
+        .bind(parent)
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE entity_specs SET release_type=$2 WHERE kind='album' AND id=$1")
+            .bind(album)
+            .bind(release)
+            .execute(db)
+            .await
+            .unwrap();
+        albums.push(album);
+    }
+    let appearance = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title,parent_id)
+        SELECT library_id,'fixture-appearance','track','Paper Wings','Paper Wings','Paper Wings',id
+        FROM entities WHERE id=$1 RETURNING id",
+    )
+    .bind(albums[0])
+    .fetch_one(db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO item_credits(entity_id,artist_id,credit_type,role) VALUES($1,$2,'artist','performer')")
+        .bind(appearance).bind(main_artist).execute(db).await.unwrap();
+    // A bootleg tag can come from the file even when the catalog's primary type is Album.
+    let bootleg = sqlx::query_scalar::<_, Uuid>("INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title,parent_id)
+        SELECT library_id,'fixture-bootleg-track','track','Paper Wings live','Paper Wings live','Paper Wings live',id
+        FROM entities WHERE id=$1 RETURNING id")
+        .bind(albums[1]).fetch_one(db).await.unwrap();
+    sqlx::query("INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,library_id)
+        SELECT $1,p.id,'fixture-bootleg.flac','primary',1,now(),'fixture-bootleg',t.library_id
+        FROM entities t JOIN library_paths p ON p.library_id=t.library_id WHERE t.id=$1")
+        .bind(bootleg).execute(db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO entity_files(entity_id,file_id,part_number,library_id)
+        SELECT id,id,1,library_id FROM entities WHERE id=$1",
+    )
+    .bind(bootleg)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO file_details(file_id,key,value,ordinal) VALUES($1,'probe_music_tag_releasestatus','bootleg',0)")
+        .bind(bootleg).execute(db).await.unwrap();
+    sqlx::query("UPDATE entities SET search_terms=heya_search_fold(display_title) WHERE kind IN ('artist','album')")
+        .execute(db).await.unwrap();
+    let read = |tail: &str| http.get(server.url(&format!("{public}/{tail}")));
+    let found = response_json(read("search?q=Finch%20and%20Co").send().await.unwrap(), 200).await;
+    assert_eq!(found["artists"][0]["id"], json!(main_artist));
+    assert!(!found.to_string().contains(&private_artist.to_string()));
+    assert!(!found.to_string().contains(&restricted_artist.to_string()));
+    assert!(!found.to_string().contains(&albums[1].to_string()));
+    assert!(!found.to_string().contains(&albums[2].to_string()));
+    let start = response_json(read("start").send().await.unwrap(), 200).await;
+    assert!(
+        start["albums"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|album| album["id"] == json!(main_album))
+    );
+    assert!(!start.to_string().contains(&restricted_artist.to_string()));
+    let artist = response_json(
+        read(&format!("artists/{main_artist}"))
+            .send()
+            .await
+            .unwrap(),
+        200,
+    )
+    .await;
+    let released = artist["albums"].as_array().unwrap();
+    assert_eq!(released.len(), 2);
+    assert_eq!(released[0]["id"], json!(albums[0]));
+    assert_eq!(released[0]["release"], "appears_on");
+    assert_eq!(released[0]["year"], 2025);
+    assert_eq!(released[0]["songs"], 1);
+    assert_eq!(released[1]["songs"], 6);
+    let album = response_json(
+        read(&format!("albums/{main_album}")).send().await.unwrap(),
+        200,
+    )
+    .await;
+    assert_eq!(album["album"]["artist_id"], json!(main_artist));
+    assert_eq!(album["songs"][0]["id"], json!(ids[0]));
+    assert_eq!(album["songs"][0]["duration_ms"], 100000);
+    assert!(!album.to_string().contains(&ids[5].to_string()));
+    for (kind, id) in [
+        ("artists", private_artist),
+        ("artists", restricted_artist),
+        ("albums", private_album),
+        ("albums", albums[1]),
+        ("albums", albums[2]),
+        ("preview", ids[5]),
+        ("preview", ids[7]),
+    ] {
+        assert_eq!(
+            read(&format!("{kind}/{id}")).send().await.unwrap().status(),
+            404
+        );
+        assert_eq!(
+            read(&format!("artwork/{id}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+}
+
+async fn play_activity(db: &PgPool) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM play_events),
+        (SELECT count(*) FROM account_items WHERE position IS NOT NULL)",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+async fn preview(
+    db: &PgPool,
+    folder: &Path,
+    http: &Client,
+    server: &super::support::RunningService,
+    public: &str,
+    item: Uuid,
+) {
+    use server::library::volume::{Purpose, for_path};
+    let path = Path::new("song-2.flac");
+    // Synthetic noise, written directly to a disposable library. No speakers are used.
+    let generated = std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=r=44100:d=300:a=0.1:seed=177",
+            "-c:a",
+            "flac",
+        ])
+        .arg(folder.join(path))
+        .status()
+        .unwrap();
+    assert!(generated.success());
+    let root: Uuid = sqlx::query_scalar("SELECT library_path_id FROM library_files WHERE id=$1")
+        .bind(item)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let volume = for_path(db, root, Purpose::Scan).await.unwrap();
+    let info = volume.stat(path).await.unwrap();
+    let stamp = volume.stamp(path, &info);
+    sqlx::query(
+        "UPDATE library_files SET content_stamp=$2,size_bytes=$3,duration_ms=300000 WHERE id=$1",
+    )
+    .bind(item)
+    .bind(stamp)
+    .bind(info.size as i64)
+    .execute(db)
+    .await
+    .unwrap();
+    let url = server.url(&format!("{public}/preview/{item}"));
+    let cold = std::time::Instant::now();
+    let clip = http.get(&url).send().await.unwrap();
+    assert_eq!(clip.status(), 200, "{}", clip.status());
+    assert_eq!(clip.headers()[header::CONTENT_TYPE], "audio/mpeg");
+    assert_eq!(clip.headers()[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(clip.headers()[header::CACHE_CONTROL], "private, no-store");
+    let bytes = clip.bytes().await.unwrap();
+    let cold = cold.elapsed();
+    assert!(!bytes.is_empty() && bytes.len() < 500_000);
+    let warm = std::time::Instant::now();
+    let partial = http
+        .get(&url)
+        .header(header::RANGE, "bytes=0-63")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(partial.status(), 206);
+    assert_eq!(
+        partial.headers()[header::CONTENT_RANGE].to_str().unwrap(),
+        format!("bytes 0-63/{}", bytes.len())
+    );
+    assert_eq!(partial.bytes().await.unwrap(), bytes.slice(..64));
+    eprintln!(
+        "Preview ready for a 5-minute FLAC: cold {cold:?}, warm range {:?}",
+        warm.elapsed()
+    );
+    let suffix = http
+        .get(&url)
+        .header(header::RANGE, "bytes=-16")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(suffix.status(), 206);
+    assert_eq!(
+        suffix.bytes().await.unwrap(),
+        bytes.slice(bytes.len() - 16..)
+    );
+    let invalid = http
+        .get(&url)
+        .header(header::RANGE, "bytes=1000000-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 416);
+    assert_eq!(
+        invalid.headers()[header::CONTENT_RANGE].to_str().unwrap(),
+        format!("bytes */{}", bytes.len())
+    );
+    let clip_file = folder.join("preview.mp3");
+    std::fs::write(&clip_file, &bytes).unwrap();
+    let output = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(clip_file)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let seconds: f64 = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!((29.0..=30.0).contains(&seconds), "{seconds}");
 }
 
 async fn cookie(response: Response) -> (String, Value) {
@@ -166,7 +457,9 @@ async fn guests_add_only_permitted_music_and_the_host_follows_the_queue() {
     assert_eq!(opened["open"], true);
     let path = opened["path"].as_str().unwrap();
     assert_eq!(path.strip_prefix("/guest/").unwrap().len(), 64);
-    let (public, search) = (format!("/v1{path}"), format!("/v1{path}/songs"));
+    let public = format!("/v1{path}");
+    let search = format!("{public}/search");
+    let songs = format!("{public}/songs");
     let end = chrono::DateTime::parse_from_rfc3339(opened["ends_at"].as_str().unwrap()).unwrap();
     assert!((11..=12).contains(&end.signed_duration_since(chrono::Utc::now()).num_hours()));
     let name = "<img src=x onerror=alert(1)>";
@@ -227,6 +520,7 @@ async fn guests_add_only_permitted_music_and_the_host_follows_the_queue() {
         .unwrap();
     assert!(
         csp.contains("default-src 'none'")
+            && csp.contains("media-src 'self'")
             && csp.contains("frame-ancestors 'none'")
             && !csp.contains("unsafe-inline")
     );
@@ -246,6 +540,7 @@ async fn guests_add_only_permitted_music_and_the_host_follows_the_queue() {
         200,
     )
     .await;
+    let found = &found["songs"];
     assert_eq!(found.as_array().unwrap().len(), 5);
     assert!(
         found
@@ -260,8 +555,15 @@ async fn guests_add_only_permitted_music_and_the_host_follows_the_queue() {
         .await
         .unwrap();
     let combined = response_json(combined, 200).await;
-    assert_eq!(combined.as_array().unwrap().len(), 1);
-    assert_eq!(combined[0]["id"], json!(ids[2]));
+    assert_eq!(combined["songs"].as_array().unwrap().len(), 1);
+    assert_eq!(combined["songs"][0]["id"], json!(ids[2]));
+    assert_eq!(page(&songs).send().await.unwrap().status(), 405);
+    explore_catalog(&db, &server, &http, &public, &state, &ids).await;
+    let before = host.get("/v1/profile/queue").await;
+    let old_activity = play_activity(&db).await;
+    preview(&db, root.path(), &http, &server, &public, ids[2]).await;
+    assert_eq!(host.get("/v1/profile/queue").await, before);
+    assert_eq!(play_activity(&db).await, old_activity);
 
     let mut cover = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
@@ -344,7 +646,7 @@ async fn guests_add_only_permitted_music_and_the_host_follows_the_queue() {
         );
     }
     let add = |cookie: &str, from: &str, item: Uuid, by: &str| {
-        http.post(server.url(&search))
+        http.post(server.url(&songs))
             .header(header::COOKIE, cookie)
             .header(header::ORIGIN, from)
             .json(&json!({"item_id":item,"by":by}))
@@ -366,7 +668,7 @@ async fn guests_add_only_permitted_music_and_the_host_follows_the_queue() {
         403
     );
     assert_eq!(
-        http.post(server.url(&search))
+        http.post(server.url(&songs))
             .header(header::COOKIE, &a)
             .header(header::ORIGIN, &origin)
             .form(&[("item_id", ids[2].to_string())])
@@ -476,6 +778,27 @@ async fn guests_add_only_permitted_music_and_the_host_follows_the_queue() {
 
     host.request(Method::DELETE, HOST, None, 204).await;
     assert_eq!(host.get(HOST).await, json!({"open":false}));
+    let clip = format!("{public}/preview/{}", ids[2]);
+    assert_eq!(
+        page(&clip)
+            .header(header::RANGE, "bytes=0-1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let mut limited_preview = false;
+    for _ in 0..110 {
+        let answer = page(&clip).send().await.unwrap();
+        if answer.status() == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(answer.headers()[header::RETRY_AFTER], "1");
+            limited_preview = true;
+            break;
+        }
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+    }
+    assert!(limited_preview);
     assert_eq!(
         response_json(page(&public).send().await.unwrap(), 404).await,
         wrong

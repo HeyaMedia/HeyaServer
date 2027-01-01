@@ -9,85 +9,149 @@
   * { box-sizing: border-box }
   [hidden] { display: none !important }
   body { margin: 0; background: #0d0e13; color: #faf9ff; font: 16px/1.45 system-ui, -apple-system, sans-serif }
-  main { max-width: 35rem; margin: auto; padding: 1.5rem 1rem 2rem }
-  h1, h2, p { margin: 0; overflow-wrap: break-word }
+  main { max-width: 39rem; margin: auto; padding: 1.1rem 1rem 9rem }
+  h1, h2, h3, p { margin: 0; overflow-wrap: break-word }
   h1 { font-size: 1.8rem; line-height: 1.15; letter-spacing: -.025em }
-  h2 { font-size: 1.125rem }
-  section, form { margin-top: 1.5rem }
+  h2 { font-size: 1.15rem }
+  h3 { font-size: .95rem }
+  section, form { margin-top: 1.1rem }
   label { display: block; font-weight: 650; margin-bottom: .35rem }
+  a { color: inherit; text-decoration-color: #9e86dd; text-underline-offset: .15em }
+  a:hover { color: #d7c6ff }
   small, .detail, .hint { color: #cacbd5; font-size: .875rem }
   .detail, .hint { margin-top: .2rem }
-  .eyebrow { color: #c3aeff; margin-bottom: .4rem; font-size: .8rem; font-weight: 700 }
-  .hero { border: 1px solid #343443; border-radius: 1.125rem; padding: 1rem;
+  .eyebrow { color: #d1bdff; margin-bottom: .25rem; font-size: .78rem; font-weight: 700 }
+  .hero { border: 1px solid #343443; border-radius: 1rem; padding: .8rem;
           background: linear-gradient(135deg, #29213d, #191b23 75%) }
-  .hero .cover { width: 4.5rem; height: 4.5rem; flex-basis: 4.5rem }
-  .hero .title { font-size: 1.125rem }
-  .row { display: flex; align-items: center; padding: .5rem 0 }
-  .hero .row { padding: .25rem 0 }
-  .cover { position: relative; flex: 0 0 3rem; height: 3rem; border-radius: .55rem;
-           overflow: hidden; background: #302743; color: #c3aeff; text-align: center }
-  .cover span { display: block; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 1.45rem }
-  .cover img { position: relative; width: 100%; height: 100%; object-fit: cover }
-  .words { flex: 1 1 auto; min-width: 0; margin-left: .75rem }
-  .title { font-weight: 700 }
-  .title, .detail { overflow-wrap: break-word }
-  .search { display: flex }
-  .byline { display: flex; align-items: center; margin-top: 1rem; color: #cacbd5; font-size: .9rem }
+  header { position: sticky; top: 0; z-index: 1; background: #0d0e13; padding: .25rem 0 .45rem }
+  header .hero { margin-top: .55rem }
+  header .row { padding: .1rem 0 }
+  header h1 { margin-top: .3rem }
+  .header-links { display: flex; justify-content: space-between; align-items: center }
+  .header-links a { min-height: 44px; display: inline-flex; align-items: center; padding: .25rem .4rem }
+  .compact .hero { padding: .2rem .55rem; margin-top: .15rem }
+  .compact .hero .row { flex-wrap: nowrap; padding: 0 }
+  .compact .hero .cover { display: none }
+  .compact .hero .words { display: flex; align-items: center; margin-left: 0; min-width: 0; font-size: .8rem }
+  .compact .hero .title { flex: 1 1 32%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  .compact .hero .song-meta { flex: 1 1 68%; display: flex; align-items: center; min-width: 0; margin: 0 }
+  .compact .hero .song-meta > * { margin-left: .3rem }
+  .compact .hero .song-meta a { flex: 1 1 0; min-width: 0; min-height: 44px; line-height: 44px;
+                                  overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+  .compact .hero .detail:empty { display: none }
+  .compact .hero .play { min-height: 44px; min-width: 44px }
+  .compact .hero .eyebrow { margin-bottom: 0 }
+  .row { display: flex; align-items: center; padding: .45rem 0; min-height: 57px }
+  .cover { position: relative; flex: 0 0 3rem; width: 3rem; height: 3rem; border-radius: .55rem;
+           overflow: hidden; background: #302743; color: #d1bdff; text-align: center }
+  .cover span { display: block; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 1.4rem }
+  .cover img { position: relative; width: 100%; height: 100%; object-fit: cover; display: block }
+  .round { border-radius: 50% }
+  .words { flex: 1 1 auto; min-width: 0; margin-left: .65rem }
+  .title { font-weight: 700; overflow-wrap: break-word }
+  .song-meta a { display: inline-block; line-height: 1.6 }
+  .song-meta { overflow-wrap: break-word }
+  .search, .byline { display: flex; align-items: center }
   .byline label { flex: 0 0 auto; margin: 0 .6rem 0 0 }
   .byline input, .byline button { min-height: 44px }
-  .byline button { background: #22242d; color: #faf9ff; border-color: #494958 }
   .byline p { flex: 1; min-width: 0 }
-  #search-form { margin-top: 1rem }
-  input, button { font: inherit; border-radius: .6rem; min-height: 48px }
+  input, button { font: inherit; border-radius: .6rem; min-height: 44px }
   input { width: 100%; min-width: 0; border: 1px solid #494958; padding: .55rem .7rem; background: #191b23; color: #faf9ff }
   input::placeholder { color: #a1a2b1 }
-  button { flex: 0 0 auto; border: 1px solid transparent; padding: .4rem .8rem; margin-left: .6rem;
+  button { flex: 0 0 auto; border: 1px solid transparent; padding: .35rem .65rem; margin-left: .4rem;
            background: #a888ff; color: #18102e; font-weight: 750; cursor: pointer }
-  button[aria-disabled="true"] { background: #22242d; color: #cacbd5; border-color: #494958; cursor: default }
-  :focus { outline: 2px solid #c3aeff; outline-offset: 3px }
+  button[aria-disabled="true"], button:disabled, .secondary, .play { background: #23242f; color: #faf9ff; border-color: #494958 }
+  button[aria-disabled="true"], button:disabled { color: #cacbd5; cursor: default }
+  .play { min-width: 44px; padding: .25rem }
+  .play[aria-pressed="true"] { background: #3a2f53; border-color: #a888ff }
+  :focus { outline: 2px solid #d1bdff; outline-offset: 3px }
   ul { list-style: none; padding: 0; margin: .25rem 0 0 }
   li + li { border-top: 1px solid #292a35 }
-  #notice { color: #c3aeff; font-size: .9rem; margin-top: .25rem }
-  #announcement { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden }
+  .rail { display: flex; overflow-x: auto; padding: .4rem .2rem .6rem; -webkit-overflow-scrolling: touch }
+  .rail li { border: 0; flex: 0 0 7.3rem; margin-right: .65rem }
+  .card { display: block; font-weight: 650 }
+  .rail .cover { display: block; width: 100%; height: 7.3rem; margin-bottom: .35rem }
+  .row-card { display: flex; min-height: 54px; align-items: center; padding: .35rem 0 }
+  .row-card .words { display: block }
+  .row-card .words a { display: inline-flex; min-height: 44px; align-items: center }
+  .row-card .words .detail { margin-top: -.25rem }
+  .row-card .words .detail a { margin-right: .25rem }
+  .rail .detail a { display: inline-flex; align-items: center; min-height: 44px }
+  .card .title { display: block }
+  #next-label { scroll-margin-top: 12rem }
+  .detail-head h2:focus { outline: none }
+  .detail-head { display: flex; align-items: center; margin: .75rem 0 1.05rem }
+  .detail-head .cover { flex-basis: 7.25rem; width: 7.25rem; height: 7.25rem }
+  .detail-head h2 { font-size: 1.55rem; line-height: 1.15 }
+  .detail-head a { display: inline-flex; align-items: center; min-height: 44px }
+  .more { margin: .8rem 0 0 }
+  #notice { color: #d1bdff; font-size: .9rem; margin-top: .25rem }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap }
   .closed { margin-top: 14vh; padding: 1.25rem }
-  .closed .cover { width: 3rem; margin-bottom: 1rem }
+  .closed .cover { margin-bottom: 1rem }
   .closed p { margin-top: .5rem }
+  #preview { position: fixed; z-index: 2; left: 0; right: 0; bottom: 0; background: #191b24;
+             border-top: 1px solid #494958; padding: .3rem 1rem .75rem; padding-bottom: max(.75rem, env(safe-area-inset-bottom)) }
+  #preview-inner { max-width: 37rem; margin: auto }
+  progress { display: block; width: 100%; height: .45rem; accent-color: #a888ff }
+  @media (max-width: 355px) {
+    main { padding-left: .6rem; padding-right: .6rem }
+    .row .cover { flex-basis: 2.45rem; height: 2.45rem }
+    button { padding-left: .45rem; padding-right: .45rem }
+  }
 </style>
 </head>
 <body>
 <main>
   <div id="party" __SHELL_HIDDEN__>
-    <h1 id="name">__TITLE__</h1>
-    <section class="hero" aria-labelledby="now-label">
-      <h2 class="eyebrow" id="now-label" data-label="now"></h2>
-      <div id="now"></div>
-    </section>
-    <form id="name-form" class="byline">
-      <label for="first-name" data-label="firstName"></label>
-      <input id="first-name" type="text" autocomplete="given-name" maxlength="48" aria-describedby="name-help">
-      <span id="name-help" hidden data-label="nameHelp"></span>
-      <button data-label="saveName" type="submit"></button>
-    </form>
-    <div id="saved-name" class="byline" hidden>
-      <p id="adding-as"></p>
-      <button id="change-name" data-label="changeName" type="button"></button>
-    </div>
-    <form id="search-form" role="search">
-      <label data-label="search" for="query"></label>
-      <div class="search">
-        <input id="query" type="search" maxlength="120" autocomplete="off" enterkeyhint="search" aria-describedby="balance">
-        <button data-label="find" type="submit"></button>
-      </div>
+    <header id="header">
+      <h1 id="name">__TITLE__</h1>
+      <nav id="party-links" class="header-links" hidden>
+        <a id="back" href="#" data-label="back"></a>
+        <a id="home" href="#queue" data-label="next"></a>
+      </nav>
+      <section class="hero" aria-labelledby="now-label">
+        <h2 class="eyebrow" id="now-label" data-label="now"></h2>
+        <div id="now"></div>
+      </section>
+    </header>
+    <p id="notice" role="status"></p>
+    <div id="landing">
+      <form id="search-form" role="search">
+        <label data-label="search" for="query"></label>
+        <div class="search">
+          <input id="query" type="search" maxlength="120" autocomplete="off" enterkeyhint="search" aria-describedby="balance">
+          <button data-label="find" type="submit"></button>
+        </div>
+      </form>
       <p id="balance" class="hint" role="status"></p>
-      <p id="notice" role="status"></p>
-      <ul id="results" aria-label=""></ul>
-    </form>
-    <section aria-labelledby="next-label">
-      <h2 id="next-label" data-label="next"></h2>
-      <p id="next-empty" class="hint" data-label="emptyNext"></p>
-      <ul id="next"></ul>
-    </section>
-    <div id="announcement" role="status"></div>
+      <div id="discover"></div>
+      <div id="results"></div>
+      <section id="queue" aria-labelledby="next-label">
+        <h2 id="next-label" data-label="next" tabindex="-1"></h2>
+        <p id="next-empty" class="hint" data-label="emptyNext"></p>
+        <ul id="next"></ul>
+        <form id="name-form" class="byline">
+          <label for="first-name" data-label="firstName"></label>
+          <input id="first-name" type="text" autocomplete="given-name" maxlength="48" aria-describedby="name-help">
+          <span id="name-help" hidden data-label="nameHelp"></span>
+          <button data-label="saveName" type="submit"></button>
+        </form>
+        <div id="saved-name" class="byline" hidden>
+          <p id="adding-as"></p>
+          <button id="change-name" class="secondary" data-label="changeName" type="button"></button>
+        </div>
+      </section>
+    </div>
+    <div id="detail" hidden></div>
+    <aside id="preview" aria-label="" hidden>
+      <div id="preview-inner">
+        <div id="preview-song" class="row"></div>
+        <progress id="progress" max="30" value="0"></progress>
+        <audio id="audio" preload="none"></audio>
+      </div>
+    </aside>
+    <div id="announcement" class="sr" role="status"></div>
   </div>
   <div id="closed" class="hero closed" __CLOSED_HIDDEN__>
     <div class="cover" aria-hidden="true"><span>♪</span></div>
@@ -96,256 +160,7 @@
   </div>
 </main>
 <script nonce="__NONCE__">
-(function () {
-  'use strict';
-  var en = {
-    now: 'Now playing', next: 'Up next', search: 'Find a song', find: 'Search', add: 'Add', added: 'Added', adding: 'Adding…',
-    firstName: 'First name', optional: 'Optional', nameHelp: 'Your name appears beside the songs you add.',
-    saveName: 'Save', changeName: 'Change', addingAs: 'Adding as {name}',
-    emptySearch: 'Enter a song, artist, or album.', moreLetters: 'Enter at least 2 characters.', noResults: 'No songs found. Try another search.',
-    emptyNow: 'No song is playing yet.', emptyNext: 'No songs are waiting yet.',
-    loading: 'Looking for songs…', trouble: 'Could not reach the party. Try again.',
-    busy: 'Wait a moment and try again.', already: 'This song is already in the queue.', unable: 'This song is no longer available.',
-    full: 'You can add another song when one of yours plays.', one: 'You can add 1 song.',
-    left: 'You can add {n} songs.', by: 'Added by {name}', anonymous: 'Added by a guest', success: 'Added {title}.'
-  };
-  var da = {
-    now: 'Spiller nu', next: 'Næste sange', search: 'Find en sang', find: 'Søg', add: 'Tilføj', added: 'Tilføjet', adding: 'Tilføjer…',
-    firstName: 'Fornavn', optional: 'Valgfrit', nameHelp: 'Dit navn står ved de sange, du tilføjer.',
-    saveName: 'Gem', changeName: 'Skift', addingAs: 'Tilføjer som {name}',
-    emptySearch: 'Skriv en sang, kunstner eller et album.', moreLetters: 'Skriv mindst 2 tegn.', noResults: 'Ingen sange fundet. Prøv at søge efter noget andet.',
-    emptyNow: 'Der spiller ingen sang endnu.', emptyNext: 'Der er ingen sange i kø endnu.',
-    loading: 'Leder efter sange…', trouble: 'Kunne ikke få forbindelse til festen. Prøv igen.',
-    busy: 'Vent lidt, og prøv igen.', already: 'Sangen er allerede i køen.', unable: 'Sangen er ikke længere tilgængelig.',
-    full: 'Du kan tilføje en sang mere, når en af dine sange spiller.', one: 'Du kan tilføje 1 sang.',
-    left: 'Du kan tilføje {n} sange.', by: 'Tilføjet af {name}', anonymous: 'Tilføjet af en gæst', success: '{title} er tilføjet.'
-  };
-  var words = document.documentElement.lang === 'da' ? da : en;
-  var byId = function (id) { return document.getElementById(id); };
-  var party = byId('party');
-  if (party.hidden) return;
-  var api = '/v1' + location.pathname;
-  var query = byId('query');
-  var firstName = byId('first-name');
-  var nameForm = byId('name-form');
-  var savedName = byId('saved-name');
-  var changeName = byId('change-name');
-  var notice = byId('notice');
-  var results = byId('results');
-  var balance = byId('balance');
-  var left = null;
-  var debounce, poll, requestNumber = 0, searchAfter = 0;
-  var closed = false, reading = false, adding = false;
-  var known = {};
-  var lastNow, lastNext;
-  var labels = document.querySelectorAll('[data-label]');
-  for (var i = 0; i < labels.length; i++) {
-    labels[i].textContent = words[labels[i].getAttribute('data-label')];
-  }
-  results.setAttribute('aria-label', words.search);
-  notice.textContent = words.emptySearch;
-  firstName.placeholder = words.optional;
-  try { firstName.value = localStorage.getItem('heya-guest-name') || ''; } catch (_) {}
-  function characters(value) {
-    return value.match(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\s\S]/g) || [];
-  }
-  function showName(name) {
-    nameForm.hidden = !!name;
-    savedName.hidden = !name;
-    byId('adding-as').textContent = words.addingAs.replace('{name}', function () { return name; });
-  }
-  function storeName() {
-    var clean = firstName.value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
-    var name = characters(clean).slice(0, 24).join('').trim();
-    firstName.value = name;
-    try {
-      if (name) localStorage.setItem('heya-guest-name', name);
-      else localStorage.removeItem('heya-guest-name');
-    } catch (_) {}
-    showName(name);
-    return name;
-  }
-  nameForm.onsubmit = function (event) {
-    event.preventDefault();
-    if (storeName()) changeName.focus();
-    else firstName.focus();
-  };
-  changeName.onclick = function () {
-    showName('');
-    firstName.focus();
-    firstName.select();
-  };
-  showName(firstName.value);
-  function end() {
-    closed = true;
-    clearTimeout(poll);
-    party.hidden = true;
-    byId('closed').hidden = false;
-    byId('ended').focus();
-  }
-  function request(method, url, data, done) {
-    var xhr = new XMLHttpRequest();
-    xhr.open(method, url, true);
-    xhr.timeout = 12000;
-    if (data) xhr.setRequestHeader('Content-Type', 'application/json');
-    xhr.onload = function () {
-      var body;
-      try { body = JSON.parse(xhr.responseText); } catch (_) {}
-      done(xhr.status, body, Number(xhr.getResponseHeader('Retry-After')) || 1);
-    };
-    xhr.onerror = xhr.ontimeout = function () { done(0); };
-    xhr.send(data ? JSON.stringify(data) : null);
-  }
-  function node(tag, className, value) {
-    var element = document.createElement(tag);
-    if (className) element.className = className;
-    if (value) element.textContent = value;
-    return element;
-  }
-  function song(row, item) {
-    var cover = node('span', 'cover');
-    cover.setAttribute('aria-hidden', 'true');
-    cover.appendChild(node('span', '', '♪'));
-    if (item.artwork && item.artwork.indexOf(api + '/artwork/') === 0) {
-      var image = node('img');
-      image.alt = '';
-      image.onerror = function () { cover.removeChild(image); };
-      cover.appendChild(image);
-      image.src = item.artwork;
-    }
-    var text = node('div', 'words');
-    text.appendChild(node('div', 'title', item.title));
-    var names = [item.artist, item.album].filter(Boolean).join(' · ');
-    if (names) text.appendChild(node('p', 'detail', names));
-    if ('by' in item) {
-      var by = item.by ? words.by.replace('{name}', function () { return item.by; }) : words.anonymous;
-      text.appendChild(node('p', 'detail', by));
-    }
-    row.className = 'row';
-    row.appendChild(cover);
-    row.appendChild(text);
-  }
-  function updateButtons() {
-    var buttons = results.querySelectorAll('button');
-    for (var j = 0; j < buttons.length; j++) {
-      var button = buttons[j];
-      var state = known[button.getAttribute('data-id')];
-      var label = state === 'added' ? words.added : state === 'busy' ? words.adding : words.add;
-      button.textContent = label;
-      button.setAttribute('aria-label', label + ' ' + button.getAttribute('data-title'));
-      button.setAttribute('aria-disabled', String(!!state || left === 0 || left === null || adding));
-    }
-  }
-  function sync() {
-    if (closed || document.hidden || reading) return;
-    reading = true;
-    clearTimeout(poll);
-    request('GET', api, null, function (code, data, retry) {
-      reading = false;
-      if (closed) return;
-      if (code === 404) { end(); return; }
-      if (code === 200 && data) {
-        left = data.songs_left;
-        byId('name').textContent = data.name;
-        var remaining = left === 0 ? words.full : left === 1 ? words.one : words.left.replace('{n}', left);
-        if (balance.textContent !== remaining) balance.textContent = remaining;
-        var now = JSON.stringify(data.now), next = JSON.stringify(data.next);
-        if (now !== lastNow) {
-          lastNow = now;
-          var nowRow = byId('now');
-          nowRow.textContent = '';
-          var content = node('div');
-          if (data.now) song(content, data.now);
-          else content.appendChild(node('p', 'hint', words.emptyNow));
-          nowRow.appendChild(content);
-        }
-        if (next !== lastNext) {
-          lastNext = next;
-          byId('next').textContent = '';
-          data.next.forEach(function (item) {
-            var row = node('li');
-            song(row, item);
-            byId('next').appendChild(row);
-          });
-          byId('next-empty').hidden = data.next.length > 0;
-        }
-        updateButtons();
-      } else {
-        var message = code === 429 ? words.busy : words.trouble;
-        if (balance.textContent !== message) balance.textContent = message;
-      }
-      if (!document.hidden) poll = setTimeout(sync, code === 429 ? Math.max(10000, retry * 1000) : 10000);
-    });
-  }
-  function add(item) {
-    if (adding || !left || known[item.id]) return;
-    adding = true;
-    known[item.id] = 'busy';
-    updateButtons();
-    var name = nameForm.hidden ? firstName.value : storeName();
-    request('POST', api + '/songs', { item_id: item.id, by: name }, function (code, answer) {
-      adding = false;
-      if (closed) return;
-      if (code === 204 || code === 409) {
-        known[item.id] = 'added';
-        byId('announcement').textContent = code === 409 ? words.already : words.success.replace('{title}', function () { return item.title; });
-        if (code === 204) left = Math.max(0, left - 1);
-      } else {
-        delete known[item.id];
-        var failure = code === 404 ? words.unable : code === 429 ? words.busy : words.trouble;
-        if (answer && answer.code === 'guest_song_limit') { left = 0; failure = words.full; }
-        byId('announcement').textContent = failure;
-        notice.textContent = failure;
-      }
-      updateButtons();
-      sync();
-    });
-  }
-  function search(number) {
-    if (closed || number !== requestNumber) return;
-    var q = query.value.trim();
-    results.textContent = '';
-    if (characters(q).length < 2) { notice.textContent = q ? words.moreLetters : words.emptySearch; return; }
-    if (Date.now() < searchAfter) { notice.textContent = words.busy; return; }
-    notice.textContent = words.loading;
-    request('GET', api + '/songs?q=' + encodeURIComponent(q), null, function (code, items, retry) {
-      if (code === 429) searchAfter = Date.now() + retry * 1000;
-      if (closed || number !== requestNumber) return;
-      if (code === 429) { notice.textContent = words.busy; return; }
-      if (code === 404) { notice.textContent = words.trouble; sync(); return; }
-      if (code !== 200 || !items) { notice.textContent = words.trouble; return; }
-      notice.textContent = items.length ? '' : words.noResults;
-      items.forEach(function (item) {
-        var row = node('li');
-        song(row, item);
-        var button = node('button');
-        button.type = 'button';
-        button.setAttribute('data-id', item.id);
-        button.setAttribute('data-title', item.title);
-        button.onclick = function () { add(item); };
-        row.appendChild(button);
-        results.appendChild(row);
-      });
-      updateButtons();
-    });
-  }
-  query.oninput = function () {
-    clearTimeout(debounce);
-    var number = ++requestNumber;
-    if (characters(query.value.trim()).length < 2) search(number);
-    else debounce = setTimeout(function () { search(number); }, 300);
-  };
-  byId('search-form').onsubmit = function (event) {
-    event.preventDefault();
-    clearTimeout(debounce);
-    search(++requestNumber);
-  };
-  document.addEventListener('visibilitychange', function () {
-    if (document.hidden) clearTimeout(poll);
-    else sync();
-  });
-  sync();
-}());
+__SCRIPT__
 </script>
 </body>
 </html>

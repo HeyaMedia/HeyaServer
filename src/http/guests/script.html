@@ -1,0 +1,509 @@
+(function () {
+  'use strict';
+  var en = {
+    now:'Now playing', next:'Up next', search:'Find an artist, album or song', find:'Search', back:'Back',
+    add:'Add', added:'Added', adding:'Adding…', play:'Play preview', stop:'Stop preview', preview:'Song preview',
+    previewBusy:'The preview is busy. Wait a moment and try again.', previewMissing:'This preview is unavailable.',
+    artists:'Artists', albums:'Albums', songs:'Songs', newAlbums:'New in the library', random:'Explore artists', top:'Popular songs',
+    album:'Albums', ep:'EPs', single:'Singles', live:'Live', compilation:'Compilations', appears_on:'Appears on',
+    disc:'Disc {n}', count:'{n} songs', countOne:'1 song', more:'More releases', noAlbums:'No releases in this library.',
+    firstName:'First name', optional:'Optional', nameHelp:'Your name appears beside the songs you add.',
+    saveName:'Save', changeName:'Change', addingAs:'Adding as {name}', moreLetters:'Enter at least 2 characters.',
+    noResults:'Nothing found. Try another search.', emptyNow:'No song is playing yet.', emptyNext:'No songs are waiting yet.',
+    loading:'Looking in the library…', trouble:'Could not reach the party. Try again.', busy:'Wait a moment and try again.',
+    already:'This song is already in the queue.', unable:'This item is no longer available.', full:'You can add another song when one of yours plays.',
+    one:'You can add 1 song.', left:'You can add {n} songs.', by:'Added by {name}', anonymous:'Added by a guest', success:'Added {title}.'
+  };
+  var da = {
+    now:'Spiller nu', next:'Næste sange', search:'Find en kunstner, et album eller en sang', find:'Søg', back:'Tilbage',
+    add:'Tilføj', added:'Tilføjet', adding:'Tilføjer…', play:'Afspil smagsprøve', stop:'Stop smagsprøve', preview:'Smagsprøve',
+    previewBusy:'Smagsprøven er optaget. Vent lidt, og prøv igen.', previewMissing:'Smagsprøven er ikke tilgængelig.',
+    artists:'Kunstnere', albums:'Album', songs:'Sange', newAlbums:'Nyt i biblioteket', random:'Find kunstnere', top:'Populære sange',
+    album:'Album', ep:'EP’er', single:'Singler', live:'Live', compilation:'Opsamlinger', appears_on:'Medvirker på',
+    disc:'Skive {n}', count:'{n} sange', countOne:'1 sang', more:'Flere udgivelser', noAlbums:'Ingen udgivelser i dette bibliotek.',
+    firstName:'Fornavn', optional:'Valgfrit', nameHelp:'Dit navn står ved de sange, du tilføjer.',
+    saveName:'Gem', changeName:'Skift', addingAs:'Tilføjer som {name}', moreLetters:'Skriv mindst 2 tegn.',
+    noResults:'Ingen resultater. Prøv at søge efter noget andet.', emptyNow:'Der spiller ingen sang endnu.', emptyNext:'Der er ingen sange i kø endnu.',
+    loading:'Søger i biblioteket…', trouble:'Kunne ikke få forbindelse til festen. Prøv igen.', busy:'Vent lidt, og prøv igen.',
+    already:'Sangen er allerede i køen.', unable:'Dette er ikke længere tilgængeligt.', full:'Du kan tilføje en sang mere, når en af dine sange spiller.',
+    one:'Du kan tilføje 1 sang.', left:'Du kan tilføje {n} sange.', by:'Tilføjet af {name}', anonymous:'Tilføjet af en gæst', success:'{title} er tilføjet.'
+  };
+  var words = document.documentElement.lang === 'da' ? da : en;
+  function byId(id) { return document.getElementById(id); }
+  var party = byId('party');
+  if (party.hidden) return;
+  var api = '/v1' + location.pathname;
+  var query = byId('query'), firstName = byId('first-name'), nameForm = byId('name-form');
+  var notice = byId('notice'), results = byId('results'), discover = byId('discover'), detail = byId('detail');
+  var audio = byId('audio'), preview = byId('preview'), progress = byId('progress');
+  var left = null, debounce, poll, requestNumber = 0, pageNumber = 0, searchAfter = 0;
+  var closed = false, reading = false, adding = false, discovered = false;
+  var known = Object.create(null), lastNow, lastNext, playing, previewNumber = 0;
+  var labels = document.querySelectorAll('[data-label]');
+  for (var i = 0; i < labels.length; i++) labels[i].textContent = words[labels[i].getAttribute('data-label')];
+  preview.setAttribute('aria-label', words.preview);
+  progress.setAttribute('aria-label', words.preview);
+  firstName.placeholder = words.optional;
+  try { firstName.value = localStorage.getItem('heya-guest-name') || ''; } catch (_) {}
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+
+  function format(word, key, value) { return words[word].replace('{' + key + '}', function () { return value; }); }
+  function characters(value) { return value.match(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\s\S]/g) || []; }
+  function showName(name) {
+    nameForm.hidden = !!name;
+    byId('saved-name').hidden = !name;
+    byId('adding-as').textContent = format('addingAs', 'name', name);
+  }
+  function storeName() {
+    var clean = firstName.value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
+    var name = characters(clean).slice(0, 24).join('').trim();
+    firstName.value = name;
+    try {
+      if (name) localStorage.setItem('heya-guest-name', name);
+      else localStorage.removeItem('heya-guest-name');
+    } catch (_) {}
+    showName(name);
+    return name;
+  }
+  nameForm.onsubmit = function (event) {
+    event.preventDefault();
+    if (storeName()) byId('change-name').focus();
+    else firstName.focus();
+  };
+  byId('change-name').onclick = function () { showName(''); firstName.focus(); firstName.select(); };
+  showName(firstName.value);
+
+  function end() {
+    closed = true;
+    clearTimeout(poll);
+    stop();
+    party.hidden = true;
+    byId('closed').hidden = false;
+    byId('ended').focus();
+  }
+  function request(method, url, data, done) {
+    var xhr = new XMLHttpRequest();
+    xhr.open(method, url, true);
+    xhr.timeout = 12000;
+    if (data) xhr.setRequestHeader('Content-Type', 'application/json');
+    xhr.onload = function () {
+      var body;
+      try { body = JSON.parse(xhr.responseText); } catch (_) {}
+      done(xhr.status, body, Number(xhr.getResponseHeader('Retry-After')) || 1);
+    };
+    xhr.onerror = xhr.ontimeout = function () { done(0); };
+    xhr.send(data ? JSON.stringify(data) : null);
+  }
+  function failure(code) {
+    notice.textContent = code === 429 || code === 503 ? words.busy : code === 404 ? words.unable : words.trouble;
+    if (code === 404) sync();
+  }
+  function node(tag, className, value) {
+    var element = document.createElement(tag);
+    if (className) element.className = className;
+    if (value) element.textContent = value;
+    return element;
+  }
+  function button(className, text) {
+    var element = node('button', className, text);
+    element.type = 'button';
+    return element;
+  }
+  function valid(id) { return typeof id === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id); }
+  function link(kind, id, label, className) {
+    if (!valid(id)) return node('span', className, label);
+    var element = node('a', className, label);
+    element.href = '#' + kind + '/' + id;
+    return element;
+  }
+  function cover(item, round, large) {
+    var box = node('span', 'cover' + (round ? ' round' : ''));
+    box.setAttribute('aria-hidden', 'true');
+    box.appendChild(node('span', '', round ? '●' : '♪'));
+    if (valid(item.id)) {
+      var image = node('img');
+      image.alt = '';
+      if (!large) image.setAttribute('loading', 'lazy');
+      image.onerror = function () { box.removeChild(image); };
+      image.src = api + '/artwork/' + item.id + (large ? '?large=true' : '');
+      box.appendChild(image);
+    }
+    return box;
+  }
+  function length(ms) {
+    if (ms == null) return '';
+    var seconds = Math.round(ms / 1000), rest = seconds % 60;
+    return Math.floor(seconds / 60) + ':' + (rest < 10 ? '0' : '') + rest;
+  }
+  function song(row, item, canAdd, onAlbum, inPreview) {
+    row.className = 'row';
+    row.appendChild(cover(item, false, false));
+    var text = node('div', 'words');
+    text.appendChild(node('div', 'title', (onAlbum && item.number ? item.number + '. ' : '') + item.title));
+    var meta = node('p', 'detail song-meta');
+    if (item.artist) meta.appendChild(link('artist', item.artist_id, item.artist));
+    if (item.album && !onAlbum && !inPreview) {
+      if (item.artist) meta.appendChild(node('span', '', ' · '));
+      meta.appendChild(link('album', item.album_id, item.album));
+    }
+    if (onAlbum && item.duration_ms != null) {
+      if (item.artist) meta.appendChild(node('span', '', ' · '));
+      meta.appendChild(node('span', '', length(item.duration_ms)));
+    }
+    text.appendChild(meta);
+    if ('by' in item) text.appendChild(node('p', 'detail', item.by ? format('by', 'name', item.by) : words.anonymous));
+    row.appendChild(text);
+    var play = button('play', inPreview ? '■' : '▶');
+    if (!inPreview) play.setAttribute('data-preview', item.id);
+    play.setAttribute('aria-label', (inPreview ? words.stop : words.play) + ' ' + item.title);
+    play.onclick = function () { if (inPreview || playing === item.id) stop(); else playPreview(item, play); };
+    row.appendChild(play);
+    if (canAdd) {
+      if (!inPreview && known[item.id] !== 'busy') {
+        if (item.queued) known[item.id] = 'added';
+        else delete known[item.id];
+      }
+      var addButton = button('', words.add);
+      addButton.setAttribute('data-song', item.id);
+      addButton.setAttribute('data-title', item.title);
+      addButton.onclick = function () { add(item); };
+      row.appendChild(addButton);
+    }
+  }
+  function updateButtons() {
+    var buttons = party.querySelectorAll('[data-song]');
+    for (var j = 0; j < buttons.length; j++) {
+      var target = buttons[j], state = known[target.getAttribute('data-song')];
+      var label = state === 'added' ? words.added : state === 'busy' ? words.adding : words.add;
+      target.textContent = label;
+      target.setAttribute('aria-label', label + ' ' + target.getAttribute('data-title'));
+      target.setAttribute('aria-disabled', String(!!state || !left || adding));
+    }
+    var plays = party.querySelectorAll('[data-preview]');
+    for (var p = 0; p < plays.length; p++) {
+      var pressed = playing === plays[p].getAttribute('data-preview');
+      plays[p].setAttribute('aria-pressed', String(pressed));
+      plays[p].textContent = pressed ? '■' : '▶';
+    }
+  }
+  function sync() {
+    if (closed || document.hidden || reading) return;
+    reading = true;
+    clearTimeout(poll);
+    request('GET', api, null, function (code, data, retry) {
+      reading = false;
+      if (closed) return;
+      if (code === 404) { end(); return; }
+      if (code === 200 && data) {
+        left = data.songs_left;
+        byId('name').textContent = data.name;
+        byId('balance').textContent = left === 0 ? words.full : left === 1 ? words.one : format('left', 'n', left);
+        var now = JSON.stringify(data.now), next = JSON.stringify(data.next);
+        if (now !== lastNow) {
+          lastNow = now;
+          var nowRow = byId('now');
+          nowRow.textContent = '';
+          var content = node('div');
+          if (data.now) song(content, data.now, false, false, false);
+          else content.appendChild(node('p', 'hint', words.emptyNow));
+          nowRow.appendChild(content);
+        }
+        if (next !== lastNext) {
+          lastNext = next;
+          byId('next').textContent = '';
+          data.next.forEach(function (item) {
+            var row = node('li');
+            song(row, item, false, false, false);
+            byId('next').appendChild(row);
+          });
+          byId('next-empty').hidden = data.next.length > 0;
+        }
+        updateButtons();
+      } else {
+        byId('balance').textContent = code === 429 ? words.busy : words.trouble;
+      }
+      if (!document.hidden) poll = setTimeout(sync, code === 429 ? Math.max(10000, retry * 1000) : 10000);
+    });
+  }
+  function add(item) {
+    if (adding || !left || known[item.id]) return;
+    adding = true;
+    known[item.id] = 'busy';
+    updateButtons();
+    var name = nameForm.hidden ? firstName.value : storeName();
+    request('POST', api + '/songs', { item_id:item.id, by:name }, function (code, answer) {
+      adding = false;
+      if (closed) return;
+      if (code === 204 || code === 409) {
+        known[item.id] = 'added';
+        byId('announcement').textContent = code === 409 ? words.already : format('success', 'title', item.title);
+        if (code === 204) left = Math.max(0, left - 1);
+      } else {
+        delete known[item.id];
+        failure(code);
+        if (answer && answer.code === 'guest_song_limit') { left = 0; notice.textContent = words.full; }
+      }
+      updateButtons();
+      sync();
+    });
+  }
+  function stop() {
+    previewNumber++;
+    playing = null;
+    audio.onerror = null;
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+    preview.hidden = true;
+    updateButtons();
+  }
+  function playPreview(item, trigger) {
+    if (!valid(item.id)) return;
+    var serial = ++previewNumber, url = api + '/preview/' + item.id;
+    playing = item.id;
+    notice.textContent = '';
+    audio.onerror = null;
+    audio.pause();
+    audio.src = url;
+    var previewSong = byId('preview-song');
+    previewSong.textContent = '';
+    song(previewSong, item, true, false, true);
+    progress.value = 0;
+    progress.max = 30;
+    preview.hidden = false;
+    updateButtons();
+    audio.onerror = function () {
+      if (serial !== previewNumber) return;
+      stop();
+      if (document.body.contains(trigger)) trigger.focus();
+      notice.textContent = words.previewBusy;
+      request('HEAD', url, null, function (code) {
+        if (serial + 1 !== previewNumber || closed) return;
+        if (code !== 429 && code !== 503) notice.textContent = words.previewMissing;
+        if (code === 404) sync();
+      });
+    };
+    // Start in the click itself so iOS does not require a second tap.
+    var started = audio.play();
+    if (started && started.catch) started.catch(function (error) {
+      if (serial === previewNumber && error.name === 'NotAllowedError') {
+        stop(); notice.textContent = words.previewMissing;
+      }
+    });
+  }
+  audio.ontimeupdate = function () {
+    if (isFinite(audio.duration) && audio.duration > 0) progress.max = Math.min(30, audio.duration);
+    progress.value = audio.currentTime;
+    if (audio.currentTime >= 30) stop();
+  };
+  audio.onended = function () { if (playing) stop(); };
+
+  function group(parent, title, rail) {
+    var section = node('section');
+    section.appendChild(node('h2', '', title));
+    var list = node('ul', rail ? 'rail' : '');
+    if (rail) list.setAttribute('aria-label', title);
+    section.appendChild(list);
+    parent.appendChild(section);
+    return list;
+  }
+  function cards(list, items, kind, rail) {
+    items.forEach(function (item) {
+      var row = node('li');
+      if (kind === 'artist') {
+        var artist = link(kind, item.id, '', rail ? 'card' : 'row-card');
+        artist.appendChild(cover(item, true, false));
+        artist.appendChild(node('span', rail ? 'title' : 'words title', item.name));
+        row.appendChild(artist);
+      } else {
+        row.className = rail ? '' : 'row-card';
+        var art = cover(item, false, false);
+        var title = link('album', item.id, '', rail ? 'card' : 'title');
+        if (rail) title.appendChild(art);
+        else row.appendChild(art);
+        title.appendChild(node('span', 'title', item.title));
+        var text = node('div', rail ? '' : 'words');
+        text.appendChild(title);
+        var count = item.songs == null ? '' : item.songs === 1 ? words.countOne : format('count', 'n', item.songs);
+        var meta = node('p', 'detail');
+        if (item.artist) meta.appendChild(link('artist', item.artist_id, item.artist));
+        var facts = [item.year, count].filter(Boolean).join(' · ');
+        if (facts) meta.appendChild(node('span', '', (item.artist ? ' · ' : '') + facts));
+        if (meta.childNodes.length) text.appendChild(meta);
+        row.appendChild(text);
+      }
+      list.appendChild(row);
+    });
+  }
+  function start() {
+    if (discovered) return;
+    discovered = true;
+    request('GET', api + '/start', null, function (code, data) {
+      if (closed) return;
+      if (code !== 200 || !data) { discovered = false; if (!detail.hidden || query.value.trim()) return; failure(code); return; }
+      if (data.albums.length) cards(group(discover, words.newAlbums, true), data.albums, 'album', true);
+      if (data.artists.length) cards(group(discover, words.random, true), data.artists, 'artist', true);
+    });
+  }
+  function search(number, after) {
+    if (closed || number !== requestNumber) return;
+    var q = query.value.trim();
+    results.textContent = '';
+    discover.hidden = !!q;
+    if (characters(q).length < 2) { notice.textContent = q ? words.moreLetters : ''; if (!q) start(); return; }
+    if (Date.now() < searchAfter) { notice.textContent = words.busy; return; }
+    notice.textContent = words.loading;
+    request('GET', api + '/search?q=' + encodeURIComponent(q), null, function (code, data, retry) {
+      if (code === 429) searchAfter = Date.now() + retry * 1000;
+      if (closed || number !== requestNumber) return;
+      if (code !== 200 || !data) { failure(code); return; }
+      notice.textContent = data.artists.length || data.albums.length || data.songs.length ? '' : words.noResults;
+      if (data.artists.length) cards(group(results, words.artists, false), data.artists, 'artist', false);
+      if (data.albums.length) cards(group(results, words.albums, false), data.albums, 'album', false);
+      if (data.songs.length) {
+        var list = group(results, words.songs, false);
+        data.songs.forEach(function (item) {
+          var row = node('li'); song(row, item, true, false, false); list.appendChild(row);
+        });
+      }
+      updateButtons();
+      if (after) after();
+    });
+  }
+  function saved() {
+    var state = history.state || {};
+    history.replaceState({ query:query.value, y:window.pageYOffset, from:state.from || null }, '');
+  }
+  query.oninput = function () {
+    saved();
+    clearTimeout(debounce);
+    var number = ++requestNumber;
+    debounce = setTimeout(function () { if (detail.hidden) search(number); }, 300);
+  };
+  byId('search-form').onsubmit = function (event) {
+    event.preventDefault(); clearTimeout(debounce); saved(); search(++requestNumber);
+  };
+
+  function heading(item, artist) {
+    var head = node('div', 'detail-head');
+    head.appendChild(cover(item, artist, true));
+    var text = node('div', 'words'), title = node('h2', '', item.name || item.title);
+    title.tabIndex = -1;
+    text.appendChild(title);
+    if (item.artist) text.appendChild(link('artist', item.artist_id, item.artist));
+    if (item.year) text.appendChild(node('p', 'detail', String(item.year)));
+    head.appendChild(text);
+    detail.appendChild(head);
+    return title;
+  }
+  function albumPage(data) {
+    var title = heading(data.album, false), list, disc;
+    var discs = data.songs.some(function (item) { return item.disc > 1; });
+    data.songs.forEach(function (item) {
+      var number = item.disc || 1;
+      if (number !== disc) { list = group(detail, discs ? format('disc', 'n', number) : words.songs, false); disc = number; }
+      var row = node('li'); song(row, item, true, true, false); list.appendChild(row);
+    });
+    if (!data.songs.length) detail.appendChild(node('p', 'hint', words.unable));
+    updateButtons();
+    return title;
+  }
+  function artistPage(data, url, serial) {
+    var title = heading(data.artist, true), releaseArea = node('div'), lists = {};
+    if (data.songs && data.songs.length) {
+      var popular = group(detail, words.top, false);
+      data.songs.forEach(function (item) {
+        var row = node('li'); song(row, item, true, false, false); popular.appendChild(row);
+      });
+      updateButtons();
+    }
+    var kinds = ['album', 'ep', 'single', 'live', 'compilation', 'appears_on'];
+    kinds.forEach(function (kind) { var area = node('div'); releaseArea.appendChild(area); lists[kind] = {area:area}; });
+    detail.appendChild(releaseArea);
+    var more = button('secondary more', words.more);
+    detail.appendChild(more);
+    if (!data.albums.length) releaseArea.appendChild(node('p', 'hint', words.noAlbums));
+    function append(page) {
+      kinds.forEach(function (kind) {
+        var items = page.albums.filter(function (item) { return item.release === kind; });
+        if (!items.length) return;
+        var part = lists[kind];
+        if (!part.list) part.list = group(part.area, words[kind], false);
+        cards(part.list, items, 'album', false);
+      });
+      more.hidden = page.next == null;
+      more.disabled = false;
+      more.onclick = function () {
+        more.disabled = true;
+        request('GET', url + '?offset=' + page.next, null, function (code, next) {
+          if (closed || serial !== pageNumber) return;
+          if (code === 200 && next) append(next);
+          else { more.disabled = false; failure(code); }
+        });
+      };
+    }
+    append(data);
+    return title;
+  }
+  function show(focus, position, state) {
+    var serial = ++pageNumber;
+    var path = location.hash.match(/^#(artist|album)\/([a-f0-9-]+)$/i);
+    var browsing = !!(path && valid(path[2]));
+    byId('header').className = browsing ? 'compact' : '';
+    byId('party-links').hidden = !browsing;
+    byId('name').hidden = browsing;
+    byId('back').href = state && state.from ? state.from : '#';
+    byId('landing').hidden = browsing;
+    detail.hidden = !browsing;
+    notice.textContent = '';
+    if (!browsing) {
+      if (location.hash === '#queue') {
+        byId('next-label').focus();
+        byId('next-label').scrollIntoView();
+      } else {
+        window.scrollTo(0, position || 0);
+        if (focus && !position) query.focus();
+      }
+      return;
+    }
+    detail.textContent = '';
+    window.scrollTo(0, 0);
+    notice.textContent = words.loading;
+    var url = api + '/' + path[1] + 's/' + path[2];
+    request('GET', url, null, function (code, data) {
+      if (closed || serial !== pageNumber) return;
+      if (code !== 200 || !data) { failure(code); return; }
+      notice.textContent = '';
+      var title = path[1] === 'artist' ? artistPage(data, url, serial) : albumPage(data);
+      if (focus && !position) title.focus();
+      window.scrollTo(0, position || 0);
+    });
+  }
+  party.addEventListener('click', function (event) {
+    var anchor = event.target;
+    while (anchor && anchor !== party && anchor.tagName !== 'A') anchor = anchor.parentNode;
+    if (!anchor || anchor === party || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    var target = anchor.getAttribute('href');
+    if (!target || target.charAt(0) !== '#') return;
+    event.preventDefault();
+    var state = history.state || {};
+    if (anchor.id === 'back' && state.from !== null && state.from !== undefined) { history.back(); return; }
+    saved();
+    history.pushState({ query:query.value, y:0, from:location.hash || '#' }, '', target);
+    show(true, 0, history.state);
+  });
+  window.addEventListener('popstate', function (event) {
+    var state = event.state || {};
+    show(false, state.y, state);
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) clearTimeout(poll);
+    else sync();
+  });
+  var initial = history.state || {};
+  query.value = initial.query || '';
+  if (query.value) search(++requestNumber, function () { if (detail.hidden) window.scrollTo(0, initial.y || 0); });
+  else start();
+  show(false, initial.y, initial);
+  sync();
+}());

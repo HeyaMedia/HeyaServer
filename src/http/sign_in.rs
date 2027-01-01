@@ -193,6 +193,18 @@ pub(super) fn allow_guest_cover(place: &str) -> bool {
     )
 }
 
+pub(super) fn allow_guest_preview(place: &str) -> bool {
+    static ADDRESSES: GuestBuckets = std::sync::LazyLock::new(Mutex::default);
+    allow_guest_request(
+        &ADDRESSES,
+        place,
+        Limit {
+            burst: 90.0,
+            refill: Duration::from_secs(1),
+        },
+    )
+}
+
 fn allow_guest_request(buckets: &GuestBuckets, place: &str, limit: Limit) -> bool {
     let mut addresses = buckets
         .lock()

@@ -23,6 +23,7 @@ fn escape(word: &str) -> String {
         .replace('_', "\\_")
 }
 
+#[derive(Clone)]
 struct Word {
     text: String,
     /// Nothing is left without punctuation, as in "!!!". Match it as written.
@@ -53,6 +54,7 @@ impl Word {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Terms {
     words: Vec<Word>,
     /// The whole query as a title is compared with it: without a leading "the".

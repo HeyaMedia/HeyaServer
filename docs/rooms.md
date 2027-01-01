@@ -54,7 +54,7 @@ All routes start with `/v1`. The state of a room also arrives as [events](events
 
 The host can show a QR code that opens a guest page. Guests can use their phones to find songs and add them to the host's queue without an account.
 
-The host's library grants and age limit apply to every song. A guest can see the current song, up to five songs that wait, and small covers. Guests cannot play files or change the order.
+The host's music library grants and age limit apply throughout the guest page. Guests can browse new albums, explore artists and their releases, and see the current song and up to five songs that wait. They can hear a preview of up to 30 seconds on their own phone. A preview leaves the queue, position, history and scrobbles alone.
 
 Guest songs go after earlier guest requests that still wait in the queue. If there are none, the song goes after the current entry. The host's devices receive the usual `queue` event.
 
@@ -65,9 +65,13 @@ Guest songs go after earlier guest requests that still wait in the queue. If the
 | `DELETE /v1/account/guests` | Closes the link at once. Returns HTTP 204. |
 | `GET /guest/{secret}` | Opens the guest page in English or Danish. |
 | `GET /v1/guest/{secret}` | Reads `name`, `songs_left`, `songs_each`, `now`, and `next`. The response sets a cookie for the guest. |
-| `GET /v1/guest/{secret}/songs?q=` | Uses the library search to find up to 25 songs with a file the server can reach. |
+| `GET /v1/guest/{secret}/start` | Lists up to 12 recently added albums and six random artists. |
+| `GET /v1/guest/{secret}/search?q=` | Uses the library search to find up to six artists, 12 albums, and 25 songs with a file the server can reach. |
+| `GET /v1/guest/{secret}/artists/{id}` | Lists releases and appearances, newest first, and up to ten songs from the public chart when available. Pass `next` as `offset` for more releases. |
+| `GET /v1/guest/{secret}/albums/{id}` | Reads the album and its songs in disc and track order. |
 | `POST /v1/guest/{secret}/songs` | Adds `item_id`, with an optional first name in `by`. Send JSON and the guest cookie from the same origin. Returns HTTP 204. |
-| `GET /v1/guest/{secret}/artwork/{item_id}` | Reads a small cover for a song. |
+| `GET /v1/guest/{secret}/artwork/{id}` | Reads a small cover or artist picture. Use `large=true` for a page heading. |
+| `GET /v1/guest/{secret}/preview/{id}` | Reads a short MP3 clip and accepts a byte range. When encoders are busy it returns HTTP 503 with `Retry-After`. |
 
 The `/v1/account/guests` routes require a sign-in. An open link has `open`, `path`, `ends_at`, `songs_each`, and `added`. Each addition has `item_id`, `by`, and `at`. At most 50 appear, newest first.
 

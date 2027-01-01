@@ -1,6 +1,7 @@
 //! Temporary guest access to the host's music queue.
 mod catalog;
 mod page;
+mod preview;
 
 use aide::axum::{ApiRouter, routing::get_with};
 use axum::{
@@ -34,12 +35,19 @@ const DEFAULT_NAME: &str = "Heya party";
 const DEFAULT_SONGS: u8 = 5;
 const COOKIE: &str = "heya_guest";
 
+#[derive(Default)]
+pub struct SearchIds {
+    pub artists: Vec<Uuid>,
+    pub albums: Vec<Uuid>,
+    pub songs: Vec<Uuid>,
+}
+
 pub type SongSearch =
     for<'a> fn(
         &'a PgPool,
         Uuid,
         &'a str,
-    ) -> futures_util::future::BoxFuture<'a, Result<Vec<Uuid>, ApiError>>;
+    ) -> futures_util::future::BoxFuture<'a, Result<SearchIds, ApiError>>;
 
 pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -100,16 +108,52 @@ fn public_routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
-            "/v1/guest/{secret}/songs",
+            "/v1/guest/{secret}/search",
             get_with(search, |op| {
-                op.id("guestSongs")
+                op.id("guestSearch")
                     .tag("Guests")
-                    .summary("Search the party's songs")
-                    .response::<200, Json<Vec<catalog::Song>>>()
+                    .summary("Search artists, albums and songs guests can add")
+                    .response::<200, Json<Results>>()
                     .response::<404, Json<Problem>>()
                     .response::<429, Json<Problem>>()
-            })
-            .post_with(add, |op| {
+            }),
+        )
+        .api_route(
+            "/v1/guest/{secret}/start",
+            get_with(start, |op| {
+                op.id("guestStart")
+                    .tag("Guests")
+                    .summary("Find new albums and artists to explore")
+                    .response::<200, Json<Start>>()
+                    .response::<404, Json<Problem>>()
+                    .response::<429, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/guest/{secret}/artists/{id}",
+            get_with(artist, |op| {
+                op.id("guestArtist")
+                    .tag("Guests")
+                    .summary("Read the artist's releases in the library")
+                    .response::<200, Json<ArtistPage>>()
+                    .response::<404, Json<Problem>>()
+                    .response::<429, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/guest/{secret}/albums/{id}",
+            get_with(album, |op| {
+                op.id("guestAlbum")
+                    .tag("Guests")
+                    .summary("Read the songs on an album")
+                    .response::<200, Json<AlbumPage>>()
+                    .response::<404, Json<Problem>>()
+                    .response::<429, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/guest/{secret}/songs",
+            aide::axum::routing::post_with(add, |op| {
                 op.id("addGuestSong")
                     .tag("Guests")
                     .summary("Add a song to the host's queue")
@@ -122,14 +166,28 @@ fn public_routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
-            "/v1/guest/{secret}/artwork/{item_id}",
+            "/v1/guest/{secret}/artwork/{id}",
             get_with(artwork, |op| {
                 op.id("guestArtwork")
                     .tag("Guests")
-                    .summary("Read a small cover of a party song")
+                    .summary("Read artwork for a party artist, album or song")
                     .response::<200, axum::body::Bytes>()
                     .response::<404, Json<Problem>>()
                     .response::<429, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/guest/{secret}/preview/{id}",
+            get_with(preview::get, |op| {
+                op.id("guestPreview")
+                    .tag("Guests")
+                    .summary("Play a short preview without adding the song")
+                    .response::<200, axum::body::Bytes>()
+                    .response::<206, axum::body::Bytes>()
+                    .response::<404, Json<Problem>>()
+                    .response::<416, ()>()
+                    .response::<429, Json<Problem>>()
+                    .response::<503, Json<Problem>>()
             }),
         )
         .layer(middleware::from_fn(public_request))
@@ -166,7 +224,9 @@ async fn public_request(request: Request, next: Next) -> Response {
     let place = address.as_deref().unwrap_or("unknown");
     let allowed = if path.contains("/artwork/") {
         super::sign_in::allow_guest_cover(place)
-    } else if path.ends_with("/songs") && parts.method != axum::http::Method::POST {
+    } else if path.contains("/preview/") {
+        super::sign_in::allow_guest_preview(place)
+    } else if path.ends_with("/search") {
         super::sign_in::allow_guest_search(place)
     } else {
         super::sign_in::allow_guest(place)
@@ -231,10 +291,23 @@ struct Link {
 }
 
 #[derive(Deserialize, JsonSchema)]
-#[schemars(rename = "GuestArtworkLink")]
-struct ArtworkLink {
+#[schemars(rename = "GuestItemLink")]
+struct ItemLink {
     secret: String,
-    item_id: String,
+    id: String,
+}
+
+impl ItemLink {
+    fn id(&self) -> Result<Uuid, ApiError> {
+        Uuid::parse_str(&self.id).map_err(|_| hidden())
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "GuestArtworkSize")]
+struct ArtworkSize {
+    #[serde(default)]
+    large: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -619,6 +692,7 @@ async fn status(
     for entry in &queue {
         if let Some(song) = visible.iter().find(|row| row.id == entry.item_id) {
             let mut song = song.song(&secret);
+            song.queued = true;
             if entry.current {
                 now = Some(song);
             } else if next.len() < 5 {
@@ -660,30 +734,224 @@ async fn search(
     State(pool): State<PgPool>,
     Path(Link { secret }): Path<Link>,
     query: Result<Query<Search>, QueryRejection>,
-) -> Result<Json<Vec<catalog::Song>>, ApiError> {
+) -> Result<Json<Results>, ApiError> {
     let key = lookup_key(&secret)?;
     let mut tx = profile::snapshot(&pool).await?;
     let host = owner(&mut tx, &key).await?;
     party(&mut tx, host, &key).await?;
     let Query(query) = query.map_err(|_| profile::invalid())?;
     let Some(q) = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) else {
-        return Ok(Json(Vec::new()));
+        return Ok(Json(Results::default()));
     };
     if q.chars().count() > 120 || q.contains('\0') {
         return Err(profile::invalid());
     }
     tx.commit().await?;
-    let ids = (super::areas().guest_songs)(&pool, host, q).await?;
-    let rows = catalog::songs(&mut *pool.acquire().await?, host, &ids).await?;
-    let available = catalog::available(&pool, rows).await;
+    let ranked = (super::areas().guest_songs)(&pool, host, q).await?;
+    let rows = catalog::songs(&mut *pool.acquire().await?, host, &ranked.songs).await?;
+    let available = catalog::available(&pool, rows, std::time::Duration::from_millis(180)).await;
     let ids: Vec<_> = available.iter().map(|row| row.id).collect();
     // File checks can wait on storage. Read the link and grants again before replying.
     let mut tx = profile::snapshot(&pool).await?;
     let host = owner(&mut tx, &key).await?;
     party(&mut tx, host, &key).await?;
     let visible = catalog::songs(&mut tx, host, &ids).await?;
+    let entries = catalog::entries(
+        &mut tx,
+        host,
+        &[ranked.artists, ranked.albums].concat(),
+        false,
+    )
+    .await?;
+    let queued = queue(&mut tx, host).await?;
     tx.commit().await?;
-    Ok(Json(visible.iter().map(|row| row.song(&secret)).collect()))
+    Ok(Json(Results {
+        artists: entries
+            .iter()
+            .filter(|row| row.kind == "artist")
+            .map(|row| row.artist(&secret))
+            .collect(),
+        albums: entries
+            .iter()
+            .filter(|row| row.kind == "album")
+            .map(|row| row.album(&secret, None))
+            .collect(),
+        songs: visible
+            .iter()
+            .map(|row| song(row, &secret, &queued))
+            .collect(),
+    }))
+}
+
+fn song(row: &catalog::Row, secret: &str, queue: &[Queued]) -> catalog::Song {
+    let mut song = row.song(secret);
+    song.queued = queue.iter().any(|entry| entry.item_id == row.id);
+    song
+}
+
+#[derive(Default, Serialize, JsonSchema)]
+#[schemars(rename = "GuestSearchResults")]
+struct Results {
+    artists: Vec<catalog::Artist>,
+    albums: Vec<catalog::Album>,
+    songs: Vec<catalog::Song>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "GuestStart")]
+struct Start {
+    albums: Vec<catalog::Album>,
+    artists: Vec<catalog::Artist>,
+}
+
+async fn start(
+    State(pool): State<PgPool>,
+    Path(Link { secret }): Path<Link>,
+) -> Result<Json<Start>, ApiError> {
+    let mut tx = profile::snapshot(&pool).await?;
+    let host = public_host(&mut tx, &secret).await?;
+    let ids = catalog::start(&mut tx, host).await?;
+    let rows = catalog::entries(&mut tx, host, &ids, false).await?;
+    tx.commit().await?;
+    Ok(Json(Start {
+        albums: rows
+            .iter()
+            .filter(|row| row.kind == "album")
+            .map(|row| row.album(&secret, None))
+            .collect(),
+        artists: rows
+            .iter()
+            .filter(|row| row.kind == "artist")
+            .map(|row| row.artist(&secret))
+            .collect(),
+    }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "GuestDiscographyPage")]
+struct Discography {
+    offset: Option<u32>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "GuestArtistPage")]
+struct ArtistPage {
+    artist: catalog::Artist,
+    songs: Vec<catalog::Song>,
+    albums: Vec<catalog::Album>,
+    next: Option<u32>,
+}
+
+async fn artist(
+    State(pool): State<PgPool>,
+    Path(link): Path<ItemLink>,
+    Query(query): Query<Discography>,
+) -> Result<Json<ArtistPage>, ApiError> {
+    use super::client::music_artist::{artist_copies, guest_chart, library_releases};
+
+    const PAGE: usize = 120;
+    let mut tx = profile::snapshot(&pool).await?;
+    let host = public_host(&mut tx, &link.secret).await?;
+    let id = link.id()?;
+    let artist = catalog::entries(&mut tx, host, &[id], false)
+        .await?
+        .into_iter()
+        .find(|row| row.kind == "artist")
+        .ok_or_else(hidden)?
+        .artist(&link.secret);
+    let offset = query.offset.unwrap_or_default();
+    let artists = artist_copies(&mut tx, host, id).await?;
+    let releases = library_releases(
+        &mut tx,
+        host,
+        &artists,
+        true,
+        (PAGE + 1) as i64,
+        i64::from(offset),
+    )
+    .await?;
+    let ids: Vec<_> = releases.iter().take(PAGE).map(|row| row.id).collect();
+    let entries = catalog::entries(&mut tx, host, &ids, true).await?;
+    tx.commit().await?;
+    let albums = entries
+        .iter()
+        .filter_map(|row| {
+            let release = releases.iter().find(|release| release.id == row.id)?;
+            let group = catalog::Release::from_type(
+                release.release_type.as_deref(),
+                !artists.contains(&release.artist),
+            );
+            Some(row.album(&link.secret, Some(group)))
+        })
+        .collect();
+    let next = (releases.len() > PAGE).then(|| offset.saturating_add(PAGE as u32));
+    let mut songs = Vec::new();
+    if offset == 0 {
+        // Metadata is optional. A slow document should not hold up the discography.
+        let chart = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            guest_chart(&pool, host, &artists),
+        )
+        .await;
+        let mut tx = profile::snapshot(&pool).await?;
+        public_host(&mut tx, &link.secret).await?;
+        if let Ok(Ok(ids)) = chart
+            && !ids.is_empty()
+        {
+            let visible = catalog::songs(&mut tx, host, &ids).await?;
+            let queued = queue(&mut tx, host).await?;
+            songs = visible
+                .iter()
+                .map(|row| song(row, &link.secret, &queued))
+                .collect();
+        }
+        tx.commit().await?;
+    }
+    Ok(Json(ArtistPage {
+        artist,
+        songs,
+        albums,
+        next,
+    }))
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "GuestAlbumPage")]
+struct AlbumPage {
+    album: catalog::Album,
+    songs: Vec<catalog::Song>,
+}
+
+async fn album(
+    State(pool): State<PgPool>,
+    Path(link): Path<ItemLink>,
+) -> Result<Json<AlbumPage>, ApiError> {
+    let mut tx = profile::snapshot(&pool).await?;
+    let host = public_host(&mut tx, &link.secret).await?;
+    let id = link.id()?;
+    let album = catalog::entries(&mut tx, host, &[id], true)
+        .await?
+        .into_iter()
+        .find(|row| row.kind == "album")
+        .ok_or_else(hidden)?
+        .album(&link.secret, None);
+    let rows = catalog::tracks(&mut tx, host, id).await?;
+    let queued = queue(&mut tx, host).await?;
+    tx.commit().await?;
+    Ok(Json(AlbumPage {
+        album,
+        songs: rows
+            .iter()
+            .map(|row| song(row, &link.secret, &queued))
+            .collect(),
+    }))
+}
+
+async fn public_host(conn: &mut PgConnection, secret: &str) -> Result<Uuid, ApiError> {
+    let key = lookup_key(secret)?;
+    let host = owner(conn, &key).await?;
+    party(conn, host, &key).await?;
+    Ok(host)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -712,7 +980,10 @@ async fn add(
     let item = input.item_id;
     let rows = catalog::songs(&mut conn, host, &[item]).await?;
     drop(conn);
-    if catalog::available(&pool, rows).await.is_empty() {
+    if catalog::available(&pool, rows, std::time::Duration::from_secs(4))
+        .await
+        .is_empty()
+    {
         return Err(hidden());
     }
     let mut tx = pool.begin().await?;
@@ -762,24 +1033,33 @@ async fn add(
 
 async fn artwork(
     State(pool): State<PgPool>,
-    Path(ArtworkLink { secret, item_id }): Path<ArtworkLink>,
+    Path(link): Path<ItemLink>,
+    Query(size): Query<ArtworkSize>,
 ) -> Result<Response, ApiError> {
     use super::client::{PictureFormat, picture};
-    let key = lookup_key(&secret)?;
     let mut tx = profile::snapshot(&pool).await?;
-    let host = owner(&mut tx, &key).await?;
-    party(&mut tx, host, &key).await?;
-    let id = Uuid::parse_str(&item_id).map_err(|_| hidden())?;
-    if catalog::songs(&mut tx, host, &[id]).await?.is_empty() {
-        return Err(hidden());
-    }
+    let host = public_host(&mut tx, &link.secret).await?;
+    let id = link.id()?;
+    let entry = catalog::entries(&mut tx, host, &[id], false)
+        .await?
+        .pop()
+        .ok_or_else(hidden)?;
     tx.commit().await?;
-    let cover = picture(&pool, host, id, "cover", Some(160), PictureFormat::Older)
+    let role = if entry.kind == "artist" {
+        "portrait"
+    } else {
+        "cover"
+    };
+    let width = if size.large { 480 } else { 160 };
+    let cover = picture(&pool, host, id, role, Some(width), PictureFormat::Older)
         .await?
         .ok_or_else(hidden)?;
     let mut conn = pool.acquire().await?;
-    party(&mut conn, host, &key).await?;
-    if catalog::songs(&mut conn, host, &[id]).await?.is_empty() {
+    public_host(&mut conn, &link.secret).await?;
+    if catalog::entries(&mut conn, host, &[id], false)
+        .await?
+        .is_empty()
+    {
         return Err(hidden());
     }
     Ok((

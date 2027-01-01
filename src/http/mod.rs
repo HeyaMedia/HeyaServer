@@ -382,7 +382,7 @@ async fn access_log(request: Request, next: Next) -> Response {
         let cacheable = path.as_ref().is_some_and(|p| {
             matches!(
                 p.as_str(),
-                "/v1/items/{id}/artwork/{role}" | "/v1/guest/{secret}/artwork/{item_id}"
+                "/v1/items/{id}/artwork/{role}" | "/v1/guest/{secret}/artwork/{id}"
             )
         }) && (response.status().is_success()
             || response.status() == StatusCode::NOT_MODIFIED)

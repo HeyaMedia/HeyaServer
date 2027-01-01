@@ -81,6 +81,7 @@ pub(super) fn render(headers: &HeaderMap, open: bool) -> Response {
     };
     let nonce = account::token();
     let html = include_str!("page.html")
+        .replace("__SCRIPT__", include_str!("script.html"))
         .replace("__NONCE__", &nonce)
         .replace("__LANG__", lang)
         .replace("__TITLE__", title)
@@ -89,7 +90,7 @@ pub(super) fn render(headers: &HeaderMap, open: bool) -> Response {
         .replace("__SHELL_HIDDEN__", if open { "" } else { "hidden" })
         .replace("__CLOSED_HIDDEN__", if open { "hidden" } else { "" });
     let policy = format!(
-        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self'; media-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     );
     let status = if open {
         StatusCode::OK
