@@ -61,6 +61,11 @@ fn first_read(request: &Request) -> Option<Request> {
 /// names nobody asks the database nothing, so that Heya answers those also while
 /// the database is away.
 async fn choose(pool: &PgPool, looked: &OnceCell<()>, request: Request) -> (bool, Request) {
+    let path = request.uri().path();
+    // Guest links use the host's age limit in every catalog query.
+    if path.starts_with("/guest/") || path.starts_with("/v1/guest/") {
+        return (false, request);
+    }
     if looked.initialized() && !has_age_limit() {
         return (false, request);
     }

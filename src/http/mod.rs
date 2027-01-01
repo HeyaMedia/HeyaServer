@@ -26,6 +26,7 @@ pub mod door;
 pub(crate) use discovery::announce as announce_on_network;
 pub(crate) use door::serve;
 pub mod first_admin;
+pub mod guests;
 pub(crate) use current_ids::{follow_joined_songs, songs_joined};
 pub(crate) use first_admin::announce as announce_setup;
 pub use heya_server_media::http::current_ids;
@@ -165,6 +166,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge((areas().people)())
         .merge((areas().requests)())
         .merge((areas().rooms)())
+        .merge(guests::routes())
         .merge(server::routes())
         .merge(reach::routes())
         .merge((areas().ai)())

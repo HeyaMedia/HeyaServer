@@ -209,6 +209,11 @@ pub(super) async fn save(
         item.queue_removed = position >= queue.items.len();
         if !item.queue_removed {
             item.track_file_id = asset.and_then(|id| queue.files.get(&id).copied());
+            // Moves and selection keep the attribution of a waiting song.
+            item.note = old_items
+                .iter()
+                .find(|before| !before.queue_removed && Some(before.asset()) == asset)
+                .and_then(|before| before.note.clone());
         }
         item.queue_dj_added =
             !item.queue_removed && asset.is_some_and(|id| queue.dj_songs.contains(&id));

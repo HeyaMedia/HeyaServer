@@ -534,6 +534,56 @@ pub async fn queue_songs(
     Ok(())
 }
 
+/// Apply the normal queue append inside a guest request's locked transaction.
+/// The caller checks permission, quota and duplicate membership under the same lock.
+pub async fn append_guest(
+    conn: &mut PgConnection,
+    user: Uuid,
+    item: Uuid,
+    guests: &[Uuid],
+    note: &str,
+) -> Result<(), ApiError> {
+    let section = Section::Queue;
+    let mut store = Store {
+        conn,
+        user,
+        section,
+    };
+    let action = Action::Append {
+        items: vec![item.to_string()],
+        files: Vec::new(),
+    };
+    match store.queue_at(&action, Some(guests)).await {
+        Ok(true) => {}
+        Ok(false) => return Err(ApiError::new(StatusCode::CONFLICT, "song_queued")),
+        Err(Fault::Api(error)) => return Err(error),
+        Err(_) => return Err(conflict()),
+    }
+    sqlx::query("UPDATE list_items i SET note=$3 FROM lists l
+                 WHERE l.origin='saved' AND l.type='queue' AND l.account_id=$1
+                   AND i.origin='saved' AND i.list_id=l.id AND i.entity_id=$2 AND NOT i.queue_removed")
+        .bind(user).bind(item).bind(note).execute(&mut *conn).await?;
+    bump_revision(conn, user, section).await?;
+    Ok(())
+}
+
+pub fn guest_appended(pool: &PgPool, user: Uuid) {
+    crate::http::players::queue_changed(user);
+    super::dj::follow(pool, user);
+}
+
+pub async fn forget_guest_notes(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE list_items i SET note=NULL FROM lists l
+                 WHERE l.origin='saved' AND l.type='queue' AND l.account_id=$1
+                   AND i.origin='saved' AND i.list_id=l.id AND i.note IS NOT NULL",
+    )
+    .bind(user)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Love a song, an album or an artist, or stop.
 pub async fn set_loved(
     pool: &PgPool,
@@ -1301,6 +1351,10 @@ impl Store<'_> {
     }
 
     async fn queue(&mut self, action: &Action) -> Result<bool, Fault> {
+        self.queue_at(action, None).await
+    }
+
+    async fn queue_at(&mut self, action: &Action, guests: Option<&[Uuid]>) -> Result<bool, Fault> {
         let mut old = match self.entry("active").await? {
             Some(Entry::Queue(queue)) => queue,
             _ => Queue::default(),
@@ -1447,7 +1501,15 @@ impl Store<'_> {
                 if let Some(order) = &mut shuffle {
                     order.added.extend(&new);
                 }
-                members.extend(new);
+                if let Some(guests) = guests {
+                    let after = members[upcoming..]
+                        .iter()
+                        .rposition(|id| guests.contains(id))
+                        .map_or(upcoming, |index| upcoming + index + 1);
+                    members.splice(after..after, new);
+                } else {
+                    members.extend(new);
+                }
             }
             Action::InsertNext {
                 expected_current, ..

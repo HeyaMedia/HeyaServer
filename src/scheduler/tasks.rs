@@ -211,6 +211,7 @@ async fn execute(pool: &PgPool, name: &str, requested: bool, job: i64) -> Result
             sqlx::query("DELETE FROM account_sessions WHERE expires_at<=now()")
                 .execute(pool)
                 .await?;
+            crate::http::guests::sweep(pool).await?;
             let documents = {
                 let mut conn = pool.acquire().await?;
                 crate::metadata::gc_documents(&mut conn).await?
