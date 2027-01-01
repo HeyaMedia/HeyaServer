@@ -541,7 +541,7 @@ async fn absent(volume: &Volume, path: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use ::server::library::scan::folders::{AFTER_LOOK, HELD};
+    use ::server::library::scan::folders::{AFTER_LOOK, HELD, Refused};
     use std::{fs, time::SystemTime};
 
     use super::*;
@@ -760,7 +760,17 @@ mod tests {
         assert_eq!(after, kept);
 
         // With the root in place the same button marks both.
-        let marked = confirm(&pool, library.id, chrono::Utc::now(), total).await?;
+        // The refused try gives its lock back only once its connection is closed.
+        let marked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let answer = confirm(&pool, library.id, chrono::Utc::now(), total).await?;
+                if !matches!(answer, Err(Refused::Busy)) {
+                    return anyhow::Ok(answer);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
         assert!(marked.is_ok_and(|result| result.marked == 2));
         Ok(())
     }
