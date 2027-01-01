@@ -17,6 +17,13 @@ pub struct Copies {
 }
 
 impl Copies {
+    pub fn with_age(age: crate::rights::Age) -> Self {
+        Self {
+            age,
+            ..Self::default()
+        }
+    }
+
     pub async fn load(pool: &PgPool, libs: &[Uuid], request: &Browse) -> Result<Self, ApiError> {
         if libs.is_empty()
             || matches!(request.view, View::Playlist | View::Saved | View::Lists)

@@ -21,6 +21,11 @@ pub fn areas() -> server::http::Areas {
         rooms: heya_play::http::rooms::routes,
         cast: heya_play::http::cast::routes,
         client: heya_browse::http::client::routes,
+        guest_songs: |pool, host, text| {
+            Box::pin(heya_browse::http::client::browse::search::guest_songs(
+                pool, host, text,
+            ))
+        },
         people: heya_browse::http::people::routes,
         requests: heya_browse::http::requests::routes,
         upcoming: heya_browse::http::upcoming::routes,

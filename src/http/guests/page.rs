@@ -56,6 +56,14 @@ fn language(headers: &HeaderMap) -> &'static str {
         .0
 }
 
+pub(super) fn busy(headers: &HeaderMap) -> &'static str {
+    if language(headers) == "da" {
+        "Vent lidt, og prøv igen."
+    } else {
+        "Wait a moment and try again."
+    }
+}
+
 pub(super) fn render(headers: &HeaderMap, open: bool) -> Response {
     let lang = language(headers);
     let (title, ended, message) = if lang == "da" {

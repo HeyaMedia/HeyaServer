@@ -65,7 +65,7 @@ Guest songs go after earlier guest requests that still wait in the queue. If the
 | `DELETE /v1/account/guests` | Closes the link at once. Returns HTTP 204. |
 | `GET /guest/{secret}` | Opens the guest page in English or Danish. |
 | `GET /v1/guest/{secret}` | Reads `name`, `songs_left`, `songs_each`, `now`, and `next`. The response sets a cookie for the guest. |
-| `GET /v1/guest/{secret}/songs?q=` | Finds up to 25 songs with a file the server can reach. |
+| `GET /v1/guest/{secret}/songs?q=` | Uses the library search to find up to 25 songs with a file the server can reach. |
 | `POST /v1/guest/{secret}/songs` | Adds `item_id`, with an optional first name in `by`. Send JSON and the guest cookie from the same origin. Returns HTTP 204. |
 | `GET /v1/guest/{secret}/artwork/{item_id}` | Reads a small cover for a song. |
 
@@ -73,7 +73,7 @@ The `/v1/account/guests` routes require a sign-in. An open link has `open`, `pat
 
 A new link uses five songs per guest and the name `Heya party`. Omitted fields keep their current values while open. The link ends 12 hours after the last host read or change, and at most 24 hours after opening.
 
-A song stops counting against the guest's limit when it becomes current or the host removes it. An already queued song returns HTTP 409. A guest at their limit gets HTTP 429. A wrong, closed, or expired link returns HTTP 404.
+A song stops counting against the guest's limit when it becomes current or the host removes it. An already queued song returns HTTP 409. A guest at their limit gets HTTP 429. A wrong, closed, or expired link returns HTTP 404. Too many requests from one address return HTTP 429 with `Retry-After`. Covers can stay in a private browser cache for 24 hours.
 
 ## Source
 

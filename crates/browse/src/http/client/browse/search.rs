@@ -720,6 +720,62 @@ impl Query<'_> {
     }
 }
 
+/// The same indexed song matches and order as Browse, without the page count
+/// or a close-spelling search through other kinds of media.
+pub async fn guest_songs(pool: &PgPool, host: Uuid, text: &str) -> Result<Vec<Uuid>, ApiError> {
+    let scope: Option<(Option<i16>, bool, Vec<Uuid>)> = sqlx::query_as(
+        "SELECT a.max_age,a.show_unrated,ARRAY(SELECT g.library_id FROM library_access g
+         JOIN libraries l ON l.id=g.library_id AND l.kind='music' AND l.removed_at IS NULL
+         WHERE g.account_id=a.id) FROM accounts a WHERE a.id=$1 AND NOT a.disabled",
+    )
+    .bind(host)
+    .fetch_optional(pool)
+    .await?;
+    let Some((max_age, show_unrated, libraries)) = scope else {
+        return Ok(Vec::new());
+    };
+    let terms = Terms::new(pool, text).await?;
+    if libraries.is_empty() || terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let request = Browse {
+        copies: copies::Copies::with_age(crate::rights::Age {
+            max_age,
+            show_unrated,
+        }),
+        ..Browse::default()
+    };
+    let mut sql = QueryBuilder::new("WITH ");
+    guest_song_hits(&mut sql, &request, &libraries, terms);
+    let mut tx = matching::planned(pool).await?;
+    let ids = sql.build_query_scalar().fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(ids)
+}
+
+fn guest_song_hits(
+    sql: &mut QueryBuilder<Postgres>,
+    request: &Browse,
+    libraries: &[Uuid],
+    terms: Terms,
+) {
+    let query = Query {
+        request,
+        libraries,
+        terms,
+        close: Close::default(),
+        ranked: true,
+        sort_key: YEAR,
+        order: Direction::Desc,
+        year_tie: false,
+        // Leave room for files that are no longer available.
+        limit: 75,
+    };
+    query.hits(sql, &SONGS, false, false);
+    sql.push(" SELECT id FROM hits ORDER BY rank,sort_key DESC NULLS LAST,id LIMIT ")
+        .push_bind(i64::from(query.limit));
+}
+
 fn selected_groups(selected: &str, offset: u32) -> Result<&'static [Group], ApiError> {
     Ok(match selected {
         "all" if offset == 0 => GROUPS,
@@ -1001,6 +1057,44 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and a disposable PostgreSQL fixture with 374,000 songs"]
+    async fn guest_search_uses_the_song_index_for_a_missing_word() -> anyhow::Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("guest_search_plan").await;
+        crate::db::migrate(&pool).await?;
+        let library = Uuid::now_v7();
+        let artist = Uuid::now_v7();
+        let album = Uuid::now_v7();
+        sqlx::query("INSERT INTO libraries(id,name,kind) VALUES($1,'Search plan fixture','music')")
+            .bind(library)
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT INTO entities(id,library_id,entity_key,kind,title,sort_title,display_title,parent_id)
+                     VALUES ($2,$1,'artist','artist','Finch','Finch','Finch',NULL),
+                            ($3,$1,'album','album','Current','Current','Current',$2)")
+            .bind(library).bind(artist).bind(album).execute(&pool).await?;
+        sqlx::query("INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title,search_terms,parent_id)
+                     SELECT $1,n::text,'track',title,title,title,title||' finch current',$2
+                     FROM (SELECT n,'fixture '||md5(n::text) AS title FROM generate_series(1,374000) AS n) songs")
+            .bind(library).bind(album).execute(&pool).await?;
+        sqlx::query("ANALYZE entities").execute(&pool).await?;
+        let terms = Terms::new(&pool, "qzxwvunmatched").await.map_err(|error| {
+            anyhow::anyhow!("could not fold the fixture query: {}", error.status())
+        })?;
+        let mut sql = QueryBuilder::new("EXPLAIN (ANALYZE, BUFFERS) WITH ");
+        guest_song_hits(&mut sql, &Browse::default(), &[library], terms);
+        let mut tx = matching::planned(&pool).await?;
+        let plan: Vec<String> = sql.build_query_scalar().fetch_all(&mut *tx).await?;
+        let plan = plan.join("\n");
+        eprintln!("{plan}");
+        assert!(
+            plan.contains("Bitmap Index Scan on entities_search_loose"),
+            "{plan}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn music_search_groups_preserve_global_search_and_page_separately() {

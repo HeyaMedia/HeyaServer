@@ -122,25 +122,17 @@ pub(super) async fn songs(
     conn: &mut PgConnection,
     host: Uuid,
     ids: &[Uuid],
-    q: Option<&str>,
 ) -> sqlx::Result<Vec<Row>> {
-    if let Some(q) = q {
-        let escaped = q
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        sqlx::query_as(songs!(
-            " AND (e.display_title ILIKE $2 OR coalesce(performers.names,artist.display_title) ILIKE $2
-                    OR album.display_title ILIKE $2)
-              ORDER BY (e.display_title ILIKE $3) DESC,e.sort_title,e.id LIMIT 75"
-        )).bind(host).bind(format!("%{escaped}%")).bind(format!("{escaped}%")).fetch_all(conn).await
-    } else if ids.is_empty() {
-        Ok(Vec::new())
-    } else {
-        sqlx::query_as(songs!(" AND e.id=ANY($2)"))
-            .bind(host)
-            .bind(ids)
-            .fetch_all(conn)
-            .await
+    if ids.is_empty() {
+        return Ok(Vec::new());
     }
+    // SQL's ANY matches a set. Read the bounded rows in the order Browse ranked them.
+    let rows: Vec<Row> = sqlx::query_as(songs!(" AND e.id=ANY($2)"))
+        .bind(host)
+        .bind(ids)
+        .fetch_all(conn)
+        .await?;
+    let mut rows: std::collections::HashMap<_, _> =
+        rows.into_iter().map(|row| (row.id, row)).collect();
+    Ok(ids.iter().filter_map(|id| rows.remove(id)).collect())
 }

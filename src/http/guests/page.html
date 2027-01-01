@@ -134,7 +134,7 @@
   var results = byId('results');
   var balance = byId('balance');
   var left = null;
-  var debounce, poll, requestNumber = 0;
+  var debounce, poll, requestNumber = 0, searchAfter = 0;
   var closed = false, reading = false, adding = false;
   var known = {};
   var lastNow, lastNext;
@@ -191,7 +191,7 @@
     xhr.onload = function () {
       var body;
       try { body = JSON.parse(xhr.responseText); } catch (_) {}
-      done(xhr.status, body);
+      done(xhr.status, body, Number(xhr.getResponseHeader('Retry-After')) || 1);
     };
     xhr.onerror = xhr.ontimeout = function () { done(0); };
     xhr.send(data ? JSON.stringify(data) : null);
@@ -240,7 +240,7 @@
     if (closed || document.hidden || reading) return;
     reading = true;
     clearTimeout(poll);
-    request('GET', api, null, function (code, data) {
+    request('GET', api, null, function (code, data, retry) {
       reading = false;
       if (closed) return;
       if (code === 404) { end(); return; }
@@ -270,10 +270,11 @@
           byId('next-empty').hidden = data.next.length > 0;
         }
         updateButtons();
-      } else if (balance.textContent !== words.trouble) {
-        balance.textContent = words.trouble;
+      } else {
+        var message = code === 429 ? words.busy : words.trouble;
+        if (balance.textContent !== message) balance.textContent = message;
       }
-      if (!document.hidden) poll = setTimeout(sync, 10000);
+      if (!document.hidden) poll = setTimeout(sync, code === 429 ? Math.max(10000, retry * 1000) : 10000);
     });
   }
   function add(item) {
@@ -305,10 +306,13 @@
     var q = query.value.trim();
     results.textContent = '';
     if (characters(q).length < 2) { notice.textContent = q ? words.moreLetters : words.emptySearch; return; }
+    if (Date.now() < searchAfter) { notice.textContent = words.busy; return; }
     notice.textContent = words.loading;
-    request('GET', api + '/songs?q=' + encodeURIComponent(q), null, function (code, items) {
+    request('GET', api + '/songs?q=' + encodeURIComponent(q), null, function (code, items, retry) {
+      if (code === 429) searchAfter = Date.now() + retry * 1000;
       if (closed || number !== requestNumber) return;
-      if (code === 404) { end(); return; }
+      if (code === 429) { notice.textContent = words.busy; return; }
+      if (code === 404) { notice.textContent = words.trouble; sync(); return; }
       if (code !== 200 || !items) { notice.textContent = words.trouble; return; }
       notice.textContent = items.length ? '' : words.noResults;
       items.forEach(function (item) {

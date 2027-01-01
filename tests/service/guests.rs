@@ -45,7 +45,7 @@ async fn seed(db: &PgPool, folder: &Path) -> Vec<Uuid> {
             std::fs::write(folder.join(&file), b"invented song fixture").unwrap();
         }
         sqlx::query("INSERT INTO entities(id,library_id,entity_key,kind,title,sort_title,display_title,search_terms,duration_ms,parent_id)
-                     SELECT $1,l.id,$2,'track',$2,$2,$2,$2,100000,e.id FROM libraries l
+                     SELECT $1,l.id,$2,'track',$2,$2,$2,heya_search_fold($2||' Finch and Co Soft Current'),100000,e.id FROM libraries l
                      JOIN entities e ON e.library_id=l.id AND e.kind='album' WHERE l.name=$3")
             .bind(id).bind(title).bind(library).execute(db).await.unwrap();
         sqlx::query("INSERT INTO entity_specs(kind,id,disc_number,track_number) VALUES ('track',$1,1,1) ON CONFLICT DO NOTHING")
@@ -79,6 +79,12 @@ async fn seed(db: &PgPool, folder: &Path) -> Vec<Uuid> {
 
 async fn response_json(response: Response, want: u16) -> Value {
     let status = response.status().as_u16();
+    assert!(
+        response.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("no-store")
+    );
     let body = response.text().await.unwrap();
     assert_eq!(status, want, "{body}");
     serde_json::from_str(&body).unwrap()
@@ -131,6 +137,7 @@ async fn guests_add_only_permitted_music_and_the_host_follows_the_queue() {
             .await;
     }
     let host = service.account("lantern-host", "Lanterns").await;
+    let editor = service.create_account("lantern-editor", true).await;
     let ids = seed(&db, root.path()).await;
     std::fs::rename(
         root.path().join("song-7.flac"),
@@ -144,6 +151,7 @@ async fn guests_add_only_permitted_music_and_the_host_follows_the_queue() {
 
     let server = service.start("serve").await;
     let host = Api::login(&service, &server, &host).await;
+    let editor = Api::login(&service, &server, &editor).await;
     let http = Client::builder().no_proxy().build().unwrap();
     let origin = server.url("/").trim_end_matches('/').to_owned();
     let page = |path: &str| http.get(server.url(path));
@@ -213,6 +221,7 @@ async fn guests_add_only_permitted_music_and_the_host_follows_the_queue() {
         .await
         .unwrap();
     assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
     let csp = reply.headers()[header::CONTENT_SECURITY_POLICY]
         .to_str()
         .unwrap();
@@ -246,6 +255,77 @@ async fn guests_add_only_permitted_music_and_the_host_follows_the_queue() {
             .any(|song| song["title"] == "Lantern <b>Bright</b>")
     );
     assert!(!found.to_string().contains(".flac"));
+    let combined = page(&format!("{search}?q=Bright%20F%C3%ADnch"))
+        .send()
+        .await
+        .unwrap();
+    let combined = response_json(combined, 200).await;
+    assert_eq!(combined.as_array().unwrap().len(), 1);
+    assert_eq!(combined[0]["id"], json!(ids[2]));
+
+    let mut cover = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        350,
+        350,
+        image::Rgb([80, 90, 100]),
+    ))
+    .write_to(&mut cover, image::ImageFormat::Png)
+    .unwrap();
+    let upload = http
+        .post(server.url(&format!(
+            "/v1/admin/metadata/{}/artwork/poster/upload",
+            ids[2]
+        )))
+        .bearer_auth(editor.session_token())
+        .body(cover.into_inner())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), 204);
+    let art = page(&format!("{public}/artwork/{}", ids[2]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(art.status(), 200);
+    assert_eq!(
+        art.headers()[header::CACHE_CONTROL],
+        "private, max-age=86400"
+    );
+    assert!(
+        art.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("image/")
+    );
+    assert!(!art.bytes().await.unwrap().is_empty());
+
+    let mut limited = false;
+    for _ in 0..75 {
+        let answer = page(&search).send().await.unwrap();
+        if answer.status() == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(answer.headers()[header::RETRY_AFTER], "1");
+            assert_eq!(
+                response_json(answer, 429).await["code"],
+                "too_many_requests"
+            );
+            limited = true;
+            break;
+        }
+        assert_eq!(answer.status(), StatusCode::OK);
+    }
+    assert!(limited, "search has its own limit");
+    assert_eq!(
+        response_json(page(&public).send().await.unwrap(), 200).await["name"],
+        name
+    );
+    assert_eq!(
+        page(&format!("{public}/artwork/{}", ids[2]))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
     for hidden in &ids[5..] {
         assert!(
             !found
@@ -419,4 +499,18 @@ async fn guests_add_only_permitted_music_and_the_host_follows_the_queue() {
         wrong
     );
     assert_eq!(host.get(HOST).await, json!({"open":false}));
+
+    let mut limited_page = None;
+    for _ in 0..200 {
+        let answer = page("/guest/wrong").send().await.unwrap();
+        if answer.status() == StatusCode::TOO_MANY_REQUESTS {
+            limited_page = Some(answer);
+            break;
+        }
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+    }
+    let answer = limited_page.expect("guest page requests have a limit");
+    assert_eq!(answer.headers()[header::RETRY_AFTER], "1");
+    assert_eq!(answer.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(answer.text().await.unwrap(), "Wait a moment and try again.");
 }

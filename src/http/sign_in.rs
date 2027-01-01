@@ -152,25 +152,59 @@ fn record<K: Eq + Hash + Clone>(map: &mut HashMap<K, Bucket>, key: K, limit: &Li
     bucket.at = now;
 }
 
-/// A separate leaky bucket for guest pages, including their cover requests.
+type GuestBuckets = std::sync::LazyLock<Mutex<HashMap<String, Bucket>>>;
+
+/// The page, its poll, and its writes share a budget. A full table of guests
+/// can poll from the same address while their searches and covers use theirs.
 pub(super) fn allow_guest(place: &str) -> bool {
-    use std::sync::LazyLock;
-    const LIMIT: Limit = Limit {
-        burst: 160.0,
-        refill: Duration::from_millis(65),
-    };
-    static ADDRESSES: LazyLock<Mutex<HashMap<String, Bucket>>> = LazyLock::new(Mutex::default);
-    let mut addresses = ADDRESSES
+    static ADDRESSES: GuestBuckets = std::sync::LazyLock::new(Mutex::default);
+    allow_guest_request(
+        &ADDRESSES,
+        place,
+        Limit {
+            burst: 160.0,
+            refill: Duration::from_millis(65),
+        },
+    )
+}
+
+pub(super) fn allow_guest_search(place: &str) -> bool {
+    static ADDRESSES: GuestBuckets = std::sync::LazyLock::new(Mutex::default);
+    allow_guest_request(
+        &ADDRESSES,
+        place,
+        Limit {
+            burst: 36.0,
+            refill: Duration::from_millis(250),
+        },
+    )
+}
+
+pub(super) fn allow_guest_cover(place: &str) -> bool {
+    static ADDRESSES: GuestBuckets = std::sync::LazyLock::new(Mutex::default);
+    allow_guest_request(
+        &ADDRESSES,
+        place,
+        Limit {
+            // Thirty guests can load 25 results and six queue covers each.
+            burst: 1000.0,
+            refill: Duration::from_millis(20),
+        },
+    )
+}
+
+fn allow_guest_request(buckets: &GuestBuckets, place: &str, limit: Limit) -> bool {
+    let mut addresses = buckets
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if addresses
         .get(place)
-        .and_then(|bucket| bucket.wait(&LIMIT))
+        .and_then(|bucket| bucket.wait(&limit))
         .is_some()
     {
         return false;
     }
-    record(&mut addresses, place.to_owned(), &LIMIT);
+    record(&mut addresses, place.to_owned(), &limit);
     true
 }
 

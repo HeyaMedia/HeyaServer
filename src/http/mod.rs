@@ -379,10 +379,13 @@ async fn access_log(request: Request, next: Next) -> Response {
     if private {
         // A protected thumbnail may opt into private caching. Other account
         // responses, including failed artwork requests, are never stored.
-        let cacheable = path
-            .as_ref()
-            .is_some_and(|p| p.as_str() == "/v1/items/{id}/artwork/{role}")
-            && (response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED)
+        let cacheable = path.as_ref().is_some_and(|p| {
+            matches!(
+                p.as_str(),
+                "/v1/items/{id}/artwork/{role}" | "/v1/guest/{secret}/artwork/{item_id}"
+            )
+        }) && (response.status().is_success()
+            || response.status() == StatusCode::NOT_MODIFIED)
             && response
                 .headers()
                 .get("cache-control")
@@ -446,6 +449,7 @@ pub struct Areas {
     pub rooms: Routes,
     pub cast: Routes,
     pub client: Routes,
+    pub guest_songs: guests::SongSearch,
     pub people: Routes,
     pub requests: Routes,
     pub upcoming: Routes,

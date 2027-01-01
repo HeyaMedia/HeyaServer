@@ -34,6 +34,13 @@ const DEFAULT_NAME: &str = "Heya party";
 const DEFAULT_SONGS: u8 = 5;
 const COOKIE: &str = "heya_guest";
 
+pub type SongSearch =
+    for<'a> fn(
+        &'a PgPool,
+        Uuid,
+        &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<Uuid>, ApiError>>;
+
 pub fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
@@ -78,6 +85,7 @@ fn public_routes() -> ApiRouter<PgPool> {
                     .summary("Open the guest page")
                     .response::<200, axum::response::Html<String>>()
                     .response::<404, axum::response::Html<String>>()
+                    .response::<429, String>()
             }),
         )
         .api_route(
@@ -88,6 +96,7 @@ fn public_routes() -> ApiRouter<PgPool> {
                     .summary("Read what plays at the party")
                     .response::<200, Json<Status>>()
                     .response::<404, Json<Problem>>()
+                    .response::<429, Json<Problem>>()
             }),
         )
         .api_route(
@@ -98,6 +107,7 @@ fn public_routes() -> ApiRouter<PgPool> {
                     .summary("Search the party's songs")
                     .response::<200, Json<Vec<catalog::Song>>>()
                     .response::<404, Json<Problem>>()
+                    .response::<429, Json<Problem>>()
             })
             .post_with(add, |op| {
                 op.id("addGuestSong")
@@ -119,6 +129,7 @@ fn public_routes() -> ApiRouter<PgPool> {
                     .summary("Read a small cover of a party song")
                     .response::<200, axum::body::Bytes>()
                     .response::<404, Json<Problem>>()
+                    .response::<429, Json<Problem>>()
             }),
         )
         .layer(middleware::from_fn(public_request))
@@ -128,7 +139,8 @@ async fn private_response(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     response
         .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     response.headers_mut().insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -150,9 +162,28 @@ async fn public_request(request: Request, next: Next) -> Response {
         .or_else(|| path.strip_prefix("/guest/"))
         .and_then(|path| path.split('/').next())
         .unwrap_or_default();
-    if !super::sign_in::allow_guest(Peer::place(&parts).as_deref().unwrap_or("unknown"))
-        || !token_shape(token)
-    {
+    let address = Peer::place(&parts);
+    let place = address.as_deref().unwrap_or("unknown");
+    let allowed = if path.contains("/artwork/") {
+        super::sign_in::allow_guest_cover(place)
+    } else if path.ends_with("/songs") && parts.method != axum::http::Method::POST {
+        super::sign_in::allow_guest_search(place)
+    } else {
+        super::sign_in::allow_guest(place)
+    };
+    if !allowed {
+        let mut response = if path.starts_with("/guest/") {
+            (StatusCode::TOO_MANY_REQUESTS, page::busy(&parts.headers)).into_response()
+        } else {
+            ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests").into_response()
+        };
+        // Every guest bucket takes less than a second to recover one request.
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return response;
+    }
+    if !token_shape(token) {
         return if path.starts_with("/guest/") {
             page::render(&parts.headers, false)
         } else {
@@ -578,7 +609,7 @@ async fn status(
         .filter(|row| row.current || row.waiting)
         .map(|row| row.item_id)
         .collect();
-    let visible = catalog::songs(&mut tx, host, &ids, None).await?;
+    let visible = catalog::songs(&mut tx, host, &ids).await?;
     tx.commit().await?;
     let mut now = None;
     let mut next = Vec::new();
@@ -637,22 +668,18 @@ async fn search(
     if q.chars().count() > 120 || q.contains('\0') {
         return Err(profile::invalid());
     }
-    let rows = catalog::songs(&mut tx, host, &[], Some(q)).await?;
     tx.commit().await?;
+    let ids = (super::areas().guest_songs)(&pool, host, q).await?;
+    let rows = catalog::songs(&mut *pool.acquire().await?, host, &ids).await?;
     let available = catalog::available(&pool, rows).await;
     let ids: Vec<_> = available.iter().map(|row| row.id).collect();
     // File checks can wait on storage. Read the link and grants again before replying.
     let mut tx = profile::snapshot(&pool).await?;
     let host = owner(&mut tx, &key).await?;
     party(&mut tx, host, &key).await?;
-    let visible = catalog::songs(&mut tx, host, &ids, None).await?;
+    let visible = catalog::songs(&mut tx, host, &ids).await?;
     tx.commit().await?;
-    Ok(Json(
-        ids.into_iter()
-            .filter_map(|id| visible.iter().find(|row| row.id == id))
-            .map(|row| row.song(&secret))
-            .collect(),
-    ))
+    Ok(Json(visible.iter().map(|row| row.song(&secret)).collect()))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -678,7 +705,7 @@ async fn add(
         .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "guest_origin"))?;
     let Json(input) = input.map_err(|error| ApiError::new(error.status(), "invalid_input"))?;
     let item = input.item_id;
-    let rows = catalog::songs(&mut conn, host, &[item], None).await?;
+    let rows = catalog::songs(&mut conn, host, &[item]).await?;
     drop(conn);
     if catalog::available(&pool, rows).await.is_empty() {
         return Err(hidden());
@@ -687,10 +714,7 @@ async fn add(
     lock(&mut tx, host).await?;
     let mut party = party(&mut tx, host, &key).await?;
     // Recheck the catalog and grant after the file check, under the account lock.
-    if catalog::songs(&mut tx, host, &[item], None)
-        .await?
-        .is_empty()
-    {
+    if catalog::songs(&mut tx, host, &[item]).await?.is_empty() {
         return Err(hidden());
     }
     let queue = queue(&mut tx, host).await?;
@@ -741,7 +765,7 @@ async fn artwork(
     let host = owner(&mut tx, &key).await?;
     party(&mut tx, host, &key).await?;
     let id = Uuid::parse_str(&item_id).map_err(|_| hidden())?;
-    if catalog::songs(&mut tx, host, &[id], None).await?.is_empty() {
+    if catalog::songs(&mut tx, host, &[id]).await?.is_empty() {
         return Err(hidden());
     }
     tx.commit().await?;
@@ -750,11 +774,15 @@ async fn artwork(
         .ok_or_else(hidden)?;
     let mut conn = pool.acquire().await?;
     party(&mut conn, host, &key).await?;
-    if catalog::songs(&mut conn, host, &[id], None)
-        .await?
-        .is_empty()
-    {
+    if catalog::songs(&mut conn, host, &[id]).await?.is_empty() {
         return Err(hidden());
     }
-    Ok(([(header::CONTENT_TYPE, cover.mime)], cover.data).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, cover.mime),
+            (header::CACHE_CONTROL, "private, max-age=86400"),
+        ],
+        cover.data,
+    )
+        .into_response())
 }
