@@ -92,22 +92,29 @@ impl Row {
     }
 }
 
-pub(super) async fn available(pool: &PgPool, rows: Vec<Row>, budget: Duration) -> Vec<Row> {
+/// The songs whose files are there, in their order. `unsure` keeps those that the storage did
+/// not answer for in time: a slow disk must not hide a song.
+pub(super) async fn available(
+    pool: &PgPool,
+    rows: Vec<Row>,
+    budget: Duration,
+    unsure: bool,
+) -> Vec<Uuid> {
     const LIMIT: usize = 25;
-    let mut checked: Vec<_> = (0..rows.len()).map(|_| None).collect();
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let mut checked: Vec<Option<bool>> = vec![None; rows.len()];
     let found = stream::iter(rows.into_iter().enumerate())
-        .map(|(rank, row)| async move { (rank, row.available(pool).await.then_some(row)) })
+        .map(|(rank, row)| async move { (rank, row.available(pool).await) })
         .buffer_unordered(8);
     tokio::pin!(found);
     let mut prefix = 0;
     let mut in_order = 0;
-    // Keep ranked results even if an earlier file is on a slow or offline share.
     let _ = tokio::time::timeout(budget, async {
-        while let Some((rank, row)) = found.next().await {
-            checked[rank] = Some(row);
-            while let Some(Some(row)) = checked.get(prefix) {
+        while let Some((rank, there)) = found.next().await {
+            checked[rank] = Some(there);
+            while let Some(Some(there)) = checked.get(prefix) {
                 prefix += 1;
-                in_order += usize::from(row.is_some());
+                in_order += usize::from(*there);
             }
             if in_order >= LIMIT {
                 break;
@@ -115,10 +122,9 @@ pub(super) async fn available(pool: &PgPool, rows: Vec<Row>, budget: Duration) -
         }
     })
     .await;
-    checked
-        .into_iter()
-        .flatten()
-        .flatten()
+    ids.into_iter()
+        .zip(checked)
+        .filter_map(|(id, there)| there.unwrap_or(unsure).then_some(id))
         .take(LIMIT)
         .collect()
 }

@@ -749,8 +749,7 @@ async fn search(
     tx.commit().await?;
     let ranked = (super::areas().guest_songs)(&pool, host, q).await?;
     let rows = catalog::songs(&mut *pool.acquire().await?, host, &ranked.songs).await?;
-    let available = catalog::available(&pool, rows, std::time::Duration::from_millis(180)).await;
-    let ids: Vec<_> = available.iter().map(|row| row.id).collect();
+    let ids = catalog::available(&pool, rows, std::time::Duration::from_millis(180), true).await;
     // File checks can wait on storage. Read the link and grants again before replying.
     let mut tx = profile::snapshot(&pool).await?;
     let host = owner(&mut tx, &key).await?;
@@ -979,7 +978,7 @@ async fn add(
     let item = input.item_id;
     let rows = catalog::songs(&mut conn, host, &[item]).await?;
     drop(conn);
-    if catalog::available(&pool, rows, std::time::Duration::from_secs(4))
+    if catalog::available(&pool, rows, std::time::Duration::from_secs(4), false)
         .await
         .is_empty()
     {
