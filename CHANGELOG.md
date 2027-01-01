@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+- When the catalogue knows a recording’s LRCLIB ID, the server can check it directly when you open lyrics. It still checks the song against your file and falls back to the usual search.
+
 ## 0.1.59 (2027-01-01)
 
 - The browser client lets you choose the keys of every shortcut, under **Settings > This device > Keyboard**.

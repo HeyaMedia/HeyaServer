@@ -71,6 +71,7 @@ struct Row {
     album: Option<String>,
     artist: Option<String>,
     isrc: Option<String>,
+    lrclib_id: Option<String>,
     duration_ms: Option<i64>,
     lookups: bool,
 }
@@ -140,6 +141,8 @@ async fn song(pool: &PgPool, account: Uuid, id: Uuid) -> Result<Row, ApiError> {
                 FROM item_credits c JOIN entities p ON p.id=c.artist_id
                 WHERE c.credit_type='artist' AND c.entity_id=t.id AND c.role='performer' AND c.record IS NOT NULL),
                 tag.artist,artist.display_title) AS artist,tag.isrc,
+            (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=t.id
+               AND key='lrclib' ORDER BY ordinal LIMIT 1) AS lrclib_id,
             coalesce(file.duration_ms,t.duration_ms)::bigint AS duration_ms,
             EXISTS(SELECT FROM libraries_config c WHERE c.library_id=t.library_id
                 AND c.library_path_id IS NULL AND c.key='metadata_lookups'
@@ -201,6 +204,7 @@ pub(super) async fn read(
         album: row.album,
         duration_ms: row.duration_ms.unwrap_or_default(),
         isrc: row.isrc.as_deref().and_then(sources::isrc),
+        lrclib_id: row.lrclib_id.and_then(|id| id.parse().ok()),
     };
     let asked_for = known.asked_for();
     let services = services(pool).await?;

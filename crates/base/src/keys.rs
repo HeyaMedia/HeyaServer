@@ -191,7 +191,7 @@ impl<'name> Key<'name> {
             (Entity, "tvmaze") => Tvmaze,
             (Entity, "anidb") => Anidb,
             (Entity, "apple") => Apple,
-            (Entity, "anilist" | "mal" | "deezer") => NumericProviderId,
+            (Entity, "anilist" | "mal" | "deezer" | "lrclib") => NumericProviderId,
             (
                 Entity,
                 "musicbrainz"

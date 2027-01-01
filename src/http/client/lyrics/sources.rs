@@ -109,6 +109,7 @@ pub(super) struct Song {
     pub(super) album: Option<String>,
     pub(super) duration_ms: i64,
     pub(super) isrc: Option<String>,
+    pub(super) lrclib_id: Option<u64>,
 }
 
 impl Song {
@@ -420,13 +421,27 @@ fn from_unison(row: &Value, song: &Song, etag: Option<String>) -> Option<Found> 
     })
 }
 
+fn matches_hint(hits: &[Value], song: &Song, id: u64) -> bool {
+    hits.len() == 1 && hits[0]["id"].as_u64() == Some(id) && !choose(hits, song).is_empty()
+}
+
 async fn lrclib(song: &Song) -> Answer {
     let seconds = song.seconds().to_string();
     let (title, artist) = (plain(&song.title), plain(&song.artist));
     let album = song.album.as_deref().filter(|album| !album.is_empty());
     let mut rows = Vec::new();
+    // A cached ID saves the signature lookup. The file still has to match,
+    // and a stale or incorrect ID falls back to the usual lookup.
+    if let Some(id) = song.lrclib_id.filter(|id| *id > 0)
+        && let Some(hits) = records(&format!("/api/get/{id}"), &[]).await
+        && matches_hint(&hits, song, id)
+    {
+        rows = hits;
+    }
     // The exact record can be missing in a search, which has 20 answers.
-    if let Some(album) = album.map(plain) {
+    if rows.is_empty()
+        && let Some(album) = album.map(plain)
+    {
         let params = [
             ("track_name", title.as_str()),
             ("artist_name", artist.as_str()),
@@ -622,6 +637,7 @@ mod tests {
             album: Some("First".into()),
             duration_ms: 200_000,
             isrc: Some("ZZAAA2400001".into()),
+            lrclib_id: None,
         }
     }
 
@@ -632,6 +648,18 @@ mod tests {
             "hasWordSync": false, "plainLyrics": "One two\nThree", "syncedLyrics": null,
             "lyricsfile": "version: '1.0'\nlines: []\n",
         })
+    }
+
+    #[test]
+    fn an_indexed_id_still_needs_a_matching_song() {
+        let song = song();
+        let right = row(9, "First", 200.0);
+        assert!(matches_hint(std::slice::from_ref(&right), &song, 9));
+        assert!(!matches_hint(std::slice::from_ref(&right), &song, 10));
+        assert!(!matches_hint(&[], &song, 9));
+        assert!(!matches_hint(&[row(9, "First", 130.0)], &song, 9));
+        let other = with(right, "artistName", json!("A different band"));
+        assert!(!matches_hint(&[other], &song, 9));
     }
 
     fn with(mut row: Value, key: &str, value: Value) -> Value {

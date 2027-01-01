@@ -295,6 +295,13 @@ pub async fn apply(
     ] {
         values.extend(record.ids.get(name).cloned().map(|v| (name, v)));
     }
+    if let Detail::Recording(_) = &record.detail
+        && let Some(hint) = &record.lyrics
+        && !hint.instrumental
+        && hint.id.parse::<u64>().is_ok_and(|id| id > 0)
+    {
+        values.push(("lrclib", hint.id.clone()));
+    }
     if let Some(value) = rating {
         values.push(("rating_imdb", (value / 10.0).to_string()));
     }
