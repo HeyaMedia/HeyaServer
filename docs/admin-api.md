@@ -278,16 +278,17 @@ A change takes effect within seconds and needs no restart.
 
 | Request | Behavior |
 | --- | --- |
-| `GET /users` | Accounts with role, access, limits and sign-ins |
+| `GET /users` | Accounts with role, access, limits and sign-ins. `two_step` shows if two-step sign-in is on. |
 | `POST /users` | Creates an account from `username` and `password`. It has no libraries. |
 | `PATCH /users/{id}` | Changes `admin`, `enabled`, `password`, `library_ids`, `all_libraries`, `streaming`, `outside`, `permissions`, `age` and `clears_limits` |
 | `DELETE /users/{id}` | Deletes another account with its sign-ins and progress |
+| `DELETE /users/{id}/two-step` | Turns off two-step sign-in. Returns HTTP 204. |
 | `GET /sessions` | Sign-ins and API tokens. `api_token` marks a token. |
 | `DELETE /sessions/{id}` | Ends one sign-in or token |
 | `PUT /sessions/{id}/abilities` | What the device can play: `av1`, `hevc`, `ten_bit`, `hdr`, `dts`, `truehd` and `max_height`. Null leaves it to the app. A device keeps this when it signs in again. |
 | `GET`, `PUT /stream-limits` | Limits [outside the home networks](admin.md#limits-outside-the-home-networks), and `pause_minutes` |
 
-These routes need a sign-in with a password. An API token is not enough.
+These routes need an interactive sign-in. Resetting a password keeps the two-step setting.
 
 - `library_ids` replaces all grants and turns `all_libraries` off.
 - `permissions`, `age` and `streaming` each replace the whole group. In `permissions`, a left out `may_share_playing`, `may_use_ai`, `may_use_mcp` or `may_request` stays as it is.

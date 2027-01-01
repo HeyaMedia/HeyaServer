@@ -14,9 +14,20 @@ pub mod window;
 
 pub type Timestamp = chrono::DateTime<chrono::Utc>;
 
-/// Only transfer reads the original chain. No old file runs on a fresh install.
-pub fn history() -> sqlx::migrate::Migrator {
+const LAST_BEFORE_TRANSFER: i64 = 217;
+
+fn numbered_migrations() -> sqlx::migrate::Migrator {
     sqlx::migrate!("../../migrations")
+}
+
+/// The old layout ends at the migration used for transfer.
+pub fn history() -> sqlx::migrate::Migrator {
+    let mut history = numbered_migrations();
+    history
+        .migrations
+        .to_mut()
+        .retain(|m| m.version <= LAST_BEFORE_TRANSFER);
+    history
 }
 
 // The four ports can commit by path. Both installation paths concatenate
@@ -34,11 +45,11 @@ pub(crate) const WRITERS: &str = concat!(
 );
 pub(crate) const LAYOUT: &str = include_str!("../../../scripts/tables/schema.sql");
 
-/// Zero identifies the layout. Historical versions start at one.
+/// Start with the transferred layout and apply subsequent migrations.
 pub fn migrations() -> sqlx::migrate::Migrator {
     use sqlx::{
         SqlSafeStr,
-        migrate::{Migration, MigrationType, Migrator},
+        migrate::{Migration, MigrationType},
     };
     let start = Migration::new(
         0,
@@ -47,10 +58,10 @@ pub fn migrations() -> sqlx::migrate::Migrator {
         sqlx::AssertSqlSafe(format!("{LAYOUT}\n{WRITERS}")).into_sql_str(),
         false,
     );
-    let mut migrator = Migrator {
-        migrations: vec![start].into(),
-        ..Migrator::DEFAULT
-    };
+    let mut migrator = numbered_migrations();
+    let migrations = migrator.migrations.to_mut();
+    migrations.retain(|m| m.version > LAST_BEFORE_TRANSFER);
+    migrations.insert(0, start);
     migrator.create_schema(db::SCHEMA);
     migrator
 }

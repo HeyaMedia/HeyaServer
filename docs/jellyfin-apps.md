@@ -12,7 +12,9 @@ Only allow a device that stands in front of you: it can then use your account.
 
 ## What works
 
-- Sign in with the name and the password of the Heya account
+- Sign in with the name and the password of the Heya account.
+- If the account uses [two-step sign-in](profile.md#two-step-sign-in), choose **Quick Connect** when the app offers it.
+- For an app that asks for a password, type your password followed immediately by the six-digit authenticator code. For example, type `secret123456` for password `secret` and code `123456`. Use a fresh code if the app asks again.
 - Browse films, series and collections, and search
 - Play the original file, seek, and resume where another device stopped
 - A stream that Heya converts while you watch, when the app cannot play the file or you choose a lower quality

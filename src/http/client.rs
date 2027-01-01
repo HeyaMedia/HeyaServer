@@ -71,6 +71,7 @@ pub use waveform::{Audible, audible, audible_of};
 pub mod music_people;
 pub(crate) use music_people::lists::{edited as credits_edited, follow as list_credits};
 pub mod recording;
+pub mod two_step;
 use aide::{
     OperationInput,
     axum::{ApiRouter, routing::get_with},
@@ -237,7 +238,22 @@ pub struct Credentials {
     client_name: Option<String>,
     username: String,
     password: String,
+    /// Authenticator code or recovery code when the account uses two-step sign-in.
+    #[serde(default, deserialize_with = "optional_code")]
+    code: Option<String>,
 }
+
+fn optional_code<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(
+        Option::<Value>::deserialize(deserializer)?.map(|value| match value {
+            Value::String(code) => code,
+            _ => String::new(),
+        }),
+    )
+}
+
 #[derive(Serialize, JsonSchema)]
 pub struct Login {
     token: String,
@@ -258,6 +274,7 @@ pub async fn login(
         &peer,
         input.username,
         input.password,
+        input.code,
         input.client_name,
         None,
     )
@@ -271,6 +288,7 @@ pub async fn sign_in(
     peer: &Peer,
     username: String,
     password: String,
+    code: Option<String>,
     client_name: Option<String>,
     app: Option<account::App>,
 ) -> Result<String, ApiError> {
@@ -288,17 +306,41 @@ pub async fn sign_in(
         // Others can have failed while this one waited for its place.
         limited = attempt.wait().is_some();
     }
-    let (token, known_account) = if limited || impossible {
-        (None, false)
+    let result = if limited || impossible {
+        account::Login::WrongPassword {
+            known_account: false,
+        }
     } else {
-        account::login(pool, &username, password, client_name, app)
+        account::login(pool, &username, password, code, client_name, app)
             .await
             .map_err(ApiError::unavailable)?
     };
-    if let Some(token) = token {
-        attempt.accepted();
-        return Ok(token);
-    }
+    let known_account = match result {
+        account::Login::SignedIn(token) => {
+            attempt.accepted();
+            return Ok(token);
+        }
+        account::Login::CodeRequired => {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "code_required"));
+        }
+        account::Login::WrongCode => {
+            attempt.refused(false, true);
+            attempt.note(Some(username), false);
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "two_step_code_wrong",
+            ));
+        }
+        account::Login::CodeLimited => {
+            attempt.refused(true, true);
+            attempt.note(Some(username), true);
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts",
+            ));
+        }
+        account::Login::WrongPassword { known_account } => known_account,
+    };
     // Counted before the place is free, so that the next one sees it.
     attempt.refused(limited, known_account);
     drop(slot);

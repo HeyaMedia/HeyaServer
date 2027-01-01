@@ -16,6 +16,7 @@ use crate::db::By;
 
 pub mod jellyfin;
 pub mod subsonic;
+pub mod two_step;
 
 /// Decode form values once for both sign-in and age checks.
 pub fn form(text: &str) -> impl Iterator<Item = (String, String)> + '_ {
@@ -65,6 +66,8 @@ pub enum Command {
     Disable { name: String },
     /// Allow sign-in again.
     Enable { name: String },
+    /// Turn off two-step sign-in for an account that is locked out.
+    DisableTwoStep { name: String },
     /// Show accounts and their library grants.
     List,
 }
@@ -251,6 +254,17 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             .context("unknown user")?;
             revoke(&mut *tx, Revoke::All(id)).await?;
             record(&mut tx, &name, "user.password", id).await?;
+        }
+        Command::DisableTwoStep { name } => {
+            let id: Uuid =
+                sqlx::query_scalar("SELECT id FROM accounts WHERE username=$1 FOR UPDATE")
+                    .bind(&name)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .context("unknown user")?;
+            if two_step::remove(&mut tx, id).await? {
+                record(&mut tx, &name, "user.two_step_off", id).await?;
+            }
         }
         Command::Enable { ref name } | Command::Disable { ref name } => {
             let enabled = matches!(action, Command::Enable { .. });
@@ -509,37 +523,124 @@ async fn end_left_behind(
     Ok(())
 }
 
+pub enum Login {
+    SignedIn(String),
+    WrongPassword { known_account: bool },
+    CodeRequired,
+    WrongCode,
+    CodeLimited,
+}
+
+fn verifies(encoded: &str, password: &str) -> bool {
+    password.len() <= MAX_PASSWORD_BYTES
+        && PasswordHash::new(encoded).is_ok_and(|parsed| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &parsed)
+                .is_ok()
+        })
+}
+
+/// Read and check the password before taking a lock. A caller that changes
+/// credentials checks this hash again under the account lock.
+pub async fn checked_password(
+    pool: &PgPool,
+    account: Uuid,
+    password: String,
+) -> Result<Option<String>> {
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Ok(None);
+    }
+    let encoded: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1 AND NOT disabled")
+            .bind(account)
+            .fetch_optional(pool)
+            .await?;
+    Ok(
+        tokio::task::spawn_blocking(move || encoded.filter(|hash| verifies(hash, &password)))
+            .await?,
+    )
+}
+
 pub async fn login(
     pool: &PgPool,
     name: &str,
     password: String,
+    code: Option<String>,
     client_name: Option<String>,
     app: Option<App>,
-) -> Result<(Option<String>, bool)> {
-    if name.len() > 400 || password.len() > MAX_PASSWORD_BYTES {
-        return Ok((None, false));
+) -> Result<Login> {
+    let jellyfin = matches!(app, Some(App::Jellyfin));
+    let extra = if jellyfin { 6 } else { 0 };
+    if name.len() > 400 || password.len() > MAX_PASSWORD_BYTES + extra {
+        return Ok(Login::WrongPassword {
+            known_account: false,
+        });
     }
-    let stored: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id,password_hash FROM accounts WHERE username=$1 AND NOT disabled")
-            .bind(name)
-            .fetch_optional(pool)
-            .await?;
+    let stored: Option<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT a.id,a.password_hash,t.enabled_at IS NOT NULL FROM accounts a
+         LEFT JOIN account_two_step t ON t.account_id=a.id WHERE a.username=$1 AND NOT a.disabled",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
     let known_account = stored.is_some();
     let credentials = tokio::task::spawn_blocking(move || {
-        let Some((id, encoded)) = stored else {
-            let _ = hash(&password);
+        let appended = jellyfin
+            .then(|| password.len().checked_sub(6))
+            .flatten()
+            .and_then(|split| password.split_at_checked(split))
+            .filter(|(_, suffix)| suffix.bytes().all(|byte| byte.is_ascii_digit()));
+        let Some((id, encoded, enabled)) = stored else {
+            if let Some((prefix, _)) = appended {
+                let _ = hash(prefix);
+            }
+            if password.len() <= MAX_PASSWORD_BYTES {
+                let _ = hash(&password);
+            }
             return None;
         };
-        let parsed = PasswordHash::new(&encoded).ok()?;
-        Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .ok()?;
-        Some((id, encoded))
+        if let Some((prefix, suffix)) = appended
+            && verifies(&encoded, prefix)
+            && enabled
+        {
+            return Some((id, encoded, enabled, Some(suffix.to_owned())));
+        }
+        verifies(&encoded, &password).then_some((id, encoded, enabled, code))
     })
     .await?;
-    let Some((id, encoded)) = credentials else {
-        return Ok((None, known_account));
+    let Some((id, encoded, enabled, code)) = credentials else {
+        return Ok(Login::WrongPassword { known_account });
     };
+    let mut tx = pool.begin().await?;
+    let account: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE id=$1 AND password_hash=$2 AND username=$3
+         AND NOT disabled FOR SHARE",
+    )
+    .bind(id)
+    .bind(&encoded)
+    .bind(name)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if account.is_none() {
+        return Ok(Login::WrongPassword { known_account });
+    }
+    let factor = two_step::Factor::load(&mut tx, id, false).await?;
+    if jellyfin && enabled != factor.is_some() {
+        return Ok(Login::WrongPassword { known_account });
+    }
+    if let Some(factor) = factor {
+        let Some(code) = code else {
+            return Ok(Login::CodeRequired);
+        };
+        match factor.check(&mut tx, id, &code, !jellyfin).await? {
+            two_step::Code::Accepted => {}
+            two_step::Code::Wrong => {
+                tx.commit().await?;
+                return Ok(Login::WrongCode);
+            }
+            two_step::Code::Limited => return Ok(Login::CodeLimited),
+        }
+    }
     let (token, hash) = match app {
         Some(app) => {
             let token = app.token();
@@ -552,17 +653,14 @@ pub async fn login(
             (token, hash)
         }
     };
-    let mut tx = pool.begin().await?;
     // A television is used rarely, and typing a password there is tedious.
-    let result = sqlx::query(
+    sqlx::query(
         "INSERT INTO account_sessions(token_hash,account_id,device_name,app,expires_at)
-         SELECT $1,id,$4,$5,now()+CASE WHEN $5::text IS NULL THEN interval '30 days'
-             ELSE interval '90 days' END
-         FROM accounts WHERE id=$2 AND password_hash=$3 AND NOT disabled FOR SHARE",
+         VALUES ($1,$2,$3,$4,now()+CASE WHEN $4::text IS NULL THEN interval '30 days'
+             ELSE interval '90 days' END)",
     )
     .bind(hash)
     .bind(id)
-    .bind(encoded)
     .bind(&client_name)
     .bind(app.map(App::name))
     .execute(&mut *tx)
@@ -570,12 +668,9 @@ pub async fn login(
     if let Some(app) = app {
         end_left_behind(&mut tx, id, app, client_name.as_deref()).await?;
     }
-    let added = result.rows_affected() == 1;
-    if added {
-        tell_of_sign_in(&mut tx, id).await?;
-    }
+    tell_of_sign_in(&mut tx, id).await?;
     tx.commit().await?;
-    Ok((added.then_some(token), known_account))
+    Ok(Login::SignedIn(token))
 }
 
 /// Sign an app in without a password, because `by`, a sign-in of the same

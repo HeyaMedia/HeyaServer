@@ -396,7 +396,7 @@ pub async fn transfer(pool: &PgPool) -> Result<()> {
     lock.commit().await?;
     conn.close().await?;
     control.close().await?;
-    super::ready(pool).await?;
+    super::check_ready(pool, true).await?;
     println!("Checked {total} rows. Distance indexes build after startup.");
     Ok(())
 }
@@ -451,8 +451,9 @@ mod tests {
         assert!(db::migrate(&next).await.is_err());
         assert!(db::ready(&next).await.is_err());
         transfer(&next).await?;
-        db::ready(&next).await?;
+        assert!(db::ready(&next).await.is_err());
         db::migrate(&next).await?;
+        db::ready(&next).await?;
         assert!(transfer(&next).await.is_err());
         let counts: (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM accounts),(SELECT count(*) FROM river_job),
@@ -461,7 +462,8 @@ mod tests {
         )
         .fetch_one(&next)
         .await?;
-        assert_eq!(counts, (1, 1, 1, 208));
+        let receipts = (HISTORY.iter().count() + MIGRATIONS.iter().count()) as i64;
+        assert_eq!(counts, (1, 1, 1, receipts));
         // Matching row hashes cannot tell whether a title moved to another
         // page. Check the sort order of every mapped text column as well.
         let mut check = next.begin().await?;

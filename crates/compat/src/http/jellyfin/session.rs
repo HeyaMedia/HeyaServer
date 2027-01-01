@@ -159,6 +159,7 @@ pub(super) async fn sign_in(
         &peer,
         input.username,
         input.password,
+        None,
         device,
         Some(App::Jellyfin),
     )
@@ -168,7 +169,9 @@ pub(super) async fn sign_in(
         // An app can forget a password that is refused, so only a wrong one is.
         Err(error) => {
             return Err(match error.into_problem().1.code {
-                "invalid_credentials" => Refusal::SignedOut,
+                "invalid_credentials" | "code_required" | "two_step_code_wrong" => {
+                    Refusal::SignedOut
+                }
                 "too_many_attempts" => {
                     tracing::warn!(target: "heya::http::jellyfin::session", "refused a Jellyfin app's sign-in after too many attempts");
                     Refusal::SignedOut

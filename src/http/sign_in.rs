@@ -1,4 +1,4 @@
-//! Slows down password guessing. Only failed sign-ins count, so a household
+//! Slows down password and sign-in code guessing. Only failed sign-ins count, so a household
 //! behind one address never waits because of the others' correct passwords.
 //! The counts are kept in memory and start again with the server.
 use std::{
@@ -95,7 +95,7 @@ pub struct Refused {
     address: Option<String>,
     /// The device name that the client sent.
     client_name: Option<String>,
-    /// True when the server refused without checking the password.
+    /// True when an attempt limit stopped the request.
     limited: bool,
 }
 
@@ -103,7 +103,7 @@ pub struct Refused {
 pub struct SignIns {
     /// Successful sign-ins since the server started.
     accepted: u64,
-    /// Wrong names or passwords since the server started.
+    /// Wrong names, passwords or codes since the server started.
     failed: u64,
     /// Attempts refused after too many failures.
     limited: u64,
@@ -350,14 +350,14 @@ impl Attempt {
 
     /// Lists a refusal for administrators. `username` is the stored name: a
     /// password typed into the name field must not be kept.
-    pub fn note(self, username: Option<String>, limited: bool) {
+    pub fn note(&self, username: Option<String>, limited: bool) {
         let mut state = state();
         state.seen.recent.truncate(RECENT - 1);
         state.seen.recent.push_front(Refused {
             at: chrono::Utc::now(),
             username,
             address: self.address.map(|ip| ip.to_string()),
-            client_name: self.client_name,
+            client_name: self.client_name.clone(),
             limited,
         });
     }

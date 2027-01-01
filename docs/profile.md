@@ -6,7 +6,7 @@ Send the token of the [sign-in](client.md#sign-in) with each request. The server
 
 ## Contents
 
-- [Sessions](#sessions) and [API tokens](#api-tokens)
+- [Sessions](#sessions), [two-step sign-in](#two-step-sign-in) and [API tokens](#api-tokens)
 - [Sections](#sections): what the profile holds
 - [Read a section](#reads), [change it](#operations) and [follow changes](#change-feed)
 - Playlists: [pins and covers](#pins-and-covers), [description and tags](#playlist-description-and-tags), [several people](#playlists-for-several-people)
@@ -36,6 +36,33 @@ Send the token of the [sign-in](client.md#sign-in) with each request. The server
 `PUT /v1/account/password` accepts `current_password`, `password`, and optional `revoke_api_tokens`.
 It ends your other sign-ins. Set `revoke_api_tokens` to `true` to revoke your API tokens too. The default is `false`.
 A wrong `current_password` returns HTTP 403 `wrong_password` and counts like a wrong sign-in. After too many, the request returns HTTP 429 `too_many_attempts`, and so does a sign-in to the account. Your sessions stay signed in. The right password clears the count. The audit list records each wrong password as `account.password_refused`.
+
+## Two-step sign-in
+
+Two-step sign-in is off until you set it up. It adds a code from an authenticator app to password sign-in.
+Your current sign-ins, API tokens and music app passwords continue to work when you turn it on or off.
+
+| Request | Behavior |
+| --- | --- |
+| `GET /v1/account/two-step` | Returns `enabled`, `since` and `recovery_codes_left`. `since` is null until setup completes. |
+| `POST /v1/account/two-step` | Send `password`. Use the returned `uri` or `secret` to add Heya to your authenticator. |
+| `POST /v1/account/two-step/confirm` | Send `code` from the authenticator. The server enables two-step sign-in and returns `recovery_codes`. |
+| `POST /v1/account/two-step/recovery-codes` | Send `password` and `code`. The server returns new `recovery_codes` and retires the old ones. |
+| `POST /v1/account/two-step/off` | Send `password` and `code`. The server turns two-step sign-in off and returns HTTP 204. |
+
+Use an interactive sign-in for these requests. A pending setup ends after 15 minutes.
+Starting setup again replaces the pending secret. If two-step sign-in is already on, the server returns HTTP 409 `two_step_on`.
+Confirm returns HTTP 409 `setup_ended` for an expired or missing setup and HTTP 422 `two_step_code_wrong` for a refused code.
+Other requests return HTTP 403 `wrong_password` or `two_step_code_wrong` when they refuse the current password or the code.
+
+After setup, send the authenticator code in `code` with `username` and `password` to `POST /v1/sessions`.
+If the password is right, HTTP 401 `code_required` asks for a code and `two_step_code_wrong` means the code was refused.
+A wrong password returns HTTP 401 `invalid_credentials` with or without a code.
+A code can be used once. Sign-in failures also use the [sign-in limits](admin.md#failed-sign-ins).
+
+Save the ten recovery codes when Heya shows them. Each works once in place of an authenticator code after setup.
+You can type a recovery code with or without spaces and dashes. Uppercase and lowercase both work.
+If you lose all of them and cannot open your authenticator, ask an [administrator](admin.md#two-step-sign-in-recovery) for help.
 
 ## API tokens
 

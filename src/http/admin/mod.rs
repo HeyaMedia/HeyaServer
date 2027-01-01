@@ -120,6 +120,7 @@ pub fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> TransformOpera
         op,
         match id {
             "adminAddLibrary" | "adminConfigureLibrary" => &["admin_required", "root_not_allowed"],
+            "adminDisableTwoStep" => &["admin_required", "sign_in_required", "read_only"],
             "adminUsers"
             | "adminCreateUser"
             | "adminChangeUser"
@@ -232,6 +233,7 @@ pub fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> TransformOpera
             | "adminRunTask"
             | "adminChangeUser"
             | "adminDeleteUser"
+            | "adminDisableTwoStep"
             | "adminRevokeSession"
             | "adminConfigureLibrary"
             | "adminDeleteLibrary"

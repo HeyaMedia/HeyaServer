@@ -151,6 +151,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
             }),
         )
         .merge((areas().client)())
+        .merge(client::two_step::routes())
         .merge(first_admin::routes())
         .merge((areas().profile)())
         .merge((areas().players)())

@@ -36,6 +36,13 @@ The first command asks for the password. The second one makes an existing accoun
 
 A new account opens no library until you grant one. Changing a role or a password, or disabling an account, ends its sign-ins and [API tokens](profile.md#api-tokens).
 
+### Two-step sign-in recovery
+
+An account can turn on [two-step sign-in](profile.md#two-step-sign-in) for itself.
+If someone loses both their authenticator and recovery codes, sign in as an administrator and turn off two-step sign-in for that account.
+From the server, run `heya user disable-two-step NAME`.
+The account can then sign in with its password and set up two-step sign-in again.
+
 ### Access to libraries
 
 Choose single libraries, or all of them. `all_libraries` also covers those that you add later.
@@ -114,7 +121,11 @@ These limits of the server apply to players outside the [home networks](#home-ne
 ### Failed sign-ins
 
 Heya counts failed sign-ins for each account and each address. After 10 for an account or 20 for an address, it refuses with `too_many_attempts`.
-One failure stops counting every 30 seconds for an account, and every 15 seconds for an address. A correct password clears the count of the account.
+One failure stops counting every 30 seconds for an account and every 15 seconds for an address.
+A complete sign-in clears the account's sign-in count.
+Wrong authenticator or recovery codes count as failed sign-ins.
+The server also limits each account to 300 failed code checks in 24 hours across all addresses.
+This limit survives a restart. A wrong password cannot spend it.
 
 ## Network
 

@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - The list of signed-in devices says when each one was last active.
 - Party guests can browse artists and albums and hear a short preview before adding a song.
+- You can protect your account with an authenticator app and use recovery codes if you lose it.
 
 ## 0.1.56 (2027-01-01)
 

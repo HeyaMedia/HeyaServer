@@ -36,7 +36,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/sessions",post_with(login,|op|{
             use super::admin::errors;
             let op=errors::<400>(op,&["invalid_input"]);
-            let op=errors::<401>(op,&["invalid_credentials"]);
+            let op=errors::<401>(op,&["invalid_credentials","code_required","two_step_code_wrong"]);
             let op=errors::<429>(op,&["busy","too_many_attempts"]);
             errors::<503>(op,&["service_unavailable"]).id("login").tag("Sessions").summary("Sign in for 30 days").response::<200,Json<Login>>()
         }))

@@ -179,3 +179,6 @@ async fn account_commands_are_listed_without_passwords() {
         assert!(!text.contains(secret));
     }
 }
+
+#[path = "accounts/two_step.rs"]
+mod two_step;

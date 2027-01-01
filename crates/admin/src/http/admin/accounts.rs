@@ -30,6 +30,14 @@ pub fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/admin/users/{id}/two-step",
+            delete_with(disable_two_step, |op| {
+                admin(op, "adminDisableTwoStep")
+                    .summary("Turn off two-step sign-in for an account")
+                    .response::<204, ()>()
+            }),
+        )
+        .api_route(
             "/v1/admin/sessions",
             get_with(sessions, |op| {
                 admin(op, "adminSessions")
@@ -61,6 +69,7 @@ struct User {
     username: String,
     admin: bool,
     enabled: bool,
+    two_step: bool,
     library_ids: Vec<Uuid>,
     /// The account gets every library, also the ones added later.
     all_libraries: bool,
@@ -82,6 +91,7 @@ struct User {
 
 async fn users(_: AccountAdmin, State(pool): State<PgPool>) -> Result<Json<Vec<User>>> {
     Ok(Json(sqlx::query_as("SELECT id,username,is_admin admin,NOT disabled AS enabled,all_libraries,
+        EXISTS(SELECT FROM account_two_step WHERE account_id=a.id AND enabled_at IS NOT NULL) two_step,
         max_video_height,max_video_kbps,max_music_kbps,may_convert_video,max_streams,
         outside_max_streams,outside_max_video_height,outside_max_video_kbps,outside_max_music_kbps,
         may_download,max_age,show_unrated,(is_admin OR may_edit_metadata) AS may_edit_metadata,
@@ -360,6 +370,24 @@ async fn change(
     }
     if hash.is_some() {
         audit(&mut tx, &actor, "user.password", id).await?;
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn disable_two_step(
+    AccountAdmin(actor): AccountAdmin,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<StatusCode> {
+    let mut tx = pool.begin().await?;
+    check_actor(&mut tx, &actor).await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if crate::account::two_step::remove(&mut tx, id).await? {
+        audit(&mut tx, &actor, "user.two_step_off", id).await?;
     }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)

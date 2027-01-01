@@ -325,19 +325,24 @@ async fn check_path(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
-fn validate_history(rows: &HashMap<i64, (Vec<u8>, bool)>) -> Result<()> {
+fn validate_history(rows: &HashMap<i64, (Vec<u8>, bool)>, allow_pending: bool) -> Result<()> {
     let valid = |m: &sqlx::migrate::Migration| {
         rows.get(&m.version)
             .is_some_and(|(checksum, ok)| *ok && checksum.as_slice() == m.checksum.as_ref())
     };
+    let last = rows.keys().copied().max().unwrap_or(0);
     ensure!(
-        rows.values().all(|(_, ok)| *ok) && MIGRATIONS.iter().all(valid),
+        rows.values().all(|(_, ok)| *ok)
+            && MIGRATIONS
+                .iter()
+                .all(|m| valid(m) || (allow_pending && m.version > last)),
         "database migrations differ from this binary"
     );
-    if rows.keys().any(|v| (1..=217).contains(v)) {
+    let historical = 1..=crate::LAST_BEFORE_TRANSFER;
+    if rows.keys().any(|v| historical.contains(v)) {
         ensure!(
             HISTORY.iter().all(valid)
-                && rows.keys().filter(|v| (1..=217).contains(*v)).count() == HISTORY.iter().count(),
+                && rows.keys().filter(|v| historical.contains(v)).count() == HISTORY.iter().count(),
             "incomplete or altered transfer history"
         );
     }
@@ -365,7 +370,7 @@ async fn migrate_with(pool: &PgPool, migrations: &Migrator) -> Result<()> {
             "refusing an occupied database without the new baseline. Stop all servers and run heya transfer"
         );
     } else {
-        validate_history(&before)?;
+        validate_history(&before, true)?;
     }
     if crate::environment::development() {
         // One that is still being written would become final.
@@ -481,8 +486,12 @@ pub async fn name_newer(pool: &PgPool) -> Result<()> {
 }
 
 pub async fn ready(pool: &PgPool) -> Result<()> {
+    check_ready(pool, false).await
+}
+
+async fn check_ready(pool: &PgPool, allow_pending: bool) -> Result<()> {
     check_path(pool).await?;
-    validate_history(&installed(pool).await?)?;
+    validate_history(&installed(pool).await?, allow_pending)?;
     let complete: bool = sqlx::query_scalar(
         "SELECT to_regnamespace('heya_transfer') IS NULL
             AND to_regclass('heya_server.work') IS NOT NULL
@@ -694,10 +703,20 @@ mod tests {
         let pg = crate::test_postgres::Postgres::start().await;
         let (_, pool) = pg.database("private_schema").await;
         migrate(&pool).await?;
-        let versions: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
-            .fetch_all(&pool)
-            .await?;
-        assert_eq!(versions, [0]);
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(
+            versions,
+            MIGRATIONS.iter().map(|m| m.version).collect::<Vec<_>>()
+        );
+        assert_eq!(versions.first(), Some(&0));
+        assert!(
+            versions[1..]
+                .iter()
+                .all(|version| *version > crate::LAST_BEFORE_TRANSFER)
+        );
         sqlx::raw_sql(
             "CREATE TABLE public.entities (id uuid);
              CREATE TABLE public.entities_details (value text);
