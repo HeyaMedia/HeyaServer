@@ -39,9 +39,18 @@ pub(super) struct Consumer {
     /// When the feed of finished lookups is read again.
     next_completions: Option<std::time::Instant>,
     after_receipt: Uuid,
+    /// When something last waited for its match.
+    last_match: Option<std::time::Instant>,
 }
 
 impl Consumer {
+    /// New items want their pictures and texts at once, and those arrive for a
+    /// while after the match.
+    fn busy(&self) -> bool {
+        self.last_match
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(30 * 60))
+    }
+
     fn invalidate(&mut self) {
         self.editions.invalidate();
         self.finished_editions.invalidate();
@@ -62,11 +71,17 @@ struct Feed {
 }
 
 impl Feed {
-    async fn load(pool: &PgPool, key: &'static str) -> sqlx::Result<Self> {
+    /// It is due every hour, and every minute while the server is busy matching.
+    async fn load(pool: &PgPool, key: &'static str, busy: bool) -> sqlx::Result<Self> {
         let saved: Option<(Option<Uuid>, i64, bool)> = sqlx::query_as(
-            "SELECT stream_key,cursor,last_sync_at IS NULL OR last_sync_at<=now()-interval '1 minute'
+            "SELECT stream_key,cursor,last_sync_at IS NULL OR last_sync_at<=now()-CASE WHEN $2
+                 THEN interval '1 minute' ELSE interval '1 hour' END
              FROM passes WHERE pass_type='feed' AND feed_key=$1",
-        ).bind(key).fetch_optional(pool).await?;
+        )
+        .bind(key)
+        .bind(busy)
+        .fetch_optional(pool)
+        .await?;
         let (stream, position, due) = saved.unwrap_or((None, 0, true));
         Ok(Self {
             key,
@@ -158,7 +173,7 @@ async fn changes(
     force: bool,
     state: &mut Consumer,
 ) -> Result<usize> {
-    let mut feed = Feed::load(pool, "catalog").await?;
+    let mut feed = Feed::load(pool, "catalog", state.busy()).await?;
     if !force && !feed.due {
         return Ok(0);
     }
@@ -302,6 +317,9 @@ pub(super) async fn tick(
         state.after_receipt,
     )
     .await;
+    if matches!(&pending, Ok(Some(waiting)) if !waiting.is_empty()) {
+        state.last_match = Some(std::time::Instant::now());
+    }
     // A pass that is cut off goes on in a later tick.
     const TURN: Duration = Duration::from_secs(20);
     // Finished and new lookups and bound records have disjoint states. Keep
@@ -355,6 +373,10 @@ pub(super) async fn tick(
     );
     let ((submission, submit_end), (refresh, refresh_end)) = (submission, refresh);
     let (submitted, finished) = submission?;
+    let completed = completed?;
+    if submitted + finished + completed > 0 {
+        state.last_match = Some(std::time::Instant::now());
+    }
     let reads = refresh?;
     let matched = started.elapsed();
     // Fingerprints are extra evidence. They run after the ordinary lookups.
@@ -387,7 +409,7 @@ pub(super) async fn tick(
     Ok(Report {
         busy: false,
         submitted,
-        completed: finished + completed?,
+        completed: finished + completed,
         changes: catalog?,
         reads,
         hierarchy: hierarchy::Report::default(),
@@ -512,4 +534,36 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
         guarded("song versions", || song_version::run(pool, &client)),
     )
     .0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn changes_are_read_hourly_and_more_often_while_matching() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("feed_test").await;
+        crate::db::migrate(&pool).await?;
+        let mut state = Consumer::default();
+        assert!(Feed::load(&pool, "catalog", state.busy()).await?.due);
+        let mut due = Vec::new();
+        for (minutes, matching) in [(5, false), (5, true), (61, false)] {
+            sqlx::query(
+                "INSERT INTO passes(pass_type,feed_key,stream_key,cursor,last_sync_at)
+                 VALUES('feed','catalog',$1,0,now()-make_interval(mins=>$2))
+                 ON CONFLICT(feed_key) WHERE pass_type='feed'
+                     DO UPDATE SET last_sync_at=excluded.last_sync_at",
+            )
+            .bind(Uuid::from_u128(1))
+            .bind(minutes)
+            .execute(&pool)
+            .await?;
+            state.last_match = matching.then(std::time::Instant::now);
+            due.push(Feed::load(&pool, "catalog", state.busy()).await?.due);
+        }
+        assert_eq!(due, [false, true, true]);
+        Ok(())
+    }
 }

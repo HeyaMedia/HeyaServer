@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+- The server asks the metadata service once an hour what has changed, instead of every minute. While new titles are being matched, and for 30 minutes after, it asks every minute.
+
 ## 0.1.53 (2026-12-31)
 
 - The database has 135 tables instead of 186, in its own schema `heya_server`, and most pages read it faster.
