@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Every file that the code includes must reach the image build, past .dockerignore."""
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+os.chdir(Path(__file__).resolve().parents[1])
+INCLUDE = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+)"')
+
+
+def pattern(text):
+    out = ""
+    for part in re.split(r"(\*\*/|\*\*|\*)", text):
+        out += {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*"}.get(part, re.escape(part))
+    # A rule for a folder covers what is in it.
+    return re.compile(out + "(?:/.*)?")
+
+
+rules = []
+for line in Path(".dockerignore").read_text().splitlines():
+    if line := line.strip():
+        if not line.startswith("#"):
+            rules.append((line.startswith("!"), pattern(line.lstrip("!"))))
+
+
+def reaches(path):
+    kept = True
+    for keep, rule in rules:
+        if rule.fullmatch(path):
+            kept = keep
+    return kept
+
+
+files = subprocess.check_output(["git", "ls-files", "src", "crates"], text=True).splitlines()
+seen, missing = 0, []
+for name in files:
+    if not name.endswith(".rs") or not os.path.exists(name):
+        continue
+    for found in INCLUDE.findall(Path(name).read_text()):
+        seen += 1
+        path = os.path.relpath(os.path.join(os.path.dirname(os.path.realpath(name)), found))
+        # Only tests read these, and the images build none.
+        if not path.startswith("tests/") and not reaches(path):
+            missing.append(f"{name} includes {path}, and .dockerignore leaves it out")
+if missing or not seen:
+    sys.exit("\n".join(missing) or "no included files found")
+print(f"{seen} included files reach the image build")

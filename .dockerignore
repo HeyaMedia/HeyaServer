@@ -9,6 +9,7 @@
 !LICENSES.md
 !src/**/*.rs
 !src/**/*.sql
+!src/**/*.html
 !crates/analysis/src/sonic/manifest.json
 !crates/analysis/src/sonic/genres.json
 !crates/analysis/src/sonic/beat-this-license.txt

@@ -195,6 +195,7 @@ def main():
     if args.list:
         print("\n".join(sorted(selected | units)))
         return
+    run("scripts/check-included")
     # Formatting and the pinned client use no test state. Start both
     # once Cargo has produced the server and require both results.
     with ThreadPoolExecutor(max_workers=2) as checks:

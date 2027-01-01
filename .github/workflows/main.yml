@@ -39,6 +39,8 @@ jobs:
           mkdir "$RUNNER_TEMP/tree"
           git archive HEAD | tar -xf - -C "$RUNNER_TEMP/tree"
           scripts/check-tree "$RUNNER_TEMP/tree"
+      - name: Included files reach the image build
+        run: scripts/check-included
       - name: Checksums of the shared metadata client
         run: sha256sum --check --quiet vendor/metadata/SHA256SUMS
       - name: RustSec audit
