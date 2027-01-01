@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.54 (2027-01-01)
+
 - The server asks the metadata service once an hour what has changed, instead of every minute. While new titles are being matched, and for 30 minutes after, it asks every minute.
 
 ## 0.1.53 (2026-12-31)
