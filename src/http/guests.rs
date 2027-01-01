@@ -225,17 +225,20 @@ impl Browser {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "GuestLink")]
 struct Link {
     secret: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "GuestArtworkLink")]
 struct ArtworkLink {
     secret: String,
     item_id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "GuestAccess")]
 #[serde(deny_unknown_fields)]
 struct Open {
     #[schemars(range(min = 1, max = 20))]
@@ -648,6 +651,7 @@ async fn status(
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "GuestSearch")]
 struct Search {
     q: Option<String>,
 }
@@ -683,6 +687,7 @@ async fn search(
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "GuestRequest")]
 #[serde(deny_unknown_fields)]
 struct Add {
     item_id: Uuid,

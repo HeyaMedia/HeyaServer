@@ -200,6 +200,9 @@ def select(paths, names, files):
             areas.update(("db", "song_join", "first_start"))
         if path.endswith(".sql") and path.startswith("src/"):
             areas.update(("browse", "dashboard", "search"))
+        # It reads the names of all types in the API, and any route can add one.
+        if path.startswith("src/http/"):
+            selected.update({"admin::administrator_contract"} & names)
         for name in names:
             parts = name.split("::")[:-1]
             if any(part in areas for part in parts) or "_".join(parts) in areas:
