@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.59 (2027-01-01)
+
 - The browser client lets you choose the keys of every shortcut, under **Settings > This device > Keyboard**.
 - Covers show sooner in the browser client when you go back to a page.
 - Search for party guests also finds songs on a disk that is slow to answer.
