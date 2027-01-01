@@ -54,6 +54,15 @@ pub fn routes() -> ApiRouter<PgPool> {
             errors::<503>(op,&["service_unavailable"]).id("changeOwnPassword").tag("Sessions")
                 .summary("Change your own password and end your other sign-ins").response::<204,()>()
         }))
+        .api_route("/v1/account/username",put_with(change_username,|op|{
+            use super::admin::errors;
+            let op=errors::<403>(protected(op),&["sign_in_required","read_only","wrong_password"]);
+            let op=errors::<409>(op,&["username_taken"]);
+            let op=errors::<422>(op,&["invalid_username"]);
+            let op=errors::<429>(op,&["busy","too_many_attempts"]);
+            errors::<503>(op,&["service_unavailable"]).id("changeOwnUsername").tag("Sessions")
+                .summary("Change your own username").response::<204,()>()
+        }))
         .api_route("/v1/libraries",get_with(libraries,|op|protected(op).id("libraries").tag("Library")
             .summary("List libraries this user can read").response::<200,Json<Vec<Library>>>()))
         .api_route("/v1/items",get_with(items,|op|protected(op).id("items").tag("Library")

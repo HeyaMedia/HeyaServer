@@ -19,8 +19,8 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/admin/users/{id}",
             patch_with(change, |op| {
-                admin(op, "adminChangeUser")
-                    .summary("Change access, role, password or enabled state")
+                errors::<422>(admin(op, "adminChangeUser"), &["invalid_username"])
+                    .summary("Change username, access, role, password or enabled state")
                     .response::<204, ()>()
             })
             .delete_with(remove, |op| {
@@ -161,6 +161,7 @@ async fn create(
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "AccountChanges")]
 struct Change {
+    username: Option<String>,
     enabled: Option<bool>,
     admin: Option<bool>,
     /// Replace the complete set of library grants. Omit to keep existing grants.
@@ -202,6 +203,9 @@ async fn change(
     }
     if input.all_libraries == Some(true) && input.library_ids.is_some() {
         return Err(invalid());
+    }
+    if let Some(username) = &input.username {
+        client::validate_username(username)?;
     }
     let hash = match input.password {
         Some(p) => Some(password_hash(p).await?),
@@ -370,6 +374,10 @@ async fn change(
     }
     if hash.is_some() {
         audit(&mut tx, &actor, "user.password", id).await?;
+    }
+    if let Some(username) = &input.username {
+        client::rename_account(&mut tx, id, actor.0.user, username, "user.username_changed")
+            .await?;
     }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)

@@ -182,3 +182,112 @@ async fn account_commands_are_listed_without_passwords() {
 
 #[path = "accounts/two_step.rs"]
 mod two_step;
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn changing_a_username_keeps_the_account_sessions_and_second_step() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let owner_login = service.create_account("rename-viewer", false).await;
+    let admin_login = service.create_account("rename-admin", true).await;
+    let running = service.start("serve").await;
+    let owner = Api::login(&service, &running, &owner_login).await;
+    let phone = Api::login(&service, &running, &owner_login).await;
+    let admin = Api::login(&service, &running, &admin_login).await;
+    let (_, recovery_codes) = two_step::enable(&owner, &owner_login, &db).await;
+    let current = "/v1/sessions/current";
+    let name = "/v1/account/username";
+    let id = owner.get(current).await["id"].clone();
+    let admin_change = format!("/v1/admin/users/{}", id.as_str().unwrap());
+    for (username, error, status) in [
+        ("rename-admin", "username_taken", 409),
+        (" bad ", "invalid_username", 422),
+        ("tab\there", "invalid_username", 422),
+    ] {
+        let own = json!({"username":username,"password":owner_login["password"]});
+        assert_eq!(
+            owner.request(Method::PUT, name, Some(&own), status).await["code"],
+            error
+        );
+        let update = json!({"username":username});
+        assert_eq!(
+            admin
+                .request(Method::PATCH, &admin_change, Some(&update), status)
+                .await["code"],
+            error
+        );
+    }
+    let body = json!({"username":"new-viewer","password":"wrong"});
+    assert_eq!(
+        owner.request(Method::PUT, name, Some(&body), 403).await["code"],
+        "wrong_password"
+    );
+    let body = json!({"username":"new-viewer","password":owner_login["password"]});
+    let token = admin
+        .request(
+            Method::POST,
+            "/v1/account/tokens",
+            Some(&json!({"name":"script"})),
+            201,
+        )
+        .await;
+    let script = Api::bearer(&service, &running, token["token"].as_str().unwrap());
+    assert_eq!(
+        script.request(Method::PUT, name, Some(&body), 403).await["code"],
+        "sign_in_required"
+    );
+
+    let mut changes = sqlx::postgres::PgListener::connect_with(&db).await.unwrap();
+    changes.listen("heya_changed_v1").await.unwrap();
+    owner.request(Method::PUT, name, Some(&body), 204).await;
+    let notice = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let notice = changes.recv().await.unwrap();
+            let data: Value = serde_json::from_str(notice.payload()).unwrap();
+            if data["of"] == current {
+                break data;
+            }
+        }
+    })
+    .await
+    .expect("username change notice");
+    assert_eq!(notice["account"], id);
+    for api in [&owner, &phone] {
+        let profile = api.get(current).await;
+        assert_eq!(profile["id"], id);
+        assert_eq!(profile["username"], "new-viewer");
+    }
+    let public = Api::public(&service, &running);
+    let unchanged = public
+        .request(Method::POST, "/v1/sessions", Some(&owner_login), 401)
+        .await;
+    assert_eq!(unchanged["code"], "invalid_credentials");
+    let new_login = json!({"username":"new-viewer","password":owner_login["password"],"code":recovery_codes[0]});
+    Api::login(&service, &running, &new_login).await;
+    admin
+        .request(
+            Method::PATCH,
+            &admin_change,
+            Some(&json!({"username":"final-viewer"})),
+            204,
+        )
+        .await;
+    let profile = phone.get(current).await;
+    assert_eq!(profile["id"], id);
+    assert_eq!(profile["username"], "final-viewer");
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE object_key=$1 AND action IN
+         ('account.username_changed','user.username_changed') ORDER BY created_at",
+    )
+    .bind(id.as_str().unwrap())
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited,
+        ["account.username_changed", "user.username_changed"]
+    );
+    running.stop().await;
+}

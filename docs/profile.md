@@ -37,6 +37,19 @@ Send the token of the [sign-in](client.md#sign-in) with each request. The server
 It ends your other sign-ins. Set `revoke_api_tokens` to `true` to revoke your API tokens too. The default is `false`.
 A wrong `current_password` returns HTTP 403 `wrong_password` and counts like a wrong sign-in. After too many, the request returns HTTP 429 `too_many_attempts`, and so does a sign-in to the account. Your sessions stay signed in. The right password clears the count. The audit list records each wrong password as `account.password_refused`.
 
+## Change your username
+
+Send `username` and your current `password` to `PUT /v1/account/username` with an interactive sign-in.
+Use 1 to 100 characters. Leave out control characters and spaces at either end.
+The server returns HTTP 204 and keeps your sign-ins. Open clients read the new name from `GET /v1/sessions/current`.
+Use the new name the next time you sign in.
+
+| Status and code | Meaning |
+| --- | --- |
+| HTTP 403 `wrong_password` | The current password was wrong. |
+| HTTP 409 `username_taken` | Another account has the name. |
+| HTTP 422 `invalid_username` | The username breaks the name rule. |
+
 ## Two-step sign-in
 
 Two-step sign-in is off until you set it up. It adds a code from an authenticator app to password sign-in.

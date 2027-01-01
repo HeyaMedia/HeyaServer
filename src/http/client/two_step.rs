@@ -15,7 +15,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
 
-use super::{ApiError, Attempt, Peer, Session, SignedIn, password_slot, protected, unauthorized};
+use super::{
+    ApiError, Attempt, Peer, Session, SignedIn, check_wait, current_password, locked_account,
+    protected,
+};
 use crate::{account, http::admin::errors};
 use account::two_step::{self, Factor, Status};
 
@@ -207,75 +210,6 @@ async fn off(
     .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-fn check_wait(attempt: &Attempt, username: &str) -> Result<(), ApiError> {
-    if attempt.wait().is_some() {
-        attempt.refused(true, true);
-        attempt.note(Some(username.to_owned()), true);
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_attempts",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) async fn current_password(
-    pool: &PgPool,
-    session: &Session,
-    attempt: &Attempt,
-    password: String,
-) -> Result<Transaction<'static, Postgres>, ApiError> {
-    check_wait(attempt, &session.username)?;
-    let _slot = password_slot()?;
-    check_wait(attempt, &session.username)?;
-    let password_hash = account::checked_password(pool, session.user, password)
-        .await
-        .map_err(ApiError::unavailable)?;
-    let Some(password_hash) = password_hash else {
-        attempt.refused(false, true);
-        attempt.note(Some(session.username.clone()), false);
-        let mut conn = pool.acquire().await?;
-        crate::db::audit(
-            &mut conn,
-            Some(session.user),
-            "account.password_refused",
-            session.user,
-        )
-        .await?;
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "wrong_password"));
-    };
-    locked_account(pool, session, Some(&password_hash)).await
-}
-
-async fn locked_account(
-    pool: &PgPool,
-    session: &Session,
-    password_hash: Option<&str>,
-) -> Result<Transaction<'static, Postgres>, ApiError> {
-    let mut tx = pool.begin().await?;
-    let locked: Option<bool> = sqlx::query_scalar(
-        "SELECT $2::text IS NULL OR password_hash=$2 FROM accounts
-         WHERE id=$1 AND NOT disabled FOR NO KEY UPDATE",
-    )
-    .bind(session.user)
-    .bind(password_hash)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let live: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM account_sessions WHERE id=$1 AND account_id=$2
-         AND NOT api_token AND NOT read_only AND revoked_at IS NULL AND expires_at>clock_timestamp())",
-    )
-    .bind(session.id)
-    .bind(session.user)
-    .fetch_one(&mut *tx)
-    .await?;
-    match locked {
-        Some(true) if live => Ok(tx),
-        Some(false) if live => Err(ApiError::new(StatusCode::FORBIDDEN, "wrong_password")),
-        _ => Err(unauthorized()),
-    }
 }
 
 async fn checked_code(

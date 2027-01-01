@@ -66,7 +66,7 @@ async fn start(api: &Api<'_>, credentials: &Value, expected: u16) -> Value {
     .await
 }
 
-async fn enable(api: &Api<'_>, credentials: &Value, db: &PgPool) -> (Value, Value) {
+pub(super) async fn enable(api: &Api<'_>, credentials: &Value, db: &PgPool) -> (Value, Value) {
     let setup = start(api, credentials, 200).await;
     let made = api
         .request(

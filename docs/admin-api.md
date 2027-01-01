@@ -280,7 +280,7 @@ A change takes effect within seconds and needs no restart.
 | --- | --- |
 | `GET /users` | Accounts with role, access, limits and sign-ins. `two_step` shows if two-step sign-in is on. |
 | `POST /users` | Creates an account from `username` and `password`. It has no libraries. |
-| `PATCH /users/{id}` | Changes `admin`, `enabled`, `password`, `library_ids`, `all_libraries`, `streaming`, `outside`, `permissions`, `age` and `clears_limits` |
+| `PATCH /users/{id}` | Changes `username`, `admin`, `enabled`, `password`, `library_ids`, `all_libraries`, `streaming`, `outside`, `permissions`, `age` and `clears_limits` |
 | `DELETE /users/{id}` | Deletes another account with its sign-ins and progress |
 | `DELETE /users/{id}/two-step` | Turns off two-step sign-in. Returns HTTP 204. |
 | `GET /sessions` | Sign-ins and API tokens. `api_token` marks a token. |
@@ -290,6 +290,7 @@ A change takes effect within seconds and needs no restart.
 
 These routes need an interactive sign-in. Resetting a password keeps the two-step setting.
 
+- Changing `username` keeps the account and its sign-ins. The [username rule](profile.md#change-your-username) applies.
 - `library_ids` replaces all grants and turns `all_libraries` off.
 - `permissions`, `age` and `streaming` each replace the whole group. In `permissions`, a left out `may_share_playing`, `may_use_ai`, `may_use_mcp` or `may_request` stays as it is.
 - `age` is `{"max_age":12,"show_unrated":false}`. A null `max_age` removes the limit.
@@ -297,6 +298,8 @@ These routes need an interactive sign-in. Resetting a password keeps the two-ste
 
 | Code | Meaning |
 | --- | --- |
+| `username_taken` | Another account has that username. |
+| `invalid_username` | The username breaks the name rule. |
 | `admin_limit` | An administrator cannot have limits. |
 | `clears_limits` | The new administrator has limits. Send `clears_limits: true` to remove them. |
 | `age_excludes_editing` | An age limit and `may_edit_metadata` exclude each other. |

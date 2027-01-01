@@ -85,7 +85,7 @@ use axum::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
@@ -472,6 +472,143 @@ pub async fn change_password(
     }
     attempt.forget_failures();
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn check_wait(attempt: &Attempt, username: &str) -> Result<(), ApiError> {
+    if attempt.wait().is_some() {
+        attempt.refused(true, true);
+        attempt.note(Some(username.to_owned()), true);
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+        ));
+    }
+    Ok(())
+}
+
+async fn current_password(
+    pool: &PgPool,
+    session: &Session,
+    attempt: &Attempt,
+    password: String,
+) -> Result<Transaction<'static, Postgres>, ApiError> {
+    check_wait(attempt, &session.username)?;
+    let _slot = password_slot()?;
+    check_wait(attempt, &session.username)?;
+    let password_hash = account::checked_password(pool, session.user, password)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let Some(password_hash) = password_hash else {
+        attempt.refused(false, true);
+        attempt.note(Some(session.username.clone()), false);
+        let mut conn = pool.acquire().await?;
+        crate::db::audit(
+            &mut conn,
+            Some(session.user),
+            "account.password_refused",
+            session.user,
+        )
+        .await?;
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "wrong_password"));
+    };
+    locked_account(pool, session, Some(&password_hash)).await
+}
+
+async fn locked_account(
+    pool: &PgPool,
+    session: &Session,
+    password_hash: Option<&str>,
+) -> Result<Transaction<'static, Postgres>, ApiError> {
+    let mut tx = pool.begin().await?;
+    let locked: Option<bool> = sqlx::query_scalar(
+        "SELECT $2::text IS NULL OR password_hash=$2 FROM accounts
+         WHERE id=$1 AND NOT disabled FOR NO KEY UPDATE",
+    )
+    .bind(session.user)
+    .bind(password_hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM account_sessions WHERE id=$1 AND account_id=$2
+         AND NOT api_token AND NOT read_only AND revoked_at IS NULL AND expires_at>clock_timestamp())",
+    )
+    .bind(session.id)
+    .bind(session.user)
+    .fetch_one(&mut *tx)
+    .await?;
+    match locked {
+        Some(true) if live => Ok(tx),
+        Some(false) if live => Err(ApiError::new(StatusCode::FORBIDDEN, "wrong_password")),
+        _ => Err(unauthorized()),
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UsernameChange {
+    username: String,
+    password: String,
+}
+
+pub async fn change_username(
+    SignedIn(session): SignedIn,
+    peer: Peer,
+    State(pool): State<PgPool>,
+    Json(input): Json<UsernameChange>,
+) -> Result<StatusCode, ApiError> {
+    validate_username(&input.username)?;
+    let attempt = Attempt::new(&peer, &session.username, None);
+    let mut tx = current_password(&pool, &session, &attempt, input.password).await?;
+    rename_account(
+        &mut tx,
+        session.user,
+        session.user,
+        &input.username,
+        "account.username_changed",
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub fn validate_username(username: &str) -> Result<(), ApiError> {
+    if !account::valid_username(username) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_username",
+        ));
+    }
+    Ok(())
+}
+
+/// The caller has locked the account and checked who may change it.
+pub async fn rename_account(
+    conn: &mut PgConnection,
+    account: Uuid,
+    actor: Uuid,
+    username: &str,
+    action: &'static str,
+) -> Result<(), ApiError> {
+    let changed = sqlx::query("UPDATE accounts SET username=$2 WHERE id=$1 AND username<>$2")
+        .bind(account)
+        .bind(username)
+        .execute(&mut *conn)
+        .await
+        .map_err(|error| {
+            if error
+                .as_database_error()
+                .is_some_and(|db| db.is_unique_violation())
+            {
+                return ApiError::new(StatusCode::CONFLICT, "username_taken");
+            }
+            error.into()
+        })?;
+    if changed.rows_affected() != 0 {
+        crate::db::audit(conn, Some(actor), action, account).await?;
+        super::note_change(conn, Some(account), "/v1/sessions/current").await?;
+        super::note_change(conn, None, "/v1/admin/users").await?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize, JsonSchema)]

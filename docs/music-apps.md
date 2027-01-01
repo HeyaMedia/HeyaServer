@@ -11,6 +11,7 @@ An administrator turns this on. It is off after installation.
 4. Copy the server address, the username and the password into the app.
 
 Enter the app password. It also works when your account uses [two-step sign-in](profile.md#two-step-sign-in).
+If you change your Heya username, enter the new username in apps that ask for one. Keep the same app password.
 An app that asks for an API key takes the same password as the key.
 Use HTTPS when the app connects over the internet.
 

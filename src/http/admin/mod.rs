@@ -263,7 +263,11 @@ pub fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> TransformOpera
     }
     let conflicts: &[&str] = match id {
         "adminCreateUser" | "adminAddLibrary" => &["already_exists"],
-        "adminChangeUser" => &["cannot_remove_own_admin_access", "clears_limits"],
+        "adminChangeUser" => &[
+            "cannot_remove_own_admin_access",
+            "clears_limits",
+            "username_taken",
+        ],
         "adminDeleteUser" => &["cannot_remove_own_admin_access"],
         "adminConfigureLibrary" => &["already_exists", "scan_active", "network_watch_unsupported"],
         "adminDeleteLibrary" => &["scan_active"],
