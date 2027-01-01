@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.58 (2027-01-01)
+
 - Search for party guests also finds songs on a disk that is slow to answer.
 
 ## 0.1.57 (2027-01-01)
