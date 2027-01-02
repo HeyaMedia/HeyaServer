@@ -1,7 +1,7 @@
 # Jellyfin apps
 
 Apps made for Jellyfin can show and play the films, series and music in Heya.
-An administrator turns this on under **Administration** → **Network**. It is off after installation.
+An administrator turns on **Let Jellyfin apps use this server** under **Settings** → **Network** → **At home**. It is off after installation.
 Then sign in from the app with the address of the server and a Heya account.
 
 Not every app was tried. See [the apps that were](#apps-that-were-tried).
@@ -34,7 +34,7 @@ Heya converts nothing in advance. It works only while the app reads the stream.
 - The app has to take HLS. Nearly all do.
 - AV1 is converted to H.264 unless the app names AV1 among what it plays. Many televisions have no decoder for it, and then it stutters.
   An app that takes no stream gets the file as it is.
-- An administrator can say what a device can and cannot play, under Administration, Users, Signed-in devices. That wins over what the app says.
+- An administrator can say what a device can and cannot play, under **Settings** → **Users** → **Signed-in devices**. That wins over what the app says.
 - A subtitle that is a picture, as on a Blu-ray, is drawn into the video.
 - The first text subtitle from inside a large file can take minutes, because Heya has to read the whole file.
 - A film that stays paused for four hours ends. Start it again to resume.

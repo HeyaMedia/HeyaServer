@@ -16,7 +16,7 @@ Heya matches most titles by itself and leaves the doubtful ones to an administra
 
 ## In the client
 
-Open **Administration** → **Metadata** and choose a library.
+Open **Settings** → **Matches**. **Needs you** lists the files that wait for an answer, and **All matches** lists every file.
 
 1. Choose a title in the review list.
 2. Compare its files, names and IDs with the suggestions.
@@ -434,4 +434,4 @@ On the command line, `heya metadata cached ITEM_ID` shows the same state, and `h
 
 ## Source
 
-- [Routes](../src/http/admin/metadata.rs)
+- [Routes](../crates/admin/src/http/admin/metadata.rs)

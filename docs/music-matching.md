@@ -141,7 +141,7 @@ A match by hand stays, then the entry with the most songs. Heya keeps what a joi
 
 ## Source
 
-- [Artists](../src/metadata/wrong_artists.rs) and [joint names](../src/metadata/joint_artists.rs)
-- [Track lists](../src/metadata/listed.rs)
-- [Performers](../src/metadata/performers.rs)
-- [Editions](../src/metadata/album_editions.rs)
+- [Artists](../crates/matching/src/metadata/wrong_artists.rs) and [joint names](../crates/matching/src/metadata/joint_artists.rs)
+- [Track lists](../crates/matching/src/metadata/listed.rs)
+- [Performers](../crates/matching/src/metadata/performers.rs)
+- [Editions](../crates/matching/src/metadata/album_editions.rs)

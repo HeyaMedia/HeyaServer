@@ -173,7 +173,7 @@ The weather comes from [Open-Meteo](https://open-meteo.com/), under [CC BY 4.0](
 ## Source
 
 - [AI features](../src/http/ai/)
-- [Tools of the assistant](../src/http/tools/)
+- [Tools of the assistant](../crates/browse/src/http/tools/)
 
 
 ## Questions over a playing video

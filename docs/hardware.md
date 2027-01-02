@@ -69,7 +69,7 @@ Separate hosts or service accounts have independent capacity. Each process also 
 
 ## Administration
 
-Open **Administration** → **Hardware**, or use these requests.
+Open **Settings** → **Streaming** → **Hardware**, or use these requests.
 
 Use `GET /v1/admin/hardware` for local timings and device candidates, shared load and cooldown counts.
 In `benchmarks`, `processor_steps` counts the steps on the processor. `chosen` marks the path of an idle server and says why.

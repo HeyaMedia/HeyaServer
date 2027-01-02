@@ -47,7 +47,7 @@ The image starts `serve`. `HEYA_WORKER` and `HEYA_CRON` add the other two roles.
 
 ## Let devices find the server
 
-Turn on the announcement under **Administration** → **Network**. The server then announces itself as `_heya._tcp`. This is off at first.
+Turn on **Let devices find this server** under **Settings** → **Network** → **At home**. The server then announces itself as `_heya._tcp`. This is off at first.
 The announcement holds the name of the computer, its addresses and the port. A server that listens on `127.0.0.1` is never announced.
 
 While Jellyfin apps may use the server, it also answers their search on UDP port 7359, for apps on a home network only.
@@ -76,7 +76,7 @@ The second command checks that the file can be read. Then tell Heya that the bac
 docker compose exec -T db psql -U heya -c 'INSERT INTO backups DEFAULT VALUES' heya
 ```
 
-**Administration** shows the date of the last good backup under **Storage**, and warns on the dashboard when it is older than two days. Heya cannot look into your backup folder, so let your own backup script run this command after each copy that it checked.
+**Settings** → **Maintenance** → **Storage** shows the date of the last good backup. The dashboard warns when it is older than two days. Heya cannot look into your backup folder, so let your own backup script run this command after each copy that it checked.
 
 ### Scheduled archives
 

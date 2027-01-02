@@ -426,7 +426,7 @@ Credits over a bright picture are found late or not at all.
 
 The server can also look markers up at TheIntroDB and AniSkip. This is on in a new server.
 **These services see the titles and the server's address, but no account.** A run over a library asks for each episode or movie in it, so in time they see the titles of the whole library.
-Turn lookups off under **Administration** → **Skip intro/credits**, or send `{"online_markers":false}` with `PUT /v1/admin/markers`. `GET` reads the setting, and for each library how many videos have times and from where.
+Turn lookups off under **Settings** → **Films and TV** → **Skip intros and credits**, or send `{"online_markers":false}` with `PUT /v1/admin/markers`. `GET` reads the setting, and for each library how many videos have times and from where.
 
 - **When a file plays:** a lookup holds up playback for at most 0.3 seconds. A late result is kept for the next time.
 - **When a library finds markers:** the job asks for each file whose chapters do not name both intro and credits. Then it makes only what is missing. It does not read a season that has everything.

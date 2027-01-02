@@ -7,7 +7,7 @@ Subtitles inside a video or beside it need no setup. [Playback](playback.md#text
 ## Set up
 
 1. Create an account at [OpenSubtitles](https://www.opensubtitles.com) and an application key in its profile.
-2. In Heya, open **Administration** → **Metadata** and store the key, the user name and the password.
+2. In Heya, open **Settings** → **Online services** → **Films and TV** and store the key, the user name and the password.
 3. Set how many downloads each account may have in a day. The default is 5.
 
 Heya encrypts the three values, never shows them again and sends them to OpenSubtitles only.

@@ -33,7 +33,7 @@ What shows first:
 3. The song's own lyrics: the file beside it, then the ones inside it
 4. The online lyrics with the best timing
 
-An administrator chooses the services, their order and whether rule 2 applies under **Administration** → **Metadata**, or at `/v1/admin/lyrics`.
+An administrator chooses the services, their order and whether rule 2 applies at `/v1/admin/lyrics`. The client has no page for this yet.
 
 Read the lyrics at `GET /v1/items/{id}/lyrics/sheet`. Add `?others=true` to ask the services even if the song has its own lyrics.
 Change the choice at `PUT /v1/items/{id}/lyrics/choice` with `show`, `hide`, `shift_ms` or `reset`.

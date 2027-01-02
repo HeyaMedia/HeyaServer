@@ -23,10 +23,9 @@ Heya reads media files and does not change them. It writes to a media folder onl
 
 A library holds one kind of media: `movies`, `tv`, `anime`, `music`, `books` or `audiobooks`. It can have several folders, on local disks and on [network shares](smb.md).
 
-1. Open **Administration** → **Libraries** in the client.
-2. Add a library with a name, a kind and a folder.
-3. Start a scan.
-4. Open **Users** and give each account access to the library.
+1. Open **Settings** → **Libraries** → **Settings** in the client.
+2. Press **Add library**. Enter a name, a kind and a folder. Heya scans the new library by itself.
+3. Open **Settings** → **Users** and give each account access to the library.
 
 The same on the command line:
 
@@ -199,7 +198,7 @@ A new library asks the [metadata service](enrichment.md) about its titles. Heya 
 - Changes at the service arrive by themselves. To ask again by time as well, set an interval of 30, 60 or 90 days with `--metadata-refresh-days`.
 - `heya metadata refresh NAME` checks all matched titles now.
 
-Doubtful matches wait under [**Administration** → **Metadata**](matching.md).
+Doubtful matches wait under [**Settings** → **Matches** → **Needs you**](matching.md).
 
 ## NFO files, pictures and subtitles beside the media
 
@@ -302,7 +301,7 @@ Workers prepare media in the background, so that playback starts and seeks quick
 | `artwork` | `artwork` | The usual [sizes of pictures](artwork.md) |
 | `on-screen` | `on_screen` | [Who of the cast is on screen](playback.md#who-is-on-screen) |
 
-A video is prepared when somebody plays it. To prepare every video ahead of time, set `HEYA_VIDEO_PREPARE=all` or choose it under **Administration**. This reads every video file as a whole.
+A video is prepared when somebody plays it. To prepare every video ahead of time, set `HEYA_VIDEO_PREPARE=all` or choose it under **Settings** → **Films and TV** → **Timeline pictures**. This reads every video file as a whole.
 
 `HEYA_VIDEO_CACHE_BYTES` limits the seek indexes and seek-bar pictures that Heya makes. The default is 5 GiB. When space runs out for a video that somebody plays, the oldest files go. Work ahead of time stops instead.
 

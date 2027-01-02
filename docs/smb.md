@@ -15,7 +15,7 @@ Guest connections are neither signed nor encrypted. Use them only on a network t
 
 ### Add a share in the client
 
-1. Open **Administration** → **Libraries**.
+1. Open **Settings** → **Libraries** → **Settings**.
 2. Add a library, or open one and add a folder.
 3. Choose the network share.
 4. Enter the host, the share, the folder and the account.

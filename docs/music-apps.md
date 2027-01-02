@@ -5,8 +5,8 @@ An administrator turns this on. It is off after installation.
 
 ## Connect an app
 
-1. As an administrator, open **Settings** → **Network** and turn on **Let Subsonic apps use this server** under **Other apps**.
-2. Open **Profile** → **Devices** → **Music apps** and choose **Add app**.
+1. As an administrator, open **Settings** → **Network** → **At home** and turn on **Let Subsonic apps use this server** under **Other apps**.
+2. Open **Settings** → **Profile** → **Devices**. Under **Music apps**, choose **Add app**.
 3. Name the app and the device, and choose **Create password**. Heya shows the password once.
 4. Copy the server address, the username and the password into the app.
 

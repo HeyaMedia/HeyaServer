@@ -101,9 +101,9 @@ The server validates radio and enclosure destinations for direct playback. The p
 
 - [Listen routes](../src/http/listen.rs)
 - [Feed importer](../src/http/listen/feed.rs)
-- [Feed preview](../src/http/listen/preview.rs)
-- [Now playing](../src/http/listen/nowplaying.rs)
-- [Recently played](../src/http/listen/plays.rs)
+- [Feed preview](../crates/personal/src/http/listen/preview.rs)
+- [Now playing](../crates/personal/src/http/listen/nowplaying.rs)
+- [Recently played](../crates/personal/src/http/listen/plays.rs)
 - [Destination validation](../src/http/listen/net.rs)
 - [IANA IPv4 special-purpose registry](https://www.iana.org/assignments/iana-ipv4-special-registry/)
 - [IANA IPv6 special-purpose registry](https://www.iana.org/assignments/iana-ipv6-special-registry/)

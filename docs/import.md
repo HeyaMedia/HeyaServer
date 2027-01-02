@@ -43,6 +43,8 @@ The number of entries in the overview is approximate, because Plex also counts e
 
 ## Write to Plex
 
+The server can write changes of a playlist back to Plex. The client does not offer this yet, because nobody has tried it with a real Plex server.
+
 Writing is off for every playlist. To turn it on, the owner looks at a preview of the changes in Plex and confirms it.
 Heya never writes to a playlist that follows rules, or that the account may not change in Plex.
 

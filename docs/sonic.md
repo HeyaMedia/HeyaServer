@@ -19,7 +19,7 @@ Everything runs on your server. Songs, file names and search text stay there. Th
 
 ## Analyze a library
 
-An administrator starts the analysis under **Administration** → **Music analysis**, or at the command line:
+An administrator starts the analysis under **Settings** → **Music**, or at the command line:
 
 | Command | Result |
 | --- | --- |

@@ -2,7 +2,7 @@
 
 This guide is for the person who runs a Heya server. It explains accounts, access from outside, background work and support.
 
-Most tasks have a page under **Administration** in the client. The names in `code` belong to the [administration API](admin-api.md).
+Most tasks have a page in the **Settings** of the client, under **Every day**, **Your media** and **The server**. Only administrators see these groups. The names in `code` belong to the [administration API](admin-api.md).
 
 ## Contents
 
@@ -103,7 +103,7 @@ The server picks a permitted copy or converts the file. If neither is possible, 
 ### What a device can play
 
 Some apps claim that their device plays everything. Films then stutter, stay black or have no sound on it.
-Under **Users › Signed-in devices**, press **Can play** at the device and choose what it can and cannot play.
+Under **Settings** → **Users** → **Signed-in devices**, press **Can play** at the device and choose what it can and cannot play.
 Heya converts the rest for it from the next start of a film.
 This wins over what the app says, and the device keeps it when it signs in again.
 
@@ -209,7 +209,7 @@ This rule applies outside the home networks. At home, HTTP always works.
 
 ### Port at the router
 
-Heya can ask your router to forward a port, with PCP, NAT-PMP or UPnP. Turn on **Reach this server from outside** under **Administration** → **Network**.
+Heya can ask your router to forward a port, with PCP, NAT-PMP or UPnP. Open **Settings** → **Network** → **From outside** and press **Open port 443**.
 
 It needs a certificate, `required` as the HTTPS rule and administrator passwords that are neither `admin` nor the user name.
 The router forwards for one hour at a time and Heya renews it. A server that is gone leaves no open port. Heya also closes the port when a condition is no longer met.
@@ -230,7 +230,7 @@ A program that already runs continues.
 
 ### Schedules
 
-Times are in Coordinated Universal Time (UTC). Change them on the **Activity** page or with `heya cron`.
+Times are in Coordinated Universal Time (UTC). Change them under **Settings** → **Overview** → **Activity** or with `heya cron`.
 
 | Schedule | Default | At first | What it does |
 | --- | --- | --- | --- |
