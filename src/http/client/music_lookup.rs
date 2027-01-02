@@ -3,7 +3,7 @@
 use super::*;
 use heya_metadata_client::{
     Client, Error,
-    api::{ArtistMemberships, ArtistVideos, Membership},
+    api::{ArtistMemberships, Membership, MusicVideoCatalog},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -26,7 +26,7 @@ pub struct Lazy<T, K = Uuid> {
 }
 
 static MEMBERS: LazyLock<Lazy<ArtistMemberships>> = LazyLock::new(Lazy::new);
-static VIDEOS: LazyLock<Lazy<ArtistVideos>> = LazyLock::new(Lazy::new);
+static VIDEOS: LazyLock<Lazy<VideoList>> = LazyLock::new(Lazy::new);
 
 struct Asking<T: 'static, K: Eq + Hash + 'static>(&'static Lazy<T, K>, K);
 impl<T, K: Eq + Hash> Drop for Asking<T, K> {
@@ -313,7 +313,7 @@ pub struct MusicVideos {
 }
 
 /// The shape of a title's trailers, with the same player link rules.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 struct MusicVideoClip {
     /// The YouTube video ID.
     id: String,
@@ -326,6 +326,102 @@ struct MusicVideoClip {
     featured: bool,
 }
 
+#[derive(Default)]
+struct VideoList {
+    clips: Vec<MusicVideoClip>,
+    pending: bool,
+}
+
+impl VideoList {
+    const LIMIT: usize = 48;
+
+    fn include(&mut self, youtube: &str, title: &str, featured: bool) -> bool {
+        if self.clips.len() >= Self::LIMIT
+            || youtube.len() != 11
+            || !youtube
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || title.trim().is_empty()
+            || self.clips.iter().any(|clip| clip.id == youtube)
+        {
+            return false;
+        }
+        self.clips.push(MusicVideoClip {
+            id: youtube.to_owned(),
+            title: title.to_owned(),
+            kind: "Music Video",
+            thumb: format!("https://i.ytimg.com/vi/{youtube}/hqdefault.jpg"),
+            featured,
+        });
+        true
+    }
+
+    // Confirmed works precede candidates. The same work can have several
+    // uploads and several providers can point to the same upload.
+    fn page(
+        &mut self,
+        artist: Uuid,
+        offset: usize,
+        page: MusicVideoCatalog,
+    ) -> Result<Option<usize>, Error> {
+        if page.artist_id != artist {
+            return Err(Error::Protocol);
+        }
+        self.pending |= page.pending;
+        let end = offset.saturating_add(page.videos.len());
+        for work in page.videos {
+            if work.candidate || self.clips.len() == Self::LIMIT {
+                return Ok(None);
+            }
+            let title = match work.version.as_deref().filter(|v| !v.trim().is_empty()) {
+                Some(version) => format!("{} ({version})", work.title),
+                None => work.title,
+            };
+            for id in work.sources.iter().filter_map(|s| s.youtube.as_deref()) {
+                if self.include(id, &title, work.featured) {
+                    break;
+                }
+            }
+        }
+        if self.clips.len() == Self::LIMIT || end >= page.confirmed {
+            return Ok(None);
+        }
+        match page.next {
+            Some(next) if next == end && next > offset => Ok(Some(next)),
+            _ => Err(Error::Protocol),
+        }
+    }
+
+    async fn load(client: Client, artist: Uuid) -> Result<Self, Error> {
+        let mut list = Self::default();
+        let mut offset = 0;
+        // Bound lookups for artists with a very large number of credits
+        // that have no published upload.
+        for _ in 0..8 {
+            let page = match client.music_videos(artist, offset).await {
+                Ok(page) => page,
+                Err(Error::Service { status: 404, .. }) if offset == 0 => {
+                    // Metadata services predating the combined catalog.
+                    let old = client.videos(artist).await?;
+                    if old.artist_id != artist {
+                        return Err(Error::Protocol);
+                    }
+                    for video in old.videos {
+                        list.include(&video.youtube, &video.title, video.featured);
+                    }
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            match list.page(artist, offset, page)? {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        Ok(list)
+    }
+}
+
 pub async fn videos(
     session: Session,
     State(pool): State<PgPool>,
@@ -334,9 +430,21 @@ pub async fn videos(
     let (artist, lookups) = known(&pool, session.user, id).await?;
     let found = match artist {
         Some(artist) => {
+            // An upstream provider can wait hours for quota. Keep the
+            // current results briefly, including those from a slow lookup
+            // that finished after the HTTP request returned.
+            {
+                let mut kept = lock(&VIDEOS.kept);
+                if let Some((at, list)) = kept.get(&artist)
+                    && list.pending
+                    && at.elapsed() >= Duration::from_secs(300)
+                {
+                    kept.remove(&artist);
+                }
+            }
             VIDEOS
-                .get(artist, lookups, move |client| async move {
-                    client.videos(artist).await
+                .get(artist, lookups, move |client| {
+                    VideoList::load(client, artist)
                 })
                 .await?
         }
@@ -350,16 +458,71 @@ pub async fn videos(
     };
     Ok(Json(MusicVideos {
         state: "ready",
-        videos: value
-            .videos
-            .iter()
-            .map(|video| MusicVideoClip {
-                id: video.youtube.clone(),
-                title: video.title.clone(),
-                kind: "Music Video",
-                thumb: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", video.youtube),
-                featured: video.featured,
-            })
-            .collect(),
+        videos: value.clips.clone(),
     }))
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::*;
+    use heya_metadata_client::api::{VideoEvidence, VideoWork};
+
+    fn page(artist_id: Uuid, ids: &[&str]) -> MusicVideoCatalog {
+        MusicVideoCatalog {
+            artist_id,
+            confirmed: 2,
+            candidates: 1,
+            pending: false,
+            videos: vec![VideoWork {
+                title: "The Pier".into(),
+                sources: ids
+                    .iter()
+                    .map(|id| VideoEvidence {
+                        provider: "imvdb".into(),
+                        youtube: Some(id.to_string()),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            next: Some(1),
+        }
+    }
+
+    #[test]
+    fn only_one_playable_upload_per_confirmed_work() {
+        let id = Uuid::nil();
+        let mut list = VideoList::default();
+        let first = page(id, &["bad/address", "clip_a00001", "clip_b00002"]);
+        assert_eq!(list.page(id, 0, first).unwrap(), Some(1));
+        let mut last = page(id, &["clip_a00001", "clip_b00002"]);
+        last.pending = true;
+        last.videos[0].version = Some("Alternate cut".into());
+        last.videos[0].featured = true;
+        last.videos.push(VideoWork {
+            candidate: true,
+            ..page(id, &["clip_c00003"]).videos.remove(0)
+        });
+        assert_eq!(list.page(id, 1, last).unwrap(), None);
+        assert!(list.pending);
+        assert_eq!(list.clips.len(), 2);
+        assert_eq!(list.clips[0].id, "clip_a00001");
+        assert_eq!(list.clips[1].id, "clip_b00002");
+        assert_eq!(list.clips[1].title, "The Pier (Alternate cut)");
+        assert!(list.clips[1].featured);
+    }
+
+    #[test]
+    fn wrong_artist_and_stalled_pages_cannot_enter_the_cache() {
+        let id = Uuid::nil();
+        let mut list = VideoList::default();
+        assert!(
+            list.page(id, 0, page(Uuid::from_u128(1), &["clip_a00001"]))
+                .is_err()
+        );
+        let mut empty = page(id, &[]);
+        empty.next = Some(0);
+        assert!(list.page(id, 0, empty).is_err());
+        assert!(list.clips.is_empty());
+    }
 }

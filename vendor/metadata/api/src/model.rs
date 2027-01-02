@@ -487,6 +487,12 @@ pub struct Lyrics {
     pub instrumental: bool,
     pub plain_sha256: Option<String>,
     pub synced_sha256: Option<String>,
+    /// LRCLIB availability only. Older index entries have no word timing flag.
+    #[serde(default)]
+    pub has_plain: bool,
+    #[serde(default)]
+    pub has_synced: bool,
+    pub has_word_sync: Option<bool>,
 }
 
 /// MusicBrainz IDs of the recordings and releases to read credits for.

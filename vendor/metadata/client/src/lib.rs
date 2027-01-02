@@ -4,6 +4,31 @@ pub use heya_metadata_api as api;
 use reqwest::{RequestBuilder, Response, StatusCode, Url, header};
 use serde::de::DeserializeOwned;
 mod gather;
+mod loopback;
+
+#[cfg(all(test, debug_assertions))]
+#[tokio::test]
+async fn tests_report_a_refused_host_without_the_url() {
+    if std::env::var_os("HEYA_TEST_OUTBOUND_PROBE").is_some() {
+        let client = loopback::guard(reqwest::Client::builder().no_proxy())
+            .resolve("outside.invalid", "127.0.0.1:1".parse().unwrap())
+            .build()
+            .unwrap();
+        let _ = client.get("http://outside.invalid:1/private").send().await;
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests_report_a_refused_host_without_the_url"])
+        .env("HEYA_TEST_LOOPBACK", "1")
+        .env("HEYA_TEST_OUTBOUND_PROBE", "1")
+        .output()
+        .unwrap();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(86), "{message}");
+    assert!(message.contains("outside.invalid"));
+    assert!(!message.contains("/private"));
+}
+
 mod pace;
 use gather::Desk;
 pub use gather::keep_documents_in;
@@ -101,12 +126,12 @@ impl Client {
         if !base.path().ends_with('/') {
             base.path_segments_mut().map_err(|_| Error::Base)?.push("");
         }
-        let http = reqwest::Client::builder()
+        let http = loopback::guard(reqwest::Client::builder())
             .timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()?;
-        let open = reqwest::Client::builder()
+        let open = loopback::guard(reqwest::Client::builder())
             .connect_timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -529,6 +554,20 @@ impl Client {
         )
         .await
     }
+    pub async fn music_videos(
+        &self,
+        artist: Uuid,
+        offset: usize,
+    ) -> Result<heya_metadata_api::MusicVideoCatalog> {
+        get(
+            self,
+            self.http
+                .get(self.url(&format!("artists/{artist}/music-videos")))
+                .query(&[("offset", offset)]),
+        )
+        .await
+    }
+
     pub async fn videos(&self, artist: Uuid) -> Result<ArtistVideos> {
         get(
             self,

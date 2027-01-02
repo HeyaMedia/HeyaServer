@@ -840,6 +840,45 @@ pub struct MusicVideo {
     pub featured: bool,
 }
 
+/// A page of distinct video works and suggested matches. Only confirmed
+/// works count toward a library's missing items.
+#[derive(Serialize, JsonSchema, Debug, Clone, Deserialize)]
+pub struct MusicVideoCatalog {
+    pub artist_id: Uuid,
+    pub confirmed: usize,
+    pub candidates: usize,
+    pub pending: bool,
+    pub videos: Vec<VideoWork>,
+    /// Offset for the next page, if any.
+    pub next: Option<usize>,
+}
+
+/// One creative work. The ID names the strongest provider record. Each
+/// source also carries its native identifier for reconciling later evidence.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct VideoWork {
+    pub id: String,
+    pub title: String,
+    pub version: Option<String>,
+    pub year: Option<i32>,
+    pub length_ms: Option<i32>,
+    pub featured: bool,
+    pub candidate: bool,
+    pub sources: Vec<VideoEvidence>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct VideoEvidence {
+    pub provider: String,
+    pub external_id: String,
+    pub url: Option<String>,
+    pub youtube: Option<String>,
+    pub channel: Option<String>,
+    pub director: Option<String>,
+    /// MusicBrainz audio recording when a provider verified a song link.
+    pub song: Option<Uuid>,
+}
+
 /// Titles of music papers that name an artist, the newest first.
 #[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
 pub struct ArtistNews {

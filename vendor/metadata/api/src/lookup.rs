@@ -47,11 +47,6 @@ pub struct LookupResult {
     pub error_code: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct Completion {
-    pub seq: i64,
-    pub result: LookupResult,
-}
 /// The limits of one network address and what it has open now. Lookup answers
 /// repeat them in the Heya-Queue-Open, Heya-Queue-Limit, Heya-Request-Limit
 /// and Heya-Requests-Remaining headers.
@@ -80,14 +75,4 @@ pub struct StoppedProvider {
     pub since: Option<String>,
     /// When it is asked again, in RFC 3339. Null when an operator has to act.
     pub until: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct CompletionPage {
-    pub stream_id: Uuid,
-    pub head: i64,
-    pub next: i64,
-    /// Lookups that transitioned from pending to a terminal outcome.
-    /// Immediate outcomes are returned by submission and lookup status.
-    pub completions: Vec<Completion>,
 }

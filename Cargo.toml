@@ -33,7 +33,7 @@ heya-analysis = { path = "crates/analysis" }
 heya-imports = { path = "crates/imports" }
 heya-server-media = { path = "crates/media" }
 heya-base = { path = "crates/base" }
-heya-metadata-client = { path = "vendor/metadata/client", version = "=0.1.65" }
+heya-metadata-client = { path = "vendor/metadata/client", version = "=0.1.73" }
 aes-gcm = "0.11"
 aide = { version = "=0.16.0-alpha.4", features = ["axum", "axum-json", "axum-query", "axum-ws"] }
 anyhow = "1"
