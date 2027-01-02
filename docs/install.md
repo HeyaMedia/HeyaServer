@@ -44,7 +44,7 @@ A new server also asks TheIntroDB and AniSkip for the times of intros and credit
 
 ## Install on a NAS
 
-Heya runs on a NAS that runs Docker Compose, for example in Container Manager of Synology, Container Station of QNAP, or as a custom app of TrueNAS and Unraid. These steps use the command line. Many such systems also accept the two files in their web page.
+Heya runs on a NAS that runs Docker Compose. Synology calls its program Container Manager, and QNAP calls it Container Station. TrueNAS and Unraid have containers too. These steps use the command line. Many such systems also accept the two files in their web page.
 
 1. Make a folder for Heya on the NAS, such as `docker/heya`. Use an SSD if the NAS has one.
 2. Sign in to the NAS with SSH and open that folder.

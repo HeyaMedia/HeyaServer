@@ -79,8 +79,9 @@ Heya cannot read the history of Jellyfin yet. It uses what Jellyfin saved beside
 3. For films and series, turn on the option that saves trickplay images beside the media.
 4. Let Jellyfin refresh the library, so that it writes the files.
 5. In Heya, [add the libraries](start.md#add-your-libraries).
-6. To keep using an app for Jellyfin, turn on **Let Jellyfin apps use this server** under **Settings** → **Network** → **At home**.
-7. In that app, add the address of Heya and sign in with the Heya account.
+6. To keep using an app for Jellyfin, open **Settings** → **Network** → **At home**.
+7. Turn on **Let Jellyfin apps use this server**.
+8. In that app, add the address of Heya and sign in with the Heya account.
 
 For music, connect Jellyfin to ListenBrainz or Last.fm before you move. Each person can then [bring those plays to Heya](listening-services.md#import-your-history).
 
