@@ -47,6 +47,7 @@ Are you new here? [Install](install.md) the server, then follow the [first steps
 
 | Page | What it answers |
 | --- | --- |
+| [Contribute](../CONTRIBUTING.md) | How do I start, and what does a good change look like? |
 | [Develop](develop.md) | How do I build, run and test a checkout? Where is the code? |
 | [Database](database.md) | Which tables are there, and how do they belong together? |
 | [Documentation style](STYLE.md) | How do we write these pages? |

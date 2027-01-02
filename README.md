@@ -6,7 +6,7 @@
 
 Heya is a media server for your home. It brings your films, series, anime, music and books together, and plays them on your computers and in your browser.
 
-[Install](#run-it-in-five-minutes) · [Apps](#get-an-app) · [Documentation](docs/README.md) · [Changes](CHANGELOG.md) · [Contribute](#help-us)
+[Install](#run-it-in-five-minutes) · [Apps](#get-an-app) · [Documentation](docs/README.md) · [Changes](CHANGELOG.md) · [Contribute](CONTRIBUTING.md)
 
 ## What it does
 
@@ -78,7 +78,8 @@ You can also name the administrator and the libraries in `.env`, and [start with
 
 Titles, texts and pictures come from [heya.media](https://heya.media). It is open to everybody and needs no account.
 
-The [install guide](docs/install.md) explains graphics cards, updates and access from outside.
+Then follow the [first steps](docs/start.md). The [install guide](docs/install.md) explains NAS systems, graphics cards and updates.
+Do you come from Plex or Jellyfin? See [what you can bring along](docs/move.md).
 
 ## Get an app
 
@@ -102,7 +103,7 @@ Heya is young. One developer builds it, together with AI agents, and it changes 
 ## Help us
 
 - Something is wrong or missing? [Open an issue](https://github.com/HeyaMedia/HeyaServer/issues).
-- You want to change the code? Start with [Develop](docs/develop.md) and the [rules for contributors](AGENTS.md).
+- You want to change the code or the guides? [Contribute](CONTRIBUTING.md) explains how to start.
 - You speak one of its languages well? The [client](https://github.com/HeyaMedia/HeyaClient/blob/main/docs/translations.md) has 22 of them, translated by machine.
 
 ## License

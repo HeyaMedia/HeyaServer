@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" font-family="system-ui, -apple-system, Segoe UI, sans-serif" role="img" aria-labelledby="t"><title id="t">How the parts of Heya fit together</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#a7a8b4"/></marker></defs>
+<rect width="960" height="560" rx="20" fill="#14151b"/>
+<path d="M250 160 250 218" stroke="#a7a8b4" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<text x="264" y="195" fill="#a7a8b4" font-size="15" text-anchor="start">HTTP and WebSocket</text>
+<path d="M550 160 550 218" stroke="#a7a8b4" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<text x="564" y="195" fill="#a7a8b4" font-size="15" text-anchor="start">HTTP</text>
+<path d="M600 280 658 280" stroke="#a7a8b4" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<text x="629" y="268" fill="#a7a8b4" font-size="15" text-anchor="middle">asks</text>
+<path d="M125 340 125 398" stroke="#a7a8b4" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<path d="M320 340 320 398" stroke="#a7a8b4" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<path d="M515 340 515 398" stroke="#a7a8b4" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<path d="M790 340 790 398" stroke="#a7a8b4" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<rect x="40" y="40" width="420" height="120" rx="14" fill="#1d1e26" stroke="#4a4b58" stroke-width="1.5"/>
+<text x="60" y="80" fill="#f7f6f7" font-size="22" font-weight="700">Heya Client</text>
+<text x="60" y="108" fill="#d5d5dc" font-size="15">TSX on Native Shell, with a Rust extension</text>
+<text x="60" y="134" fill="#a7a8b4" font-size="15">The app for macOS, Windows, Linux and browsers</text>
+<rect x="500" y="40" width="420" height="120" rx="14" fill="#14151b" stroke="#4a4b58" stroke-width="1.5"/>
+<text x="520" y="80" fill="#f7f6f7" font-size="22" font-weight="700">Other apps</text>
+<text x="520" y="108" fill="#d5d5dc" font-size="15">Made for Jellyfin, Subsonic or MCP</text>
+<text x="520" y="134" fill="#a7a8b4" font-size="15">Nothing of Heya runs in them</text>
+<rect x="40" y="220" width="560" height="120" rx="14" fill="#3a241f" stroke="#ff8055" stroke-width="3"/>
+<text x="60" y="260" fill="#f7f6f7" font-size="22" font-weight="700">Heya Server</text>
+<text x="60" y="288" fill="#d5d5dc" font-size="15">Rust. HTTP API, background jobs and FFmpeg</text>
+<text x="60" y="314" fill="#a7a8b4" font-size="15">Accounts, libraries, history, matches and playback</text>
+<rect x="660" y="220" width="260" height="120" rx="14" fill="#1d1e26" stroke="#4a4b58" stroke-width="1.5"/>
+<text x="680" y="260" fill="#f7f6f7" font-size="22" font-weight="700">Heya Metadata</text>
+<text x="680" y="288" fill="#d5d5dc" font-size="15">Rust. The service at heya.media</text>
+<text x="680" y="314" fill="#a7a8b4" font-size="15">Titles, pictures and credits</text>
+<rect x="40" y="400" width="170" height="70" rx="14" fill="#14151b" stroke="#4a4b58" stroke-width="1.5"/>
+<text x="60" y="442" fill="#f7f6f7" font-size="17" font-weight="700">PostgreSQL</text>
+<rect x="235" y="400" width="170" height="70" rx="14" fill="#14151b" stroke="#4a4b58" stroke-width="1.5"/>
+<text x="255" y="430" fill="#f7f6f7" font-size="17" font-weight="700">Your media</text>
+<text x="255" y="452" fill="#d5d5dc" font-size="15">Folders and shares</text>
+<rect x="430" y="400" width="170" height="70" rx="14" fill="#14151b" stroke="#4a4b58" stroke-width="1.5"/>
+<text x="450" y="430" fill="#f7f6f7" font-size="17" font-weight="700">Data directory</text>
+<text x="450" y="452" fill="#d5d5dc" font-size="15">Pictures and keys</text>
+<rect x="660" y="400" width="260" height="70" rx="14" fill="#14151b" stroke="#4a4b58" stroke-width="1.5"/>
+<text x="680" y="430" fill="#f7f6f7" font-size="17" font-weight="700">Sources</text>
+<text x="680" y="452" fill="#d5d5dc" font-size="15">TMDB, MusicBrainz and others</text>
+<rect x="40" y="494" width="880" height="42" rx="12" fill="#1d1e26" stroke="#4a4b58" stroke-width="1.5"/><text x="60" y="521" fill="#f7f6f7" font-size="17" font-weight="700">HeyaShared</text><text x="170" y="521" fill="#d5d5dc" font-size="15">Rust crates for sound, files, names and keys. The client and the server are built with them.</text></svg>

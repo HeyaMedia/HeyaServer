@@ -1,0 +1,34 @@
+name: Something is wrong
+description: A film does not play, a scan stops, or something else is wrong
+body:
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what did you see?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version of the server
+      description: Settings → Maintenance → System shows it.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Where does it run?
+      description: For example Docker on a NAS with Intel graphics.
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: Which app, and its version?
+      description: For example Heya 0.1.60 on Windows, or a Jellyfin app.
+  - type: textarea
+    id: report
+    attributes:
+      label: Support report
+      description: Settings → Maintenance → Support report. It holds no names, paths or titles. Read a log before you paste it, because it can.

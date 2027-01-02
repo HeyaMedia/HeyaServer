@@ -1,0 +1,15 @@
+name: An idea
+description: Something that Heya could do
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to do?
+      description: Describe the situation, not only the button that you miss.
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today?
+      description: Here, or in another program.
