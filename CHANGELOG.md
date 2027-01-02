@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.60 (2027-01-02)
+
 - Artist pages also show confirmed videos from IMVDb and TheAudioDB. Different cuts can appear separately, and each upload appears once.
 
 - When the catalogue knows a recording’s LRCLIB ID, the server can check it directly when you open lyrics. It still checks the song against your file and falls back to the usual search.
