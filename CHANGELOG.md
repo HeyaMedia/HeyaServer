@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.61 (2027-01-02)
+
 - Add a Music videos library to browse, search and play local videos. Name files `Artist/Title [upload ID].mkv` or `Artist - Title.mp4`. The upload ID is optional. The artist page shows local videos when one artist matches the name and you can open both libraries.
 - Changing the router port, the addresses of the server or the Last.fm key now takes an administrator who signed in. An API token can still read them.
 - The server asks the metadata service for the credits of each album once a month instead of every day. A new match still asks at once.
