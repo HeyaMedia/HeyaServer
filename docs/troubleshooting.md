@@ -51,7 +51,15 @@ Run `docker compose logs migrate heya`. The last line names the cause. [Install]
 | Some files do not appear | Look at **Settings** → **Matches** → **Needs you**, and check [the names](library.md#name-your-files). |
 | A title is wrong | [Fix the match](matching.md#in-the-client). |
 | There are no pictures and descriptions | Check that `HEYA_METADATA_URL` is not `off`, and that the server reaches `https://heya.media`. |
+| Every scan fails with `library changed during scan`, and nobody changes files | See [a folder that looks like another one](#a-folder-that-looks-like-another-one). |
 | Titles vanished after a disk was away | Connect the disk and scan again. [Plays and lists come back](library.md#missing-files) with the files. |
+
+### A folder that looks like another one
+
+Heya remembers which folder a library had, so that an empty or wrong disk never replaces it. It knows the folder by the numbers of its file system.
+Docker on a Mac can give a shared folder new numbers. Heya then refuses each scan, although the files are the same. Your titles and your progress stay. A file [may refuse to play](library.md#storage) until a scan works again.
+
+No command repairs this yet. Run a server that you want to keep on Linux. If it happens there, [open an issue](#ask-for-help) and say which file system you use.
 
 ## A video does not play well
 

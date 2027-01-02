@@ -40,7 +40,7 @@ A new server also asks TheIntroDB and AniSkip for the times of intros and credit
 
 [First steps](start.md) explains folders, accounts and apps. Do you come from Plex or Jellyfin? See [what you can bring along](move.md).
 
-![The page Libraries in the administration, with four libraries, their sizes and their last scans](images/admin.webp)
+![The page Libraries in the settings, with four libraries, their sizes and their last scans](images/admin.webp)
 
 ## Install on a NAS
 
