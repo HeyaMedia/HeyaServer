@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}} · Heya documentation</title>
+<meta name="description" content="{{description}}">
+<link rel="icon" href="{{up}}mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="{{up}}style.css">
+<script>
+let theme;
+try { theme = localStorage.getItem("theme"); } catch { /* private window */ }
+document.documentElement.dataset.theme = theme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+document.documentElement.dataset.up = "{{up}}";
+</script>
+<script defer src="{{up}}script.js"></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to the text</a>
+<header>
+  <button class="menu" aria-expanded="false" aria-controls="menu" aria-label="Menu"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+  <a class="brand" href="{{up}}index.html"><img src="{{up}}mark.svg" alt="" width="28" height="28"><b>Heya</b> <span>Docs</span></a>
+  <button class="find" aria-label="Search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><span>Search</span><kbd>/</kbd></button>
+  <button class="theme" aria-label="Change between light and dark"><svg viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg></button>
+</header>
+<div class="frame">
+  <nav id="menu" aria-label="Pages">{{nav}}</nav>
+  <main id="content">
+    <details class="toc small" {{toc_hidden}}><summary>On this page</summary><ul>{{toc}}</ul></details>
+    <article>{{body}}</article>
+    <div class="beside">{{beside}}</div>
+    <footer><a href="{{source}}" rel="noopener">This page on GitHub</a></footer>
+  </main>
+  <aside class="toc" aria-label="On this page" {{toc_hidden}}><h2>On this page</h2><ul>{{toc}}</ul></aside>
+</div>
+<dialog aria-label="Search">
+  <form method="dialog"><input type="search" placeholder="Search the documentation" aria-label="Search the documentation" autocomplete="off" spellcheck="false"><button>Close</button></form>
+  <ol></ol>
+  <p role="status"></p>
+</dialog>
+</body>
+</html>

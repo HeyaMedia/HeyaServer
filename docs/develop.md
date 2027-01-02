@@ -11,6 +11,7 @@ Build, run, test and release a checkout of this repository. No other Heya reposi
 - [Migrations](#migrations)
 - [Tests](#tests)
 - [Git hooks](#git-hooks)
+- [Documentation site](#documentation-site)
 - [Test data](#test-data)
 - [Shared crates](#shared-crates)
 - [Vendored code](#vendored-code)
@@ -149,6 +150,20 @@ The hooks keep secrets and private files out of the repository.
 `.gitleaks.toml` adds patterns for Heya tokens, session tokens, database addresses and password hashes. The hooks never print a secret that they find.
 
 `git hook run pre-commit` checks the staged files again. `git config --local --unset core.hooksPath` turns the hooks off.
+
+## Documentation site
+
+`site/build.py` turns the pages of `docs/` into a website with a search. It needs Python 3.10 or later and nothing else. The site loads nothing from other servers and counts no visitors.
+
+| Command | Effect |
+| --- | --- |
+| `python3 site/build.py` | Write the site to `target/site`. |
+| `python3 site/build.py --serve` | Write it, show it at `http://127.0.0.1:8070` and build again after each change. |
+
+- The tables of [docs/README.md](README.md) are the menu. A page that they do not list stops the build.
+- The build also stops at a link or an anchor that leads nowhere, and at HTML inside a page. Its message names the page.
+- With a checkout of Heya Client in `../frontend` or `../HeyaClient`, its user guide is part of the site. `--client` names another folder.
+- All links are relative, so the folder works at any address, also below a path.
 
 ## Test data
 
