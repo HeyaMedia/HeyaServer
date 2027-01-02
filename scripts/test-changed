@@ -111,6 +111,11 @@ def record(eligible, alone):
     # list comes from the executable, including newly added ignored tests.
     choice = "test(/^(" + "|".join(sorted(eligible)) + ")$/)"
     serial = "test(/^(" + "|".join(sorted(alone)) + ")$/)"
+    # On Linux, ort-sys asks Cargo to watch its libraries in these folders, which
+    # new Cargo versions do not make. A missing file counts as changed, and the
+    # second build would replace the program that the coverage describes.
+    for name in ("deps", "examples"):
+        (ROOT / "target/affected/build/debug" / name).mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as folder:
         config = Path(folder) / "nextest.toml"
         config.write_text(f"""[[profile.default.overrides]]
@@ -173,6 +178,10 @@ def main():
     build = time.monotonic()
     progs = artifacts(unit)
     elapsed = time.monotonic() - build
+    if sys.platform == "linux":
+        # Cargo sets this only for the programs that it starts itself.
+        libraries = [str(Path(progs["server"]).parent), os.environ.get("LD_LIBRARY_PATH", "")]
+        os.environ["LD_LIBRARY_PATH"] = ":".join(filter(None, libraries))
     service = names(progs["service"])
     alone, left, slow = groups()
     missing = (alone | left | slow) - service
