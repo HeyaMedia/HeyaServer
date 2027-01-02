@@ -10,6 +10,7 @@ pub use client::shown_pictures;
 pub use client::{judge_covers, sweep_uploads};
 pub(crate) use client::{list_credits, rejudge_covers};
 pub(crate) use playback::playing;
+mod access;
 pub mod acme;
 pub mod below_18;
 pub mod bulk;
@@ -340,14 +341,11 @@ async fn statistics(_: admin::Admin, State(pool): State<PgPool>) -> Result<Json<
         .map_err(ApiError::unavailable)
 }
 
-/// From here on a request that went well is worth a line in the log.
-const SLOW: std::time::Duration = std::time::Duration::from_secs(1);
-
 async fn access_log(request: Request, next: Next) -> Response {
     let id = Uuid::new_v4().to_string();
     let start = Instant::now();
     let method = request.method().clone();
-    // Log the route pattern only. The URL can contain private identifiers or signed grants.
+    let (uri, app) = (request.uri().clone(), access::app(request.headers()));
     let path = request.extensions().get::<MatchedPath>().cloned();
     let private = request.uri().path().starts_with("/v1/");
     let waiting = traffic::Waiting::new();
@@ -405,21 +403,16 @@ async fn access_log(request: Request, next: Next) -> Response {
     response
         .headers_mut()
         .insert("x-request-id", id.parse().unwrap());
-    // Clients ask all the time. What went well and fast is of use only to
-    // somebody who looks for a fault.
-    let (status, took) = (response.status(), start.elapsed());
-    let route = path.as_ref().map_or("-", MatchedPath::as_str);
-    macro_rules! line {
-        ($level:ident) => {
-            tracing::$level!(%id, %method, route, status = status.as_u16(),
-                duration_ms = took.as_millis(), "request")
-        };
+    access::Line {
+        id: &id,
+        method: &method,
+        route: path.as_ref().map_or("-", MatchedPath::as_str),
+        uri: &uri,
+        app: &app,
+        status: response.status(),
+        took: start.elapsed(),
     }
-    if status.is_client_error() || status.is_server_error() || took >= SLOW {
-        line!(info);
-    } else {
-        line!(debug);
-    }
+    .write();
     response
 }
 

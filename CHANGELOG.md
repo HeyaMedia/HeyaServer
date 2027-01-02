@@ -7,6 +7,9 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - Add a Music videos library to browse, search and play local videos. Name files `Artist/Title [upload ID].mkv` or `Artist - Title.mp4`. The upload ID is optional. The artist page shows local videos when one artist matches the name and you can open both libraries.
 - Changing the router port, the addresses of the server or the Last.fm key now takes an administrator who signed in. An API token can still read them.
+- The server asks the metadata service for the credits of each album once a month instead of every day. A new match still asks at once.
+- The log names the app behind a request, the item that it is about and how long it took. Changes show up at the normal level, and so do slow and failed requests. Names, addresses, searches and keys stay out of it.
+- New guides explain the first steps, moving from Plex or Jellyfin, sharing with others and what to do when something fails.
 
 ## 0.1.60 (2027-01-02)
 
