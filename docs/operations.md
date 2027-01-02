@@ -70,7 +70,15 @@ docker compose exec -T db pg_dump -U heya -Fc heya > heya.dump
 docker compose exec -T db pg_restore --list < heya.dump
 ```
 
-The second command checks that the file can be read. Then tell Heya that the backup is good:
+The second command checks that the file can be read. This command saves the data directory, without the folders that Heya can make again:
+
+```sh
+docker compose exec -T heya tar -C /var/lib/heya --exclude=./models --exclude=./video --exclude=./artwork -cf - . > heya-data.tar
+```
+
+Keep `.env` and `compose.yaml` with these two files. `heya-data.tar` holds the key for saved passwords, so let nobody else read it.
+
+Then tell Heya that the backup is good:
 
 ```sh
 docker compose exec -T db psql -U heya -c 'INSERT INTO backups DEFAULT VALUES' heya
@@ -93,6 +101,32 @@ The script checks the free space first and gives an archive its final name only 
 ## Restore
 
 Restore into a new, empty database. Never restore a file from somebody you do not trust.
+
+### Restore with Docker Compose
+
+Put `compose.yaml`, `.env`, `heya.dump` and `heya-data.tar` into one folder. On a new computer, run `docker compose up -d` once first. Use the version of Heya that made the backup, or a newer one.
+
+1. Run `docker compose stop heya`.
+2. Run `docker compose exec -T db createdb -U heya heya_restored`.
+3. Run `docker compose exec -T db pg_restore -U heya -d heya_restored --no-owner --exit-on-error < heya.dump`.
+4. Run `docker compose exec -T db vacuumdb -U heya -d heya_restored --analyze-only`. Without it, long lists open slowly.
+5. Give the two databases their new names:
+
+   ```sh
+   docker compose exec -T db psql -U heya -d postgres \
+     -c 'ALTER DATABASE heya RENAME TO heya_before' \
+     -c 'ALTER DATABASE heya_restored RENAME TO heya'
+   ```
+
+6. Run `docker compose up -d`. If the backup is older than the server, `migrate` updates the database.
+7. Run `docker compose exec -T heya tar -C /var/lib/heya -xf - < heya-data.tar`.
+8. Run `docker compose restart heya`, so that it reads the restored keys.
+
+**Verification:** Sign in with an old account and open its history.
+
+**Recovery:** The database from before is still there as `heya_before`. To go back, stop Heya and change the names in the other direction. When all is well, delete it with `docker compose exec -T db dropdb -U heya heya_before`.
+
+### Restore without containers
 
 1. Stop the server.
 2. Create an empty database.

@@ -7,7 +7,8 @@ Two containers run: Heya and its PostgreSQL database. The browser client is part
 ## Prerequisites
 
 - A computer with [Docker Engine](https://docs.docker.com/engine/install/) and Compose, with an AMD64 or ARM64 processor.
-- A folder with films, series, music or books. The container reads it as user `10001`, so other users must be able to read it.
+- A folder with films, series, music or books. The container reads it as user `10001`, so [other users must be able to read it](#let-heya-read-your-folders).
+- An SSD for the database, if you can choose. The media can stay on hard disks.
 
 ## Procedure
 
@@ -37,7 +38,30 @@ A new server also asks TheIntroDB and AniSkip for the times of intros and credit
 - `docker compose ps` shows `heya` and `db` as healthy.
 - The library shows its titles, and a film plays.
 
+[First steps](start.md) explains folders, accounts and apps. Do you come from Plex or Jellyfin? See [what you can bring along](move.md).
+
 ![The page Libraries in the administration, with four libraries, their sizes and their last scans](images/admin.webp)
+
+## Install on a NAS
+
+Heya runs on a NAS that runs Docker Compose, for example in Container Manager of Synology, Container Station of QNAP, or as a custom app of TrueNAS and Unraid. These steps use the command line. Many such systems also accept the two files in their web page.
+
+1. Make a folder for Heya on the NAS, such as `docker/heya`. Use an SSD if the NAS has one.
+2. Sign in to the NAS with SSH and open that folder.
+3. Follow the [procedure](#procedure) above. Set `MEDIA` to the full path of your media, such as `/volume1/media`.
+4. Open `http://NAS:3070`, with the name or address of the NAS in place of `NAS`.
+
+On some systems, only the administrator may use Docker. Put `sudo` before each `docker` command there.
+If your films and your music lie in different shared folders, add a line for each below `volumes` in `compose.yaml`, such as `- /volume2/music:/music:ro`. The library then has the folder `/music`.
+
+## Let Heya read your folders
+
+Heya runs as user `10001`, not as an administrator. A folder that only its owner may open stays closed for it.
+
+1. Run `docker compose exec heya ls /media`. If it lists your folders, no change is necessary.
+2. If it says `Permission denied`, run `sudo chmod -R o+rX /path/to/media` on the computer with the media. This lets every user of that computer read the folder.
+
+Some NAS systems use access lists in place of these permissions. There, open the permissions of the shared folder in the web page of the NAS and give **Everyone** the right to read.
 
 ## Start without a browser
 
@@ -88,7 +112,9 @@ A number such as `0.1.17`, `0.1.17-cuda` or `0.1.17-openvino` stays on that vers
 2. Set `RENDER_GID` in `.env` to that number.
 3. In `compose.yaml`, remove the `#` before `devices`, `group_add` and the line below each.
 4. Run `docker compose up -d`.
-5. Run `docker compose exec heya heya hardware`. It lists the devices that Heya can use.
+5. Run `docker compose exec heya heya hardware`. It lists the devices that Heya can use. If only `CPU` is there, check the number in `RENDER_GID`.
+
+For music analysis on Intel graphics, also set `HEYA_VERSION=latest-openvino`.
 
 ## Use NVIDIA graphics
 
@@ -132,7 +158,7 @@ Two features need write access: [saving pictures and NFO files](library.md#save-
 
 ## Connect from outside
 
-Do not open port 3070 to the internet without HTTPS. Heya can [serve HTTPS itself](admin.md#https), or run behind a reverse proxy.
+Do not open port 3070 to the internet without HTTPS. [Share with family and friends](sharing.md#reach-heya-from-outside) explains how to use your own domain, a reverse proxy or a private network.
 Jellyfin and Subsonic apps send their sign-in in some addresses, so keep full addresses out of the proxy's log.
 
 ## Move from PostgreSQL 18 to 19

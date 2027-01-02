@@ -2,19 +2,22 @@
 
 Heya Server plays the films, shows, anime, music and books that you keep at home. These pages explain how to install it, run it, and build something for it.
 
-Do you want to use the client? Its guide is in the [client repository](https://github.com/HeyaMedia/HeyaClient).
+Are you new here? [Install](install.md) the server, then follow the [first steps](start.md).
 
 ## Install
 
 | Page | What it answers |
 | --- | --- |
-| [Install with containers](install.md) | How do I start a server with Docker Compose? |
+| [Install with containers](install.md) | How do I start a server with Docker Compose, on a NAS or with a graphics card? |
 | [Start without containers](operations.md#start-a-new-installation) | How do I run the binary with my own PostgreSQL? |
+| [First steps](start.md) | How do I sign in, sort my folders, and get accounts and apps? |
+| [Move from Plex or Jellyfin](move.md) | What can I bring along, and how? |
 
 ## Use
 
 | Page | What it answers |
 | --- | --- |
+| [Use the client](https://github.com/HeyaMedia/HeyaClient/blob/main/docs/use.md) | How do I watch, listen and read? Which keys and settings are there? |
 | [Libraries](library.md) | How do I add folders, scan them and name files? What happens to missing files? |
 | [Fix matches](matching.md) | How do I correct a title that Heya got wrong, or change its picture? |
 | [Import playlists and history](import.md) | How do I bring my playlists and plays from Plex, Spotify or YouTube Music? |
@@ -32,6 +35,8 @@ Do you want to use the client? Its guide is in the [client repository](https://g
 
 | Page | What it answers |
 | --- | --- |
+| [Share with family and friends](sharing.md) | How do I set up accounts, limits for children, a domain and HTTPS? |
+| [When something does not work](troubleshooting.md) | What do I check, and where do I ask? |
 | [Administer](admin.md) | How do I manage accounts, limits, access from outside, HTTPS and background work? |
 | [Operate](operations.md) | How do I back up, restore, update and check a server? Which settings exist? |
 | [Network shares](smb.md) | How do I read media from a NAS? |
