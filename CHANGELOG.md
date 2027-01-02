@@ -655,7 +655,7 @@ Versions 0.1.22 to 0.1.24 were not published. Their changes are here.
 - Titles matched before metadata 0.1.23 lose genres that are none, such as "interview" or the name of a chart. Heya reads only the genres again, once, in the background.
 - A library asks online services for intros and credits first, and makes only what they do not have. Episodes and movies that somebody added or played last come first. When the day's requests are used up, the job goes on the next day.
 - New servers look up intros and credits online from the start. TheIntroDB and AniSkip then see the titles of the whole library, in time, and the server's address, but no account. Servers from before keep their setting. See [skip markers](docs/playback.md#skip-markers).
-- New installations use PostgreSQL 19. An installation on 18 keeps working. See [the move from 18 to 19](docs/install.md#move-an-installation-from-postgresql-18-to-19).
+- New installations use PostgreSQL 19. An installation on 18 keeps working. See [the move from 18 to 19](docs/install.md#move-from-postgresql-18-to-19).
 
 ### Fixed
 
