@@ -106,7 +106,7 @@ async fn read(_: Admin, State(pool): State<PgPool>) -> Result<Json<RouterPort>> 
 }
 
 async fn change(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Json(input): Json<SetRouterPort>,
 ) -> Result<Json<RouterPort>> {

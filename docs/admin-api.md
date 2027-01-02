@@ -317,13 +317,13 @@ A film that was paused for too long ends with `playback_ended` and the reason `p
 | Request | Behavior |
 | --- | --- |
 | `GET`, `PUT /network` | `home` and `proxies` as whole lists, with the `revision` of the last answer. `you` shows your own request. |
-| `GET`, `PUT /network/addresses` | The addresses of the server, each with the `place` `home` or `outside` |
+| `GET`, `PUT /network/addresses` | The addresses of the server, each with the `place` `home` or `outside`. A change needs a sign-in. |
 | `POST /network/reach` | Asks heya.media whether `port` of your public address leads here |
 | `PUT`, `DELETE /network/certificate` | Your own certificate and its key as PEM text |
 | `PUT`, `DELETE /network/domain` | A certificate from Let's Encrypt. `ready`, `problem` and `detail` tell how it went. |
 | `PUT`, `DELETE /network/domain/cloudflare` | The Cloudflare token, `home_address` and `proxied` |
 | `GET`, `PUT /network/secure` | The HTTPS rule. `possible` and `you` say whether `required` can work. |
-| `GET`, `PUT /network/router` | `enabled`, `outside_port`, `inside_address` and `inside_port` |
+| `GET`, `PUT /network/router` | `enabled`, `outside_port`, `inside_address` and `inside_port`. A change needs a sign-in. |
 | `GET`, `PUT /discovery` | Whether the server announces itself |
 | `GET`, `PUT /apps/jellyfin`, `/apps/subsonic`, `/apps/mcp` | Whether these apps can use the server |
 
@@ -342,7 +342,7 @@ A film that was paused for too long ends with `playback_ended` and the reason `p
 
 | Request | Behavior |
 | --- | --- |
-| `GET`, `PUT`, `DELETE /lastfm` | Whether there is a key. `PUT` takes `api_key` and `secret`. |
+| `GET`, `PUT`, `DELETE /lastfm` | Whether there is a key. `PUT` takes `api_key` and `secret`. A change needs a sign-in. |
 | `GET /ai` | Address, state, limit, use, and the model and prices of each task |
 | `PUT /ai` | `on`, `address`, `cents_per_month`, `tasks` and `host_voices` |
 | `PUT`, `DELETE /ai/key` | Stores or forgets the key |

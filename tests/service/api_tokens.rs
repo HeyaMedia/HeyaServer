@@ -132,6 +132,22 @@ async fn personal_api_tokens() {
             Some(json!({"api_key":"aaaaaaaaaa","username":"a","password":"b"})),
         ),
         (Method::DELETE, "/v1/admin/subtitles".into(), None),
+        (
+            Method::PUT,
+            "/v1/admin/network/router".into(),
+            Some(json!({"enabled":true,"outside_port":443})),
+        ),
+        (
+            Method::PUT,
+            "/v1/admin/network/addresses".into(),
+            Some(json!({"own":[],"revision":0})),
+        ),
+        (
+            Method::PUT,
+            "/v1/admin/lastfm".into(),
+            Some(json!({"api_key":"a".repeat(32),"secret":"b".repeat(32)})),
+        ),
+        (Method::DELETE, "/v1/admin/lastfm".into(), None),
     ] {
         let refused = script.request(method, &path, body.as_ref(), 403).await;
         assert_eq!(refused["code"], "sign_in_required", "{path}");

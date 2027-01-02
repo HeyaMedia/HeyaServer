@@ -17,7 +17,7 @@ use uuid::Uuid;
 use super::{
     super::{
         ApiError,
-        admin::{self, Admin, errors},
+        admin::{self, AccountAdmin, Admin, errors},
         client::SignedIn,
     },
     signed_in,
@@ -280,7 +280,7 @@ async fn store_application(
 }
 
 async fn configure_application(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Json(input): Json<LastFmKeys>,
 ) -> Result<Json<LastFmApplication>, ApiError> {
@@ -292,7 +292,7 @@ async fn configure_application(
 }
 
 async fn remove_application(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
 ) -> Result<StatusCode, ApiError> {
     store_application(&pool, &actor, None).await?;
