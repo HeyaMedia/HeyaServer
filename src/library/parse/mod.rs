@@ -37,6 +37,15 @@ pub fn identify(
     probe: Option<&Value>,
 ) -> (Option<Entry>, Option<&'static str>) {
     let kind = match kind {
+        Kind::MusicVideos => {
+            let (artist, title, _) = heya_media::files::music_video(Path::new(path));
+            let entry = Entry {
+                title: title.to_owned(),
+                creator: (!artist.is_empty()).then(|| artist.to_owned()),
+                ..Default::default()
+            };
+            return (Some(entry), None);
+        }
         Kind::Movies => names::Kind::Movies,
         Kind::Tv => names::Kind::Tv,
         Kind::Anime => names::Kind::Anime,

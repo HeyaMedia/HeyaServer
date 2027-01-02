@@ -73,6 +73,7 @@ pub fn start_history(sql: &mut QueryBuilder<Postgres>, user: Uuid, libs: &[Uuid]
 pub fn row_type(id: &str) -> Option<(&'static [&'static str], &'static str)> {
     Some(match id {
         "movies" => (&["movie"], "Movies"),
+        "music_videos" => (&["music_video"], "Music videos"),
         "shows" => (&["tv", "anime"], "Shows"),
         "artists" => (&["artist"], "Artists"),
         "albums" => (&["album"], "Albums"),

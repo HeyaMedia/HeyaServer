@@ -796,7 +796,7 @@ pub(super) fn scoped_files(sql: &mut QueryBuilder<Postgres>) {
 pub fn kept(kinds: &[&str]) -> bool {
     kinds
         .iter()
-        .all(|kind| matches!(*kind, "movie" | "tv" | "anime"))
+        .all(|kind| matches!(*kind, "movie" | "tv" | "anime" | "music_video"))
 }
 
 /// The CTE `live`: the streams of the titles that `title_streams` may be wrong

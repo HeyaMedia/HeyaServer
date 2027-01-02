@@ -89,7 +89,7 @@ impl Role {
             Self::Subscription => kind == "podcast",
             Self::Playable => matches!(
                 kind,
-                "movie" | "episode" | "track" | "audiobook" | "podcast_episode"
+                "movie" | "episode" | "music_video" | "track" | "audiobook" | "podcast_episode"
             ),
         }
     }

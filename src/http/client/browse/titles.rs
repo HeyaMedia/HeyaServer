@@ -21,7 +21,7 @@ pub async fn set_continue(
             JOIN libraries l ON l.id=b.library_id AND l.removed_at IS NULL
             LEFT JOIN entities s ON b.kind='episode' AND s.kind='season' AND s.id=b.parent_id
             WHERE b.available AND b.id=$1 AND a.account_id=$2
-              AND b.kind IN ('movie','episode','book','audiobook','series')",
+              AND b.kind IN ('movie','episode','music_video','book','audiobook','series')",
         age_open!("b", "$2"),
         "FOR SHARE OF l
         ), affected AS (

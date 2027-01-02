@@ -157,7 +157,7 @@ async fn save_extensions(
                 discs.push(disc);
                 track_numbers.push(number);
             }
-            Layout::Movie | Layout::Book | Layout::Audiobook => {}
+            Layout::Movie | Layout::MusicVideo | Layout::Book | Layout::Audiobook => {}
         }
     }
     if !series.is_empty() {
@@ -231,12 +231,29 @@ async fn save_details(
     let mut items = Vec::new();
     let mut keys = Vec::new();
     let mut values = Vec::new();
+    let mut videos = Vec::new();
     for (item_key, item) in &plan.0 {
+        if item.layout == Layout::MusicVideo {
+            videos.push(ids[item_key]);
+        }
         for (key, value) in &item.details {
             items.push(ids[item_key]);
             keys.push(key.clone());
             values.push(value.clone());
         }
+    }
+    if !videos.is_empty() {
+        // A rename can remove a credit or upload ID. Leave user edits alone.
+        sqlx::query(
+            "DELETE FROM entity_fields d WHERE field_type='detail' AND entity_id=ANY($1)
+             AND key IN ('music_video_artist','youtube') AND NOT EXISTS (
+                SELECT FROM unnest($2::uuid[],$3::text[]) v(id,k) WHERE v.id=d.entity_id AND v.k=d.key)",
+        )
+        .bind(videos)
+        .bind(&items)
+        .bind(&keys)
+        .execute(&mut *conn)
+        .await?;
     }
     if !items.is_empty() {
         sqlx::query(

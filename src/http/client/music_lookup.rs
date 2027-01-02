@@ -304,8 +304,10 @@ pub async fn line_up(pool: &PgPool, user: Uuid, id: Uuid) -> Option<LineUp> {
     })
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Serialize, JsonSchema)]
 pub struct MusicVideos {
+    /// Local copies available to this account, even during a catalog lookup.
+    local: Vec<Item>,
     /// `ready`, or `pending` when the same request should be sent again.
     state: &'static str,
     /// The artist's own videos first.
@@ -422,12 +424,68 @@ impl VideoList {
     }
 }
 
+/// Resolve each credit once per page. Never guess between namesakes or cache
+/// links across accounts. Artist and video libraries have separate grants.
+pub(super) async fn credit_videos(
+    pool: &PgPool,
+    user: Uuid,
+    items: &mut [Item],
+) -> sqlx::Result<()> {
+    let names: HashSet<_> = items
+        .iter()
+        .filter(|i| i.kind == "music_video")
+        .filter_map(|i| i.creator.as_deref())
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let matches: HashMap<String, Uuid> = sqlx::query_as::<_, (String, Uuid)>(concat!(
+        "SELECT n.name,(array_agg(e.id))[1] FROM unnest($2::text[]) n(name)
+         JOIN entities e ON e.kind='artist' AND e.available AND lower(e.display_title)=lower(n.name)
+         JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+         JOIN library_access g ON g.library_id=e.library_id AND g.account_id=$1
+         WHERE true ",
+        crate::rights::age_open!("e", "$1"),
+        " GROUP BY n.name HAVING count(*)=1"
+    ))
+    .bind(user)
+    .bind(names.into_iter().collect::<Vec<_>>())
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    for item in items.iter_mut().filter(|i| i.kind == "music_video") {
+        item.artist_id = item
+            .creator
+            .as_ref()
+            .and_then(|name| matches.get(name).copied());
+    }
+    Ok(())
+}
+
+async fn local_videos(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<Item>, ApiError> {
+    let mut items: Vec<Item> = sqlx::query_as(crate::visible!(
+        "AND i.kind='music_video' AND i.id IN (
+            SELECT d.entity_id FROM entity_fields d JOIN entities e ON e.id=$2
+            WHERE d.field_type='detail' AND d.key='music_video_artist' AND d.ordinal=0
+              AND lower(d.value)=lower(e.display_title)) ORDER BY i.sort_title,i.id"
+    ))
+    .bind(user)
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    display::decorate(pool, user, &mut items, true).await?;
+    items.retain(|i| i.artist_id == Some(id));
+    Ok(items)
+}
+
 pub async fn videos(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<MusicVideos>, ApiError> {
     let (artist, lookups) = known(&pool, session.user, id).await?;
+    let local = local_videos(&pool, session.user, id).await?;
     let found = match artist {
         Some(artist) => {
             // An upstream provider can wait hours for quota. Keep the
@@ -442,21 +500,28 @@ pub async fn videos(
                     kept.remove(&artist);
                 }
             }
-            VIDEOS
+            match VIDEOS
                 .get(artist, lookups, move |client| {
                     VideoList::load(client, artist)
                 })
-                .await?
+                .await
+            {
+                Ok(value) => value,
+                Err(_) if !local.is_empty() => Some(Default::default()),
+                Err(error) => return Err(error),
+            }
         }
         None => Some(Default::default()),
     };
     let Some(value) = found else {
         return Ok(Json(MusicVideos {
+            local,
             state: "pending",
             videos: Vec::new(),
         }));
     };
     Ok(Json(MusicVideos {
+        local,
         state: "ready",
         videos: value.clips.clone(),
     }))

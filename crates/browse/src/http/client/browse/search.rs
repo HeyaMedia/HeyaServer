@@ -126,6 +126,13 @@ const GROUPS: &[Group] = &[
         &["movie", "tv", "anime", "book"],
         &["movies", "tv", "anime", "books"],
     ),
+    group(
+        "music_videos",
+        "Music videos",
+        SearchLayout::Posters,
+        &["music_video"],
+        &["music_videos"],
+    ),
 ];
 // The existing TV library filter includes anime. The overview keeps the two rows separate.
 const TV: Group = group(

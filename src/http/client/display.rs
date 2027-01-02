@@ -1393,6 +1393,7 @@ pub async fn decorate_selection(
     if items.is_empty() {
         return Ok(());
     }
+    super::music_lookup::credit_videos(pool, user, items).await?;
     let pictures = matches!(wanted, Facts::Pictures);
     let ids: Vec<_> = items.iter().map(|i| i.id).collect();
     let of = |wanted: &[&str]| -> Vec<Uuid> {
@@ -1519,7 +1520,7 @@ pub async fn decorate_selection(
         let Some(item) = index.get(&src.item_id) else {
             continue;
         };
-        let video = matches!(src.kind.as_str(), "movie" | "episode");
+        let video = matches!(src.kind.as_str(), "movie" | "episode" | "music_video");
         let listed = video || (flat && src.kind == "audiobook");
         if !listed && !matches!(src.kind.as_str(), "track" | "album" | "book") {
             continue;
@@ -1558,7 +1559,7 @@ pub async fn decorate_selection(
                 .map(|facts| &facts.probe)
                 .or_else(|| cards.get(&src.id))
                 .unwrap_or(&Value::Null);
-            if src.available && matches!(i.kind.as_str(), "movie" | "episode") {
+            if src.available && matches!(i.kind.as_str(), "movie" | "episode" | "music_video") {
                 video_quality(i, probe);
             }
             if src.available
@@ -1619,7 +1620,10 @@ pub async fn decorate_selection(
                 });
             }
             if flat
-                && matches!(i.kind.as_str(), "movie" | "episode" | "audiobook" | "book")
+                && matches!(
+                    i.kind.as_str(),
+                    "movie" | "episode" | "music_video" | "audiobook" | "book"
+                )
                 && !(i.kind == "audiobook" && !selection.parents.is_empty())
             {
                 // The item that was asked for keeps every field.

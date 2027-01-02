@@ -37,13 +37,21 @@ impl Copies {
             Some("music") => vec!["artist", "album"],
             Some("albums" | "songs") => vec!["artist", "album", "track"],
             Some("movies") => vec!["movie"],
-            Some("video") => vec!["movie", "series", "season", "episode"],
+            Some("music_videos") => vec!["music_video"],
+            Some("video") => vec!["movie", "series", "season", "episode", "music_video"],
             Some("tv" | "series" | "anime" | "episodes") => vec!["series", "season", "episode"],
             _ if matches!(request.view, View::Music | View::Smart) => {
                 vec!["artist", "album", "track"]
             }
             _ => vec![
-                "artist", "album", "track", "movie", "series", "season", "episode",
+                "artist",
+                "album",
+                "track",
+                "movie",
+                "series",
+                "season",
+                "episode",
+                "music_video",
             ],
         };
         let mut copies = Self::read(pool, libs, &kinds).await?;
@@ -298,8 +306,15 @@ pub async fn left_out(
     libraries: &[Uuid],
     age: crate::rights::Age,
 ) -> Result<Vec<Uuid>, ApiError> {
-    const KINDS: [&str; 7] = [
-        "artist", "album", "track", "movie", "series", "season", "episode",
+    const KINDS: [&str; 8] = [
+        "artist",
+        "album",
+        "track",
+        "movie",
+        "series",
+        "season",
+        "episode",
+        "music_video",
     ];
     left_out_of(pool, libraries, age, &KINDS).await
 }

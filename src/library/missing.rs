@@ -28,7 +28,7 @@ const BATCH: usize = 2_000;
 const PAUSE: &str = "36 hours";
 
 /// The items that a file plays. The others only contain them.
-const PLAYED: &str = "('movie','episode','track','book','audiobook')";
+const PLAYED: &str = "('movie','episode','music_video','track','book','audiobook')";
 /// Missing files whose rows may go. What lies in the trash can come back.
 const MISSING: &str = "f.status='missing' AND NOT EXISTS (SELECT FROM file_operations t WHERE t.operation='trash' AND t.file_id=f.id)";
 
@@ -474,7 +474,7 @@ async fn remove_empty(conn: &mut PgConnection, titles: Vec<Uuid>) -> Result<(u64
         for (kind, parent) in gone {
             if matches!(
                 kind.as_str(),
-                "movie" | "episode" | "track" | "book" | "audiobook"
+                "movie" | "episode" | "music_video" | "track" | "book" | "audiobook"
             ) {
                 counts.0 += 1;
             } else {

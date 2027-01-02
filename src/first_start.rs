@@ -55,6 +55,7 @@ fn libraries(text: &str) -> Result<Vec<Wanted>> {
         };
         let kind = match kind.trim() {
             "movies" => Kind::Movies,
+            "music_videos" => Kind::MusicVideos,
             "tv" => Kind::Tv,
             "anime" => Kind::Anime,
             "music" => Kind::Music,

@@ -311,7 +311,7 @@ async fn targets(
     let mut titles: Vec<(&str, Uuid)> = Vec::new();
     for file in files {
         match &file.kind[..] {
-            "movie" | "episode" => {
+            "movie" | "episode" | "music_video" => {
                 let mut path = beside(&file.path);
                 if file.kind == "movie"
                     && let Some(single) = single(pool, path_id, file, &path).await?
@@ -917,7 +917,9 @@ async fn plan(
         let mut videos: Vec<Uuid> = Vec::new();
         for file in held.iter().filter(|_| wanted.pictures) {
             // A video with two episodes is listed for both.
-            if !matches!(&file.kind[..], "movie" | "episode") || videos.contains(&file.file_id) {
+            if !matches!(&file.kind[..], "movie" | "episode" | "music_video")
+                || videos.contains(&file.file_id)
+            {
                 continue;
             }
             videos.push(file.file_id);

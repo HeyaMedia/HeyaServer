@@ -104,7 +104,7 @@ async fn refresh_files(conn: &mut PgConnection, library_id: Uuid, affected: &[Uu
         "WITH scoped AS MATERIALIZED (
              SELECT id FROM entities WHERE library_id=$1
              AND id=ANY($2)
-             AND kind IN ('movie','episode','track','book','audiobook')
+             AND kind IN ('movie','episode','music_video','track','book','audiobook')
          ), parts AS (
              SELECT ef.entity_id,ef.edition_label,ef.part_number,count(*) AS files,
                     max(f.duration_ms) FILTER (WHERE f.status='ok') AS duration_ms,

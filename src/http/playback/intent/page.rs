@@ -195,7 +195,7 @@ async fn answer(
         " THEN p.position END,0) FROM entities e
          LEFT JOIN account_items p ON p.position_unit IS NOT NULL AND p.account_id=$1 AND p.entity_id=e.id
              AND p.position_unit='ms' AND NOT p.finished
-         WHERE e.id=$2 AND e.kind IN ('movie','episode')"
+         WHERE e.id=$2 AND e.kind IN ('movie','episode','music_video')"
     ))
     .bind(session.user)
     .bind(id)

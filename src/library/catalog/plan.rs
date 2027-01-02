@@ -21,6 +21,7 @@ use super::namesakes::Namesake;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Layout {
     Movie,
+    MusicVideo,
     Series { anime: bool },
     Season { number: i32 },
     Episode { number: i32 },
@@ -35,6 +36,7 @@ impl Layout {
     pub(super) fn kind(self) -> &'static str {
         match self {
             Self::Movie => "movie",
+            Self::MusicVideo => "music_video",
             Self::Series { .. } => "series",
             Self::Season { .. } => "season",
             Self::Episode { .. } => "episode",
@@ -423,7 +425,7 @@ impl Item {
     pub(super) fn discovery(&self) -> Option<Discovery> {
         let kind = match self.layout {
             Layout::Book | Layout::Audiobook => return self.book_evidence.as_deref().cloned(),
-            Layout::Season { .. } | Layout::Episode { .. } => return None,
+            Layout::MusicVideo | Layout::Season { .. } | Layout::Episode { .. } => return None,
             Layout::Series { anime: true } => "anime",
             Layout::Series { anime: false } => "tv",
             Layout::Track { .. } => "recording",
@@ -666,6 +668,25 @@ impl Plan {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         match kind {
+            Kind::MusicVideos => {
+                // Keep different performances and edits of the same song independent.
+                let layout = Layout::MusicVideo;
+                let display =
+                    creator.map_or_else(|| title.to_owned(), |a| format!("{a} – {title}"));
+                let mut item = Item::new(layout, None, bounded(&display));
+                item.year = entry.year;
+                item.context = creator.unwrap_or_default().to_owned();
+                if let Some(artist) = creator {
+                    item.details
+                        .insert("music_video_artist".into(), artist.into());
+                }
+                let (_, _, upload) = heya_media::files::music_video(std::path::Path::new(path));
+                if let Some(id) = upload {
+                    item.details.insert("youtube".into(), id.into());
+                }
+                item.links.push(link);
+                self.add(key(layout, None, &[&file.to_string()]), item, file);
+            }
             Kind::Movies | Kind::Books | Kind::Audiobooks => {
                 let layout = match kind {
                     Kind::Movies => Layout::Movie,

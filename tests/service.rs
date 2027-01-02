@@ -120,6 +120,8 @@ mod music_facts;
 mod music_people;
 #[path = "service/music_releases.rs"]
 mod music_releases;
+#[path = "service/music_videos.rs"]
+mod music_videos;
 #[path = "service/namesake_moves.rs"]
 mod namesake_moves;
 #[path = "service/network.rs"]

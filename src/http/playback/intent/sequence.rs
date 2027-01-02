@@ -114,7 +114,7 @@ pub(super) async fn select(
         }
         return ordered(pool, user, item, order).await;
     }
-    if kind == "movie" {
+    if matches!(kind.as_str(), "movie" | "music_video") {
         if context.is_some() || matches!(intent, Intent::Episode | Intent::Random) {
             return Err(bad("invalid_context"));
         }

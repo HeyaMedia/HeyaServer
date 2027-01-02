@@ -23,6 +23,7 @@ macro_rules! cover_id {
 pub const COVER: &str = cover_id!();
 const GROUPS: &[(&str, &str, &str)] = &[
     ("movies", "Movies", "movie"),
+    ("music_videos", "Music videos", "music_video"),
     ("series", "TV", "tv"),
     ("anime", "Anime", "anime"),
     ("music", "Music", "artist"),

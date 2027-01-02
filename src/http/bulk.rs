@@ -74,7 +74,7 @@ async fn begin(
             "SELECT e.id FROM entities e JOIN libraries l ON l.id=e.library_id
              JOIN library_access g ON g.library_id=l.id
              WHERE g.account_id=$1 AND e.id=$2 AND l.removed_at IS NULL AND e.available
-               AND e.kind IN ('movie','episode','season','series')",
+               AND e.kind IN ('movie','episode','music_video','season','series')",
             crate::rights::age_open!("e", "$1"),
             "FOR SHARE OF g"
         ))
@@ -90,7 +90,7 @@ macro_rules! targets {
     () => {
         "root AS (SELECT id,kind,library_id FROM entities WHERE id=$2),
          targets AS (
-           SELECT id FROM root WHERE kind IN ('movie','episode')
+           SELECT id FROM root WHERE kind IN ('movie','episode','music_video')
            UNION ALL
            SELECT e.id FROM root r JOIN entities s ON s.kind='season' AND s.library_id=r.library_id
              AND ((r.kind='season' AND s.id=r.id) OR (r.kind='series' AND s.parent_id=r.id))

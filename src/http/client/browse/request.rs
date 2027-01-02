@@ -178,7 +178,8 @@ pub async fn resolve(
 pub fn kinds(group: Option<&str>) -> Result<Vec<&'static str>, ApiError> {
     Ok(match group.unwrap_or("all") {
         "movies" => vec!["movie"],
-        "video" => vec!["movie", "tv", "anime"],
+        "music_videos" => vec!["music_video"],
+        "video" => vec!["movie", "tv", "anime", "music_video"],
         "tv" => vec!["tv", "anime"],
         "series" => vec!["tv"],
         "anime" => vec!["anime"],
@@ -187,7 +188,7 @@ pub fn kinds(group: Option<&str>) -> Result<Vec<&'static str>, ApiError> {
         "songs" => vec!["track"],
         "books" => vec!["book"],
         "audiobooks" => vec!["audiobook"],
-        "all" => vec!["movie", "tv", "anime", "artist", "book"],
+        "all" => vec!["movie", "tv", "anime", "artist", "book", "music_video"],
         _ => return Err(invalid()),
     })
 }

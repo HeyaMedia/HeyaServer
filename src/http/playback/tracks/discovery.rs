@@ -171,14 +171,14 @@ async fn video(pool: &PgPool, session: &Session, scope: Scope) -> Result<Video> 
             (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=owner.id AND key='tmdb' ORDER BY ordinal LIMIT 1) AS tmdb,
             (SELECT value FROM entity_fields WHERE field_type='detail' AND entity_id=owner.id AND key='imdb' ORDER BY ordinal LIMIT 1) AS imdb,
             (SELECT value FROM config WHERE account_id=a.id AND key='subtitles') AS preference",
-        "AND i.id=$4 AND i.kind IN ('movie','episode')",
+        "AND i.id=$4 AND i.kind IN ('movie','episode','music_video')",
         "JOIN entity_files link ON link.file_id=f.id
          JOIN entities i ON i.id=link.entity_id AND i.library_id=l.id AND i.available
          LEFT JOIN entities season ON i.kind='episode' AND season.id=i.parent_id AND season.kind='season'
               AND season.library_id=l.id AND season.available
          LEFT JOIN tvdb_episodes tvdb ON tvdb.id=i.id AND season.id IS NOT NULL
-         LEFT JOIN entities owner ON owner.id=CASE WHEN i.kind='movie' THEN i.id ELSE season.parent_id END
-              AND owner.library_id=l.id AND owner.available AND owner.kind IN ('movie','series')"
+         LEFT JOIN entities owner ON owner.id=CASE WHEN i.kind IN ('movie','music_video') THEN i.id ELSE season.parent_id END
+              AND owner.library_id=l.id AND owner.available AND owner.kind IN ('movie','series','music_video')"
     ))
     .bind(file)
     .bind(session.id)

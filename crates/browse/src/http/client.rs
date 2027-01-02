@@ -234,7 +234,7 @@ pub async fn items(
         "))
         AND (NOT $6 OR ((p.position>0 OR p.reading_progression>0) AND i.kind<>'track'
             AND NOT p.finished AND NOT p.continue_hidden
-            AND (i.kind NOT IN ('movie','episode') OR p.position>=",
+            AND (i.kind NOT IN ('movie','episode','music_video') OR p.position>=",
             resume_floor!("coalesce(source.duration_ms,i.duration_ms)"),
             ")))
         ORDER BY CASE WHEN $6 THEN p.updated_at END DESC NULLS LAST,

@@ -85,7 +85,7 @@ pub async fn end_long_pauses(pool: &PgPool) -> anyhow::Result<()> {
         "SELECT p.id FROM playbacks p CROSS JOIN stream_limits l
          WHERE p.paused AND p.paused_at<=clock_timestamp()-l.pause_minutes*interval '1 minute'
            AND p.expires_at>clock_timestamp()
-           AND EXISTS (SELECT FROM entities e WHERE e.kind IN ('movie','episode')
+           AND EXISTS (SELECT FROM entities e WHERE e.kind IN ('movie','episode','music_video')
                AND (e.id=p.entity_id OR p.entity_id IS NULL AND e.id IN (
                    SELECT entity_id FROM entity_files WHERE file_id=p.file_id)))",
     )

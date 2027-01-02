@@ -198,7 +198,7 @@ pub(super) async fn remember(
          SELECT $1,p.base||'_'||replace(t.id::text,'-',''),p.value
          FROM (SELECT CASE WHEN e.kind='episode' THEN s.parent_id ELSE e.id END AS id
                FROM entities e LEFT JOIN entities s ON s.id=e.parent_id
-               WHERE e.id=$2 AND e.kind IN ('movie','episode')) t
+               WHERE e.id=$2 AND e.kind IN ('movie','episode','music_video')) t
          CROSS JOIN unnest($3::text[],$4::text[]) AS p(base,value)
          WHERE t.id IS NOT NULL
          ON CONFLICT(account_id,key) DO UPDATE SET value=excluded.value,updated_at=now()",

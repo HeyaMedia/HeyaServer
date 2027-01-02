@@ -303,7 +303,7 @@ pub async fn for_you(
 }
 
 /// Kinds on Home's Continue row.
-pub const CONTINUE: [&str; 4] = ["movie", "episode", "book", "audiobook"];
+pub const CONTINUE: [&str; 5] = ["movie", "episode", "music_video", "book", "audiobook"];
 /// Rows from listening history. They follow the albums row's preference.
 pub const HISTORY: [(&str, media::MusicAlbumShelf); 6] = [
     ("on-this-day", media::MusicAlbumShelf::OnThisDay),

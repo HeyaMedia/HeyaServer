@@ -85,7 +85,7 @@ pub async fn load(pool: &PgPool, session: &Session, playback: Uuid) -> Result<Co
             p.subtitle_stream_id AS subtitle, subtitle.stamp AS subtitle_stamp,
             f.library_path_id,f.path,f.content_stamp AS stamp,f.container",
         "AND s.id=$1 AND s.token_hash=$2 AND p.id=$3 AND p.container IS NOT NULL
-            AND e.kind IN ('movie','episode')",
+            AND e.kind IN ('movie','episode','music_video')",
         "JOIN entities e ON e.id=p.entity_id
          LEFT JOIN entities season ON season.id=e.parent_id
          LEFT JOIN entities show ON show.id=season.parent_id

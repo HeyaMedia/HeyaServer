@@ -52,7 +52,7 @@ macro_rules! titles {
     () => {
         "WITH own AS (
              SELECT e.id,e.parent_id FROM entity_files x JOIN entities e ON e.id=x.entity_id
-             WHERE x.file_id=$1 AND e.kind IN ('movie','episode')
+             WHERE x.file_id=$1 AND e.kind IN ('movie','episode','music_video')
          ), titles AS (
              SELECT id,0 AS far FROM own
              UNION SELECT parent_id,1 FROM own WHERE parent_id IS NOT NULL
@@ -319,7 +319,7 @@ async fn say(
         titles!(),
         "INSERT INTO face_examples(example_type,named_at,entity_id,person_id,model,face)
          SELECT 'manual',now(),e.id,$2,$3,$4 FROM titles t JOIN entities e ON e.id=t.id
-         WHERE e.kind IN ('movie','series') ORDER BY t.far DESC LIMIT 1"
+         WHERE e.kind IN ('movie','series','music_video') ORDER BY t.far DESC LIMIT 1"
     ))
     .bind(file)
     .bind(person)

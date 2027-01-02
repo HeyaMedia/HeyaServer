@@ -665,6 +665,7 @@ fn short(id: Uuid) -> String {
 fn shelf(kind: &str) -> &'static str {
     match kind {
         "movie" => "movies",
+        "music_video" => "music_videos",
         "tv" | "season" | "episode" => "tv",
         "anime" => "anime",
         "artist" | "album" | "track" => "music",

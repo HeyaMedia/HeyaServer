@@ -324,7 +324,7 @@ async fn browse(
             .find(|row| Some(row.id) == f.id)
             .ok_or_else(hidden)?;
         super::video_neighbors(&pool, user, row).await?;
-        if matches!(row.kind.as_str(), "movie" | "episode") {
+        if matches!(row.kind.as_str(), "movie" | "episode" | "music_video") {
             display::video_versions(&pool, user, row, &f.copies.members(row.id)).await?;
         }
         // Batched catalog fields already include local overview overrides.

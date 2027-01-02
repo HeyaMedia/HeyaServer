@@ -62,7 +62,7 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
             row.resume_position = if unknown && !done {
                 None
             } else {
-                let short = matches!(row.kind.as_str(), "movie" | "episode")
+                let short = matches!(row.kind.as_str(), "movie" | "episode" | "music_video")
                     && position > 0
                     && position < resume_floor_ms(row.duration_ms);
                 if done {
@@ -416,10 +416,10 @@ pub async fn save(
     }
     let valid = match kind.as_str() {
         "book" => matches!(p.unit.as_str(), "page" | "chapter" | "character"),
-        "movie" | "episode" | "track" | "audiobook" => p.unit == "ms",
+        "movie" | "episode" | "music_video" | "track" | "audiobook" => p.unit == "ms",
         _ => false,
     };
-    let video = matches!(kind.as_str(), "movie" | "episode");
+    let video = matches!(kind.as_str(), "movie" | "episode" | "music_video");
     if !valid
         || p.position < 0
         || (kind != "audiobook" && p.chapter_id.is_some())

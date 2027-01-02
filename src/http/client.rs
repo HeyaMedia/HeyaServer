@@ -9,7 +9,7 @@ macro_rules! available_source {
         concat!(
             "(f.status='ok' AND NOT f.rescan_needed AND (f.probed_at IS NOT NULL OR (",
             $kind,
-            " IN ('movie','episode') AND f.class='primary' AND f.inspection_pending
+            " IN ('movie','episode','music_video') AND f.class='primary' AND f.inspection_pending
               AND f.last_error IS NULL AND f.size_bytes>=16)))"
         )
     };
@@ -853,6 +853,10 @@ pub struct Item {
     pub kind: String,
     pub title: String,
     pub creator: Option<String>,
+    /// The one visible library artist matching the credit of a local music video.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist_id: Option<Uuid>,
     /// Who performs a song, in the credited order, when that is not only the
     /// artist of its album.
     #[sqlx(skip)]
@@ -882,7 +886,10 @@ macro_rules! visible {
     ($($filter:tt)+) => {concat!("SELECT i.id,i.library_id,i.parent_id,
     CASE WHEN i.kind='series' THEN CASE WHEN spec.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END AS kind,
     i.display_title AS title,
-    CASE WHEN i.kind='album' THEN parent.display_title WHEN i.kind='track' THEN artist.display_title END AS creator,
+    CASE WHEN i.kind='album' THEN parent.display_title WHEN i.kind='track' THEN artist.display_title
+         WHEN i.kind='music_video' THEN (SELECT value FROM entity_fields d
+             WHERE d.entity_id=i.id AND d.field_type='detail' AND d.key='music_video_artist' AND d.ordinal=0)
+         END AS creator,
     i.year,
     CASE WHEN spec.kind='track' THEN spec.disc_number END AS disc,
     CASE spec.kind WHEN 'track' THEN spec.track_number WHEN 'episode' THEN spec.episode_number
@@ -905,14 +912,14 @@ macro_rules! visible {
     END AS reading_state,
     CASE WHEN p.finished OR (i.kind<>'track' AND p.position>0) OR p.reading_progression>0 THEN p.updated_at
         WHEN i.kind='track' THEN p.last_played_at END AS viewed_at,
-    CASE WHEN i.kind IN ('movie','series','episode','book','audiobook','track') THEN
+    CASE WHEN i.kind IN ('movie','series','episode','music_video','book','audiobook','track') THEN
       CASE WHEN p.finished THEN 'watched'
            WHEN (i.kind<>'track' AND p.position>0) OR p.reading_progression>0 THEN 'in_progress'
            ELSE 'unwatched' END
     END AS watch_state,
     parent.display_title AS parent_title, series.display_title AS series_title,
     coalesce(source.duration_ms,i.duration_ms) AS duration_ms,
-    CASE WHEN i.kind IN ('track','audiobook','movie','episode') THEN source.id IS NOT NULL END AS playable
+    CASE WHEN i.kind IN ('track','audiobook','movie','episode','music_video') THEN source.id IS NOT NULL END AS playable
     FROM entities i JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$1
     JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
     LEFT JOIN entities parent ON parent.id=i.parent_id AND parent.library_id=i.library_id AND parent.available
@@ -928,7 +935,7 @@ macro_rules! visible {
     LEFT JOIN LATERAL (
       SELECT f.id,f.duration_ms FROM entity_files s JOIN library_files f ON f.id=s.file_id
       JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=i.library_id
-      WHERE i.kind IN ('track','audiobook','movie','episode') AND s.entity_id=i.id
+      WHERE i.kind IN ('track','audiobook','movie','episode','music_video') AND s.entity_id=i.id
         AND ",$crate::available_source!("i.kind"),"
       ORDER BY s.part_number,(f.probed_at IS NOT NULL) DESC,f.id LIMIT 1
     ) source ON true

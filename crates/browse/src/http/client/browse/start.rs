@@ -75,6 +75,7 @@ struct Genre {
 fn section(library_kind: &str) -> &'static str {
     match library_kind {
         "movies" => "movie",
+        "music_videos" => "music_video",
         "tv" => "tv",
         "anime" => "anime",
         "music" => "music",

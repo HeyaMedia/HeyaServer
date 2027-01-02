@@ -260,7 +260,7 @@ impl Screen {
         // actual episode, so opening Home never loads the entire episode guide.
         let features = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1){}
-            AND b.kind IN ('movie','episode') AND EXISTS (
+            AND b.kind IN ('movie','episode','music_video') AND EXISTS (
               SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
               WHERE s.entity_id=b.id AND f.status='ok')
             ORDER BY b.rating DESC NULLS LAST,{} DESC NULLS LAST,b.id LIMIT 12",

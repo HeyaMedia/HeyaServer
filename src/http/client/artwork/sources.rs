@@ -207,7 +207,7 @@ impl Item {
     pub(super) fn sidecars_first(&self) -> bool {
         matches!(
             self.kind.as_str(),
-            "movie" | "tv" | "anime" | "season" | "episode"
+            "movie" | "music_video" | "tv" | "anime" | "season" | "episode"
         )
     }
 

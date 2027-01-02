@@ -36,9 +36,16 @@ enum PlayKind {
 impl PlayKind {
     fn kinds(self) -> &'static [&'static str] {
         match self {
-            Self::Video => &["movie", "episode"],
+            Self::Video => &["movie", "episode", "music_video"],
             Self::Music => &["track"],
-            Self::All => &["movie", "episode", "track", "audiobook", "book"],
+            Self::All => &[
+                "movie",
+                "episode",
+                "music_video",
+                "track",
+                "audiobook",
+                "book",
+            ],
         }
     }
 }
@@ -280,7 +287,7 @@ macro_rules! matched {
             $pattern,
             " ESCAPE '!'
              ), matched AS MATERIALIZED (
-                SELECT id FROM named WHERE kind IN ('movie','episode','track','audiobook','book')
+                SELECT id FROM named WHERE kind IN ('movie','episode','music_video','track','audiobook','book')
                 UNION SELECT c.id FROM named n JOIN entities c ON c.parent_id=n.id WHERE n.kind='album'
                 UNION SELECT g.id FROM named n JOIN entities c ON c.parent_id=n.id
                     JOIN entities g ON g.parent_id=c.id WHERE n.kind IN ('series','artist')

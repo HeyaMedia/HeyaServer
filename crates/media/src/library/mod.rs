@@ -22,6 +22,10 @@ use uuid::Uuid;
 #[sqlx(type_name = "text", rename_all = "lowercase")]
 pub enum Kind {
     Movies,
+    #[serde(rename = "music_videos")]
+    #[sqlx(rename = "music_videos")]
+    #[value(name = "music_videos", alias = "music-videos")]
+    MusicVideos,
     Tv,
     Anime,
     Music,
@@ -33,6 +37,7 @@ impl From<Kind> for heya_media::files::Kind {
     fn from(kind: Kind) -> Self {
         match kind {
             Kind::Movies => Self::Movies,
+            Kind::MusicVideos => Self::MusicVideos,
             Kind::Tv => Self::Tv,
             Kind::Anime => Self::Anime,
             Kind::Music => Self::Music,

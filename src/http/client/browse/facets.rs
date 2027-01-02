@@ -741,7 +741,7 @@ pub async fn library_options(
     // A library with video heights has probed streams to filter on.
     if kinds
         .iter()
-        .all(|kind| matches!(*kind, "movie" | "tv" | "anime"))
+        .all(|kind| matches!(*kind, "movie" | "tv" | "anime" | "music_video"))
         && sorts.iter().any(|sort| sort == "resolution")
     {
         fields.extend(
@@ -776,6 +776,7 @@ pub async fn library_options(
         .collect();
     let types = [
         "movies",
+        "music_videos",
         "shows",
         "artists",
         "albums",

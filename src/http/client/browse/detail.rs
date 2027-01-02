@@ -37,7 +37,7 @@ impl Primary {
         }
         let (item_id, position_ms, season, number) = match &item.next {
             Some(progress::NextItem::Episode(e)) => (e.id, Some(e.position), e.season, e.number),
-            _ if matches!(item.kind.as_str(), "movie" | "episode") => {
+            _ if matches!(item.kind.as_str(), "movie" | "episode" | "music_video") => {
                 (item.id, item.resume_position, item.season, item.number)
             }
             _ => return None,
