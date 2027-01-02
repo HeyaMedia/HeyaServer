@@ -47,7 +47,7 @@ const AGAIN: i64 = 25;
 const AHEAD: usize = 400;
 const SEARCHES: usize = 64;
 /// The longest wait before a name that found nothing is checked again.
-const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+const LONGEST: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How long the answer to one name search is used again.
 const KNOWN: Duration = Duration::from_secs(12 * 60 * 60);
 

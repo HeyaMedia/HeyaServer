@@ -19,8 +19,8 @@ const PAUSE: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(300);
 /// Albums looked at in one pass.
 const SCANNED: i64 = 64;
-/// A credit can be added to MusicBrainz, or to the tags, at any time.
-const AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Credits are seldom added later. A new match or tag asks again at once.
+const DAYS: u64 = 30;
 const RETRY: Duration = Duration::from_secs(10 * 60);
 /// Limits of one request and of one album or track.
 const RECORDINGS: usize = 500;
@@ -54,6 +54,12 @@ struct Row {
     instrument: Option<String>,
     artist_id: Option<Uuid>,
     musicbrainz_key: Option<Uuid>,
+}
+
+/// When to ask again for an album. Two weeks keep a whole library from coming due together.
+fn again(album: Uuid) -> Duration {
+    let days = DAYS + u64::from(album.as_bytes()[15]) % 15;
+    Duration::from_secs(days * 24 * 60 * 60)
 }
 
 /// The stored role for a MusicBrainz relationship type.
@@ -427,8 +433,9 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
             Ok(Ok(page)) => {
                 for (album, tracks, release, sent) in asked {
                     save(pool, album, &tracks, release, &page).await?;
-                    checks::save(pool, JOB, &[(album.id, sent.clone())], AGE).await?;
-                    state.read.insert(album.id, (sent, now + AGE));
+                    let wait = again(album.id);
+                    checks::save(pool, JOB, &[(album.id, sent.clone())], wait).await?;
+                    state.read.insert(album.id, (sent, now + wait));
                 }
             }
             // The service is busy, old or has no MusicBrainz copy yet.

@@ -26,7 +26,7 @@ const PATIENCE: Duration = Duration::from_secs(20);
 const SILENT: usize = 3;
 /// When a song that got no performer is looked at again, as the service may not
 /// have had its record yet. A new match or tag brings it back at once.
-const AGAIN: Duration = Duration::from_secs(24 * 60 * 60);
+const AGAIN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const JOB: &str = "performers:1";
 
 #[derive(sqlx::FromRow)]
